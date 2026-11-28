@@ -9,18 +9,19 @@
 //! replace those types, attach `sdy.sharding` attributes to the arguments and results of the entry function, or lower
 //! the program as it is. [`ProgramLoweringExtension::to_mlir`] returns the [`MlirProgram`], which pairs the module with
 //! what executing it requires. Programs must have their references and mutable state discharged before lowering.
-//! Failures that only lowering can detect are reported as [`LoweringError`]s wrapped in [`Error::Lowering`].
+//! Failures that only lowering can detect are reported as [`LoweringError`]s wrapped in
+//! [`Error::Lowering`](crate::Error::Lowering).
 //!
 //! # Lowering Custom Operations
 //!
 //! Each operation lowers itself through [`LowerableOperation::lower`], which receives a [`LoweringContext`] that
 //! exposes the block receiving the emitted operations, the MLIR context and location, the regions of the instruction,
-//! and the ordered effect token chains of the enclosing lowering scope. Operation families dispatch to the payloads of
-//! their variants through the [`lower_operation_variants`](crate::lower_operation_variants) macro, so downstream crates
-//! extend lowering by implementing [`LowerableOperation`] for their own operations and families. An operation whose
-//! types are a member of the types of its family (e.g., an operation over array types in a family over [`Type`])
-//! implements [`MemberLowerableOperation`] instead, which lowers it with the types of the family. The remaining
-//! public functions of this module lower types, constants, and dynamic dimensions, for use in such implementations.
+//! and the ordered effect token chains of the enclosing lowering scope. Downstream crates implement
+//! [`LowerableOperation`] for their operations and match on each variant in their family's `lower` method. A family
+//! passes its input and output types directly to a payload that uses those types, or projects them to the payload's
+//! native type first. A mixed operation (e.g., an array constructor with dimension inputs) receives the family's types
+//! through [`MemberLowerableOperation::lower_in_parent`]. The module also provides helpers for lowering types,
+//! constants, and dynamic dimensions.
 //!
 //! # Private Functions
 //!
@@ -40,9 +41,7 @@
 //! platforms. Its entry function takes a platform index as its last input and calls the body of the platform that the
 //! index selects, and [platforms](MlirProgram::platforms) on which the program lowers alike share one body.
 
-use ryft_core::{DataType, LogicalMesh, ProgramError, Sharding, ShardingDimension};
-
-use crate::{Error, Type};
+use ryft_core::{DataType, LogicalMesh};
 
 pub mod contexts;
 pub mod effects;
@@ -54,9 +53,7 @@ pub mod types;
 pub mod values;
 
 pub use contexts::{LoweringContext, LoweringRuleContext, NamedCompositionKey};
-pub use operations::{
-    LowerableOperation, MemberLowerableOperation, ProgramLoweringOperation, lower_projected_operation,
-};
+pub use operations::{LowerableOperation, MemberLowerableOperation, ProgramLoweringOperation};
 pub use programs::{
     EntryShardingOverride, MlirProgram, MlirProgramBoundaryMapping, MlirProgramBoundaryMappingInputDimension,
     MlirProgramBoundaryMappingOutputDimension, ProgramLoweringExtension, ProgramLoweringOptions,
@@ -73,11 +70,10 @@ pub use values::{
     DimensionExtension, ValueRefExtension, lower_i64_vector, lower_index_constant, lower_u64_scalar_constant,
 };
 
-/// Represents errors produced while validating a program for XLA lowering, constructing its StableHLO
-/// representation, or verifying the result.
-///
-/// Public lowering entry points return these errors through [`Error::Lowering`]. Core program and native MLIR errors
-/// retain their original types in [`Error::Core`] and [`Error::Mlir`], respectively.
+/// Represents errors produced while validating a program for XLA lowering, constructing its
+/// StableHLO representation, or verifying the result. Public lowering entry points return these errors through
+/// [`Error::Lowering`](crate::Error::Lowering). Core program and native MLIR errors retain their original types
+/// in [`Error::Core`](crate::Error::Core) and [`Error::Mlir`](crate::Error::Mlir), respectively.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum LoweringError {
     #[error("unresolved reference construct `{construct}` must be discharged before XLA lowering")]
@@ -123,49 +119,6 @@ pub enum RaggedDotLoweringStrategy {
 
     /// Emit dedicated CHLO `ragged_dot` instructions.
     Instruction,
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns the error with which `Operation::validate_data_derived_dimension_support` rejects the operation named
-/// `operation_name`, which cannot consume a dimension that is derived from runtime data because of `reason`.
-pub(crate) fn unsupported_data_derived_dimensions(operation_name: &str, reason: &str) -> Error {
-    ProgramError::UnsupportedOperation {
-        message: format!(
-            "operation `{operation_name}` cannot consume data-derived dimensions during XLA lowering because {reason}",
-        ),
-    }
-    .into()
-}
-
-/// Rejects array `output_types` of the operation named `operation_name` that shard a local dimension over one of the
-/// `bound_manual_axes` of the enclosing manual regions. Manual dimension ownership belongs to region boundaries. Local
-/// operations may change manual variation through collectives, but must not manufacture a global placement, which
-/// lowered sharding constraints would otherwise silently strip (refer to
-/// `ShardingExtension::lower_constraint`).
-/// First-class dimensions and references carry no placement of their own.
-pub(crate) fn validate_local_output_placement(
-    operation_name: &str,
-    output_types: &[Type],
-    bound_manual_axes: &[String],
-) -> Result<(), Error> {
-    let assigns_bound_manual_axis = output_types.iter().any(|output_type| {
-        let sharding = match output_type {
-            Type::Array(output_type) => output_type.sharding(),
-            Type::Dimension(_) | Type::Reference(_) => None,
-        };
-        sharding.into_iter().flat_map(Sharding::dimensions).any(|dimension| match dimension {
-            ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
-            ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
-        })
-    });
-    if assigns_bound_manual_axis {
-        return Err(ProgramError::UnsupportedOperation {
-            message: format!("`{operation_name}` cannot assign bound manual mesh axes to local output dimensions"),
-        }
-        .into());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
