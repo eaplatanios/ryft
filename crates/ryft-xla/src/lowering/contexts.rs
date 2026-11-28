@@ -12,13 +12,13 @@ use ryft_mlir::dialects::func;
 use ryft_mlir::{AttributeRef, Block, BlockRef, Context as MlirContext, Location, LocationRef, ValueRef};
 
 use crate::arrays::retained::RetainedArrayIdentity;
+use crate::lowering::effects::EffectTokens;
+use crate::lowering::operations::ProgramLoweringOperation;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{OpenDimensions, ShardingExtension};
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::lowering::{
-    EffectTokens, LoweringError, ProgramLoweringOperation, RaggedDotLoweringStrategy, current_or_new_token,
-};
+use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::{Constant, Error, Operation, RetainedArray, RuntimeRequirement, Type, normalize_runtime_requirements};
 
 /// Context in which the instructions of a program of the operation family `O` are lowered to StableHLO, which
@@ -284,7 +284,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     #[inline]
     pub fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
         assert_ne!(effect_class, EffectClass::UnorderedIo, "unordered effects do not have token chains");
-        current_or_new_token(effect_class, &mut self.effect_tokens, &mut self.block, self.location)
+        self.effect_tokens.get_or_create(effect_class, &mut self.block, self.location)
     }
 
     /// Returns the current per-class effect tokens of this scope.
