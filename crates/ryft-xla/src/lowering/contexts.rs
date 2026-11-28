@@ -78,10 +78,10 @@ pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = O
     regions: Vec<FlatProgram<EagerContext<Constant, O>>>,
 }
 
-// TODO(eaplatanios): Review this.
 impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 't, O> {
     /// Creates the lowering context of a scope of `program` that emits operations into `block`. The scope is outside
     /// any manual region, and it binds no captured values, session constants, effect tokens, or regions.
+    #[inline]
     pub(crate) fn new(
         program: ProgramLoweringContext,
         block: BlockRef<'b, 'c, 't>,
@@ -110,8 +110,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     }
 
     /// Returns this context with `captured_values` as the hidden capture inputs of its scope, in capture-table order.
-    /// The values of the session constants of the scope are the last of them (refer to
-    /// [`Self::with_session_constants`]).
+    /// The values of the session constants of the scope are the last of them. Refer to [`Self::with_session_constants`]
+    /// for more information.
     #[inline]
     pub(crate) fn with_captured_values(mut self, captured_values: &[ValueRef<'b, 'c, 't>]) -> Self {
         self.captured_values = captured_values.into();
@@ -144,7 +144,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// Returns this context with `regions` as the attached regions of the instruction that is being lowered. Lowering
     /// a program sets them for each instruction (refer to [`Self::replace_regions`]), so only tests that lower one
     /// operation directly attach them this way.
-    #[cfg(test)]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn with_regions(mut self, regions: Vec<FlatProgram<EagerContext<Constant, O>>>) -> Self {
         self.regions = regions;
@@ -156,6 +156,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// of this scope. It has effect tokens of its own, which start out unset, because a block of its own receives
     /// the tokens that it threads as arguments. The region may be a program of another operation family `P` (e.g.,
     /// one that the lowering of an instruction traces), because the derived context holds no regions.
+    #[inline]
     pub(crate) fn with_block<'n, P>(&self, block: BlockRef<'n, 'c, 't>) -> LoweringContext<'n, 'c, 't, P>
     where
         'b: 'n,
@@ -189,8 +190,10 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
                 bound_manual_axes.push(axis.clone());
             }
         }
+
         let mut manual_regions = self.manual_regions.clone();
         manual_regions.push(Rc::new(boundary));
+
         LoweringContext {
             program: self.program.clone(),
             manual_regions,
@@ -211,8 +214,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         &self.program
     }
 
-    /// Returns the PJRT platform name of the compilation target, or `None` when the lowering has no target
-    /// information.
+    /// Returns the PJRT platform name of the compilation target, or `None` when the lowering has no target information.
     #[inline]
     pub(crate) fn target_platform(&self) -> Option<&str> {
         self.program.target_platform()
@@ -232,7 +234,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
 
     /// Returns the innermost enclosing manual region's [`ShardMapBoundary`], or `None` outside manual regions.
     #[inline]
-    pub(crate) fn manual_shard_map(&self) -> Option<&ShardMapBoundary> {
+    pub(crate) fn manual_shard_map_boundary(&self) -> Option<&ShardMapBoundary> {
         self.manual_regions.last().map(Rc::as_ref)
     }
 
@@ -252,6 +254,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         &self.bound_manual_axes
     }
 
+    // TODO(eaplatanios): Why do we need this? Can we make `bound_manual_axes` return a reference to the `Rc`?
     /// Returns [`Self::bound_manual_axes`] as a shared handle, for a caller that reads them while it updates this
     /// context.
     #[inline]
@@ -285,6 +288,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
             .checked_sub(self.session_constant_indices.len())
             .map_or(&[], |start| &self.captured_values[start..])
     }
+
+    // TODO(eaplatanios): Review the rest of this block.
 
     /// Returns the value of `constant` in this scope.
     ///
@@ -549,7 +554,6 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// [`TagOperation::key_of`](ryft_core::TagOperation::key_of)).
     fn operation(&self) -> &dyn OperationPayloadProjection;
 
-    // TODO(eaplatanios): Should we rename this to `mlir_input_values` and move it to after `output_types`?
     /// Returns the lowered MLIR values of the instruction inputs, one per input.
     fn input_values(&self) -> &[ValueRef<'b, 'c, 't>];
 
@@ -559,7 +563,6 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// Returns the declared types of the instruction outputs, in output order.
     fn output_types(&self) -> &[Type];
 
-    // TODO(eaplatanios): Should we rename this to `mlir_block`?
     /// Returns the block that receives the operations of the instruction (refer to [`LoweringContext::block`]).
     fn block(&self) -> BlockRef<'b, 'c, 't>;
 
@@ -569,7 +572,6 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
         self.block().context()
     }
 
-    // TODO(eaplatanios): Should we rename this to `mlir_location`?
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
 
@@ -1200,7 +1202,7 @@ mod tests {
         assert_eq!(lowering_context.block(), block.as_ref());
         assert!(std::ptr::eq(lowering_context.mlir_context(), block.context()));
         assert_eq!(lowering_context.location(), location);
-        assert_eq!(lowering_context.manual_shard_map(), None);
+        assert_eq!(lowering_context.manual_shard_map_boundary(), None);
         assert!(lowering_context.bound_manual_axes().is_empty());
         assert!(lowering_context.captured_values().is_empty());
         assert!(lowering_context.session_constant_values().is_empty());
@@ -1254,7 +1256,7 @@ mod tests {
         let region: LoweringContext = scope.with_block(region_block.as_ref());
         assert_eq!(region.block(), region_block.as_ref());
         assert!(std::ptr::eq(region.mlir_context(), region_block.context()));
-        assert_eq!(region.manual_shard_map(), Some(&boundary));
+        assert_eq!(region.manual_shard_map_boundary(), Some(&boundary));
         assert_eq!(region.bound_manual_axes(), &["m"]);
         assert_eq!(region.captured_values(), &captures);
         assert_eq!(region.lower_session_constant(&constant), Ok(captures[1]));
@@ -1277,13 +1279,13 @@ mod tests {
         let sibling: LoweringContext = outer.enter_manual_region(boundary("y"), block.as_ref());
 
         // Each child sees its enclosing boundary and its own bindings.
-        assert_eq!(root.manual_shard_map(), None);
+        assert_eq!(root.manual_shard_map_boundary(), None);
         assert!(root.bound_manual_axes().is_empty());
         assert_eq!(outer.bound_manual_axes(), &["m"]);
         assert_eq!(outer.manual_axis_region("x"), None);
         assert_eq!(inner.bound_manual_axes(), &["m", "x"]);
         assert_eq!(inner.manual_axis_region("m"), Some(&boundary("m")));
-        assert_eq!(inner.manual_shard_map(), Some(&boundary("x")));
+        assert_eq!(inner.manual_shard_map_boundary(), Some(&boundary("x")));
         assert_eq!(inner.manual_axis_region("y"), None);
         assert_eq!(sibling.bound_manual_axes(), &["m", "y"]);
         assert_eq!(sibling.manual_axis_region("x"), None);
