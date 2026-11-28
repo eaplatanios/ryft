@@ -19,8 +19,8 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{Client, Error as PjrtError};
 
+use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding};
-use crate::lowering::{EffectTokens, current_or_new_token};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
 use crate::sessions::effects::EffectCallbackGuard;
@@ -133,7 +133,7 @@ pub(crate) fn lower_assertion_custom_call<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<(), Error> {
-    let input_token = current_or_new_token(EffectClass::OrderedAssertion, effect_tokens, block, location)?;
+    let input_token = effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?;
     let mut inputs = Vec::with_capacity(2 + observed_values.len());
     inputs.push(predicate);
     inputs.extend_from_slice(observed_values);
@@ -317,11 +317,11 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
 
     // Later ordered I/O of both ordered I/O classes, which share one token slot, follows the check, because the
     // assertion token joins the I/O chain. Every scope that threads the assertion token also threads that chain, as
-    // `crate::lowering::token_threaded_effects` guarantees. A guard that emits no check still joins the assertions
-    // that precede it, since its ordered effect follows them. Unordered effects have no token and are not ordered
-    // after the check.
+    // `EffectClassesExtension::threaded_token_classes` guarantees. A guard that emits no check still joins the
+    // assertions that precede it, since its ordered effect follows them. Unordered effects have no token and are not
+    // ordered after the check.
     let assertion = if guarded {
-        Some(current_or_new_token(EffectClass::OrderedAssertion, effect_tokens, block, location)?)
+        Some(effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?)
     } else {
         effect_tokens.get(EffectClass::OrderedAssertion)
     };
@@ -634,7 +634,7 @@ impl LowerableOperation for AssertOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowering_context.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        lowering_context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
         let (mut block, context, location) =
             (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         lower_assert_to_custom_call(
@@ -662,7 +662,7 @@ impl LowerableOperation for AssertOperation<Type> {
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowering_context.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        lowering_context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
         let context = lowering_context.mlir_context();
         let location = lowering_context.location();
         let block = &mut lowering_context.block();

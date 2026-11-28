@@ -14,8 +14,8 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{BufferType, Client, Error as PjrtError};
 
+use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::lowering::{EffectTokens, current_or_new_token};
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
     Error, ExecutionError, FromPjrt, LowerableOperation, LoweringContext, ProgramLoweringOperation, RuntimeExtension,
@@ -153,7 +153,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         // instead of the value data flow.
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input type", input_types, 1, TypeError);
-        lowering_context.require_runtime(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
+        lowering_context.add_runtime_requirement(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
         let (mut block, context, location) =
             (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         lower_print_to_custom_call(
@@ -261,7 +261,7 @@ fn lower_print_to_custom_call<'b, 'c: 'b, 't: 'c>(
     // Unordered calls retain the registered handler ABI, using a fresh local token with no boundary dependency.
     let mut local_tokens = EffectTokens::default();
     let effect_tokens = if ordered { effect_tokens } else { &mut local_tokens };
-    let input_token = current_or_new_token(EffectClass::OrderedIo, effect_tokens, block, location)?;
+    let input_token = effect_tokens.get_or_create(EffectClass::OrderedIo, block, location)?;
     let token_type = mlir_context.stable_hlo_token_type()?;
     let mut attributes = vec![
         mlir_context

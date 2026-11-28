@@ -1279,10 +1279,10 @@ pub(crate) mod tests {
             Some(UnreducedKind::Sum),
             [&[0x3f80u16, 0x4000, 0x4040, 0x4080], &[0xbf80u16, 0x3f00, 0x4080, 0x4000]],
         );
-        let lowering = lower_unreduced_application(&Mean, &[input]).unwrap();
-        assert_eq!(lowering.outcomes, lowering.expected_outcomes);
+        let (module, outcomes, expected_outcomes) = lower_unreduced_application(&Mean, &[input]).unwrap().into_parts();
+        assert_eq!(outcomes, expected_outcomes);
         assert_eq!(
-            lowering.module,
+            module,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>

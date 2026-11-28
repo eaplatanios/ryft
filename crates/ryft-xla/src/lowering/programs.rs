@@ -4,6 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use sha2::{Digest, Sha256};
+
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, Atom, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext,
@@ -24,9 +26,11 @@ use ryft_mlir::{
 use crate::arrays::host::ReductionChange;
 use crate::devices::MemoryExtension;
 use crate::lowering::contexts::{
-    InstructionLoweringRuleContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram,
+    InstructionLoweringRuleContext, LoweringContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram,
     ProgramLoweringContext,
 };
+use crate::lowering::effects::EffectTokens;
+use crate::lowering::operations::ProgramLoweringOperation;
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{
     LogicalMeshExtension, OpenDimensions, SHARDY_MESH_SYMBOL_NAME, ShardingExtension,
@@ -34,9 +38,7 @@ use crate::lowering::sharding::{
 };
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
-use crate::lowering::{
-    EffectTokens, LoweringContext, LoweringError, ProgramLoweringOperation, RaggedDotLoweringStrategy,
-};
+use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::call::{NamedFunctionKey, plan_call_functions};
 use crate::operations::composites::NamedCompositeImplementation;
 use crate::{
@@ -62,11 +64,19 @@ pub struct MlirProgram {
     /// Target platforms that the module was lowered for, in the order of the platform index, or none when it was
     /// lowered without a target platform.
     platforms: Arc<[String]>,
+
+    /// Whether the donation of each public input cannot be used, or empty when no public input is donated.
+    /// Refer to [`Self::unusable_donations`] for more information.
+    unusable_donations: Arc<[bool]>,
+
+    /// SHA-256 digest of the textual module without debug information. Refer to [`Self::digest`] for more information.
+    digest: [u8; 32],
 }
 
 impl MlirProgram {
     /// Pairs the rendered `stable_hlo` module with the entry function's `boundary_mapping`, its canonical
-    /// `runtime_requirements`, its module `mesh`, and the target `platforms` that it was lowered for.
+    /// `runtime_requirements`, its module `mesh`, the target `platforms` that it was lowered for, the flags of the
+    /// public inputs whose donations it cannot use, and the `digest` of its rendering without debug information.
     #[inline]
     fn new(
         stable_hlo: String,
@@ -74,8 +84,10 @@ impl MlirProgram {
         runtime_requirements: Arc<[RuntimeRequirement]>,
         mesh: Option<LogicalMesh>,
         platforms: Arc<[String]>,
+        unusable_donations: Arc<[bool]>,
+        digest: [u8; 32],
     ) -> Self {
-        Self { stable_hlo, boundary_mapping, runtime_requirements, mesh, platforms }
+        Self { stable_hlo, boundary_mapping, runtime_requirements, mesh, platforms, unusable_donations, digest }
     }
 
     /// Returns the rendered StableHLO module of this [`MlirProgram`].
@@ -104,6 +116,28 @@ impl MlirProgram {
     #[inline]
     pub fn platforms(&self) -> &[String] {
         &self.platforms
+    }
+
+    /// Returns, for each public input, whether it is donated but the executable cannot reuse its buffers, or an empty
+    /// slice when no public input is donated. A donation cannot be used when its input has no executable input (e.g.,
+    /// because the program never reads it or because it is a static array of the zero data type), when the input is
+    /// an external reference state, and when no output can share its buffers (i.e., when the input has a dynamic shape
+    /// or is not in device memory, when no output that no other input is paired with matches its type and sharding or
+    /// the types of its shards, or when every such output is open on a mesh of more than one device). Such a donation
+    /// is ignored rather than rejected, which is what JAX warns about for a donated argument without a matching
+    /// output.
+    #[inline]
+    pub fn unusable_donations(&self) -> &[bool] {
+        &self.unusable_donations
+    }
+
+    /// Returns the SHA-256 digest of the rendering of the module without debug information, which is the digest of
+    /// [`Self::stable_hlo`] itself unless that text prints the locations of a program with provenance. Locations
+    /// only feed the metadata of the compiled executable, not its code, so persistent compilation cache keys use
+    /// this digest, which lowerings that differ only in provenance share.
+    #[inline]
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
     }
 
     /// Returns the rendered StableHLO module of this lowering, consuming it.
@@ -1213,11 +1247,12 @@ where
 
     let runtime_requirements = normalize_runtime_requirements(runtime_requirements)?.into();
 
-    // The StableHLO text is part of the compilation cache key. Use plain text for modules without provenance.
-    // Otherwise, include parsable locations and complete constants so the cached artifact retains both.
-    // Programs that differ only in provenance can therefore have distinct cache entries.
-    let stable_hlo = if module_context.has_provenance() {
-        module
+    // The StableHLO text is part of the exact compilation cache key. Use plain text for modules without provenance.
+    // Otherwise, include parsable locations and complete constants so the cached artifact retains both, and also
+    // digest the plain text, which the persistent cache key uses. Programs that differ only in provenance therefore
+    // have distinct in-memory cache entries but share their persistent ones.
+    let (stable_hlo, digest) = if module_context.has_provenance() {
+        let stable_hlo = module
             .as_operation()?
             .to_string_with_flags(OperationPrintingFlags {
                 elements_attribute_size_threshold: None,
@@ -1226,13 +1261,25 @@ where
                 pretty_print_debug_information: false,
                 ..OperationPrintingFlags::default()
             })
-            .map_err(|error| MlirError::internal(format!("serialized module is not valid UTF-8: {error}")))?
+            .map_err(|error| MlirError::internal(format!("serialized module is not valid UTF-8: {error}")))?;
+        (stable_hlo, Sha256::digest(module.to_string()).into())
     } else {
-        module.to_string()
+        let stable_hlo = module.to_string();
+        let digest = Sha256::digest(&stable_hlo).into();
+        (stable_hlo, digest)
     };
 
     let platforms = options.target_platforms().into();
-    Ok(MlirProgram::new(stable_hlo, boundary_mapping, runtime_requirements, mesh, platforms))
+    let unusable_donations = boundary.unusable_donations.as_slice().into();
+    Ok(MlirProgram::new(
+        stable_hlo,
+        boundary_mapping,
+        runtime_requirements,
+        mesh,
+        platforms,
+        unusable_donations,
+        digest,
+    ))
 }
 
 /// Options for lowering a staged [`Program`] with [`ProgramLoweringExtension`]. By default, the entry signature is
@@ -1470,10 +1517,12 @@ impl ProgramLoweringOptions {
     /// state per buffer address (e.g., the command buffers of the XLA GPU backend) to rebuild that state for every
     /// execution of a program that updates its inputs in a loop.
     ///
-    /// `unread_inputs` flags the public inputs that the program never reads (i.e., one flag per public input, or none
-    /// at all), which the caller states because it cannot be read from `program` (e.g., an input of the program of an
-    /// eager call that the call passes as a capture which its callee never reads). Such an input with a static shape
-    /// has no executable input slot, like a capture that no emitted region reads.
+    /// `unread_inputs` flags the public inputs that the executable does not take (i.e., one flag per public
+    /// input, or none at all). Compilation flags the public inputs that the program never reads (refer to
+    /// [`RegionLoweringExtension::used_inputs`]), unless its options keep them, and the inputs that only the caller
+    /// knows to be unread (e.g., an input of the program of an eager call that the call passes as a capture which its
+    /// callee never reads). Such an input with a static shape has no executable input slot, like a capture that no
+    /// emitted region reads. Without these flags, every public input keeps its slot.
     #[inline]
     pub(crate) fn with_reference_bindings(
         mut self,
@@ -1674,6 +1723,10 @@ pub(crate) struct ProgramBoundary {
 
     /// Maps each executable input index to the output index with which it may share buffers.
     aliases: HashMap<usize, usize>,
+
+    /// Whether each public input is donated without an executable input that [`Self::aliases`] pairs with an output,
+    /// or empty when no public input is donated.
+    unusable_donations: Vec<bool>,
 }
 
 impl ProgramBoundary {
@@ -2392,11 +2445,18 @@ impl ProgramSessionConstants {
     pub(crate) fn union(constants: impl IntoIterator<Item = Self>) -> Self {
         let constants = constants.into_iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
-        let mut distinct = |arrays: &[RetainedArray]| {
-            arrays.iter().filter(|array| seen.insert(array.identity().clone())).cloned().collect::<Vec<_>>()
-        };
-        let inputs = constants.iter().flat_map(|constants| distinct(&constants.inputs)).collect();
-        let forwarded = constants.iter().flat_map(|constants| distinct(&constants.forwarded)).collect();
+        let inputs = constants
+            .iter()
+            .flat_map(|constants| &constants.inputs)
+            .filter(|array| seen.insert(array.identity()))
+            .cloned()
+            .collect();
+        let forwarded = constants
+            .iter()
+            .flat_map(|constants| &constants.forwarded)
+            .filter(|array| seen.insert(array.identity()))
+            .cloned()
+            .collect();
         Self { inputs, forwarded }
     }
 
@@ -3017,6 +3077,24 @@ where
             output_shardings,
         )?;
 
+        // A donated input whose buffers no output reuses (e.g., one that has no executable input) has a donation that
+        // cannot be used. Reference states are never donated, even though they may alias their final states.
+        let unusable_donations = if donated_inputs.contains(&true) {
+            donated_inputs
+                .iter()
+                .enumerate()
+                .map(|(index, is_donated)| {
+                    let logical_input_index = capture_types.len() + index;
+                    *is_donated
+                        && (reference_state_inputs.contains(&logical_input_index)
+                            || boundary_mapping.input_mapping()[logical_input_index]
+                                .is_none_or(|executable_index| !aliases.contains_key(&executable_index)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let executable_input_types = boundary_mapping.executable_input_types(logical_input_types.as_slice())?;
         let executable_output_types = boundary_mapping.executable_output_types(output_types)?;
 
@@ -3028,6 +3106,7 @@ where
             executable_input_types,
             executable_output_types,
             aliases,
+            unusable_donations,
         })
     }
 }
@@ -3093,8 +3172,6 @@ where
         let (block, context) = (lowering_context.block(), lowering_context.mlir_context());
         let program_context = lowering_context.program().clone();
         let target_platform = program_context.target_platform();
-        let bound_manual_axes = lowering_context.shared_bound_manual_axes();
-        let bound_manual_axes = bound_manual_axes.as_ref();
         let mut constant_block = block;
 
         // Each instruction is lowered with its own location and regions, and the ones that the context holds for the
@@ -3142,6 +3219,7 @@ where
 
                 // Every placed value in the program uses the same mesh. An unreduced input names that mesh and means
                 // the operations emitted for this instruction can carry a pending reduction outside manual regions.
+                let bound_manual_axes = lowering_context.bound_manual_axes();
                 let pending_reduction_mesh = input_types.iter().find_map(|input_type| {
                     let Type::Array(input_type) = input_type else { return None };
                     input_type
@@ -3175,6 +3253,7 @@ where
                     None => operation.lower(lowering_context, input_values, &input_types, &output_types)?,
                 };
 
+                let bound_manual_axes = lowering_context.bound_manual_axes();
                 let output_dimensions = if let Some((mesh, anchor)) = intermediate_anchor {
                     let mut pending_reductions = input_values
                         .iter()
@@ -3600,6 +3679,15 @@ pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
         unread_lifted_captures: &mut UnreadLiftedCaptures,
     ) -> Vec<bool>;
 
+    /// Returns one flag per input of this region, set when lowering reads that input. This is the read analysis of
+    /// [`Self::used_captures`] for the inputs of this region, so a call that forwards an input to a lifted capture
+    /// that its callee never reads does not read it. Unlike [`Self::used_captures`] with `lifted` set, it maps only
+    /// the inputs of this region and never the capture indices of constants, which would collide with the positions of
+    /// the inputs in a program whose captures are not lifted. Compilation uses these flags to drop the public inputs
+    /// that a compiled function never reads from its executable.
+    fn used_inputs(self, target_platform: Option<&str>, unread_lifted_captures: &mut UnreadLiftedCaptures)
+    -> Vec<bool>;
+
     /// Returns, for each input of this region, the callee of a `call` whose first `capture_count` inputs are its lifted
     /// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of
     /// a static shape that no region which lowering emits for `target_platform` reads), or [`None`] when the callee has
@@ -3695,6 +3783,21 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
             });
         }
 
+        is_read
+    }
+
+    fn used_inputs(
+        self,
+        target_platform: Option<&str>,
+        unread_lifted_captures: &mut UnreadLiftedCaptures,
+    ) -> Vec<bool> {
+        let inputs = self.input_ids().iter().enumerate().map(|(index, id)| (*id, index)).collect::<HashMap<_, _>>();
+        let mut is_read = vec![false; inputs.len()];
+        self.visit_atom_reads(target_platform, unread_lifted_captures, |id, is_live| {
+            if is_live && let Some(index) = inputs.get(&id) {
+                is_read[*index] = true;
+            }
+        });
         is_read
     }
 
@@ -4302,13 +4405,13 @@ mod tests {
         CompositeOperation, ConditionOperation, ConstrainSharding, Context, Cos, CustomRuleDefinition,
         CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionToScalarOperation,
         DimensionType, DimensionValue, DimensionVariable, DomainTracingContext, Dot, DotDimensionNumbers, EffectClass,
-        FlatProgram, ImportingContext, LogicalMesh, Max, MaxOperation, Memory, MeshAxis, MeshAxisType, NamedComposite,
-        OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder, Placement, PlacementRequest, Print,
-        PrintOperation, ProgramBuilder, Provenance, ProvenanceScope, ReferenceFreezeOperation, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWriteOperation, ReshapeOperation, Reshard,
-        ScaledDotOperation, ScanOperation, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient,
-        StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose, TypeError, Typed, ValueProjection, ZeroLike,
-        differentiate_in_parent_at, shard_map,
+        FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max, MaxOperation, Memory, MeshAxis,
+        MeshAxisType, MulOperation, NamedComposite, OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder,
+        Placement, PlacementRequest, Print, PrintOperation, ProgramBuilder, Provenance, ProvenanceScope,
+        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource, ReferenceType,
+        ReferenceWriteOperation, ReshapeOperation, Reshard, ScaledDotOperation, ScanOperation, Shape, ShardMapOptions,
+        Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose,
+        TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
     };
     use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, validate_kernel_body};
     use ryft_pjrt::{
@@ -4318,8 +4421,8 @@ mod tests {
 
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::{
-        add_call, dynamic_dimension, linear_call_program, neg_branch, scalar_linear_region, shard_map_module,
-        test_manual_mesh, test_matrix_type, test_sharding, test_vector_type, unproject_plain_program,
+        add_call, dynamic_dimension, neg_branch, shard_map_module, test_manual_mesh, test_matrix_type, test_sharding,
+        test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, f32_scalar, two_device_mesh};
     use crate::tests::{
@@ -4366,6 +4469,46 @@ mod tests {
         T: Clone + Sin + std::ops::Add<Output = T> + std::ops::Mul<Output = T>,
     {
         inputs.0.clone() * inputs.1 + inputs.0.sin().unwrap()
+    }
+
+    /// Builds a scalar region that multiplies a residual by a linear input. When `extended` is set, `extend` adds
+    /// instructions that take the residual and the product and returns the region's output.
+    fn scalar_linear_region(
+        scalar_type: &ArrayType,
+        extended: bool,
+        extend: impl Fn(&mut ProgramBuilder<Constant, Operation>, AtomId, AtomId) -> AtomId,
+    ) -> FlatProgram<Session> {
+        let scalar_type = Type::Array(scalar_type.clone());
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let residual = builder.add_input(scalar_type.clone());
+        let linear = builder.add_input(scalar_type);
+        let mut output =
+            builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, linear], None).unwrap()[0];
+        if extended {
+            output = extend(&mut builder, residual, output);
+        }
+        builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap()
+    }
+
+    /// Builds a program whose single `linear_call` emits `forward` and holds `transpose` as a dormant rule region.
+    fn linear_call_program(forward: &FlatProgram<Session>, transpose: &FlatProgram<Session>) -> FlatProgram<Session> {
+        let scalar_type = forward.input_types()[0].clone();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let forward = builder.import_region(forward.entry_region_ref());
+        let transpose = builder.import_region(transpose.entry_region_ref());
+        let residual = builder.add_input(scalar_type.clone());
+        let linear = builder.add_input(scalar_type);
+        let output = builder
+            .add_instruction(
+                Operation::LinearCall(LinearCallOperation::new(1)),
+                vec![forward, transpose],
+                vec![residual, linear],
+                None,
+            )
+            .unwrap()[0];
+        builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap()
     }
 
     /// Extends a [`scalar_linear_region`] with a reference that is allocated with its `value`, overwritten with its
@@ -5086,6 +5229,10 @@ mod tests {
         );
         assert_eq!(aliases(lower(None, &[], &[]).unwrap()), vec![]);
 
+        // A donation that finds an output can be used, and the flags are empty when nothing is donated.
+        assert_eq!(lower(None, &[true, true, false], &[]).unwrap().unusable_donations(), &[false, false, false]);
+        assert_eq!(lower(None, &[], &[]).unwrap().unusable_donations(), &[] as &[bool]);
+
         // An open output is only paired on a single device, where the compiler cannot place it differently.
         let shardings = |device_count: usize| {
             let mesh = LogicalMesh::new(vec![MeshAxis::new("x", device_count, MeshAxisType::Auto).unwrap()]).unwrap();
@@ -5094,6 +5241,12 @@ mod tests {
         let open_outputs = [true, false, false];
         assert_eq!(aliases(lower(Some(&shardings(1)), &[true, false, false], &open_outputs).unwrap()), vec![(0, 0)]);
         assert_eq!(aliases(lower(Some(&shardings(2)), &[true, false, false], &open_outputs).unwrap()), vec![(0, 1)]);
+        assert_eq!(
+            lower(Some(&shardings(2)), &[true, false, false], &[true, true, false])
+                .unwrap()
+                .unusable_donations(),
+            &[true, false, false],
+        );
 
         // An input that finds no output of its own sharding is paired with an output under which every device holds
         // shards of the same type, such as one that completes its pending sum or splits it along another axis of the
@@ -5126,17 +5279,18 @@ mod tests {
                 let input_shardings = [first_input, second_input, replicated.clone()];
                 let output_shardings = [first_output, second_output, replicated.clone()];
                 let donated_inputs = [first, second, false];
-                let lowered = lower_with(Some((&input_shardings, &output_shardings)), &donated_inputs, &[]);
-                (name, aliases(lowered.unwrap()))
+                let lowered = lower_with(Some((&input_shardings, &output_shardings)), &donated_inputs, &[]).unwrap();
+                let unusable_donations = lowered.unusable_donations().to_vec();
+                (name, aliases(lowered), unusable_donations)
             })
             .collect::<Vec<_>>();
         assert_eq!(
             outcomes,
             [
-                ("completed sum", vec![(0, 0)]),
-                ("other axis", vec![(0, 1)]),
-                ("other extents", vec![]),
-                ("own sharding first", vec![(0, 1), (1, 0)]),
+                ("completed sum", vec![(0, 0)], vec![false, false, false]),
+                ("other axis", vec![(0, 1)], vec![false, false, false]),
+                ("other extents", vec![], vec![true, false, false]),
+                ("own sharding first", vec![(0, 1), (1, 0)], vec![false, false, false]),
             ],
         );
 

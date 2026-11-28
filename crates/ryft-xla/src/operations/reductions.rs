@@ -960,8 +960,8 @@ mod tests {
     use ryft_mlir::Location;
 
     use crate::lowering::tests::{
-        ProgramBuilder, UnreducedApplication, UnreducedInput, lower_unreduced_application, lowered_reduce_module,
-        lowered_unary_module, test_matrix_type, test_vector_type, unproject_plain_program,
+        ProgramBuilder, UnreducedApplication, UnreducedInput, lower_unreduced_application, lowered_unary_module,
+        test_matrix_type, test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_from_bytes, values_to_bytes};
@@ -971,6 +971,16 @@ mod tests {
     };
 
     use super::*;
+
+    /// Renders a one-instruction reduction over an input with the given data type and dimensions.
+    fn lowered_reduce_module(
+        data_type: DataType,
+        kind: ReductionKind,
+        axes: Vec<usize>,
+        dimensions: Vec<usize>,
+    ) -> Result<String, Error> {
+        lowered_unary_module(ArrayOperation::Reduce(ReduceOperation::new(axes, kind)), data_type, dimensions)
+    }
 
     #[test]
     fn test_lower_product_combiner_to_mlir_complex_identity() {
@@ -2807,9 +2817,10 @@ mod tests {
             } else {
                 UnreducedInput::new(data_type, &[4], Some(unreduced_kind), [&left, &right])
             };
-            let lowering = lower_unreduced_application(&Reduction(kind), &[input]).unwrap();
-            assert_eq!(lowering.outcomes, lowering.expected_outcomes, "{kind} over {data_type}");
-            modules.push(lowering.module);
+            let (module, outcomes, expected_outcomes) =
+                lower_unreduced_application(&Reduction(kind), &[input]).unwrap().into_parts();
+            assert_eq!(outcomes, expected_outcomes, "{kind} over {data_type}");
+            modules.push(module);
         }
         assert_eq!(
             modules,

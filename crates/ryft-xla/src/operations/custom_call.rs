@@ -13,7 +13,8 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::{ArrayTypeLoweringExtension, EffectTokens, MemoryLoweringExtension, current_or_new_token};
+use crate::lowering::effects::EffectTokens;
+use crate::lowering::{ArrayTypeLoweringExtension, MemoryLoweringExtension};
 use crate::operations::assertions::lower_output_extent_validation;
 use crate::{
     CustomCallOperationExtension, Error, LowerableOperation, LoweringContext, LoweringError, MemberLowerableOperation,
@@ -31,7 +32,7 @@ impl LowerableOperation for CustomCallOperation {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowering_context.require_runtime(requirement)?;
+            lowering_context.add_runtime_requirement(requirement)?;
         }
         let (mut block, context, location) =
             (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
@@ -57,7 +58,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowering_context.require_runtime(requirement)?;
+            lowering_context.add_runtime_requirement(requirement)?;
         }
         let context = lowering_context.mlir_context();
         let location = lowering_context.location();
@@ -138,7 +139,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             // execution failure, so placeholders only satisfy StableHLO's requirement for matching branch signatures.
             let token_class = custom_call_token_class(self)?;
             let entry_token =
-                token_class.map(|class| current_or_new_token(class, effect_tokens, block, location)).transpose()?;
+                token_class.map(|class| effect_tokens.get_or_create(class, block, location)).transpose()?;
             let mut true_region = context.region();
             let true_block = true_region.append_block(context.block_with_no_arguments())?;
             {
@@ -337,7 +338,7 @@ impl CustomCallOperationLoweringExtension for CustomCallOperation {
         };
         let mut lowered_inputs = input_values.to_vec();
         if let Some(token_class) = token_class {
-            lowered_inputs.push(current_or_new_token(token_class, effect_tokens, block, location)?);
+            lowered_inputs.push(effect_tokens.get_or_create(token_class, block, location)?);
         }
         let mut lowered_output_types = output_types
             .iter()

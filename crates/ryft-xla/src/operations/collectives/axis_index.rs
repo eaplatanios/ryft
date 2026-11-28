@@ -48,7 +48,7 @@ impl AxisIndexOperationLoweringExtension for AxisIndexOperation {
         location: LocationRef<'c, 't>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let axis_name = self.axis_name();
-        if lowering_context.manual_shard_map().is_none() {
+        if lowering_context.manual_shard_map_boundary().is_none() {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!(
                     "`{AXIS_INDEX_OPERATION_NAME}` for axis `{axis_name}` can only be lowered inside a \

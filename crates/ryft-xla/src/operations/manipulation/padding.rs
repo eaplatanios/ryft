@@ -9,7 +9,7 @@ use ryft_mlir::{
     ValueRef,
 };
 
-use crate::lowering::EffectTokens;
+use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_PAD_KIND,

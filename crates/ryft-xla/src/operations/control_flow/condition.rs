@@ -13,7 +13,7 @@ use ryft_core::{ArrayType, ConditionOperation, Operation, ProgramError, TypedPro
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::{current_or_new_token, token_threaded_effects};
+use crate::lowering::effects::EffectClassesExtension;
 use crate::operations::control_flow::{
     ControlFlowRegionLoweringExtension, lower_explicit_sharding_constraints, lower_refined_region_input,
     lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
@@ -109,8 +109,8 @@ impl LowerableOperation for ConditionOperation<Type> {
         // class.
         let threaded_effects = lowered_effect_classes(true_branch)?.union(lowered_effect_classes(false_branch)?);
         let mut entry_effect_tokens = *effect_tokens;
-        for effect in token_threaded_effects(threaded_effects) {
-            let token = current_or_new_token(effect, effect_tokens, &mut block, location)?;
+        for effect in threaded_effects.threaded_token_classes() {
+            let token = effect_tokens.get_or_create(effect, &mut block, location)?;
             entry_effect_tokens.set(effect, token);
         }
         // The declared branch outputs may differ (e.g., `f64[extent]` and `f64[3]`) while agreeing after input

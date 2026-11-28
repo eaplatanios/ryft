@@ -123,19 +123,16 @@ pub enum RaggedDotLoweringStrategy {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::cell::RefCell;
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayOperation, ArrayOperations, ArrayType, AtomId, CallOperation, CastOperation, DataType, Device, DeviceMesh,
-        Dimension, DimensionBounds, DimensionVariable, DomainTracingContext, Error as CoreError, FlatProgram,
-        LinearCallOperation, LogicalMesh, MeshAxis, MeshAxisType, MulOperation, NegOperation, Parameterized,
-        ParameterizedFamily, Placeholder, Program, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        ProjectedContext, ReduceOperation, ReductionKind, Reshape, ScanOptions, Shape, ShardMap, ShardMapBoundary,
-        ShardMapOperation, ShardMapOptions, Sharding, ShardingDimension, Typed, TypedProgram, UnreducedKind,
-        ValueProjection, scan,
+        ArrayOperation, ArrayOperations, ArrayType, AtomId, CallOperation, DataType, Device, DeviceMesh, Dimension,
+        DimensionBounds, DimensionVariable, DomainTracingContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType,
+        NegOperation, Parameterized, ParameterizedFamily, Placeholder, Program, ProgramBuilder as CoreProgramBuilder,
+        ProgramError, ProjectedContext, Reshape, ScanOptions, ShardMap, ShardMapBoundary, ShardMapOperation,
+        ShardMapOptions, Sharding, ShardingDimension, Typed, TypedProgram, UnreducedKind, ValueProjection, scan,
     };
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
@@ -144,7 +141,7 @@ pub(crate) mod tests {
     use crate::tests::{cpu_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, Error, FromPjrt, Operation, Options,
-        ProgramLoweringExtension, Session, Type, compile, trace_with_context,
+        ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
     };
 
     use super::*;
@@ -163,12 +160,12 @@ pub(crate) mod tests {
 
     /// Static `f32` vector type of `length` elements.
     pub(crate) fn test_vector_type(length: usize) -> ArrayType {
-        ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(length)]))
+        ArrayType::new_static(DataType::F32, [length])
     }
 
     /// Static `f32` matrix type with `rows` rows and `columns` columns.
     pub(crate) fn test_matrix_type(rows: usize, columns: usize) -> ArrayType {
-        ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(rows), Dimension::Static(columns)]))
+        ArrayType::new_static(DataType::F32, [rows, columns])
     }
 
     /// Global array type of `data_type` with the static `global_shape`, placed by `sharding`.
@@ -177,9 +174,7 @@ pub(crate) mod tests {
         global_shape: &[usize],
         sharding: Sharding,
     ) -> ArrayType {
-        ArrayType::new(data_type, Shape::new(global_shape.iter().copied().map(Dimension::Static).collect()))
-            .with_sharding(sharding)
-            .unwrap()
+        ArrayType::new_static(data_type, global_shape).with_sharding(sharding).unwrap()
     }
 
     /// Sharding over `mesh` with the provided dimension shardings and unreduced axes.
@@ -257,16 +252,15 @@ pub(crate) mod tests {
         DimensionVariable::new(name, DimensionBounds::non_negative(exclusive_upper_bound).unwrap()).into()
     }
 
-    /// One buffer of the mixed-type executable ABI used by the reshape execution tests. It is either `f64` or `i32`
-    /// array storage, with its physical dimensions on input and the row-major elements inside its logical dimensions on
-    /// output, or one `i64` dimension, which on output also carries the hidden runtime extents that follow the logical
-    /// outputs.
+    /// Value passed through the mixed executable ABI by [`execute_mixed_program`]. Array inputs carry their allocation
+    /// dimensions. Array outputs carry their runtime dimensions and the elements within them in row-major order.
+    /// Dimension values also represent the hidden runtime extents returned after the program outputs.
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) enum MixedValue {
         /// `f64` storage of one array together with its dimensions.
         Array(Vec<f64>, Vec<u64>),
 
-        /// `i32` storage of one array together with its dimensions (e.g., explicit group sizes or transfer lengths).
+        /// `i32` elements of one array together with its dimensions (e.g., group sizes or transfer lengths).
         Integers(Vec<i32>, Vec<u64>),
 
         /// One `i64` first-class dimension or hidden runtime extent.
@@ -274,8 +268,8 @@ pub(crate) mod tests {
     }
 
     /// Compiles one array IR program for the mixed executable ABI and executes it once on `client`. Each logical input
-    /// receives the matching entry of `inputs` (i.e., array storage sized to the allocation bound, or one dimension), and
-    /// every bounded dynamic input axis then receives its runtime extent from `extents` in boundary order.
+    /// receives the matching entry of `inputs` (i.e., array storage sized to the allocation bound, or one dimension),
+    /// and every bounded dynamic input axis then receives its runtime extent from `extents` in boundary order.
     pub(crate) fn execute_mixed_program(
         client: &'static ryft_pjrt::Client<'static>,
         program: &FlatProgram<Session>,
@@ -286,30 +280,32 @@ pub(crate) mod tests {
         let boundary_type = |r#type: &Type| match r#type {
             Type::Array(r#type) => r#type.clone(),
             Type::Dimension(_) => ArrayType::scalar(DataType::I64),
-            Type::Reference(_) => panic!("reshape execution fixtures have no reference values"),
+            Type::Reference(_) => panic!("mixed executable fixtures have no reference values"),
         };
+
         let input_types = program.input_types().iter().map(boundary_type).collect::<Vec<_>>();
         let output_types = program.output_types().iter().map(boundary_type).collect::<Vec<_>>();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types)
-                    .without_boundary_shardings(),
-            )
-            .unwrap();
-        // Lowering may synthesize runtime checks (e.g., entry guards of mixed region entries), so register their handler.
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings(),
+        )?;
+
+        // Lowering may synthesize runtime checks (e.g., entry guards of mixed region entries),
+        // so register their handler.
         ensure_assertion_handler_registered(client)?;
         let mut options = test_compilation_options(client, None);
         if client.platform_name()?.eq_ignore_ascii_case("cuda") {
-            // CUDA's DynamicPadder can reject mismatched inputs before the Ryft assertions these fixtures exercise.
+            // CUDA's `DynamicPadder` can reject mismatched inputs before the Ryft assertions these fixtures exercise.
             options.environment_option_overrides.insert(
                 "xla_gpu_shape_checks".to_string(),
                 OptionOverride { value: Some(OptionValue::IntField(ShapeChecks::Ignore as i64)) },
             );
         }
+
         let executable = client.compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &options)?;
         let device = executable.addressable_devices()?.remove(0);
         let mut buffers = Vec::with_capacity(inputs.len() + extents.len());
@@ -341,6 +337,7 @@ pub(crate) mod tests {
                 )?,
             });
         }
+
         for extent in extents {
             buffers.push(client.buffer(
                 values_to_bytes(&[*extent]).as_slice(),
@@ -351,10 +348,12 @@ pub(crate) mod tests {
                 None,
             )?);
         }
+
         let inputs = buffers
             .into_iter()
             .map(|buffer| ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             .collect::<Vec<_>>();
+
         let outputs = executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
@@ -369,6 +368,7 @@ pub(crate) mod tests {
             .block_until_ready()?
             .remove(0)
             .outputs;
+
         outputs
             .iter()
             .enumerate()
@@ -376,21 +376,25 @@ pub(crate) mod tests {
                 let bytes = output
                     .copy_to_host(Some(ryft_pjrt::Layout::dense_major_to_minor(output.dimensions()?.len())))?
                     .r#await()?;
+
                 let data_type = output_types.get(index).map(|output_type| output_type.data_type());
                 if data_type.is_none_or(|data_type| data_type != DataType::F64 && data_type != DataType::I32) {
                     // Dimension outputs and the trailing hidden runtime extents are `i64` scalars.
                     return Ok(MixedValue::Dimension(values_from_bytes::<i64>(bytes.as_slice())[0]));
                 }
+
                 // A populated dynamic output is copied back as its compact logical elements, while an empty logical
                 // output may still carry its backing allocation and trailing size metadata, which are ignored.
-                let logical = output.unpadded_dimensions()?.to_vec();
-                let element_count = logical.iter().product::<u64>() as usize;
+                let dimensions = output.unpadded_dimensions()?.to_vec();
+                let element_count = dimensions.iter().product::<u64>() as usize;
+
                 if data_type == Some(DataType::I32) {
                     let elements = values_from_bytes::<i32>(&bytes[..element_count * size_of::<i32>()]);
-                    return Ok(MixedValue::Integers(elements, logical));
+                    return Ok(MixedValue::Integers(elements, dimensions));
                 }
+
                 let elements = values_from_bytes::<f64>(&bytes[..element_count * size_of::<f64>()]);
-                Ok(MixedValue::Array(elements, logical))
+                Ok(MixedValue::Array(elements, dimensions))
             })
             .collect()
     }
@@ -467,7 +471,7 @@ pub(crate) mod tests {
         data_type: DataType,
         dimensions: Vec<usize>,
     ) -> Result<String, Error> {
-        let input_type = ArrayType::new(data_type, Shape::new(dimensions.into_iter().map(Dimension::Static).collect()));
+        let input_type = ArrayType::new_static(data_type, dimensions);
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type);
         let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
@@ -475,17 +479,6 @@ pub(crate) mod tests {
             .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-    }
-
-    /// Builds a one-instruction program reducing an input of the given data type and dimensions, and returns the
-    /// result of lowering it to a rendered StableHLO module.
-    pub(crate) fn lowered_reduce_module(
-        data_type: DataType,
-        kind: ReductionKind,
-        axes: Vec<usize>,
-        dimensions: Vec<usize>,
-    ) -> Result<String, Error> {
-        lowered_unary_module(ArrayOperation::Reduce(ReduceOperation::new(axes, kind)), data_type, dimensions)
     }
 
     /// Operation that [`lower_unreduced_application`] applies both to values with reduction state, which it stages and
@@ -498,14 +491,17 @@ pub(crate) mod tests {
     /// Input of [`lower_unreduced_application`], with its type over a mesh with the axis `x` of size two and the bytes
     /// of the contribution of each of the two devices along that axis.
     pub(crate) struct UnreducedInput {
-        pub(crate) r#type: ArrayType,
-        pub(crate) contributions: [Vec<u8>; 2],
+        /// Type of the global input array, including its sharding and reduction state.
+        r#type: ArrayType,
+
+        /// Contribution bytes in mesh device order.
+        contributions: [Vec<u8>; 2],
     }
 
     impl UnreducedInput {
         /// Creates an input of `data_type` and `dimensions` over the explicit mesh axis `x` of size two, whose sharding
-        /// is replicated and unreduced over `x` with `kind` when `kind` is present, and whose devices contribute the
-        /// `values` of `contributions`.
+        /// is replicated and unreduced over `x` with `kind` when `kind` is present. Each device contributes the values
+        /// of its entry in `contributions`.
         pub(crate) fn new<T: Copy>(
             data_type: DataType,
             dimensions: &[usize],
@@ -517,7 +513,7 @@ pub(crate) mod tests {
             if let Some(kind) = kind {
                 sharding = sharding.with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
             }
-            let r#type = ArrayType::new_static(data_type, dimensions.to_vec()).with_sharding(sharding).unwrap();
+            let r#type = ArrayType::new_static(data_type, dimensions).with_sharding(sharding).unwrap();
             Self { r#type, contributions: contributions.map(values_to_bytes) }
         }
 
@@ -532,14 +528,21 @@ pub(crate) mod tests {
     /// Lowering and executions of [`lower_unreduced_application`].
     pub(crate) struct UnreducedLowering {
         /// Lowered module of the operation at the top level of a compiled function.
-        pub(crate) module: String,
+        module: String,
 
         /// Output type and shard bytes of each execution, one line per context.
-        pub(crate) outcomes: String,
+        outcomes: String,
 
         /// Expected [`Self::outcomes`], with the type that staging infers and, for each device, the bytes of the
         /// operation applied to the device contributions without reduction state.
-        pub(crate) expected_outcomes: String,
+        expected_outcomes: String,
+    }
+
+    impl UnreducedLowering {
+        /// Returns the rendered module, the observed execution outcomes, and the expected execution outcomes.
+        pub(crate) fn into_parts(self) -> (String, String, String) {
+            (self.module, self.outcomes, self.expected_outcomes)
+        }
     }
 
     /// Stages `application` of `inputs` on a two-device CPU mesh at the top level of a compiled function, in the body of
@@ -563,22 +566,16 @@ pub(crate) mod tests {
         )
         .unwrap();
         let types = inputs.iter().map(|input| input.r#type.clone()).collect::<Vec<_>>();
-        let error = RefCell::new(None::<String>);
-        let apply = |inputs: Vec<CompileTracer>| match application.apply(&inputs) {
-            Ok(output) => output,
-            Err(staging_error) => {
-                error.borrow_mut().get_or_insert(staging_error.to_string());
-                inputs[0].clone()
-            }
-        };
-        let staged = crate::stage::<_, Vec<ArrayType>, ArrayType>(apply, types.clone(), Options::new(mesh.clone()));
-        if let Some(error) = error.borrow_mut().take() {
-            return Err(error);
-        }
-        let lowered = staged.map_err(|error| error.to_string())?.into_inner().lower(&session);
-        let module = lowered.map_err(|error| error.to_string())?.lowered_program().stable_hlo().to_string();
-        let top_level: CompiledFunction<Vec<ArrayType>, ArrayType> =
-            compile(apply, types.clone(), &session, Options::new(mesh.clone())).map_err(|error| error.to_string())?;
+        let staged = StagedFunction::<Vec<ArrayType>, ArrayType>::stage(
+            |_, _, inputs| Ok(application.apply(&inputs)?),
+            Vec::new(),
+            types.clone(),
+            Options::new(mesh.clone()),
+        )
+        .map_err(|error| error.to_string())?;
+        let lowered = staged.clone().into_inner().lower(&session).map_err(|error| error.to_string())?;
+        let module = lowered.lowered_program().stable_hlo().to_string();
+        let top_level = session.compile_staged_function(staged).map_err(|error| error.to_string())?;
         let output_type = <&ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
         let scanned: CompiledFunction<Vec<ArrayType>, ArrayType> = compile(
             |inputs: Vec<CompileTracer>| {
@@ -641,112 +638,59 @@ pub(crate) mod tests {
         Ok(UnreducedLowering { module, outcomes: outcomes.join("\n"), expected_outcomes: expected_outcomes.join("\n") })
     }
 
-    /// Builds a region over two inputs of `scalar_type` (i.e., a residual and a linear input) whose output is the
-    /// product of its inputs, and that also runs the instructions that `extend` adds to it when `extended` is set.
-    pub(crate) fn scalar_linear_region(
-        scalar_type: &ArrayType,
-        extended: bool,
-        extend: impl Fn(&mut CoreProgramBuilder<Constant, Operation>, AtomId, AtomId) -> AtomId,
-    ) -> FlatProgram<Session> {
-        let scalar_type = Type::Array(scalar_type.clone());
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let residual = builder.add_input(scalar_type.clone());
-        let linear = builder.add_input(scalar_type);
-        let mut output =
-            builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, linear], None).unwrap()[0];
-        if extended {
-            output = extend(&mut builder, residual, output);
-        }
-        builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap()
-    }
-
-    /// Builds a program over the two inputs of the `forward` region that calls a `linear_call` of the `forward` and
-    /// `transpose` regions, the second of which is a dormant rule region that lowering never emits.
-    pub(crate) fn linear_call_program(
-        forward: &FlatProgram<Session>,
-        transpose: &FlatProgram<Session>,
-    ) -> FlatProgram<Session> {
-        let scalar_type = forward.input_types()[0].clone();
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let forward = builder.import_region(forward.entry_region_ref());
-        let transpose = builder.import_region(transpose.entry_region_ref());
-        let residual = builder.add_input(scalar_type.clone());
-        let linear = builder.add_input(scalar_type);
-        let output = builder
-            .add_instruction(
-                Operation::LinearCall(LinearCallOperation::new(1)),
-                vec![forward, transpose],
-                vec![residual, linear],
-                None,
-            )
-            .unwrap()[0];
-        builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap()
-    }
-
     #[test]
     fn test_lowering_error_display() {
         let mesh = |names: [&str; 2]| {
             let axes = names.map(|name| MeshAxis::new(name, 2, MeshAxisType::Explicit).unwrap());
             LogicalMesh::new(axes.to_vec()).unwrap()
         };
-        assert_eq!(
-            LoweringError::MeshTopologyMismatch { expected: mesh(["y", "x"]), actual: mesh(["x", "y"]) }.to_string(),
-            "mesh `['x'=2:explicit, 'y'=2:explicit]` does not have the topology of the module mesh \
-             `['y'=2:explicit, 'x'=2:explicit]`",
-        );
-        assert_eq!(
-            LoweringError::UnsupportedOperation {
-                operation: "sdy.manual_computation".to_string(),
-                reason: "the target plugin cannot compile with Shardy".to_string(),
-            }
-            .to_string(),
-            "cannot lower `sdy.manual_computation`: the target plugin cannot compile with Shardy",
-        );
-        assert_eq!(
-            LoweringError::UnsupportedDataType {
-                data_type: DataType::Zero,
-                context: "sum reduction identity".to_string(),
-            }
-            .to_string(),
-            "cannot lower data type `zero` for sum reduction identity",
-        );
-    }
-
-    #[test]
-    fn test_validate_local_output_placement() {
-        // An array IR `Operation::Cast` (i.e., a `CastOperation<Type>` rather than a projected
-        // `ArrayOperation::Cast`) lowers without passing through `ArrayOperation::lower`, so only the validation of the
-        // family in `Operation::lower` sees its output placement. Its first output requests a mesh that redefines the bound
-        // manual axis `x` as explicit and shards a local dimension over it, which only the region boundary may do.
-        let vector_type = test_vector_type(4);
-        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let explicit_type = vector_type
-            .clone()
-            .with_sharding(Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
-        let cast = |output_type: &ArrayType, input_type: &ArrayType| {
-            Operation::Cast(
-                CastOperation::unchecked(output_type.clone().into(), vec![input_type.clone().into()]).unwrap(),
-            )
-        };
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(vector_type.clone().into());
-        let placed =
-            builder.add_instruction(cast(&explicit_type, &vector_type), Vec::new(), vec![input], None).unwrap()[0];
-        let output =
-            builder.add_instruction(cast(&vector_type, &explicit_type), Vec::new(), vec![placed], None).unwrap()[0];
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert!(matches!(
-            lower_replicated_shard_map_body(body, 2),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::UnsupportedOperation { message })
-                    if *message == "`cast` cannot assign bound manual mesh axes to local output dimensions",
+        for (error, message) in [
+            (
+                LoweringError::UnresolvedReference { construct: "program".to_string() },
+                "unresolved reference construct `program` must be discharged before XLA lowering",
             ),
-        ));
+            (
+                LoweringError::UnresolvedState { construct: "call".to_string() },
+                "unresolved state in `call` must be discharged before XLA lowering",
+            ),
+            (
+                LoweringError::InvalidFunctionName { function_name: "3main".to_string() },
+                "invalid function name `3main`",
+            ),
+            (
+                LoweringError::InvalidReferenceStateAbi { message: "missing state input".to_string() },
+                "invalid XLA reference-state ABI: missing state input",
+            ),
+            (LoweringError::MissingCapturedConstant { index: 2 }, "missing captured constant #2"),
+            (
+                LoweringError::UnboundSessionConstant { constant: "weights".to_string() },
+                "session constant `weights` is not bound in this lowering scope",
+            ),
+            (
+                LoweringError::MeshTopologyMismatch { expected: mesh(["y", "x"]), actual: mesh(["x", "y"]) },
+                "mesh `['x'=2:explicit, 'y'=2:explicit]` does not have the topology of the module mesh \
+                 `['y'=2:explicit, 'x'=2:explicit]`",
+            ),
+            (
+                LoweringError::UnsupportedOperation {
+                    operation: "sdy.manual_computation".to_string(),
+                    reason: "the target plugin cannot compile with Shardy".to_string(),
+                },
+                "cannot lower `sdy.manual_computation`: the target plugin cannot compile with Shardy",
+            ),
+            (
+                LoweringError::UnsupportedDataType {
+                    data_type: DataType::Zero,
+                    context: "sum reduction identity".to_string(),
+                },
+                "cannot lower data type `zero` for sum reduction identity",
+            ),
+            (
+                LoweringError::ModuleVerificationFailed { diagnostic: "missing terminator".to_string() },
+                "lowered MLIR module failed verification: missing terminator",
+            ),
+        ] {
+            assert_eq!(error.to_string(), message, "{error:?}");
+        }
     }
 }

@@ -20,7 +20,7 @@ use ryft_core::{
 use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{Block, Operation as MlirOperation, Region, Type as MlirType, Value as MlirValue, ValueRef};
 
-use crate::lowering::EffectTokens;
+use crate::lowering::effects::EffectTokens;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding, TypeLoweringExtension};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;

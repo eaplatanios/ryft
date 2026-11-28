@@ -172,7 +172,7 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
         if axis_names.names().is_empty() {
             return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
         }
-        if self.manual_shard_map().is_none() {
+        if self.manual_shard_map_boundary().is_none() {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!(
                     "collective over axis `{axis_names}` can only be lowered inside a `{SHARD_MAP_OPERATION_NAME}` \

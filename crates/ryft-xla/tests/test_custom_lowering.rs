@@ -1,5 +1,6 @@
 //! Checks that downstream crates can lower their own operation families through the public lowering API.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 
 use indoc::indoc;
@@ -16,7 +17,6 @@ use ryft_xla::lowering::NamedCompositionKey;
 use ryft_xla::{
     Constant, Error, LowerableOperation, LoweringContext, LoweringRule, LoweringRuleContext, Operation,
     ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions, RuntimeRequirement, Type,
-    lower_operation_variants,
 };
 
 /// Downstream operation that doubles its input, which `ryft-xla` knows nothing about.
@@ -169,13 +169,12 @@ impl LowerableOperation for ExtendedOperation {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        lower_operation_variants!(
-            self, ExtendedOperation, lowering_context, input_values, input_types, output_types;
-            Xla => boxed,
-            Twice,
-            Square,
-            Identity,
-        )
+        match self {
+            Self::Xla(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
+            Self::Twice(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
+            Self::Square(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
+            Self::Identity(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
+        }
     }
 }
 
@@ -204,7 +203,7 @@ impl LoweringRule for NegateTwiceRule {
         context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let outputs = context.lower_default()?;
-        if context.payload::<TwiceOperation>().is_none() {
+        if context.operation().project_payload(TypeId::of::<TwiceOperation>()).is_none() {
             return Ok(outputs);
         }
         let negate = stable_hlo::negate(outputs[0], context.location())?;
@@ -282,7 +281,7 @@ fn test_lowering_rule_declares_module_requirements_from_a_projected_tag() {
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
             let context: &dyn LoweringRuleContext<'b, 'c, 't> = context;
             let key = TagOperation::<Type>::key_of(context.operation()).unwrap();
-            context.require_runtime(RuntimeRequirement::new(key, 1)?)?;
+            context.add_runtime_requirement(RuntimeRequirement::new(key, 1)?)?;
             context.require_mesh(&self.0)?;
             assert!(std::ptr::eq(context.mlir_context(), context.block().context()));
             Ok(context.input_values().to_vec())

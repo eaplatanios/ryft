@@ -73,7 +73,7 @@ pub use lowering::{
     OpenDimensions, PhysicalStoragePadding, ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions,
     RaggedDotLoweringStrategy, SHARDY_MESH_SYMBOL_NAME, ShardingExtension, TypeLoweringExtension,
     UnreducedKindExtension, ValueRefExtension, dimension_extent_to_i32, dimension_extent_to_i64, lower_i64_vector,
-    lower_index_constant, lower_projected_operation, lower_u64_scalar_constant,
+    lower_index_constant, lower_u64_scalar_constant,
 };
 pub use operations::{
     Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, ensure_print_handler_registered, with_captured_prints,

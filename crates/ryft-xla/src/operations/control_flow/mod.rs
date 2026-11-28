@@ -11,10 +11,10 @@ use ryft_mlir::{
     Type as MlirType, TypeRef, Value as MlirValue, ValueRef,
 };
 
+use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, RegionLoweringExtension};
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::types::{ArrayTypeLoweringExtension, dimension_extent_to_i32, dimension_extent_to_i64};
-use crate::lowering::{EffectTokens, current_or_new_token, token_threaded_effects};
 use crate::operations::assertions::{lower_guard, validates_output_extents};
 use crate::{ArrayTypeExtension, Constant, Error, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
@@ -123,12 +123,12 @@ pub(crate) fn lower_region_guard<'b, 'c: 'b, 't: 'c>(
 /// of the extent inputs that a dynamic array constructor (i.e., `zero`, `one`, or `iota`), a random bit generator, or a
 /// custom call consumes for output axes that type inference refined to static extents, which
 /// [`validates_output_extents`] detects. A region that contains such an assertion must thread its tokens out, in the
-/// order of [`token_threaded_effects`], even when its source program is pure, so that later assertions and I/O follow
-/// it. A region input guard joins its assertion token into the ordered I/O chain, and every assertion advances the
-/// ordered assertion chain. Only the regions that lowering emits for no target platform are searched (refer to
-/// [`RegionLoweringExtension::emitted_regions`]), which omits only what lowering omits on every platform, so an
-/// assertion in the body of a scan that admits no iteration adds no token, while one in a body that the implementation
-/// of a named composite replaces only on some platform still adds one.
+/// order of [`EffectClassesExtension::threaded_token_classes`], even when its source program is pure, so that later
+/// assertions and I/O follow it. A region input guard joins its assertion token into the ordered I/O chain, and every
+/// assertion advances the ordered assertion chain. Only the regions that lowering emits for no target platform are
+/// searched (refer to [`RegionLoweringExtension::emitted_regions`]), which omits only what lowering omits on every
+/// platform, so an assertion in the body of a scan that admits no iteration adds no token, while one in a body that the
+/// implementation of a named composite replaces only on some platform still adds one.
 pub(crate) fn lowered_effect_classes<ProgramInput, ProgramOutput, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, ProgramInput, ProgramOutput>,
 ) -> Result<EffectClasses, Error>
@@ -440,11 +440,11 @@ impl<O: ProgramLoweringOperation> ControlFlowRegionLoweringExtension<O> for Flat
 
 /// Validates that lowering a control flow region whose tokens were `entry_effect_tokens` when it started and are
 /// `region_effect_tokens` when it ends advanced no token of an ordered class outside `threaded_effects`. A region
-/// returns only the tokens of its threaded classes, which [`token_threaded_effects`] yields, so the advanced token of
-/// any other class would be dropped, leaving later effects of that class unordered with respect to the effects of the
-/// region. The threaded classes come from [`lowered_effect_classes`], which must predict every ordered class whose
-/// token lowering advances, so a violation is an internal error. A region that returns no token at all (e.g., the
-/// condition region of a `stablehlo.while`) validates with [`EffectClasses::NONE`].
+/// returns only the tokens of its threaded classes, which [`EffectClassesExtension::threaded_token_classes`] yields, so
+/// the advanced token of any other class would be dropped, leaving later effects of that class unordered with respect
+/// to the effects of the region. The threaded classes come from [`lowered_effect_classes`], which must predict every
+/// ordered class whose token lowering advances, so a violation is an internal error. A region that returns no token at
+/// all (e.g., the condition region of a `stablehlo.while`) validates with [`EffectClasses::NONE`].
 ///
 /// # Errors
 ///
@@ -455,7 +455,7 @@ pub(crate) fn validate_unthreaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
     threaded_effects: EffectClasses,
 ) -> Result<(), ProgramError> {
     for effect in [EffectClass::OrderedAssertion, EffectClass::OrderedIo] {
-        if !token_threaded_effects(threaded_effects).any(|threaded| threaded == effect)
+        if !threaded_effects.threaded_token_classes().any(|threaded| threaded == effect)
             && region_effect_tokens.get(effect) != entry_effect_tokens.get(effect)
         {
             return Err(ProgramError::MalformedProgram(format!(
@@ -468,9 +468,9 @@ pub(crate) fn validate_unthreaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
 
 /// Appends the current token of each class in `threaded_effects` to the initial `state_values` of a
 /// `stablehlo.while` and one token type per class to its `state_types`, in the canonical effect order of
-/// [`token_threaded_effects`]. A class without a current token gets a fresh one. The loop carries these tokens as its
-/// trailing state elements, so its regions read them with [`set_threaded_effect_tokens`] and its results become the
-/// current tokens of the enclosing scope the same way.
+/// [`EffectClassesExtension::threaded_token_classes`]. A class without a current token gets a fresh one. The loop
+/// carries these tokens as its trailing state elements, so its regions read them with [`set_threaded_effect_tokens`]
+/// and its results become the current tokens of the enclosing scope the same way.
 pub(crate) fn append_loop_effect_tokens<'b, 'c: 'b, 't: 'c>(
     threaded_effects: EffectClasses,
     effect_tokens: &mut EffectTokens<'b, 'c, 't>,
@@ -480,37 +480,37 @@ pub(crate) fn append_loop_effect_tokens<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<(), Error> {
-    for effect in token_threaded_effects(threaded_effects) {
-        state_values.push(current_or_new_token(effect, effect_tokens, block, location)?);
+    for effect in threaded_effects.threaded_token_classes() {
+        state_values.push(effect_tokens.get_or_create(effect, block, location)?);
         state_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
     }
     Ok(())
 }
 
 /// Sets the token of each class in `threaded_effects` to `token(offset)`, where `offset` is the position of the class
-/// in the canonical effect order of [`token_threaded_effects`], and keeps the tokens of all other classes. Control flow
-/// regions and operations carry the tokens of their threaded classes as trailing block arguments or results in that
-/// order, so `token` reads them from the block arguments of a region that it enters, or from the results of the
-/// operation that it leaves.
+/// in the canonical effect order of [`EffectClassesExtension::threaded_token_classes`], and keeps the tokens of all
+/// other classes. Control flow regions and operations carry the tokens of their threaded classes as trailing block
+/// arguments or results in that order, so `token` reads them from the block arguments of a region that it enters, or
+/// from the results of the operation that it leaves.
 pub(crate) fn set_threaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
     effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     threaded_effects: EffectClasses,
     mut token: impl FnMut(usize) -> ValueRef<'b, 'c, 't>,
 ) {
-    for (offset, effect) in token_threaded_effects(threaded_effects).enumerate() {
+    for (offset, effect) in threaded_effects.threaded_token_classes().enumerate() {
         effect_tokens.set(effect, token(offset));
     }
 }
 
 /// Returns the current token of each class in `threaded_effects`, in the canonical effect order of
-/// [`token_threaded_effects`], which a control flow region returns as its trailing results. Every threaded class has a
-/// token in a region whose tokens entered through [`set_threaded_effect_tokens`] or that started from tokens returned
-/// by [`append_loop_effect_tokens`].
+/// [`EffectClassesExtension::threaded_token_classes`], which a control flow region returns as its trailing results.
+/// Every threaded class has a token in a region whose tokens entered through [`set_threaded_effect_tokens`] or that
+/// started from tokens returned by [`append_loop_effect_tokens`].
 pub(crate) fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
     effect_tokens: EffectTokens<'b, 'c, 't>,
     threaded_effects: EffectClasses,
 ) -> Vec<ValueRef<'b, 'c, 't>> {
-    token_threaded_effects(threaded_effects).map(|effect| effect_tokens.get(effect).unwrap()).collect()
+    threaded_effects.threaded_token_classes().map(|effect| effect_tokens.get(effect).unwrap()).collect()
 }
 
 /// Constrains each of the lowered `outputs` of a control flow operation whose array type in `output_types` carries a

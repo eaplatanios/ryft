@@ -35,10 +35,11 @@ use ryft_core::{
     ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Region as CoreRegion, RegionRef,
     RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
     RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
-    ScatterReductionKind, SelectOperation, ShardMapOperation, SignOperation, SinOperation, SliceOperation,
-    SortDirection, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation,
-    TanhOperation, TransferToMemoryOperation, Transform, TransformArtifact, TransposeOperation, UnavailableCustomRules,
-    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
+    SliceOperation, SortDirection, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation,
+    TanOperation, TanhOperation, TransferToMemoryOperation, Transform, TransformArtifact, TransposeOperation,
+    UnavailableCustomRules, UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation,
+    ZeroLikeOperation, ZeroOperation,
 };
 use ryft_kernels::KernelReferenceOperation;
 use ryft_mlir::dialects::stable_hlo;
@@ -50,11 +51,10 @@ use ryft_mlir::{
 
 use crate::lowering::programs::{RegionLoweringExtension, UnreadLiftedCaptures};
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::lowering::{unsupported_data_derived_dimensions, validate_local_output_placement};
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::{
     ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,
-    ProgramLoweringOperation, Type, lower_operation_variants,
+    MemberLowerableOperation, ProgramLoweringOperation, Type,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -703,6 +703,18 @@ impl_array_ir_operation_conversion!(StopGradientOperation<Type>);
 impl_array_ir_operation_conversion!(TagOperation<Type>);
 impl_array_ir_operation_conversion!(PrintOperation<Type>);
 
+macro_rules! forward_lowering {
+    // Forward each variant of a homogeneous family with the family's input and output types.
+    (
+        $operation:expr, $context:expr, $input_values:expr, $input_types:expr, $output_types:expr;
+        $($variant:ident),+ $(,)?
+    ) => {
+        match $operation {
+            $(Self::$variant(operation) => operation.lower($context, $input_values, $input_types, $output_types),)+
+        }
+    };
+}
+
 impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -711,16 +723,15 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // This function does not validate the placement of local outputs. `Operation::lower` validates it for every
-        // variant, including this projected one, whereas downstream families that embed `ArrayOperation` must reject
-        // outputs that shard a local dimension over a bound manual mesh axis themselves (refer to
-        // `validate_local_output_placement`).
-        lower_operation_variants!(
-            self, ArrayOperation, lowering_context, input_values, input_types, output_types;
+        // `Operation::lower` validates local output placement for every variant, including this projected one.
+        // Downstream families that embed `ArrayOperation` must also reject outputs that shard a local dimension over
+        // a bound manual mesh axis.
+        forward_lowering!(
+            self, lowering_context, input_values, input_types, output_types;
             Zero, ZeroLike, One, OneLike, Constant, FillLike, Iota, IotaLike,
             Min, Max, Clamp, Sign, Neg, Add, Sub, SaturatingSub,
-            Mul, Div, Rem, Pow, Sqrt, Rsqrt, Abs, Sin, Cos, Tan, Tanh, Atan2, Exp, ExpM1, Log, Ln1p, LogAddExp, Logistic, Erf,
-            Floor, Ceil, Round, Not,
+            Mul, Div, Rem, Pow, Sqrt, Rsqrt, Abs, Sin, Cos, Tan, Tanh, Atan2, Exp, ExpM1, Log, Ln1p, LogAddExp,
+            Logistic, Erf, Floor, Ceil, Round, Not,
             And, Or, Xor, Complex, Real, Imaginary, Conjugate, Reduce, ArgMax, ArgMin, Cumulative, Sort, Dot, RaggedDot,
             ScaledDot, AxisIndex, ParallelReduce, ParallelVary, ParallelCast,
             ParallelAllGather, ParallelSumScatter, ParallelPermute, ParallelBroadcast, ParallelAllToAll,
@@ -741,8 +752,8 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        lower_operation_variants!(
-            self, DimensionOperation, lowering_context, input_values, input_types, output_types;
+        forward_lowering!(
+            self, lowering_context, input_values, input_types, output_types;
             Constant, Max, Min, Add, Sub, SaturatingSub, Mul, Div, Rem, Pow,
         )
     }
@@ -811,14 +822,23 @@ impl Operation {
             | Self::LiftedCompositeTranspose(_)
             | Self::Call(_) => Ok(()),
         }
-        .map_err(|reason| unsupported_data_derived_dimensions(self.name(), reason))
+        .map_err(|reason| {
+            let operation_name = self.name();
+            ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{operation_name}` cannot consume data-derived dimensions during XLA lowering \
+                     because {reason}",
+                ),
+            }
+            .into()
+        })
     }
 }
 
 impl LowerableOperation for Operation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -827,54 +847,115 @@ impl LowerableOperation for Operation {
         // exactly once. A nested `shard_map` instead validates its boundary shardings against the enclosing
         // manual axes itself, reporting the more specific `ShardMapError::ShardingNamesEnclosingManualAxis`.
         if !matches!(self, Self::ShardMap(_)) {
-            validate_local_output_placement(self.name(), output_types, lowering_context.bound_manual_axes())?;
+            // Manual dimension ownership belongs to region boundaries. Local collectives may change manual
+            // variation. Reject bound manual axes on local output types because sharding constraint lowering would
+            // strip them. Only array outputs carry placement.
+            let bound_manual_axes = context.bound_manual_axes();
+            let assigns_bound_manual_axis = output_types.iter().any(|output_type| {
+                let sharding = match output_type {
+                    Type::Array(output_type) => output_type.sharding(),
+                    Type::Dimension(_) | Type::Reference(_) => None,
+                };
+                sharding.into_iter().flat_map(Sharding::dimensions).any(|dimension| match dimension {
+                    ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
+                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
+                })
+            });
+            if assigns_bound_manual_axis {
+                let operation_name = self.name();
+                return Err(ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "`{operation_name}` cannot assign bound manual mesh axes to local output dimensions"
+                    ),
+                }
+                .into());
+            }
         }
-        lower_operation_variants!(
-            self, Operation, lowering_context, input_values, input_types, output_types;
-            Kernel,
-            Zero => member,
-            DynamicOne => member,
-            DynamicIota => member,
-            Array => projected(ArrayType),
-            Dimension => projected(DimensionType),
-            Compare,
-            Assert,
-            Guard,
-            Cast,
-            DimensionSize,
-            ReferenceNew,
-            ReferenceRead,
-            ReferenceWrite,
-            ReferenceSwap,
-            ReferenceAddUpdate,
-            ReferenceAtomicAddUpdate,
-            ReferenceFreeze,
-            DimensionFromScalar,
-            DimensionToScalar,
-            Reshape,
-            Broadcast,
-            Concatenate,
-            CustomCall => member,
-            Pad,
-            DynamicSlice,
-            RngBitGenerator,
-            ParallelAllGather => member,
-            ParallelSumScatter => member,
-            ParallelAllToAll => member,
-            ParallelRaggedAllToAll => member,
-            Condition,
-            While,
-            Scan,
-            Composite,
-            CompositeTranspose,
-            LinearCall,
-            Rematerialize,
-            LiftedComposite,
-            LiftedCompositeTranspose,
-            Call,
-            ShardMap => boxed,
-        )
+        match self {
+            Self::Kernel(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Zero(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::DynamicOne(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::DynamicIota(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::Array(operation) => {
+                lower_projected_operation(context, operation, input_values, input_types, output_types)
+            }
+            Self::Dimension(operation) => {
+                lower_projected_operation(context, operation, input_values, input_types, output_types)
+            }
+            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionSize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceNew(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceRead(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceWrite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceSwap(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceAddUpdate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceAtomicAddUpdate(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::ReferenceFreeze(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionFromScalar(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionToScalar(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CustomCall(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelAllGather(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelSumScatter(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelAllToAll(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelRaggedAllToAll(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::Condition(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::While(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Scan(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Composite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CompositeTranspose(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LiftedComposite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LiftedCompositeTranspose(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
+        }
     }
+}
+
+// TODO(eaplatanios): Review from here onwards.
+
+/// Projects the input and output types to the payload's native types and lowers it with the original MLIR values.
+fn lower_projected_operation<'b, 'c: 'b, 't: 'c, P: LowerableOperation, O: ProgramLoweringOperation>(
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    operation: &P,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[Type],
+    output_types: &[Type],
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
+where
+    for<'o> &'o P::Type: TryFrom<&'o Type, Error: Into<ProgramError>>,
+{
+    let input_types = input_types
+        .iter()
+        .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
+        .collect::<Result<Vec<_>, ProgramError>>()?;
+    let output_types = output_types
+        .iter()
+        .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
+        .collect::<Result<Vec<_>, ProgramError>>()?;
+    operation.lower(lowering_context, input_values, input_types.as_slice(), output_types.as_slice())
 }
 
 /// Validates that a reduction of `kind` can consume data-derived dimensions, and returns the reason when it cannot.
@@ -1263,18 +1344,19 @@ mod tests {
         DimensionOperation, DimensionOperations, DimensionType, DimensionValue, DimensionVariable, DivOperation,
         DomainTracingContext, DotDimensionNumbers, DotsSavable, DotsWithNoBatchDimensionsSavable,
         DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver, ErasedOperation, EverythingSavable,
-        Exp, ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, MaybeZero, Memory, MulOperation,
-        NothingSavable, OffloadDotsWithNoBatchDimensions, Operation as CoreOperation, OperationPayloadProjection,
-        OrOperation, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
-        ReferenceDischargeResult, ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceSource, ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem,
-        RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicy, ResidualPolicyReference,
-        ResidualZeroProvider, Rsqrt, SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames,
-        ScanOperation, SelectOperation, Shape, Sign, Sin, SinOperation, Sqrt, StagingContext, StaticShape,
-        TagOperation, Tanh, Tolerance, Tracer as CoreTracer, TracingContext, TransferToMemoryOperation,
-        TransposedProgramCotangent, Typed, TypedProgram, UnreducedKind, ValueProjection, ValueResolution,
-        WhileOperation, XorOperation, ZeroOperation, differentiable_dot_product_attention, rematerialize,
+        Exp, ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
+        MeshAxisType, MulOperation, NothingSavable, OffloadDotsWithNoBatchDimensions, Operation as CoreOperation,
+        OperationPayloadProjection, OrOperation, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder,
+        ProgramError, REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation,
+        ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult, ReferenceDischargeTarget,
+        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource,
+        ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem, RematerializationOptimizationBarrier,
+        RematerializeOperation, ResidualPolicy, ResidualPolicyReference, ResidualZeroProvider, Rsqrt,
+        SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames, ScanOperation, SelectOperation, Shape,
+        Sign, Sin, SinOperation, Sqrt, StagingContext, StaticShape, TagOperation, Tanh, Tolerance,
+        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TransposedProgramCotangent, Typed,
+        TypedProgram, UnreducedKind, ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
+        differentiable_dot_product_attention, rematerialize,
     };
     use ryft_pjrt::Client;
     #[cfg(feature = "cuda-13")]
@@ -1282,9 +1364,10 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     use crate::Platform;
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
-        ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, lower_unreduced_application,
-        lowered_unary_module, unproject_plain_program,
+        ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, lower_replicated_shard_map_body,
+        lower_unreduced_application, lowered_unary_module, test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes, vector_type};
@@ -1619,6 +1702,60 @@ mod tests {
         let tag = ErasedOperation::new(TagOperation::<ArrayType>::new("residual"));
         let tag = Operation::<Constant>::from_payload(tag).unwrap();
         assert_eq!(TagOperation::<Type>::key_of(&tag), Some("residual"));
+    }
+
+    #[test]
+    fn test_operation_lower_rejects_wrong_member_input_and_output_types() {
+        // Both descriptors lower to tensor<i64>. The array payload requires an array at each end of its boundary.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let array = ArrayType::scalar(DataType::I64);
+        let block = context.block(&[(array.lower(&context, location).unwrap(), location)]);
+        let input_values = [block.argument(0).unwrap().as_ref()];
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let operation = Operation::Array(ArrayOperation::Neg(NegOperation::new()));
+        let array_types = [Type::Array(array)];
+        let dimension_types = [Type::Dimension(DimensionType::from(Dimension::Static(1)))];
+        let expected = Error::from(ProgramError::from(<&ArrayType>::try_from(&dimension_types[0]).unwrap_err()));
+        for (input_types, output_types) in [(&dimension_types, &array_types), (&array_types, &dimension_types)] {
+            assert_eq!(
+                operation.lower(&mut lowering_context, &input_values, input_types, output_types).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_operation_lower_rejects_bound_manual_placement_on_array_ir_cast() {
+        // Exercise the native array IR cast variant. The cast shards a local dimension over `x`, whose placement
+        // belongs to the enclosing `shard_map` boundary.
+        let vector_type = test_vector_type(4);
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let explicit_type = vector_type
+            .clone()
+            .with_sharding(Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
+            .unwrap();
+        let cast = |output_type: &ArrayType, input_type: &ArrayType| {
+            Operation::Cast(
+                CastOperation::unchecked(output_type.clone().into(), vec![input_type.clone().into()]).unwrap(),
+            )
+        };
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(vector_type.clone().into());
+        let placed =
+            builder.add_instruction(cast(&explicit_type, &vector_type), Vec::new(), vec![input], None).unwrap()[0];
+        let output =
+            builder.add_instruction(cast(&vector_type, &explicit_type), Vec::new(), vec![placed], None).unwrap()[0];
+        let body = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            lower_replicated_shard_map_body(body, 2),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "`cast` cannot assign bound manual mesh axes to local output dimensions".to_string(),
+            })),
+        );
     }
 
     #[test]
@@ -2779,9 +2916,12 @@ mod tests {
             (UnreducedOperation::Add, UnreducedInputs::VectorAndScalar, UnreducedKind::Sum),
             (UnreducedOperation::Add, UnreducedInputs::VectorAndF64Vector, UnreducedKind::Sum),
         ] {
-            let lowering = lower_unreduced_application(&UnreducedRow(operation, inputs), &inputs.inputs(kind)).unwrap();
-            assert_eq!(lowering.outcomes, lowering.expected_outcomes, "{operation:?} of {inputs:?} with {kind}");
-            modules.push(lowering.module);
+            let (module, outcomes, expected_outcomes) =
+                lower_unreduced_application(&UnreducedRow(operation, inputs), &inputs.inputs(kind))
+                    .unwrap()
+                    .into_parts();
+            assert_eq!(outcomes, expected_outcomes, "{operation:?} of {inputs:?} with {kind}");
+            modules.push(module);
         }
         assert_eq!(
             modules,
@@ -2931,8 +3071,14 @@ mod tests {
         for row in rows {
             for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
                 let outcome = match lower_unreduced_application(&row, &row.1.inputs(kind)) {
-                    Ok(lowering) if lowering.outcomes == lowering.expected_outcomes => "lowered".to_string(),
-                    Ok(lowering) => format!("{}\n  expected {}", lowering.outcomes, lowering.expected_outcomes),
+                    Ok(lowering) => {
+                        let (_, outcomes, expected_outcomes) = lowering.into_parts();
+                        if outcomes == expected_outcomes {
+                            "lowered".to_string()
+                        } else {
+                            format!("{outcomes}\n  expected {expected_outcomes}")
+                        }
+                    }
                     Err(error) => error.lines().next().unwrap_or_default().to_string(),
                 };
                 outcomes.push(format!("{:?} of {:?} with {kind}: {outcome}\n", row.0, row.1));

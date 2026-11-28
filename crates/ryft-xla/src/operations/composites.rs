@@ -886,10 +886,8 @@ mod tests {
             input_types: &[Type],
             output_types: &[Type],
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            crate::lower_operation_variants!(
-                self, WrappingOperation, lowering_context, input_values, input_types, output_types;
-                Xla => boxed,
-            )
+            let Self::Xla(operation) = self;
+            operation.lower(lowering_context, input_values, input_types, output_types)
         }
     }
 

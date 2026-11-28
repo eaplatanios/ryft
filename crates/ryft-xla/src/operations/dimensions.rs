@@ -10,7 +10,7 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::EffectTokens;
+use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::lowering::values::DimensionValueLoweringExtension;
 use crate::operations::assertions::{

@@ -14,11 +14,10 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
+use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::sharding::UnreducedKindExtension;
-use crate::lowering::{
-    ArrayTypeLoweringExtension, EffectTokens, MemoryLoweringExtension, current_or_new_token, token_threaded_effects,
-};
+use crate::lowering::{ArrayTypeLoweringExtension, MemoryLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::{
     Constant, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type,
@@ -173,7 +172,7 @@ where
     // `OrderedIo` bodies never reach this point, because `shard_map` boundary validation rejects them when a body is
     // traced or attached (refer to `ShardMapError::OrderedIoNotSupported`), so only `DeviceOrderedIo` and unordered
     // effects are threaded through the manual computation.
-    let threaded_effects = token_threaded_effects(lowered_effect_classes(program)?).collect::<Vec<_>>();
+    let threaded_effects = lowered_effect_classes(program)?.threaded_token_classes().collect::<Vec<_>>();
     let mut local_input_tensor_types = local_input_types
         .iter()
         .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
@@ -222,7 +221,7 @@ where
             shardy::ReductionOperation::Sum,
         )?;
         for &effect in &threaded_effects {
-            manual_inputs.push(current_or_new_token(effect, effect_tokens, block, location)?);
+            manual_inputs.push(effect_tokens.get_or_create(effect, block, location)?);
             local_input_tensor_types.push(token_type);
             global_output_tensor_types.push(token_type);
             input_shardings.push(token_sharding);
@@ -5912,7 +5911,8 @@ pub(crate) mod tests {
                 },
                 input_type.clone(),
                 &session,
-                Options::new(device_mesh),
+                // The unread input keeps its executable input, whose annotation names the mesh of its type.
+                Options::new(device_mesh).with_keep_unused(true),
             )
         };
 
