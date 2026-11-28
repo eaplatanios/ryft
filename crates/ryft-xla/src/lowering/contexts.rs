@@ -21,14 +21,12 @@ use crate::lowering::{
 };
 use crate::{Constant, Error, Operation, RetainedArray, RuntimeRequirement, Type, normalize_runtime_requirements};
 
-// TODO(eaplatanios): Review this.
 /// Context in which the instructions of a program of the operation family `O` are lowered to StableHLO, which
-/// [`LowerableOperation::lower`](crate::LowerableOperation::lower) receives.
+/// [`LowerableOperation::lower`](crate::LowerableOperation::lower) receives. A lowering context holds what lowering
+/// knows at one point of a module, from the widest scope to the narrowest:
 ///
-/// A lowering context holds what lowering knows at one point of a module, from the widest scope to the narrowest:
-///
-///   - The context of the program, which every lowering context of its module shares (i.e., its target and
-///     lowering policy, and the resources of its module).
+///   - The context of the program, which every lowering context of its module shares (i.e., its target and lowering
+///     policy, and the resources of its module).
 ///   - What the enclosing lowering scope (i.e., the body of a function or of a manual region) binds, which are the
 ///     manual regions that enclose it, the captured values and the session constants that its constants refer to,
 ///     and the current tokens of its ordered effect chains. Effectful operations thread their tokens through
@@ -38,8 +36,8 @@ use crate::{Constant, Error, Operation, RetainedArray, RuntimeRequirement, Type,
 ///
 /// The lowering of a program sets the location and the regions for each of its instructions, and a region that is
 /// lowered into a block of its own (e.g., a branch of a conditional or the body of a manual region) gets a context
-/// that is derived for that block. The lifetimes are those of the MLIR block (`'b`), context (`'c`), and thread pool
-/// (`'t`).
+/// that is derived for that block. The lifetimes are those of the MLIR block (i.e., `'b`), context (i.e., `'c`), and
+/// thread pool (i.e., `'t`).
 pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = Operation> {
     /// Context of the program that is being lowered, which every lowering context of its module shares.
     program: ProgramLoweringContext,
@@ -252,14 +250,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     #[inline]
     pub(crate) fn bound_manual_axes(&self) -> &[String] {
         &self.bound_manual_axes
-    }
-
-    // TODO(eaplatanios): Why do we need this? Can we make `bound_manual_axes` return a reference to the `Rc`?
-    /// Returns [`Self::bound_manual_axes`] as a shared handle, for a caller that reads them while it updates this
-    /// context.
-    #[inline]
-    pub(super) fn shared_bound_manual_axes(&self) -> Rc<[String]> {
-        Rc::clone(&self.bound_manual_axes)
     }
 
     /// Returns the hidden capture inputs of this scope, in capture-table order.
