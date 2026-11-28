@@ -1532,7 +1532,7 @@ impl Context for Session {
                     for region in region.computation_regions() {
                         for atom in region.atoms() {
                             if let Some(Constant::Session(constant)) = atom.as_constant()
-                                && seen.insert(constant)
+                                && seen.insert(constant.identity())
                             {
                                 constants.push(constant.clone());
                             }
@@ -1647,7 +1647,7 @@ impl Context for Session {
                     let mut captures = Vec::new();
                     for constants in [first, second].into_iter().chain(owned) {
                         for constant in constants.iter() {
-                            if seen.insert(constant.clone()) {
+                            if seen.insert(constant.identity().clone()) {
                                 captures.push(constant.clone());
                             }
                         }

@@ -852,9 +852,8 @@ mod tests {
         };
 
         // The plain array family cannot carry a body region, so scans lower only from the array IR family.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![body.clone()]);
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![body.clone()]);
         let expected_message =
             "higher-order operation `scan` must be stored directly in the enclosing backend operation family";
         assert!(matches!(
@@ -867,9 +866,8 @@ mod tests {
         ));
 
         // An array IR scan needs exactly one body region.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
             ScanOperation::<Type>::new(1, 3).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -880,9 +878,8 @@ mod tests {
         ));
 
         // It also needs one input per carry and per stacked input.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![body.clone()]);
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![body.clone()]);
         assert!(matches!(
             ScanOperation::<Type>::new(1, 3).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -906,8 +903,7 @@ mod tests {
         );
         let input_values = (0..2).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect::<Vec<_>>();
         let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![body]);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(vec![body]);
         assert!(matches!(
             ScanOperation::<Type>::new(1, Dimension::Dynamic(length)).lower(
                 &mut lowering_context,
@@ -1023,7 +1019,7 @@ mod tests {
                 location,
             };
             let mut lowering_context: LoweringContext =
-                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
             let state_values = (0..3).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect();
             inputs.lower_loop(&mut lowering_context, state_values, 1, &mut block.as_ref())
         };

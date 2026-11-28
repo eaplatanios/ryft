@@ -352,7 +352,7 @@ mod tests {
         boundaries: impl IntoIterator<Item = ShardMapBoundary>,
     ) -> LoweringContext<'b, 'c, 't, Operation> {
         let lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block, context, context.unknown_location().as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block, context.unknown_location().as_ref());
         boundaries
             .into_iter()
             .fold(lowering_context, |lowering_context, boundary| lowering_context.enter_manual_region(boundary, block))

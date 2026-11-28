@@ -117,9 +117,8 @@ mod tests {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         operation.lower(&mut lowering_context, &[], &[], &[]).map(|values| values.len())
     }
 

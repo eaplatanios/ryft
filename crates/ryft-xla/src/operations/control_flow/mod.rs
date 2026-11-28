@@ -922,8 +922,7 @@ mod tests {
         let input = scalar_type.lower_f64_splat(2.0, &mut block, location).unwrap();
 
         // The regions are rendered inside a conditional, because the program reads its input from the enclosing scope.
-        let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location);
+        let lowering_context: LoweringContext = LoweringContext::new(ProgramLoweringContext::new(), block, location);
         let lower = || {
             program
                 .lower_control_flow_region(
@@ -973,7 +972,7 @@ mod tests {
         let block = context.block(&[(scalar_type.lower(&context, location).unwrap(), location)]);
         let input = block.as_ref().argument(0).unwrap().as_ref();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
         let lower = |threaded_effects| {
             program.lower_control_flow_region(
                 &lowering_context,

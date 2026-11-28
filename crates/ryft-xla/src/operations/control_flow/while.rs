@@ -528,8 +528,7 @@ mod tests {
         // The plain array family cannot carry the condition and body regions, so loops lower only from the array IR
         // family.
         let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(regions.clone());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(regions.clone());
         let expected_message =
             "higher-order operation `while` must be stored directly in the enclosing backend operation family";
         assert!(matches!(
@@ -542,9 +541,8 @@ mod tests {
         ));
 
         // An array IR loop needs exactly one condition region and one body region.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
             WhileOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -556,8 +554,7 @@ mod tests {
 
         // It also needs one input per loop state.
         let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(regions);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(regions);
         assert!(matches!(
             WhileOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(

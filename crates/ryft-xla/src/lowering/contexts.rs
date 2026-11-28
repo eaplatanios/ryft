@@ -6,11 +6,12 @@ use std::rc::Rc;
 
 use ryft_core::{
     ArrayType, CompositeKey, EagerContext, EffectClass, FlatProgram, LogicalMesh, Operation as CoreOperation,
-    ProgramError, Provenance, RegionId, ShardMapBoundary, Sharding,
+    OperationPayloadProjection, ProgramError, Provenance, RegionId, ShardMapBoundary, Sharding,
 };
 use ryft_mlir::dialects::func;
-use ryft_mlir::{AttributeRef, BlockRef, Context as MlirContext, Location, LocationRef, ValueRef};
+use ryft_mlir::{AttributeRef, Block, BlockRef, Context as MlirContext, Location, LocationRef, ValueRef};
 
+use crate::arrays::retained::RetainedArrayIdentity;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{OpenDimensions, ShardingExtension};
@@ -32,8 +33,7 @@ use crate::{Constant, Error, Operation, RetainedArray, RuntimeRequirement, Type,
 ///     manual regions that enclose it, the captured values and the session constants that its constants refer to,
 ///     and the current tokens of its ordered effect chains. Effectful operations thread their tokens through
 ///     [`Self::effect_token`] and [`Self::set_effect_token`] without knowing the enclosing scope.
-///   - Where the emitted operations go, which are the block that receives them and the MLIR context and location
-///     that they use.
+///   - The block that receives the emitted operations and the location they use. The block supplies its MLIR context.
 ///   - The attached regions of the instruction that is being lowered.
 ///
 /// The lowering of a program sets the location and the regions for each of its instructions, and a region that is
@@ -59,7 +59,7 @@ pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = O
     /// holds hidden entry inputs followed by bufferless placeholders for arrays that the program only passes to
     /// callees that never read them. Entering an `sdy.manual_computation` clears these bindings because its body is
     /// isolated.
-    session_constant_indices: Rc<HashMap<RetainedArray, usize>>,
+    session_constant_indices: Rc<HashMap<RetainedArrayIdentity, usize>>,
 
     /// Hidden capture inputs of the function that is being lowered, in capture-table order, which end with the
     /// values of the session constants of this scope.
@@ -70,9 +70,6 @@ pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = O
 
     /// Block that receives the lowered operations.
     block: BlockRef<'b, 'c, 't>,
-
-    /// MLIR context that owns the block and the emitted operations.
-    mlir_context: &'c MlirContext<'t>,
 
     /// Location of the emitted operations, which carries the provenance of the instruction that is being lowered.
     location: LocationRef<'c, 't>,
@@ -88,7 +85,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     pub(crate) fn new(
         program: ProgramLoweringContext,
         block: BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
     ) -> Self {
         Self {
@@ -100,7 +96,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
             captured_values: Rc::default(),
             effect_tokens: EffectTokens::default(),
             block,
-            mlir_context,
             location,
             regions: Vec::new(),
         }
@@ -133,7 +128,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         let indices = session_constants
             .into_iter()
             .enumerate()
-            .map(|(index, constant)| (constant.clone(), index))
+            .map(|(index, constant)| (constant.identity().clone(), index))
             .collect();
         self.session_constant_indices = Rc::new(indices);
         self
@@ -175,7 +170,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
             captured_values: Rc::clone(&self.captured_values),
             effect_tokens: EffectTokens::default(),
             block,
-            mlir_context: self.mlir_context,
             location: self.location,
             regions: Vec::new(),
         }
@@ -206,7 +200,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
             captured_values: Rc::default(),
             effect_tokens: EffectTokens::default(),
             block,
-            mlir_context: self.mlir_context,
             location: self.location,
             regions: Vec::new(),
         }
@@ -301,7 +294,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     pub(crate) fn lower_session_constant(&self, constant: &RetainedArray) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let values = self.session_constant_values();
         self.session_constant_indices
-            .get(constant)
+            .get(constant.identity())
             .copied()
             .filter(|_| values.len() == self.session_constant_indices.len())
             .map(|index| values[index])
@@ -404,7 +397,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
 
     /// Returns the MLIR context that owns the block of this context and the operations emitted into it.
     pub fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.mlir_context
+        self.block().context()
     }
 
     /// Returns the location of the emitted operations, which carries the provenance of the instruction being lowered.
@@ -479,7 +472,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// Returns [`LoweringError::UnsupportedDataType`] when an element type has no StableHLO tensor representation,
     /// and propagates native construction failures through [`Error::Mlir`].
     pub fn lower_tensor_type(&self, array_type: &ArrayType) -> Result<ryft_mlir::TensorTypeRef<'c, 't>, Error> {
-        array_type.lower(self.mlir_context, self.location)
+        array_type.lower(self.mlir_context(), self.location)
     }
 
     /// Returns the current token of the `effect_class` chain of the enclosing lowering scope, creating that chain with
@@ -545,18 +538,16 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
 }
 
 // TODO(eaplatanios): Review this.
-/// Context in which a [`LoweringRule`] lowers one instruction of a program of any operation family. It exposes what
-/// the [`LoweringContext`] of the instruction exposes, together with the operation and the boundary of the
-/// instruction, without naming the operation family, so that one rule applies to every program of a module.
+/// Family-independent view of one instruction for a registered [`LoweringRule`]. A rule can inspect the operation
+/// and its boundary, emit into the current block, and lower an attached region by index. This lets the same rule
+/// apply to every operation family in a module, including those used by its private functions.
 pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// Returns the name of the operation of the instruction.
     fn operation_name(&self) -> &'static str;
 
-    /// Returns the payload of the operation of the instruction whose [`TypeId`] is `payload`, if the operation
-    /// holds one (refer to
-    /// [`OperationPayloadProjection::project_payload`](ryft_core::OperationPayloadProjection::project_payload)).
-    /// Rules usually call `payload` on this trait object instead, which returns the payload with its type.
-    fn project_payload(&self, payload: TypeId) -> Option<&dyn Any>;
+    /// Returns the instruction's operation through its [`OperationPayloadProjection`] (e.g., to inspect a tag with
+    /// [`TagOperation::key_of`](ryft_core::TagOperation::key_of)).
+    fn operation(&self) -> &dyn OperationPayloadProjection;
 
     /// Returns the lowered MLIR values of the instruction inputs, one per input.
     fn input_values(&self) -> &[ValueRef<'b, 'c, 't>];
@@ -571,16 +562,19 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     fn block(&self) -> BlockRef<'b, 'c, 't>;
 
     /// Returns the MLIR context that owns the block and the operations emitted into it.
-    fn mlir_context(&self) -> &'c MlirContext<'t>;
+    #[inline]
+    fn mlir_context(&self) -> &'c MlirContext<'t> {
+        self.block().context()
+    }
 
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
 
     /// Declares a runtime contract required by an emitted operation (refer to [`LoweringContext::require_runtime`]).
-    fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error>;
+    fn require_runtime(&self, requirement: RuntimeRequirement) -> Result<(), Error>;
 
     /// Declares `mesh` as the mesh that an emitted operation refers to (refer to [`LoweringContext::require_mesh`]).
-    fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error>;
+    fn require_mesh(&self, mesh: &LogicalMesh) -> Result<(), Error>;
 
     /// Returns the current token of the `effect_class` chain of the enclosing lowering scope (refer to
     /// [`LoweringContext::effect_token`]).
@@ -598,9 +592,9 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 
-    /// Lowers the instruction as its operation family lowers it (refer to [`LowerableOperation::lower`](crate::LowerableOperation::lower)), without
-    /// consulting the rule again, and returns one MLIR value per output. A rule calls this for the instructions that
-    /// it leaves alone, or to wrap the operations that the family emits.
+    /// Calls the operation family's [`LowerableOperation::lower`](crate::LowerableOperation::lower) for this
+    /// instruction and returns one MLIR value per output. A rule can use this to delegate to the family or wrap the
+    /// operations it emits. The current instruction bypasses the rule on this call.
     fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
@@ -610,19 +604,19 @@ impl<'b, 'c: 'b, 't: 'c> dyn LoweringRuleContext<'b, 'c, 't> + '_ {
     /// through a projected member variant, and [`None`] otherwise.
     #[inline]
     pub fn payload<P: 'static>(&self) -> Option<&P> {
-        self.project_payload(TypeId::of::<P>()).and_then(|payload| payload.downcast_ref::<P>())
+        self.operation().project_payload(TypeId::of::<P>()).and_then(|payload| payload.downcast_ref::<P>())
     }
 }
 
 // TODO(eaplatanios): Review this.
-/// [`LoweringRuleContext`] of an instruction of the operation family `O`, which pairs the [`LoweringContext`] of
-/// the instruction with its operation and its boundary.
-pub(crate) struct InstructionLoweringContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
+/// [`LoweringRuleContext`] that pairs the parent [`LoweringContext`] with one instruction of the operation family
+/// `O` and its boundary.
+pub(super) struct InstructionLoweringRuleContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
+    /// Parent context in which the operation family lowers the instruction.
+    parent: &'l mut LoweringContext<'b, 'c, 't, O>,
+
     /// Operation of the instruction.
     operation: &'l O,
-
-    /// Lowering state of the instruction.
-    lowering_context: &'l mut LoweringContext<'b, 'c, 't, O>,
 
     /// Lowered MLIR values of the instruction inputs.
     input_values: &'l [ValueRef<'b, 'c, 't>],
@@ -635,23 +629,22 @@ pub(crate) struct InstructionLoweringContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramL
 }
 
 // TODO(eaplatanios): Review this.
-impl<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLoweringContext<'l, 'b, 'c, 't, O> {
-    /// Pairs the `lowering_context` of an instruction with its `operation`, the lowered values of its inputs, and
-    /// the declared types of its inputs and outputs.
-    pub(crate) fn new(
-        lowering_context: &'l mut LoweringContext<'b, 'c, 't, O>,
+impl<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLoweringRuleContext<'l, 'b, 'c, 't, O> {
+    /// Pairs `parent` with the instruction's `operation`, lowered inputs, and declared input and output types.
+    pub(super) fn new(
+        parent: &'l mut LoweringContext<'b, 'c, 't, O>,
         operation: &'l O,
         input_values: &'l [ValueRef<'b, 'c, 't>],
         input_types: &'l [Type],
         output_types: &'l [Type],
     ) -> Self {
-        Self { operation, lowering_context, input_values, input_types, output_types }
+        Self { parent, operation, input_values, input_types, output_types }
     }
 }
 
 // TODO(eaplatanios): Review this.
 impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c, 't>
-    for InstructionLoweringContext<'_, 'b, 'c, 't, O>
+    for InstructionLoweringRuleContext<'_, 'b, 'c, 't, O>
 {
     #[inline]
     fn operation_name(&self) -> &'static str {
@@ -659,8 +652,8 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
     }
 
     #[inline]
-    fn project_payload(&self, payload: TypeId) -> Option<&dyn Any> {
-        self.operation.project_payload(payload)
+    fn operation(&self) -> &dyn OperationPayloadProjection {
+        self.operation
     }
 
     #[inline]
@@ -680,37 +673,32 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
 
     #[inline]
     fn block(&self) -> BlockRef<'b, 'c, 't> {
-        self.lowering_context.block()
-    }
-
-    #[inline]
-    fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.lowering_context.mlir_context()
+        self.parent.block()
     }
 
     #[inline]
     fn location(&self) -> LocationRef<'c, 't> {
-        self.lowering_context.location()
+        self.parent.location()
     }
 
     #[inline]
-    fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.lowering_context.require_runtime(requirement)
+    fn require_runtime(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
+        self.parent.require_runtime(requirement)
     }
 
     #[inline]
-    fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error> {
-        self.lowering_context.require_mesh(mesh)
+    fn require_mesh(&self, mesh: &LogicalMesh) -> Result<(), Error> {
+        self.parent.require_mesh(mesh)
     }
 
     #[inline]
     fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        self.lowering_context.effect_token(effect_class)
+        self.parent.effect_token(effect_class)
     }
 
     #[inline]
     fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
-        self.lowering_context.set_effect_token(effect_class, token);
+        self.parent.set_effect_token(effect_class, token);
     }
 
     #[inline]
@@ -719,12 +707,12 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
         index: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lowering_context.lower_region_inline(index, input_values)
+        self.parent.lower_region_inline(index, input_values)
     }
 
     #[inline]
     fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.operation.lower(self.lowering_context, self.input_values, self.input_types, self.output_types)
+        self.operation.lower(self.parent, self.input_values, self.input_types, self.output_types)
     }
 }
 
@@ -775,7 +763,7 @@ impl ProgramLoweringContext {
 
     /// Returns this context carrying the [`LoweringRule`]s of the module.
     #[inline]
-    pub(crate) fn with_lowering_rules(mut self, lowering_rules: LoweringRules) -> Self {
+    pub(super) fn with_lowering_rules(mut self, lowering_rules: LoweringRules) -> Self {
         Rc::make_mut(&mut self.state).lowering_rules = lowering_rules;
         self
     }
@@ -1196,7 +1184,7 @@ mod tests {
         DataType, Dimension, DomainTracingContext, MeshAxis, MeshAxisType, ParallelReduce, ProgramError,
         ProvenanceScope, ReductionKind, Shape, ShardMapOptions, ShardingDimension, shard_map,
     };
-    use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue};
+    use ryft_mlir::{Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::sharding::tests::{test_input_type, test_mesh};
@@ -1219,8 +1207,9 @@ mod tests {
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
         assert_eq!(lowering_context.block(), block.as_ref());
+        assert!(std::ptr::eq(lowering_context.mlir_context(), block.context()));
         assert_eq!(lowering_context.location(), location);
         assert_eq!(lowering_context.manual_shard_map(), None);
         assert!(lowering_context.bound_manual_axes().is_empty());
@@ -1245,7 +1234,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 3]);
         let captures = [0, 1, 2].map(|index| block.argument(index).unwrap().as_ref());
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants([&first, &second])
                 .with_captured_values(&captures);
         assert_eq!(lowering_context.session_constant_values(), &[captures[1], captures[2]]);
@@ -1266,19 +1255,16 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 2]);
         let captures = [0, 1].map(|index| block.argument(index).unwrap().as_ref());
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
-        let mut scope: LoweringContext = LoweringContext::<Operation>::new(
-            ProgramLoweringContext::new(),
-            block.as_ref(),
-            &context,
-            location.as_ref(),
-        )
-        .enter_manual_region(boundary.clone(), block.as_ref())
-        .with_session_constants([&constant])
-        .with_captured_values(&captures);
+        let mut scope: LoweringContext =
+            LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
+                .enter_manual_region(boundary.clone(), block.as_ref())
+                .with_session_constants([&constant])
+                .with_captured_values(&captures);
         scope.effect_token(EffectClass::OrderedIo).unwrap();
         let region_block = context.block_with_no_arguments();
         let region: LoweringContext = scope.with_block(region_block.as_ref());
         assert_eq!(region.block(), region_block.as_ref());
+        assert!(std::ptr::eq(region.mlir_context(), region_block.context()));
         assert_eq!(region.manual_shard_map(), Some(&boundary));
         assert_eq!(region.bound_manual_axes(), &["m"]);
         assert_eq!(region.captured_values(), &captures);
@@ -1296,8 +1282,7 @@ mod tests {
         let context = MlirContext::new();
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
-        let root: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
+        let root: LoweringContext = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
         let outer: LoweringContext = root.enter_manual_region(boundary("m"), block.as_ref());
         let inner: LoweringContext = outer.enter_manual_region(boundary("x"), block.as_ref());
         let sibling: LoweringContext = outer.enter_manual_region(boundary("y"), block.as_ref());
@@ -1341,7 +1326,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 2]);
         let captures = [0, 1].map(|index| block.argument(index).unwrap().as_ref());
         let root: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants(&[constant])
                 .with_captured_values(&captures);
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
@@ -1359,7 +1344,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 3]);
         let captures = [0, 1, 2].map(|index| block.argument(index).unwrap().as_ref());
         let mut lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_captured_values(&captures[..2]);
         let scope_captures = lowering_context.replace_captured_values(Rc::from(&captures[2..]));
         assert_eq!(scope_captures.as_ref(), &captures[..2]);
@@ -1383,7 +1368,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 3]);
         let captures = [0, 1, 2].map(|index| block.argument(index).unwrap().as_ref());
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants([&first, &second]);
         let lowering_context = lowering_context.with_captured_values(&captures);
         assert_eq!(lowering_context.session_constant_values(), &[captures[1], captures[2]]);
@@ -1407,7 +1392,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location); 3]);
         let captured_values = [0, 1, 2].map(|index| block.argument(index).unwrap().as_ref());
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants([&first, &second])
                 .with_captured_values(&captured_values);
         assert_eq!(lowering_context.lower_session_constant(&first), Ok(captured_values[1]));
@@ -1433,8 +1418,7 @@ mod tests {
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
         let program_context = ProgramLoweringContext::new();
-        let lowering_context: LoweringContext =
-            LoweringContext::new(program_context.clone(), block.as_ref(), &context, location);
+        let lowering_context: LoweringContext = LoweringContext::new(program_context.clone(), block.as_ref(), location);
         assert!(lowering_context.shared_function(&"key").is_none());
         let body = || Ok(PrivateFunctionBody::Region { region: RegionId::new(0), capture_count: 0 });
         program_context.require_function("key", "f", body).unwrap();
@@ -1442,7 +1426,7 @@ mod tests {
 
         // A scope that inlines its calls finds no shared function, which includes the body of a manual region.
         let inlining_context: LoweringContext =
-            LoweringContext::new(program_context, block.as_ref(), &context, location).without_shared_functions();
+            LoweringContext::new(program_context, block.as_ref(), location).without_shared_functions();
         assert!(inlining_context.shared_function(&"key").is_none());
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = lowering_context.enter_manual_region(boundary, block.as_ref());
@@ -1462,7 +1446,7 @@ mod tests {
         let mut block_ref = block.as_ref();
         let location = location.as_ref();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block_ref, &context, location);
+            LoweringContext::new(ProgramLoweringContext::new(), block_ref, location);
         let output = lowering_context
             .lower_sharding_constraint(sharding, input, OpenDimensions::None, &mut block_ref, location)
             .unwrap();
@@ -1471,7 +1455,7 @@ mod tests {
         // An axis that an enclosing manual region binds is left out of the constraint, whose mesh is still recorded.
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, &context, location)
+            LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, location)
                 .enter_manual_region(boundary, block_ref);
         lowering_context
             .lower_sharding_constraint(sharding, input, OpenDimensions::None, &mut block_ref, location)
@@ -1515,7 +1499,7 @@ mod tests {
         let mut block_ref = block.as_ref();
         let location = location.as_ref();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block_ref, &context, location);
+            LoweringContext::new(ProgramLoweringContext::new(), block_ref, location);
         let output = lowering_context
             .lower_replication_constraint(sharding, input, &[0], &mut block_ref, location)
             .unwrap();
@@ -1524,7 +1508,7 @@ mod tests {
         // An axis that an enclosing manual region binds is left out of the constraint, whose mesh is still recorded.
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, &context, location)
+            LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, location)
                 .enter_manual_region(boundary, block_ref);
         lowering_context
             .lower_replication_constraint(sharding, input, &[0], &mut block_ref, location)
@@ -1559,7 +1543,7 @@ mod tests {
 
         // Every dimension is closed, even over a mesh with the auto axis `y`, and an unconstrained one is replicated.
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block_ref, &context, location);
+            LoweringContext::new(ProgramLoweringContext::new(), block_ref, location);
         let output = lowering_context
             .lower_pending_reduction_constraint(&sharding, input, &mut block_ref, location)
             .unwrap();
@@ -1628,7 +1612,7 @@ mod tests {
         let context = MlirContext::new();
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
-        let scope: LoweringContext = LoweringContext::new(lowering_context, block.as_ref(), &context, location);
+        let scope: LoweringContext = LoweringContext::new(lowering_context, block.as_ref(), location);
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = scope.enter_manual_region(boundary, block.as_ref());
         assert!(region_context.program().lowering_rule("add").is_some());
@@ -1653,7 +1637,7 @@ mod tests {
         let context = MlirContext::new();
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
-        let scope: LoweringContext = LoweringContext::new(lowering_context.clone(), block.as_ref(), &context, location);
+        let scope: LoweringContext = LoweringContext::new(lowering_context.clone(), block.as_ref(), location);
         let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = scope.enter_manual_region(boundary, block.as_ref());
         let region_program = region_context.program();
@@ -1733,7 +1717,7 @@ mod tests {
         let context = MlirContext::new();
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
-        let scope: LoweringContext = LoweringContext::new(lowering_context.clone(), block.as_ref(), &context, location);
+        let scope: LoweringContext = LoweringContext::new(lowering_context.clone(), block.as_ref(), location);
         let boundary = ShardMapBoundary::new(manual.clone(), Vec::new(), Vec::new(), vec!["x".to_string()]).unwrap();
         let region_context: LoweringContext = scope.enter_manual_region(boundary, block.as_ref());
         assert_eq!(region_context.require_mesh(&manual), Ok(()));

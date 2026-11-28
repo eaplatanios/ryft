@@ -1438,7 +1438,7 @@ mod tests {
         let module = context.module(location).unwrap();
         let mut block = module.body().unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         let error = ReshapeOperation::new(vec![4], vec![4])
             .lower_to_mlir(
                 &lowering_context,
@@ -1471,7 +1471,7 @@ mod tests {
         let input = block.argument(0).unwrap().as_ref();
         let operation = ReshapeOperation::new(input_type.shape().clone(), output_type.shape().clone());
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         assert!(matches!(
             operation.lower_to_mlir(
                 &lowering_context,

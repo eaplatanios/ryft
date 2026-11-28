@@ -181,9 +181,8 @@ mod tests {
         let tensor_type = scalar_type.lower(&context, location).unwrap();
         let block = context.block(&[(tensor_type, location), (tensor_type, location)]);
         let inputs = [0, 1].map(|index| block.as_ref().argument(index).unwrap().as_ref());
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         let types = [scalar_type.clone(), scalar_type];
         assert_eq!(
             StopGradientOperation::<ArrayType>::new()
@@ -267,9 +266,8 @@ mod tests {
         let operation = RematerializeOperation::<Type>::new(ResidualPolicyReference::new(NothingSavable));
 
         // The plain array family cannot carry the body region.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
             RematerializeOperation::<ArrayType>::new(ResidualPolicyReference::new(NothingSavable))
                 .lower(&mut lowering_context, &[], &[], &[]),
@@ -988,9 +986,8 @@ mod tests {
         let block = context.block_with_no_arguments();
 
         // The plain array family cannot carry the forward and transpose regions.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         let expected_message =
             "higher-order operation `linear_call` must be stored directly in the enclosing backend operation family";
         assert!(matches!(

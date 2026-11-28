@@ -24,7 +24,8 @@ use ryft_mlir::{
 use crate::arrays::host::ReductionChange;
 use crate::devices::MemoryExtension;
 use crate::lowering::contexts::{
-    InstructionLoweringContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext,
+    InstructionLoweringRuleContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram,
+    ProgramLoweringContext,
 };
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{
@@ -2128,9 +2129,8 @@ impl ProgramBoundary {
         // The entry function is the outermost scope of its body. It binds the session constants of the boundary,
         // whose values are the last of its captured values.
         let session_count = session_constants.inputs.len();
-        let entry_context =
-            LoweringContext::<O>::new(lowering_context.clone(), function_block.as_ref(), mlir_context, location)
-                .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded));
+        let entry_context = LoweringContext::<O>::new(lowering_context.clone(), function_block.as_ref(), location)
+            .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded));
         let mut function_block_ref = function_block.as_ref();
         let mut logical_input_values = Vec::with_capacity(logical_input_types.len());
         for (logical_index, array_type) in logical_input_types.iter().enumerate() {
@@ -2351,7 +2351,7 @@ impl ProgramSessionConstants {
             for atom in region.atoms() {
                 if let Atom::Constant(Constant::Session(constant)) = atom {
                     has_session_constants = true;
-                    indices.entry(constant.identity_key()).or_insert_with(|| {
+                    indices.entry(constant.identity()).or_insert_with(|| {
                         let index = constants.len();
                         constants.push((constant, Usage::Unused));
                         index
@@ -2363,7 +2363,7 @@ impl ProgramSessionConstants {
                 // The regions may belong to different programs, so each one is analyzed with a table of its own.
                 region.visit_atom_reads(target_platform, &mut UnreadLiftedCaptures::new(), |id, is_live| {
                     if let Some(Atom::Constant(Constant::Session(constant))) = region.atoms().get(id.index()) {
-                        let usage = &mut constants[indices[&constant.identity_key()]].1;
+                        let usage = &mut constants[indices[&constant.identity()]].1;
                         if is_live {
                             *usage = Usage::Read;
                         } else if matches!(usage, Usage::Unused) {
@@ -2393,7 +2393,7 @@ impl ProgramSessionConstants {
         let constants = constants.into_iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
         let mut distinct = |arrays: &[RetainedArray]| {
-            arrays.iter().filter(|array| seen.insert((*array).clone())).cloned().collect::<Vec<_>>()
+            arrays.iter().filter(|array| seen.insert(array.identity().clone())).cloned().collect::<Vec<_>>()
         };
         let inputs = constants.iter().flat_map(|constants| distinct(&constants.inputs)).collect();
         let forwarded = constants.iter().flat_map(|constants| distinct(&constants.forwarded)).collect();
@@ -3165,7 +3165,7 @@ where
                 // A rule of the module lowers the instruction in place of its operation family (refer to
                 // `ProgramLoweringOptions::with_lowering_rule`).
                 let mut outputs = match program_context.lowering_rule(operation.name()) {
-                    Some(rule) => rule.lower(&mut InstructionLoweringContext::new(
+                    Some(rule) => rule.lower(&mut InstructionLoweringRuleContext::new(
                         lowering_context,
                         operation,
                         input_values,
@@ -4182,10 +4182,9 @@ fn lower_private_function<'c, 't: 'c, O: ProgramLoweringOperation>(
         captured_values.push(constant.r#type().lower_i64_splat(0, &mut function_block_ref, location)?);
     }
 
-    let mut function_context =
-        LoweringContext::new(lowering_context.clone(), function_block_ref, mlir_context, location)
-            .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded))
-            .with_captured_values(captured_values.as_slice());
+    let mut function_context = LoweringContext::new(lowering_context.clone(), function_block_ref, location)
+        .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded))
+        .with_captured_values(captured_values.as_slice());
     let outputs = program.lower_inline(&mut function_context, input_values)?;
 
     function_block_ref.append_operation(func::r#return(outputs.as_slice(), location)?)?;
@@ -7753,7 +7752,7 @@ mod tests {
             let right = block.argument(1).unwrap().as_ref();
             let mut block_ref = block.as_ref();
             let mut lowering_context: LoweringContext =
-                LoweringContext::new(ProgramLoweringContext::new(), block_ref, &context, location.as_ref());
+                LoweringContext::new(ProgramLoweringContext::new(), block_ref, location.as_ref());
             let outputs = program.lower_inline(&mut lowering_context, &[left, right]).unwrap();
             let multiply = block.operations().unwrap().next().unwrap().unwrap();
             assert_eq!(outputs, vec![multiply.result(0).unwrap().as_ref()]);
@@ -7790,7 +7789,7 @@ mod tests {
         let location = context.unknown_location();
         let block = context.block_with_no_arguments();
         let mut lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let result = program.lower_inline(&mut lowering_context, &[]);
         assert_eq!(result.err(), Some(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })));
         assert!(block.is_empty());

@@ -499,7 +499,7 @@ mod tests {
         ]);
         let inputs = vec![block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let output_types = vec![state_type.into(), ArrayType::new_static(DataType::U32, [3]).into()];
         assert!(matches!(
             operation.lower(&mut lowering_context, &inputs, &[], &output_types),
@@ -526,7 +526,7 @@ mod tests {
         ]);
         let inputs = vec![block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let input_types = vec![state_type.clone().into(), ArrayType::scalar(DataType::I64).into()];
         let output_types = vec![state_type.into(), bits_type.into()];
         assert!(matches!(

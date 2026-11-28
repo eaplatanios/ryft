@@ -96,18 +96,12 @@ use crate::{Error, Session};
 /// alive as long as any of them does, even after the functions that needed those copies are gone.
 #[derive(Clone, Parameter)]
 pub struct RetainedArray {
-    /// [`ArrayType`] that this retained array declares as a constant of a program, which is what its [`Typed`]
-    /// implementation returns. It is the type in [`Self::metadata`] until [`Self::rename_type_identities`] renames
-    /// the identities in it (i.e., the dimension variables of a bounded dynamic shape), which changes only this field.
-    declared_type: ArrayType,
+    /// Storage identity, declared type, and commitment used to identify this array as a constant of a program.
+    identity: RetainedArrayIdentity,
 
     /// Type and runtime placement of the [`Array`] that was retained, shared with it. It never changes, and the
     /// arrays that [`Self::to_array`] creates share it as well.
     metadata: Arc<ArrayMetadata>,
-
-    /// Identity of the storage of the [`Array`] that was retained, which is the same for every retention of that
-    /// array. It keeps the address of that storage reserved without keeping the storage alive.
-    identity: Weak<ArrayParts>,
 
     /// [`ArrayShard`]s of the retained array, which refer to its device buffers.
     shards: Arc<[ArrayShard]>,
@@ -118,10 +112,6 @@ pub struct RetainedArray {
     /// Completion fence of the cross-host sends of the placement that produced the retained array, if any.
     /// Arrays that [`Self::to_array`] creates share it with the retained array.
     send_fence: Option<ExecutionFence>,
-
-    /// Whether this retained array is committed to its devices (refer to [`Array::is_committed`]). It is part
-    /// of the identity of a constant and is preserved when [`Self::to_array`] reconstructs the array.
-    committed: bool,
 
     /// Whether the process chose the devices of the retained array on its own, which the arrays that [`Self::to_array`]
     /// creates keep. Local assignment is excluded from the identity of this retained array. Refer to
@@ -160,17 +150,31 @@ impl RetainedArray {
     #[inline]
     pub fn new(array: &Array) -> Self {
         Self {
-            declared_type: array.parts.metadata.r#type().clone(),
+            identity: RetainedArrayIdentity {
+                storage: Arc::downgrade(&array.parts),
+                declared_type: array.parts.metadata.r#type().clone(),
+                committed: array.is_committed(),
+            },
             metadata: Arc::clone(&array.parts.metadata),
-            identity: Arc::downgrade(&array.parts),
             shards: Arc::from(array.parts.shards.as_slice()),
             execution_fence: array.execution_fence.clone(),
             send_fence: array.send_fence.clone(),
-            committed: array.is_committed(),
             locally_assigned: array.is_locally_assigned(),
             client: array.client(),
             placements: Arc::clone(array.parts.placements.get_or_init(Arc::default)),
         }
+    }
+
+    /// Borrows the immutable key used by [`Eq`] and [`Hash`]. A clone can key a lookup without retaining buffers.
+    #[inline]
+    pub(crate) fn identity(&self) -> &RetainedArrayIdentity {
+        &self.identity
+    }
+
+    /// Returns whether the retained array is [committed to its devices](Array::is_committed).
+    #[inline]
+    pub fn is_committed(&self) -> bool {
+        self.identity.committed
     }
 
     /// Returns the runtime [`Sharding`] of the retained array, including placement over auto mesh axes that its
@@ -186,24 +190,11 @@ impl RetainedArray {
         self.metadata.mesh()
     }
 
-    /// Returns whether the retained array is [committed to its devices](Array::is_committed).
-    #[inline]
-    pub fn is_committed(&self) -> bool {
-        self.committed
-    }
-
     /// Returns whether the process chose the devices of the retained array on its own (refer to
     /// [`Array::is_locally_assigned`]).
     #[inline]
     pub(crate) fn is_locally_assigned(&self) -> bool {
         self.locally_assigned
-    }
-
-    /// Borrows the immutable identity used by [`Eq`] and [`Hash`]. The weak handle keeps the storage address
-    /// reserved for the lifetime of the retained array, even when this process holds no buffers.
-    #[inline]
-    pub(crate) fn identity_key(&self) -> impl '_ + Eq + Hash {
-        (self.identity.as_ptr(), &self.declared_type, self.committed)
     }
 
     /// Returns a new [`Array`] that refers to the device buffers of this retained array and belongs to `session`.
@@ -224,7 +215,7 @@ impl RetainedArray {
             execution_fence: self.execution_fence.clone(),
             send_fence: self.send_fence.clone(),
             session: session.clone(),
-            committed: self.committed,
+            committed: self.is_committed(),
             locally_assigned: self.locally_assigned,
         })
     }
@@ -235,7 +226,7 @@ impl RetainedArray {
         &self,
         renaming: &TypeIdentityRenaming<<ArrayType as Type>::Identity>,
     ) -> Result<Self, TypeError> {
-        Ok(Self { declared_type: self.declared_type.rename_identities(renaming)?, ..self.clone() })
+        Ok(self.with_declared_type(self.identity.declared_type.rename_identities(renaming)?))
     }
 
     /// Returns this retained array declared with `declared_type`, which must describe the same array. The declared
@@ -245,7 +236,9 @@ impl RetainedArray {
     /// to `imported_constant`). Lowering binds its hidden input slot to the array placed on that mesh.
     #[inline]
     pub(crate) fn with_declared_type(&self, declared_type: ArrayType) -> Self {
-        Self { declared_type, ..self.clone() }
+        let mut retained = self.clone();
+        retained.identity.declared_type = declared_type;
+        retained
     }
 
     /// Returns a handle of this retained array that is equal to it (refer to its [`PartialEq`] implementation) but
@@ -486,7 +479,10 @@ impl RetainedArray {
     /// for every process. The result shares its buffers and is committed to its devices. Its assignment is known to
     /// every process, so an executable sees the same placement facts whether the source already lived there or moved.
     pub(crate) fn on_named_devices(&self) -> Self {
-        Self { committed: true, locally_assigned: false, ..self.clone() }
+        let mut retained = self.clone();
+        retained.identity.committed = true;
+        retained.locally_assigned = false;
+        retained
     }
 
     /// Validates that `client` owns the buffers of this retained array.
@@ -512,9 +508,9 @@ impl Debug for RetainedArray {
         // Show the fields that distinguish retained constants. The shards themselves have no useful debug format.
         formatter
             .debug_struct("RetainedArray")
-            .field("type", &self.declared_type)
-            .field("storage", &self.identity.as_ptr())
-            .field("committed", &self.committed)
+            .field("type", &self.identity.declared_type)
+            .field("storage", &self.identity.storage.as_ptr())
+            .field("committed", &self.identity.committed)
             .finish()
     }
 }
@@ -522,14 +518,14 @@ impl Debug for RetainedArray {
 impl Display for RetainedArray {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "session:{}", self.declared_type)
+        write!(formatter, "session:{}", self.identity.declared_type)
     }
 }
 
 impl PartialEq for RetainedArray {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.identity_key() == other.identity_key()
+        self.identity == other.identity
     }
 }
 
@@ -538,7 +534,7 @@ impl Eq for RetainedArray {}
 impl Hash for RetainedArray {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.identity_key().hash(state);
+        self.identity.hash(state);
     }
 }
 
@@ -547,7 +543,44 @@ impl Typed for RetainedArray {
 
     #[inline]
     fn r#type(&self) -> Cow<'_, ArrayType> {
-        Cow::Borrowed(&self.declared_type)
+        Cow::Borrowed(&self.identity.declared_type)
+    }
+}
+
+/// Immutable identity of a [`RetainedArray`], usable as a key independently of the retained buffers and fences.
+#[derive(Clone)]
+pub(crate) struct RetainedArrayIdentity {
+    /// Weak handle reserving the storage address even after the storage itself is dropped.
+    storage: Weak<ArrayParts>,
+
+    /// Type declared for this session constant, including any renamed dimension identities.
+    declared_type: ArrayType,
+
+    /// Whether the array is committed to its devices.
+    committed: bool,
+}
+
+impl RetainedArrayIdentity {
+    /// Returns the components shared by equality and hashing.
+    #[inline]
+    fn components(&self) -> (*const ArrayParts, &ArrayType, bool) {
+        (self.storage.as_ptr(), &self.declared_type, self.committed)
+    }
+}
+
+impl PartialEq for RetainedArrayIdentity {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.components() == other.components()
+    }
+}
+
+impl Eq for RetainedArrayIdentity {}
+
+impl Hash for RetainedArrayIdentity {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.components().hash(state);
     }
 }
 
@@ -611,7 +644,7 @@ mod tests {
         // device buffers alive after the array itself is dropped.
         let retained = RetainedArray::new(&array);
         assert_eq!(RetainedArray::new(&array), retained);
-        assert_eq!(&retained.declared_type, array.parts.metadata.r#type());
+        assert_eq!(retained.r#type().as_ref(), array.parts.metadata.r#type());
         assert!(Arc::ptr_eq(&retained.metadata, &array.parts.metadata));
         drop(array);
         let restored = retained.to_array(&session).unwrap();
@@ -735,7 +768,7 @@ mod tests {
             .unwrap();
         let renamed = retained.rename_type_identities(&renaming).unwrap();
         assert_eq!(renamed, retained);
-        assert_eq!(renamed.declared_type, retained.declared_type);
+        assert_eq!(renamed.r#type(), retained.r#type());
         assert!(Arc::ptr_eq(&renamed.metadata, &retained.metadata));
         assert!(Arc::ptr_eq(&renamed.shards, &retained.shards));
     }

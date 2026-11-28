@@ -8,14 +8,15 @@ use pretty_assertions::assert_eq;
 use ryft_core::{
     ADD_OPERATION_NAME, AddOperation, ArrayType, CompositeKey, DataType, LogicalMesh, MUL_OPERATION_NAME, MeshAxis,
     MeshAxisType, MulOperation, Operation as CoreOperation, Placeholder, ProgramBuilder, ProgramError, RegionInterface,
-    SCAN_OPERATION_NAME, Sharding, TypeError,
+    SCAN_OPERATION_NAME, Sharding, TAG_OPERATION_NAME, TagOperation, TypeError,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{AttributeRef, Block, Operation as MlirOperation, StringRef, Value as MlirValue, ValueRef};
 use ryft_xla::lowering::NamedCompositionKey;
 use ryft_xla::{
     Constant, Error, LowerableOperation, LoweringContext, LoweringRule, LoweringRuleContext, Operation,
-    ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions, Type, lower_operation_variants,
+    ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions, RuntimeRequirement, Type,
+    lower_operation_variants,
 };
 
 /// Downstream operation that doubles its input, which `ryft-xla` knows nothing about.
@@ -267,6 +268,50 @@ fn test_lowering_rule_wraps_the_lowering_of_the_operation_family() {
               }
             }
         "},
+    );
+}
+
+#[test]
+fn test_lowering_rule_declares_module_requirements_from_a_projected_tag() {
+    struct TaggedRuntimeRule(LogicalMesh);
+
+    impl LoweringRule for TaggedRuntimeRule {
+        fn lower<'b, 'c: 'b, 't: 'c>(
+            &self,
+            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let context: &dyn LoweringRuleContext<'b, 'c, 't> = context;
+            let key = TagOperation::<Type>::key_of(context.operation()).unwrap();
+            context.require_runtime(RuntimeRequirement::new(key, 1)?)?;
+            context.require_mesh(&self.0)?;
+            assert!(std::ptr::eq(context.mlir_context(), context.block().context()));
+            Ok(context.input_values().to_vec())
+        }
+    }
+
+    let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+    let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+    let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+    let tag = ExtendedOperation::Xla(Box::new(Operation::from(TagOperation::<ArrayType>::new("downstream.tag"))));
+    let output = builder.add_instruction(tag, Vec::new(), vec![input], None).unwrap()[0];
+    let program = builder
+        .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+        .unwrap();
+    let options = ProgramLoweringOptions::new().with_lowering_rule(TAG_OPERATION_NAME, TaggedRuntimeRule(mesh.clone()));
+    let module = program.to_mlir("main", &options).unwrap();
+    assert_eq!(module.mesh(), Some(&mesh));
+    let (stable_hlo, _, requirements) = module.into_parts();
+    assert_eq!(requirements.as_ref(), &[RuntimeRequirement::new("downstream.tag", 1).unwrap()]);
+    assert_eq!(
+        stable_hlo,
+        indoc! {r#"
+            module {
+              sdy.mesh @mesh = <["x"=2]>
+              func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
+                return %arg0 : tensor<f32>
+              }
+            }
+        "#},
     );
 }
 

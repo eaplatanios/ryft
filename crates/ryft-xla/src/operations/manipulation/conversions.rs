@@ -1767,7 +1767,7 @@ mod tests {
         let source = block.argument(0).unwrap().as_ref();
         let unrelated = block.argument(1).unwrap().as_ref();
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let guarded = CastOperation::checked(exact.clone(), vec![symbolic.clone()])
             .unwrap()
             .lower(&mut lowering_context, &[source], &[symbolic], std::slice::from_ref(&exact))
@@ -4427,7 +4427,7 @@ mod tests {
             let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
             let source = block.argument(0).unwrap().as_ref();
             let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
             let result = CastOperation::unchecked(output_type.clone(), vec![input_type.clone()]).unwrap().lower(
                 &mut lowering_context,
                 &[source],
@@ -4562,7 +4562,7 @@ mod tests {
         let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
         let input = block.argument(0).unwrap().as_ref();
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let output = output_type.lower_layout_conversion(&mut lowering_context, input).unwrap();
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(output, operations.last().unwrap().result(0).unwrap().as_ref());

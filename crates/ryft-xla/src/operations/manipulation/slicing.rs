@@ -1967,7 +1967,7 @@ mod tests {
         ]);
         let inputs = (0..3).map(|index| block.argument(index).unwrap().as_ref()).collect::<Vec<_>>();
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let output_types = vec![Type::Array(ArrayType::new_static(DataType::I64, [2]))];
         assert!(matches!(
             DynamicSliceOperation::<Type>::from_rank(1).lower(&mut lowering_context, &inputs, &[], &output_types),

@@ -987,7 +987,7 @@ fn structural_key<O: ProgramLoweringOperation>(
                 Some(Constant::Captured(_)) => has_captured_constants = true,
                 Some(Constant::Session(constant)) => {
                     let position = session_constants.len();
-                    session_constants.push(*first_positions.entry(constant.identity_key()).or_insert(position));
+                    session_constants.push(*first_positions.entry(constant.identity()).or_insert(position));
                 }
                 _ => {}
             }

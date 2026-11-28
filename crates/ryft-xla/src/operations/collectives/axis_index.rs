@@ -171,7 +171,7 @@ mod tests {
         let module = context.module(location).unwrap();
         let body = module.body().unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), body, &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), body, location.as_ref());
         let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, body);
         AxisIndexOperation::new("y".to_string())
             .lower_to_coordinate(&lowering_context, &mut module.body().unwrap(), &context, location.as_ref())

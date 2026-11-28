@@ -1448,7 +1448,7 @@ mod tests {
         let module = mlir_context.module(location).unwrap();
         let mut block = module.body().unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block, &mlir_context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         assert!(matches!(
             operation.lower_to_mlir(
                 &lowering_context,
@@ -1482,7 +1482,7 @@ mod tests {
         let module = mlir_context.module(location).unwrap();
         let mut block = module.body().unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block, &mlir_context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         assert!(matches!(
             operation.lower_batched(
                 &lowering_context,

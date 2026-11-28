@@ -380,9 +380,8 @@ mod tests {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         let unavailable = NamedCompositeImplementation::FusedAttentionUnavailable {
             name: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
             reason: "the inputs are not `bf16`".to_string(),
@@ -494,9 +493,8 @@ mod tests {
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
         let operation = CompositeOperation::<Constant, Operation>::from_rule_regions(CompositeJvpRule::Explicit, false);
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
             operation.lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -505,9 +503,8 @@ mod tests {
                     if *message == "`composite` expected a primal region but got no regions",
             ),
         ));
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![doubled_body().as_ref().clone()]);
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![doubled_body().as_ref().clone()]);
         assert!(matches!(
             operation.lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(

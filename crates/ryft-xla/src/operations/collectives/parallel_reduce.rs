@@ -349,7 +349,7 @@ pub(crate) mod tests {
         let module = context.module(location).unwrap();
         let mut block = module.body().unwrap();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, block);
         let input = array_type.lower_f64_splat(1.0, &mut block, location).unwrap();
         ParallelReduceOperation::new(ReductionKind::Sum, "x".to_string())
@@ -1036,7 +1036,7 @@ pub(crate) mod tests {
             let block = context.block(&[(tensor_type, location)]);
             let input = block.argument(0).unwrap().as_ref();
             let lowering_context: LoweringContext<'_, '_, '_, Operation> =
-                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
             let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
                 lowering_context.enter_manual_region(boundary.clone(), block.as_ref());
             operation.lower(&mut lowering_context, &[input], &[input_type], &output_types).map(|_| ())

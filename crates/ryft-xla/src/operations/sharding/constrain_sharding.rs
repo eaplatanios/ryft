@@ -96,7 +96,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location)]);
         let input = block.argument(0).unwrap().as_ref();
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let outputs = operation.lower(&mut lowering_context, &[input], &[input_type], &output_types).unwrap();
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(outputs, vec![operations[0].result(0).unwrap().as_ref()]);
@@ -134,7 +134,7 @@ mod tests {
         let block = context.block(&[(tensor_type, location)]);
         let input = block.argument(0).unwrap().as_ref();
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> = lowering_context.enter_manual_region(
             ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap(),
             block.as_ref(),

@@ -1045,9 +1045,8 @@ mod tests {
         let branch = unproject_plain_program(identity_branch(ArrayType::scalar(DataType::F32)));
 
         // The plain array family cannot carry branch regions, so conditions lower only from the array IR family.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![branch.clone(); 2]);
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![branch.clone(); 2]);
         let expected_message = concat!(
             "higher-order operation `condition` must be stored directly ",
             "in the enclosing backend operation family",
@@ -1062,9 +1061,8 @@ mod tests {
         ));
 
         // An array IR condition needs exactly one region per branch.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![branch.clone()]);
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![branch.clone()]);
         assert!(matches!(
             ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -1076,8 +1074,7 @@ mod tests {
 
         // It also needs the predicate followed by one input per branch input.
         let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
-                .with_regions(vec![branch; 2]);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(vec![branch; 2]);
         assert!(matches!(
             ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(

@@ -798,7 +798,7 @@ mod tests {
         let block = context.block(&[(vector_type, location), (scalar_type, location)]);
         let captured_values = [block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
         let lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants(std::slice::from_ref(&retained))
                 .with_captured_values(&captured_values);
         let mut block_ref = block.as_ref();

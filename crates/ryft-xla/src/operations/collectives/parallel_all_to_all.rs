@@ -472,7 +472,7 @@ mod tests {
                 (0..input_types.len()).map(|index| block.argument(index).unwrap().as_ref()).collect::<Vec<_>>();
             let lowering_context = ProgramLoweringContext::new();
             let lowering_context: LoweringContext<'_, '_, '_, Operation> =
-                LoweringContext::new(lowering_context.clone(), block.as_ref(), &context, location.as_ref());
+                LoweringContext::new(lowering_context.clone(), block.as_ref(), location.as_ref());
             let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
                 lowering_context.enter_manual_region(boundary.clone(), block.as_ref());
             let result = operation.lower_in_parent(&mut lowering_context, &inputs, &input_types, &output_types);

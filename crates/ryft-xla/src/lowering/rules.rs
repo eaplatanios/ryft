@@ -9,8 +9,8 @@ use crate::lowering::contexts::LoweringRuleContext;
 
 /// Lowering of the instructions of one operation that replaces the lowering of their operation family for one module.
 /// A rule sees an instruction through a [`LoweringRuleContext`], so it applies to the instructions of every program
-/// that the module lowers, whatever their operation family is, including the bodies of the private functions of th
-/// module. Refer to [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule)
+/// that the module lowers, including private functions over other operation families. Refer to
+/// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule)
 /// for more information.
 pub trait LoweringRule {
     /// Lowers the instruction of `context` to one or more StableHLO operations emitted into its block, and returns

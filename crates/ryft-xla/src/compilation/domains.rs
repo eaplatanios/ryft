@@ -247,14 +247,14 @@ impl Session {
         // Record the first application slot of each hidden input's source constant.
         let mut slots = HashMap::with_capacity(session_constants.len());
         for (slot, constant) in session_constants.iter().enumerate() {
-            slots.entry(constant).or_insert(slot);
+            slots.entry(constant.identity()).or_insert(slot);
         }
         let constants = lowering
             .session_constants()
             .iter()
             .map(|binding| {
                 let source = binding.source();
-                slots.get(source).copied().ok_or_else(|| {
+                slots.get(source.identity()).copied().ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
                         "lowered session constant `{source}` comes from no session constant of the eager application",
                     ))
@@ -849,10 +849,10 @@ impl Session {
         let constant_shardings = inputs
             .session_constants
             .iter()
-            .map(|binding| (binding.source(), binding.input().sharding()))
+            .map(|binding| (binding.source().identity(), binding.input().sharding()))
             .collect::<HashMap<_, _>>();
-        let sharding_sources =
-            program.output_sharding_sources(output_count, |constant| constant_shardings[constant].clone());
+        let sharding_sources = program
+            .output_sharding_sources(output_count, |constant| constant_shardings[constant.identity()].clone());
         let program_input_shardings = inputs.shardings[..inputs.source_capture_count]
             .iter()
             .chain(&inputs.shardings[inputs.capture_count()..])
