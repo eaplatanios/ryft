@@ -1198,8 +1198,9 @@ mod tests {
     };
     use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue};
 
+    use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::sharding::tests::{test_input_type, test_mesh};
-    use crate::lowering::tests::{DefaultLoweringRule, test_matrix_type};
+    use crate::lowering::tests::test_matrix_type;
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::cpu_client;

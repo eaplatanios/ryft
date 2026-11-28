@@ -774,18 +774,6 @@ pub(crate) mod tests {
     }
 
     /// Stages one `call` to `callee`, which is interned as a shared callee root region, over `inputs` in `builder`.
-    /// [`LoweringRule`] that lowers every instruction as its operation family lowers it.
-    pub(crate) struct DefaultLoweringRule;
-
-    impl LoweringRule for DefaultLoweringRule {
-        fn lower<'b, 'c: 'b, 't: 'c>(
-            &self,
-            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
-        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            context.lower_default()
-        }
-    }
-
     pub(crate) fn add_call(
         builder: &mut CoreProgramBuilder<Constant, Operation>,
         callee: &Arc<FlatProgram<Session>>,

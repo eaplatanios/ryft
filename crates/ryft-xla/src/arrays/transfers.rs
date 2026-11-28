@@ -7361,7 +7361,7 @@ mod tests {
         assert!(matches!(strategy, DevicePlacementStrategy::CompiledReshardAcrossMeshes { gather: Some(_), .. }));
         let options = Options::new(target_mesh.clone()).with_input_shardings(vec![replicated.clone()]);
         let identity: CompiledFunction<ArrayType, ArrayType> =
-            crate::compile(|input| input, r#type.clone(), &session, options).unwrap();
+            compile(|input| input, r#type.clone(), &session, options).unwrap();
         let target = Placement::new(target_mesh.clone(), replicated.clone()).unwrap();
         let placed = [
             input.clone().reshard_on_devices(&session, &target_mesh, &replicated, false),
@@ -7405,7 +7405,7 @@ mod tests {
                     ArrayType::new_static(DataType::F32, [4, 4]).with_layout(layout.clone()).with_memory(memory);
                 let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
                 let identity: CompiledFunction<ArrayType, ArrayType> =
-                    crate::compile(|input| input, r#type.clone(), &session, options).unwrap();
+                    compile(|input| input, r#type.clone(), &session, options).unwrap();
                 let bytes = values_to_bytes(&values);
                 let input = Array::from_host_buffer(&session, r#type, mesh.clone(), Some(columns.clone()), bytes);
                 let input = input.unwrap();
@@ -7477,7 +7477,8 @@ mod tests {
             // constrains committed public arguments.
             let input_type = ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(replicated).unwrap();
             let compiled =
-                crate::compile::<_, ArrayType, ArrayType>(|x| x.clone() + x, input_type, &session, mesh).unwrap();
+                compile::<_, ArrayType, ArrayType>(|x| x.clone() + x, input_type, &session, Options::new(mesh))
+                    .unwrap();
             let expected = Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
                 index: 0,
                 actual: vec![devices[0].id()],

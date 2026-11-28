@@ -4317,9 +4317,10 @@ mod tests {
         Program as PjrtProgram, load_cpu_plugin,
     };
 
+    use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::{
-        DefaultLoweringRule, add_call, dynamic_dimension, linear_call_program, neg_branch, scalar_linear_region,
-        shard_map_module, test_manual_mesh, test_matrix_type, test_sharding, test_vector_type, unproject_plain_program,
+        add_call, dynamic_dimension, linear_call_program, neg_branch, scalar_linear_region, shard_map_module,
+        test_manual_mesh, test_matrix_type, test_sharding, test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, f32_scalar, two_device_mesh};
     use crate::tests::{
