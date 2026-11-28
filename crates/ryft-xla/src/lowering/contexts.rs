@@ -538,7 +538,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     }
 }
 
-// TODO(eaplatanios): Review this.
 /// Family-independent view of one instruction for a registered [`LoweringRule`]. A rule can inspect the operation
 /// and its boundary, emit into the current block, and lower an attached region by index. This lets the same rule
 /// apply to every operation family in a module, including those used by its private functions.
@@ -550,6 +549,7 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// [`TagOperation::key_of`](ryft_core::TagOperation::key_of)).
     fn operation(&self) -> &dyn OperationPayloadProjection;
 
+    // TODO(eaplatanios): Should we rename this to `mlir_input_values` and move it to after `output_types`?
     /// Returns the lowered MLIR values of the instruction inputs, one per input.
     fn input_values(&self) -> &[ValueRef<'b, 'c, 't>];
 
@@ -559,6 +559,7 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// Returns the declared types of the instruction outputs, in output order.
     fn output_types(&self) -> &[Type];
 
+    // TODO(eaplatanios): Should we rename this to `mlir_block`?
     /// Returns the block that receives the operations of the instruction (refer to [`LoweringContext::block`]).
     fn block(&self) -> BlockRef<'b, 'c, 't>;
 
@@ -568,6 +569,7 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
         self.block().context()
     }
 
+    // TODO(eaplatanios): Should we rename this to `mlir_location`?
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
 
