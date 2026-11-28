@@ -463,6 +463,10 @@ pub(super) struct PersistentInvocation {
     /// Whether every ordered I/O occurrence is `DeviceOrderedIo`, permitting per-device execution.
     device_ordered_io: bool,
 
+    /// Whether the executable takes the index of its target platform as its last input, which the executable of a
+    /// module that was lowered for several target platforms does.
+    platform_index: bool,
+
     /// Donation flags for public inputs.
     donation_flags: Vec<bool>,
 
@@ -502,6 +506,7 @@ impl PersistentInvocation {
             ordered_io: boundary_mapping.has_ordered_io(),
             unordered_io: boundary_mapping.has_unordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
+            platform_index: boundary_mapping.platform_index_input_index().is_some(),
             donation_flags: invocation.donation_flags().to_vec(),
             expected_input_shardings: invocation
                 .expected_input_shardings()
@@ -625,6 +630,8 @@ impl PersistentInvocation {
         let boundary_mapping = MlirProgramBoundaryMapping::new(input_types.as_slice(), output_types.as_slice())
             .with_unread_inputs(&unread_inputs)
             .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
+        let boundary_mapping =
+            if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
         if persistent_mapping(boundary_mapping.input_mapping())? != self.input_mapping
             || persistent_mapping(boundary_mapping.output_mapping())? != self.output_mapping
             || PersistentBoundaryDimension::from_input_dimensions(&boundary_mapping) != self.input_dimensions
@@ -1521,6 +1528,62 @@ mod tests {
     }
 
     #[test]
+    fn test_persistent_invocation_round_trips_the_platform_index() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let target = session.target().unwrap();
+        let device_kinds = target.mesh_device_kinds(&mesh).unwrap();
+        let array_type = replicated_scalar_type(&mesh, DataType::F32);
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let types = [array_type];
+
+        // The executable of a module that was lowered for several platforms takes the platform index after its
+        // array inputs, which is part of its boundary mapping and therefore of its persisted contract.
+        for boundary_mapping in [
+            MlirProgramBoundaryMapping::new(&types, &types),
+            MlirProgramBoundaryMapping::new(&types, &types).with_platform_index(),
+        ] {
+            let invocation = InvocationMetadata::new(
+                CompilationOptions::default(),
+                types.clone().into(),
+                types.clone().into(),
+                1,
+                0,
+                [].into(),
+                boundary_mapping.clone(),
+                [].into(),
+                [false].into(),
+                [sharding.clone()].into(),
+                [sharding.clone()].into(),
+                None,
+                [false].into(),
+                OutputDeviceAssignment::Fixed,
+                mesh.clone(),
+                None,
+            );
+            let persistent = PersistentInvocation::encode(&invocation).unwrap();
+            assert_eq!(persistent.platform_index, boundary_mapping.platform_index_input_index().is_some());
+            let restored = persistent
+                .decode(
+                    PersistentArraySignature::encode(&types, &types),
+                    &CompilationOptions::default().encode_to_vec(),
+                    OutputDeviceAssignment::Fixed,
+                    &device_kinds,
+                    target,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored.boundary_mapping(), &boundary_mapping);
+            assert_eq!(
+                restored.boundary_mapping().platform_index_input_index(),
+                boundary_mapping.platform_index_input_index(),
+            );
+            assert_eq!(restored.incompatible_field(&invocation), None);
+        }
+    }
+
+    #[test]
     fn test_compiled_program_serialize() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
@@ -1833,7 +1896,7 @@ mod tests {
             move |x| x.place(&placement, None).unwrap(),
             vector_type.clone(),
             &session,
-            second_mesh.clone(),
+            Options::new(second_mesh.clone()),
         )
         .unwrap();
         let staged = crate::stage::<_, ArrayType, ArrayType>(

@@ -368,7 +368,7 @@ mod tests {
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, ExecutionArguments, FromPjrt,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Type, Value, compile,
+        Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Type, Value, compile,
         trace_with_context,
     };
 
@@ -1133,7 +1133,7 @@ mod tests {
                 },
                 (x.r#type().into_owned(), u.r#type().into_owned()),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let compiled = match error.take() {
                 Some(message) => Err(message),
@@ -1292,7 +1292,7 @@ mod tests {
             |value| value.convert_element_type(DataType::C64).unwrap().broadcast(output_type.clone(), &[1]).unwrap(),
             input_type.clone(),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(

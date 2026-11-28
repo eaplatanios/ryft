@@ -952,9 +952,7 @@ mod gpu {
     use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Options as MosaicOptions, Target};
     use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, MosaicGpuEmbedding, stage_kernel};
-    use ryft_xla::{
-        Array as XlaArray, CompileTracer, CompiledFunction, Error, FromPjrt, Options, Session, compile_with_options,
-    };
+    use ryft_xla::{Array as XlaArray, CompileTracer, CompiledFunction, Error, FromPjrt, Options, Session, compile};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -1053,7 +1051,7 @@ mod gpu {
         )
         .unwrap();
         let session = Session::builder().client(client).build()?;
-        let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile_with_options(
+        let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
             |inputs: Vec<CompileTracer>| {
                 let values = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
                 stage_kernel(values[0].context(), definition, &values)
@@ -1911,7 +1909,7 @@ mod cutile {
     fn test_shard_map_on_cuda() {
         use ryft_core::{ProjectedValue, ShardMapOptions, Sharding, ShardingDimension, Typed, shard_map};
         use ryft_xla::tracing::ArrayTracer;
-        use ryft_xla::{CompileTracer, CompiledFunction, Options, compile_with_options};
+        use ryft_xla::{CompileTracer, CompiledFunction, Options, compile};
 
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
@@ -1943,7 +1941,7 @@ mod cutile {
                 let r#type = ArrayType::new_static(DataType::F32, [17]).with_sharding(sharding.clone()).unwrap();
                 let mesh = DeviceMesh::new(logical_mesh.clone(), vec![Device::from_pjrt(&device).unwrap()]).unwrap();
                 let session = Session::builder().client(client).build().unwrap();
-                let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+                let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
                     |input: CompileTracer| {
                         shard_map(
                             |local: ArrayTracer| {

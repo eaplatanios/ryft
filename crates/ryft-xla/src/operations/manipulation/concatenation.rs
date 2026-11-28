@@ -249,8 +249,8 @@ mod tests {
     use crate::operations::Operation;
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Constant, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, ToPjrt, Type, compile,
+        Array, ArrayConstant, CompiledFunction, Constant, FromPjrt, Options, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, ToPjrt, Type, compile,
     };
 
     use super::*;
@@ -649,7 +649,7 @@ mod tests {
             |(first, second)| first.concatenate_with([&second], 0).unwrap(),
             (input_type.clone(), input_type.clone()),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let first = Array::from_host_buffer(

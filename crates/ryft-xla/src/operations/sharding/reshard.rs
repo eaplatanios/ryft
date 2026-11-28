@@ -44,7 +44,7 @@ mod tests {
     use crate::tests::{cpu_client, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayTracer, CompileTracer, CompiledFunction, FromPjrt, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, compile, compile_with_options, trace,
+        ProgramLoweringOptions, Session, TracedProgram, compile, trace,
     };
 
     /// Returns `logical_mesh` over the addressable devices of `client`.
@@ -177,7 +177,7 @@ mod tests {
             },
             input_type.clone(),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
 
@@ -249,7 +249,7 @@ mod tests {
             },
             input_type,
             &session,
-            mesh,
+            Options::new(mesh),
         )
         .unwrap();
         let output = compiled.executable().execute(&session, input.clone()).unwrap();
@@ -310,7 +310,7 @@ mod tests {
             },
             input_type,
             &session,
-            mesh,
+            Options::new(mesh),
         )
         .unwrap();
         let output = compiled.executable().execute(&session, input.clone()).unwrap();
@@ -390,7 +390,7 @@ mod tests {
         )
         .unwrap();
         let input_sharding = sharding(&logical_mesh, &[Some("x"), None]);
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input: CompileTracer| {
                 let gradient = differentiate_at(input.into_value())
                     .gradient(|input| {

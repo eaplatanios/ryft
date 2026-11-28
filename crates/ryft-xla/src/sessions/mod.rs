@@ -3755,7 +3755,7 @@ pub(crate) mod tests {
         let (c0, c1) = (committed(devices[0]), committed(devices[1]));
         let host = || CoreArray::vector(vec![1f32, 2.]).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, mesh.clone()).unwrap();
+            compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, Options::new(mesh.clone())).unwrap();
         let outcomes = vec![
             // `jax.device_put(np.array(..))` and `jnp.array(..)`: `[2] False`.
             session_mesh_facts::<Error>(Ok(session_mesh_vector(&default, &[1.0, 2.0]))),
@@ -3925,7 +3925,7 @@ pub(crate) mod tests {
             let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![own]).unwrap();
             let upload = session_mesh_vector(&default, &[1.0, 2.0]);
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, mesh).unwrap();
+                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, Options::new(mesh)).unwrap();
             let called = function.call(upload.clone()).unwrap();
             let executed = function.executable().execute(&default, upload.clone()).unwrap();
             let added = upload.add(&upload).unwrap();
@@ -4538,8 +4538,13 @@ pub(crate) mod tests {
         let lifted = program_array(&lifted);
         assert_eq!(lifted.mesh().devices(), mesh.devices());
         assert!(lifted.is_committed());
-        let identity =
-            compile::<_, ArrayType, ArrayType>(|x| x, scalar_type.clone(), &session, first_device.clone()).unwrap();
+        let identity = compile::<_, ArrayType, ArrayType>(
+            |x| x,
+            scalar_type.clone(),
+            &session,
+            Options::new(first_device.clone()),
+        )
+        .unwrap();
         assert!(matches!(
             identity.executable().execute(&session, lifted.clone()),
             Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch { index: 0, ref actual, ref expected }))
@@ -4774,12 +4779,12 @@ pub(crate) mod tests {
         let input = Array::from_host_buffer(&session, r#type.clone(), None, None, 7f32.to_ne_bytes()).unwrap();
         let captured = input.place(&devices[1], None).unwrap();
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[0]]).unwrap();
-        let function: CompiledFunction<ArrayType, ArrayType> = crate::compile_with_captures(
-            |captures, input| input + captures[0].clone(),
+        let function: CompiledFunction<ArrayType, ArrayType> = crate::CompiledFunction::compile(
+            |_, captures, input| Ok(input + captures[0].clone()),
             vec![captured.clone()],
             r#type,
             &session,
-            first_mesh,
+            Options::new(first_mesh),
         )
         .unwrap();
         let facts = |array: Result<Array, ProgramError>| {
@@ -4953,15 +4958,15 @@ pub(crate) mod tests {
             |input: CompileTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
-            first_mesh.clone(),
+            Options::new(first_mesh.clone()),
         )
         .unwrap();
-        let capturing: CompiledFunction<ArrayType, ArrayType> = crate::compile_with_captures(
-            |captures, input| input + captures[0].clone(),
+        let capturing: CompiledFunction<ArrayType, ArrayType> = crate::CompiledFunction::compile(
+            |_, captures, input| Ok(input + captures[0].clone()),
             vec![input.place(&devices[1], None).unwrap()],
             r#type,
             &session,
-            first_mesh,
+            Options::new(first_mesh),
         )
         .unwrap();
         let facts = |array: Array| {
@@ -5008,7 +5013,7 @@ pub(crate) mod tests {
             |input: CompileTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
-            first_mesh.clone(),
+            Options::new(first_mesh.clone()),
         )
         .unwrap();
         let facts = |array: &Array| {
@@ -5058,7 +5063,7 @@ pub(crate) mod tests {
                     },
                     (r#type.clone(), predicate_type.clone()),
                     &session,
-                    first_mesh.clone(),
+                    Options::new(first_mesh.clone()),
                 )
                 .unwrap();
                 let output = caller.call((input.clone(), predicate.clone())).unwrap();
@@ -5097,7 +5102,7 @@ pub(crate) mod tests {
             read(array.map_err(|error| error.to_string()))
         };
         for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
-            let function: CompiledFunction<ArrayType, ArrayType> = crate::compile_with_options(
+            let function: CompiledFunction<ArrayType, ArrayType> = crate::compile(
                 move |input: CompileTracer| if doubled { input.clone() + input } else { input },
                 r#type.clone(),
                 &session,
@@ -5139,7 +5144,8 @@ pub(crate) mod tests {
             );
             assert_eq!(read_value(conditional), rejected(1));
             let caller: CompiledFunction<ArrayType, ArrayType> =
-                compile(|input| function.call(input).unwrap(), r#type.clone(), &session, mesh.clone()).unwrap();
+                compile(|input| function.call(input).unwrap(), r#type.clone(), &session, Options::new(mesh.clone()))
+                    .unwrap();
             let executed = caller.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
             assert_eq!(read(executed), rejected(0));
         }
@@ -5171,7 +5177,7 @@ pub(crate) mod tests {
             (replicated.clone().with_reduced_axes(["x"]).unwrap(), vec![vec![2., 3.], vec![2., 3.]]),
             (replicated.clone(), vec![vec![2., 3.], vec![2., 3.]]),
         ] {
-            let function: CompiledFunction<ArrayType, ArrayType> = crate::compile_with_options(
+            let function: CompiledFunction<ArrayType, ArrayType> = crate::compile(
                 |input: CompileTracer| input,
                 r#type.clone(),
                 &session,
@@ -5511,7 +5517,7 @@ pub(crate) mod tests {
                 },
                 slices_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let compiled = compiled
                 .and_then(|function| function.executable().execute(&session, slices.clone()))
@@ -5546,7 +5552,7 @@ pub(crate) mod tests {
                 },
                 (carry_type.clone(), slices_type),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let compiled = compiled
                 .and_then(|function| function.executable().execute(&session, (carry.clone(), slices)))
@@ -7013,7 +7019,8 @@ pub(crate) mod tests {
         let mut outcomes = Vec::new();
         for function_mesh in [mesh, other, anonymous] {
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &meshed, function_mesh).unwrap();
+                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &meshed, Options::new(function_mesh))
+                    .unwrap();
             let input = Array::from_host_buffer(&plain, r#type.clone(), None, None, 3f32.to_ne_bytes()).unwrap();
             outcomes.push(session_mesh_facts(function.call(input.with_session(&meshed).unwrap())));
         }
@@ -8790,7 +8797,7 @@ pub(crate) mod tests {
             |x: CompileTracer| x.place(&target, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
             r#type,
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let (output, pullback) = session
@@ -9017,7 +9024,7 @@ pub(crate) mod tests {
             |x: CompileTracer| x.mul(&x).unwrap().place(&device, None).unwrap(),
             scalar_type.clone(),
             &session,
-            x.mesh().clone(),
+            Options::new(x.mesh().clone()),
         )
         .unwrap();
         let wrong_seed = f32_scalar(&session, &two_device_mesh(client, MeshAxisType::Explicit), 1.0);
@@ -9180,7 +9187,7 @@ pub(crate) mod tests {
             input.add(&input).unwrap();
         });
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, mesh.clone());
+            jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, Options::new(mesh.clone()));
         measure("JIT add (warm dispatch)", &mut || {
             function.execute((), input.clone()).unwrap();
         });

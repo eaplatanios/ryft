@@ -440,7 +440,7 @@ pub(crate) mod tests {
     use crate::tests::{cpu_client, logical_mesh_3x2x1, values_to_bytes};
     use crate::{
         ArrayTracer, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, compile, compile_with_options, trace,
+        ProgramLoweringOptions, Session, TracedProgram, compile, trace,
     };
 
     use super::*;
@@ -717,7 +717,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, input_type, &session, mesh).unwrap();
+                compile(|x: CompileTracer| x.clone() + x, input_type, &session, Options::new(mesh)).unwrap();
             let output = function.executable().execute(&session, input).unwrap();
             assert_eq!(output.sharding(), &unreduced);
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0; 4], "{axis_type:?}");
@@ -849,7 +849,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile_with_options(body, input_type.clone(), &session, options).unwrap();
+            compile(body, input_type.clone(), &session, options).unwrap();
         let output = function.executable().execute(&session, input.clone()).unwrap();
         assert_eq!(output.sharding(), &split);
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![12.0, 24.0, 36.0, 48.0]);
@@ -890,7 +890,7 @@ pub(crate) mod tests {
                     .unwrap();
             let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
             let function: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-                compile_with_options(body, input_types, &session, options).unwrap();
+                compile(body, input_types, &session, options).unwrap();
             let names_opcode =
                 |opcode: &str| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes());
             for opcode in ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"] {
@@ -952,7 +952,7 @@ pub(crate) mod tests {
             // Both inputs are gathered along `d` before the sum, and the output is then sliced to its rows.
             assert_eq!(collectives, ["all-gather"]);
             let function: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-                compile_with_options(body, input_types, &session, options).unwrap();
+                compile(body, input_types, &session, options).unwrap();
             let output = function.executable().execute(&session, (matrix(&left), matrix(&right))).unwrap();
             assert_eq!(
                 output.copy_to_host().unwrap().elements::<f32>().unwrap(),
@@ -1029,7 +1029,7 @@ pub(crate) mod tests {
                     scalar_sharding.clone(),
                     scalar_sharding.clone(),
                 ]);
-                let doubled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+                let doubled: CompiledFunction<ArrayType, ArrayType> = compile(
                     |x: CompileTracer| x.clone() + x,
                     test_vector_type(4),
                     &session,
@@ -1199,8 +1199,7 @@ pub(crate) mod tests {
                                 })
                                 .collect::<Vec<_>>();
                         let function: CompiledFunction<(ArrayType, ArrayType, ArrayType), ArrayType> =
-                            compile_with_options(body, input_types, &session, options.clone())
-                                .map_err(|error| error.to_string())?;
+                            compile(body, input_types, &session, options.clone()).map_err(|error| error.to_string())?;
                         let output = function
                             .executable()
                             .execute(&session, (input.clone(), predicate.clone(), count.clone()))
@@ -1241,18 +1240,18 @@ pub(crate) mod tests {
         for mesh_label in ["explicit", "mixed", "auto"] {
             for value_label in ["split", "replicated"] {
                 for (construct_label, region_operation) in constructs {
-                    let outcome = match (mesh_label, value_label, region_operation) {
-                        ("explicit", _, _) => "right, collectives []".to_string(),
-                        ("auto", _, _) => "right, collectives [\"all-reduce\"]".to_string(),
-                        (_, _, Some(operation)) => format!(
+                    let outcome = match (mesh_label, region_operation) {
+                        ("explicit", _) => "right, collectives []".to_string(),
+                        ("auto", _) => "right, collectives [\"all-reduce\"]".to_string(),
+                        (_, Some(operation)) => format!(
                             "error `cannot lower `{operation}`: a value of type `f32[4][sharding={{mesh<['d'=2:auto, \
                              'm'=2:explicit]>, [{{}}], unreduced={{'m'}}}}]` with a pending reduction cannot cross its \
                              regions on the mesh `['d'=2:auto, 'm'=2:explicit]`, which also has auto mesh axes, along \
                              which no type records where the value is; complete the reduction before the operation \
                              (e.g., with `reshard`), or use a mesh whose axes are all explicit`",
                         ),
-                        (_, "split", None) => "right, collectives [\"all-gather\"]".to_string(),
-                        (_, _, None) => "right, collectives []".to_string(),
+                        (_, None) if value_label == "split" => "right, collectives [\"all-gather\"]".to_string(),
+                        (_, None) => "right, collectives []".to_string(),
                     };
                     expected.push(format!("{mesh_label}, {value_label}, {construct_label}: {outcome}"));
                 }

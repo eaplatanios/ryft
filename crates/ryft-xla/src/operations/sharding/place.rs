@@ -143,7 +143,7 @@ mod tests {
     use crate::{
         Array, ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt, Options,
         PlacementOptions, ProgramLoweringExtension, ProgramLoweringOptions, Session, StatefulCompileTracer,
-        TracedProgram, Type, Value, compile, compile_statefully, compile_with_options, trace,
+        TracedProgram, Type, Value, compile, compile_statefully, trace,
     };
 
     use super::*;
@@ -640,7 +640,7 @@ mod tests {
                 },
                 r#type.clone(),
                 &session,
-                program_mesh.clone(),
+                Options::new(program_mesh.clone()),
             );
             let seed_type = match target.as_ref().and_then(PlacementRequest::explicit_memory) {
                 Some(memory) => r#type.clone().with_memory(memory),
@@ -669,7 +669,7 @@ mod tests {
                 },
                 (r#type.clone(), seed_type),
                 &session,
-                program_mesh.clone(),
+                Options::new(program_mesh.clone()),
             );
             let input = Array::from_host_buffer(
                 &session,
@@ -744,9 +744,13 @@ mod tests {
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
         let pinned = Memory::Host { pinned: true };
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(move |input| input.place(&pinned, None).unwrap(), input_type.clone(), &session, mesh.clone())
-                .unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            move |input| input.place(&pinned, None).unwrap(),
+            input_type.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let input = Array::from_host_buffer(
             &session,
             input_type.clone(),
@@ -806,8 +810,12 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let place_error = |target: Placement| {
-            let compiled: Result<CompiledFunction<ArrayType, ArrayType>, _> =
-                compile(move |input| input.place(&target, None).unwrap(), input_type.clone(), &session, mesh.clone());
+            let compiled: Result<CompiledFunction<ArrayType, ArrayType>, _> = compile(
+                move |input| input.place(&target, None).unwrap(),
+                input_type.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            );
             compiled.err().unwrap()
         };
 
@@ -860,7 +868,12 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]));
         let place = |sharding: Sharding| -> Result<CompiledFunction<ArrayType, ArrayType>, Error> {
             let target = Placement::new(mesh.clone(), sharding).unwrap();
-            compile(move |input| input.place(&target, None).unwrap(), input_type.clone(), &session, mesh.clone())
+            compile(
+                move |input| input.place(&target, None).unwrap(),
+                input_type.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            )
         };
 
         // Bounded dynamic programs run one fully replicated replica per device, because the Shardy partitioner rejects
@@ -908,9 +921,13 @@ mod tests {
             .unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let target = Placement::new(mesh.clone(), sharding.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(move |input| input.place(&target, None).unwrap(), input_type.clone(), &session, mesh.clone())
-                .unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            move |input| input.place(&target, None).unwrap(),
+            input_type.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let input = Array::from_host_buffer(
             &session,
             input_type.clone(),
@@ -938,7 +955,7 @@ mod tests {
         // Types record no placement along auto mesh axes, so the placement of the input is an override.
         let place = |input_sharding: &Sharding, target_sharding: &Sharding| {
             let target = Placement::new(mesh.clone(), target_sharding.clone()).unwrap();
-            let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+            let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
                 move |input| input.place(&target, None).unwrap(),
                 input_type.clone(),
                 &session,
@@ -984,9 +1001,13 @@ mod tests {
         let place = |input_sharding: Sharding, target_sharding: Sharding| {
             let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(input_sharding.clone()).unwrap();
             let target = Placement::new(mesh.clone(), target_sharding).unwrap();
-            let compiled: CompiledFunction<ArrayType, ArrayType> =
-                compile(move |input| input.place(&target, None).unwrap(), input_type.clone(), &session, mesh.clone())
-                    .unwrap();
+            let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+                move |input| input.place(&target, None).unwrap(),
+                input_type.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            )
+            .unwrap();
             let input = Array::from_host_buffer(
                 &session,
                 input_type,
@@ -1028,7 +1049,7 @@ mod tests {
         // The output keeps the split of its first dimension even though an unconstrained dimension leaves the rest of
         // its placement to the compiler.
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
@@ -1074,7 +1095,7 @@ mod tests {
         // placement of the output reads that dimension as replicated, so the executable returns the output with the
         // split along `x` that the target requires and the unconstrained dimension replicated.
         let target = Placement::new(mesh.clone(), target_sharding.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
@@ -1115,7 +1136,7 @@ mod tests {
         // An output of the zero data type has no buffer whose placement the compiler could report, so its placement
         // comes from the target alone.
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
@@ -1129,7 +1150,7 @@ mod tests {
 
         // A placement without a target leaves the placed value where it is, so the output keeps the target placement.
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input: CompileTracer| {
                 let placed = input.place(&target, None).unwrap();
                 <CompileTracer as CoreValue>::Dispatch::place(&placed, None, None, true).unwrap()
@@ -1155,7 +1176,7 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
@@ -1187,7 +1208,7 @@ mod tests {
             move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(

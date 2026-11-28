@@ -28,8 +28,7 @@ pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis, Optimized
 pub use functions::{
     CompileTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
     StatefulCompileTracer, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue, compile,
-    compile_statefully, compile_statefully_with_captures, compile_with_captures, compile_with_options,
-    infer_output_types, jit, jit_statefully, jit_statefully_with_options, jit_with_options, stage, stage_with_captures,
+    compile_statefully, infer_output_types, jit, jit_statefully, stage,
 };
 pub use keys::{CompilationKey, DispatchKey};
 pub use options::{FeedbackDirectedProfile, InputBoundBucketing, Options};

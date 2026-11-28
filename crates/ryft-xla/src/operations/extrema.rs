@@ -687,7 +687,7 @@ mod tests {
                 |(left, right): (CompileTracer, CompileTracer)| extremum(kind, &left, &right),
                 types.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let scanned: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
@@ -707,11 +707,12 @@ mod tests {
                 },
                 types.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let called: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-                compile(|inputs| top_level.call(inputs).unwrap(), types.clone(), &session, mesh.clone()).unwrap();
+                compile(|inputs| top_level.call(inputs).unwrap(), types.clone(), &session, Options::new(mesh.clone()))
+                    .unwrap();
             for (context, function) in
                 [("top level", &top_level), ("scan body", &scanned), ("called function", &called)]
             {

@@ -685,12 +685,12 @@ mod tests {
         let mut committed_rows = Vec::new();
         let mut rejected_rows = Vec::new();
         for (mesh_name, mesh) in &meshes {
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, mesh.clone());
+            let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, Options::new(mesh.clone()));
             for (input_name, input) in &inputs {
                 let aot_type = if input.is_committed() { input.r#type().into_owned() } else { vector_type.clone() };
                 let execution = observe(dispatcher.execute((), input.clone()));
                 let call = observe(dispatcher.call((), input.clone()).map_err(Error::from));
-                match compile::<_, ArrayType, ArrayType>(|x| x, aot_type, &session, mesh.clone()) {
+                match compile::<_, ArrayType, ArrayType>(|x| x, aot_type, &session, Options::new(mesh.clone())) {
                     Ok(compiled) => {
                         let aot_execution = observe(compiled.executable().execute(&session, input.clone()));
                         let aot_call = observe(compiled.call(input.clone()).map_err(Error::from));
@@ -737,13 +737,13 @@ mod tests {
             let dispatcher = jit::<_, (), ArrayType, ArrayType>(
                 move |(), x: CompileTracer| Ok(x.place(&device, None)?),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let compiled = compile::<_, ArrayType, ArrayType>(
                 move |x: CompileTracer| x.place(&device, None).unwrap(),
                 vector_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let observations = [
@@ -856,7 +856,7 @@ mod tests {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
             let place = move |(), x: CompileTracer| -> Result<CompileTracer, Error> { Ok(x.place(&device, None)?) };
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, mesh);
+            let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, Options::new(mesh));
             let call = dispatcher.call((), uncommitted.clone()).map_err(|error| error.to_string());
             let (primal, tangent) = match differentiate_in_parent_at(uncommitted.clone())
                 .jvp(uncommitted.clone(), |x| dispatcher.call((), x).map_err(program_error))
@@ -911,7 +911,7 @@ mod tests {
                 Ok(inputs[1].clone())
             },
             &session,
-            mesh,
+            Options::new(mesh),
         );
         let context = PartialEvaluationContext::new(session.clone());
         let unknown = |index| context.unknown_input(Type::Array(declared.clone()), index);
@@ -1070,7 +1070,7 @@ mod tests {
             let session = Session::builder().client(client).build().unwrap();
             let compile =
                 |function: fn(CompileTracer) -> CompileTracer| -> crate::CompiledFunction<ArrayType, ArrayType> {
-                    crate::compile(function, vector_type.clone(), &session, mesh.clone()).unwrap()
+                    crate::compile(function, vector_type.clone(), &session, Options::new(mesh.clone())).unwrap()
                 };
             let input = Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1f32; 4]))
                 .unwrap();

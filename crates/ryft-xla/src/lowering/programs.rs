@@ -7614,7 +7614,7 @@ mod tests {
                 |x: CompileTracer| operation(x.place(&target, None).unwrap()),
                 vector_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let program = function.source_program().program();

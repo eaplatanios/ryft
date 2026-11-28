@@ -166,7 +166,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{execution_client, values_to_bytes};
     use crate::{
-        Array, CompiledFunction, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer, compile,
+        Array, CompiledFunction, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer,
+        compile,
     };
 
     use super::*;
@@ -200,8 +201,13 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
 
         let input_type = replicated_vector_type(&mesh, 4);
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() * x.stop_gradient().unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.clone() * x.stop_gradient().unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
 
         let values = [0.0f32, 0.5, 1.0, 1.5];
         let source = Array::from_host_buffer(
@@ -231,7 +237,7 @@ mod tests {
             },
             (input_type.clone(), input_type.clone()),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let other_values = [4.0f32, 3.0, 2.0, 1.0];

@@ -537,12 +537,13 @@ mod tests {
         // The compiled `reduce_window` scan reproduces the exact prefix sums of the input, and its reverse
         // direction the exact suffix sums.
         let forward: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.cumulative_sum(0).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+            compile(|x| x.cumulative_sum(0).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
         let output = forward.executable().execute(&engine, source()).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &output), vec![1.0, 3.0, 6.0, 10.0]);
 
         let reverse: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.reverse_cumulative_sum(0).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+            compile(|x| x.reverse_cumulative_sum(0).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))
+                .unwrap();
         let output = reverse.executable().execute(&engine, source()).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &output), vec![10.0, 9.0, 7.0, 4.0]);
 
@@ -553,7 +554,7 @@ mod tests {
             |x| x.cumulative_sum(0).unwrap().reduce(&[0], ReductionKind::Sum).unwrap(),
             input_type.clone(),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<ArrayType, ArrayType> = total.gradient(&engine).unwrap();
@@ -724,7 +725,8 @@ mod tests {
         // The compiled guarded expansion returns `log(4)` for four equal zeros, and the same value shifted by the
         // maximum for four equal thousands, where an unshifted `sum(exp(x))` would have overflowed `f32` outright.
         let reduced: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.reduce_log_sum_exp(&[0]).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+            compile(|x| x.reduce_log_sum_exp(&[0]).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))
+                .unwrap();
         let output = reduced.executable().execute(&engine, source([0.0; 4])).unwrap();
         assert_close(&read_first_shard::<f32>(client, &output), &[4.0f32.ln()]);
         let output = reduced.executable().execute(&engine, source([1000.0; 4])).unwrap();
@@ -732,9 +734,13 @@ mod tests {
 
         // The reverse prefix scan folds the pairwise stable `log_add_exp` over each suffix, so position `i` of an
         // input of zeros holds `log(4 - i)` and the final position holds `log(1) = 0`.
-        let scanned: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.reverse_cumulative_log_sum_exp(0).unwrap(), input_type.clone(), &engine, mesh.clone())
-                .unwrap();
+        let scanned: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.reverse_cumulative_log_sum_exp(0).unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let output = scanned.executable().execute(&engine, source([0.0; 4])).unwrap();
         assert_close(&read_first_shard::<f32>(client, &output), &[4.0f32.ln(), 3.0f32.ln(), 2.0f32.ln(), 0.0]);
     }

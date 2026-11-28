@@ -1238,8 +1238,7 @@ mod tests {
     };
     use crate::{
         Array, CompileTracer, CompiledFunctionDispatcher, Constant, Error, FromPjrt, LoweringError, Operation, Options,
-        PlacementOptions, RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile,
-        compile_statefully_with_captures, jit_with_options,
+        PlacementOptions, RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile, jit,
     };
 
     #[cfg(feature = "mps")]
@@ -1248,7 +1247,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compile_statefully_with_captures_commits_outputs_for_boundary_shardings() {
+    fn test_stateful_compiled_function_compile_commits_outputs_for_boundary_shardings() {
         // A nullary function that returns an uncommitted capture on a mesh of one device leaves its output uncommitted
         // when it states no placement at its boundary, also when its options hold an empty list of input overrides,
         // which states nothing, and commits it when an output override states a placement.
@@ -1259,8 +1258,8 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let capture = session.place(3f32, PlacementOptions::default()).unwrap();
         let committed = |options: Options| {
-            let function: StatefulCompiledFunction<(), Type> = compile_statefully_with_captures(
-                |mut captures, ()| Ok(captures.remove(0)),
+            let function: StatefulCompiledFunction<(), Type> = StatefulCompiledFunction::compile(
+                |_, mut captures, ()| Ok(captures.remove(0)),
                 vec![Value::Array(capture.clone())],
                 (),
                 &session,
@@ -1879,14 +1878,14 @@ mod tests {
 
         // Both an output that forwards an input and one produced by an explicit placement retain the requested
         // metadata. The anonymous type omits its sharding, and every executable buffer holds the full extent.
-        let identity = crate::compile_with_options::<_, ArrayType, ArrayType>(
+        let identity = crate::compile::<_, ArrayType, ArrayType>(
             |x: CompileTracer| x,
             r#type.clone(),
             &session,
             options().with_input_shardings(vec![unconstrained.clone()]),
         )
         .unwrap();
-        let placed = crate::compile_with_options::<_, ArrayType, ArrayType>(
+        let placed = crate::compile::<_, ArrayType, ArrayType>(
             |x: CompileTracer| x.place(&target, None).unwrap(),
             r#type.clone(),
             &session,
@@ -2893,7 +2892,7 @@ mod tests {
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let compile = |extent: usize, options: Options| {
             let target = Placement::new(mesh.clone(), replicated.clone()).unwrap();
-            crate::compile_with_options::<_, ArrayType, ArrayType>(
+            crate::compile::<_, ArrayType, ArrayType>(
                 move |input| input.place(&target, None).unwrap(),
                 ArrayType::new_static(DataType::F32, [extent]),
                 &session,
@@ -2953,7 +2952,7 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let shapes = |array: &Array| array.shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>();
         let identity = |extent: usize, options: Options| {
-            crate::compile_with_options::<_, ArrayType, ArrayType>(
+            crate::compile::<_, ArrayType, ArrayType>(
                 |input| input,
                 ArrayType::new_static(DataType::Zero, [extent]),
                 &session,
@@ -2971,7 +2970,7 @@ mod tests {
             let expected_shapes = if extent == 5 { ["[3]", "[2]"] } else { ["[2]", "[2]"] };
             assert_eq!(shapes(&zero), expected_shapes);
             let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-                jit_with_options(|(), x| Ok::<_, Error>(x), &session, Options::new(mesh.clone()));
+                jit(|(), x| Ok::<_, Error>(x), &session, Options::new(mesh.clone()));
             for output in [
                 identity(extent, Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]))
                     .unwrap()
@@ -3152,7 +3151,7 @@ mod tests {
                 |x: CompileTracer| session.place(x, options()).unwrap(),
                 r#type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(forward.source_program().program().to_string(), forward_rendering);
@@ -3167,7 +3166,7 @@ mod tests {
                 },
                 (r#type.clone(), r#type.clone()),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
@@ -3222,7 +3221,7 @@ mod tests {
                 },
                 input.r#type().into_owned(),
                 &session,
-                input.mesh().clone(),
+                Options::new(input.mesh().clone()),
             );
             let compiled = match (error.take(), compiled) {
                 (Some(error), _) | (None, Err(error)) => Err(error.to_string()),
@@ -3245,7 +3244,7 @@ mod tests {
                 },
                 (input.r#type().into_owned(), input.r#type().into_owned()),
                 &session,
-                input.mesh().clone(),
+                Options::new(input.mesh().clone()),
             )
             .err()
             .map(|error| error.to_string())
@@ -4209,7 +4208,7 @@ mod tests {
             .with_input_shardings(vec![unreduced.clone()])
             .with_output_shardings(vec![replicated.clone()]);
         let function: crate::CompiledFunction<ArrayType, ArrayType> =
-            crate::compile_with_options(|x| x, vector_type.clone(), &session, options).unwrap();
+            crate::compile(|x| x, vector_type.clone(), &session, options).unwrap();
         let output = function.executable().execute(&session, contributions()).unwrap();
         assert_eq!(output.sharding(), &replicated);
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0]);
@@ -5047,12 +5046,12 @@ mod tests {
         let statistics = session.array_statistics();
 
         for _ in 0..2 {
-            let attempted = crate::compile_with_captures::<_, ArrayType, ArrayType>(
-                |captures, _| captures[0].place(&capture_device, None).unwrap(),
+            let attempted = crate::CompiledFunction::<ArrayType, ArrayType>::compile(
+                |_, captures, _| Ok(captures[0].place(&capture_device, None).unwrap()),
                 vec![capture.clone()],
                 array_type.clone(),
                 &session,
-                target_mesh.clone(),
+                Options::new(target_mesh.clone()),
             );
             assert!(matches!(
                 attempted,
@@ -5080,8 +5079,8 @@ mod tests {
         let capture = Array::from_host_buffer(&foreign_session, r#type, foreign_mesh, Some(sharding), bytes).unwrap();
         let mesh = two_device_mesh(session.client(), MeshAxisType::Explicit);
         let input_type = Type::Array(ArrayType::scalar(DataType::F32));
-        let used = compile_statefully_with_captures::<_, Type, Type>(
-            |captures, _| Ok(captures[0].clone()),
+        let used = StatefulCompiledFunction::<Type, Type>::compile(
+            |_, captures, _| Ok(captures[0].clone()),
             vec![Value::Array(capture.clone())],
             input_type.clone(),
             &session,
@@ -5092,8 +5091,8 @@ mod tests {
             RetainedArray::new(&capture),
         );
         assert_eq!(used.err().map(|error| error.to_string()), Some(message));
-        let unused = compile_statefully_with_captures::<_, Type, Type>(
-            |_, input| Ok(input),
+        let unused = StatefulCompiledFunction::<Type, Type>::compile(
+            |_, _, input| Ok(input),
             vec![Value::Array(capture)],
             input_type,
             &session,
@@ -5162,7 +5161,7 @@ mod tests {
             let is_zero = capture.data_type().is_zero();
             let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
             let input_type = ArrayType::new_static(DataType::F32, [length, extent]);
-            let function = crate::compile_with_options::<_, ArrayType, ArrayType>(
+            let function = crate::compile::<_, ArrayType, ArrayType>(
                 |stack: crate::CompileTracer| {
                     let scanned = scan(
                         |_, (), slice| {
@@ -5248,7 +5247,7 @@ mod tests {
         // of the function on to the call.
         let caller = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            let caller = crate::compile_with_options::<_, ArrayType, ArrayType>(
+            let caller = crate::compile::<_, ArrayType, ArrayType>(
                 |x: crate::CompileTracer| function.call(x).unwrap(),
                 input.r#type().into_owned(),
                 &session,
@@ -5345,7 +5344,7 @@ mod tests {
             read_pair((ValueProjection::<ArrayType>::into_projected(outputs.remove(0)).unwrap(), second))
         };
         let nested = |outer: &Array, outer_length: usize, inner: &Array, inner_length: usize| {
-            let callee = crate::compile_with_options::<_, ArrayType, ArrayType>(
+            let callee = crate::compile::<_, ArrayType, ArrayType>(
                 |stack: crate::CompileTracer| scan_adding(stack, inner),
                 input_type(inner_length),
                 &session,
@@ -5353,7 +5352,7 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             let types = (input_type(outer_length), input_type(inner_length));
-            let function = crate::compile_with_options::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+            let function = crate::compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
                 |(first, second): (crate::CompileTracer, crate::CompileTracer)| {
                     (scan_adding(first, outer), callee.call(second).unwrap())
                 },
@@ -5407,7 +5406,7 @@ mod tests {
                 session.execute(&restored, inputs).map(read_values).map_err(|error| error.to_string())
             });
             let caller = compiled().and_then(|(function, types, inputs)| {
-                let caller = crate::compile_with_options::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+                let caller = crate::compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
                     |inputs: (crate::CompileTracer, crate::CompileTracer)| function.call(inputs).unwrap(),
                     types,
                     &session,

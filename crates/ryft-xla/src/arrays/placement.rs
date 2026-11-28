@@ -2217,7 +2217,7 @@ mod tests {
     use crate::{
         ArrayTracer, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, DistributedRuntime, ExecutionError,
         Options, RetainedArray, SessionError, StagedFunction, StatefulCompileTracer, ToPjrt, TracedProgram, Type,
-        Value, compile, compile_with_options, jit, stage, trace,
+        Value, compile, jit, stage, trace,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -6520,7 +6520,7 @@ mod tests {
             let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(1024)).unwrap());
             let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
             let identity: crate::CompiledFunction<ArrayType, ArrayType> =
-                crate::compile_with_options(|input| input, dynamic_type, &session, Options::new(source_mesh.clone()))
+                crate::compile(|input| input, dynamic_type, &session, Options::new(source_mesh.clone()))
                     .unwrap_or_else(|error| {
                         panic!("rank {rank} failed to compile the bounded-dynamic identity: {error}")
                     });
@@ -7398,7 +7398,7 @@ mod tests {
             |input: CompileTracer| session.place(input, PlacementOptions::to(placement)).unwrap(),
             input_type,
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let output = compiled.executable().execute(&session, replicated_matrix).unwrap();
@@ -7981,7 +7981,7 @@ mod tests {
                 },
                 array.r#type().into_owned(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let compiled = match (error.take(), compiled) {
                 (Some(message), _) => Err(message),
@@ -8690,7 +8690,7 @@ mod tests {
             |input: CompileTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -8730,7 +8730,7 @@ mod tests {
         let pinned = Memory::Host { pinned: true };
         let input_type = ArrayType::new_static(DataType::F32, [4]);
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             |input: CompileTracer| session.place(input, PlacementOptions::to(pinned)).unwrap(),
             input_type.clone(),
             &session,
@@ -8783,7 +8783,7 @@ mod tests {
                 |input: CompileTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap(),
                 input_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(
@@ -8818,7 +8818,7 @@ mod tests {
             },
             (input_type.clone(), input_type.clone()),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -8859,7 +8859,7 @@ mod tests {
             |input: CompileTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap().exp().unwrap(),
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -8925,7 +8925,7 @@ mod tests {
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
             |_, input: CompileTracer| Ok(session.place(input, PlacementOptions::to(target.clone())).unwrap()),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         );
         let output = function.execute((), input).unwrap();
         assert_eq!(output.mesh(), &mesh);
@@ -8988,7 +8988,7 @@ mod tests {
             },
             input.r#type().into_owned(),
             &session,
-            input.mesh().clone(),
+            Options::new(input.mesh().clone()),
         )
         .unwrap();
         assert_eq!(
@@ -9018,7 +9018,7 @@ mod tests {
             |input: CompileTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -9369,7 +9369,7 @@ mod tests {
             |input: CompileTracer| session.place(input, PlacementOptions::default().with_source(device)).unwrap(),
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -9575,7 +9575,7 @@ mod tests {
 
         type Outputs = (ArrayType, ArrayType, ArrayType, ArrayType);
         let compiled: CompiledFunction<ArrayType, Outputs> =
-            compile(place, input_type.clone(), &session, mesh.clone()).unwrap();
+            compile(place, input_type.clone(), &session, Options::new(mesh.clone())).unwrap();
         assert_eq!(compiled.source_program().program().to_string(), rendering);
         check(compiled.executable().execute(&session, input.clone()).unwrap());
 
@@ -9661,7 +9661,7 @@ mod tests {
             },
             (input_type.clone(), input_type.clone()),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -9721,7 +9721,7 @@ mod tests {
                     },
                     input_type.clone(),
                     &session,
-                    mesh.clone(),
+                    Options::new(mesh.clone()),
                 )
                 .unwrap();
                 inner_rendering.replace(Some(inner.source_program().program().to_string()));
@@ -9729,7 +9729,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(message(error.take()), "cannot place traced values of different traces in one call");
@@ -10634,7 +10634,7 @@ mod tests {
                             },
                             input.r#type().into_owned(),
                             &session,
-                            input.mesh().clone(),
+                            Options::new(input.mesh().clone()),
                         );
                         let compiled = match (error.take(), compiled) {
                             (Some(message), _) => Err(message),
@@ -11482,7 +11482,7 @@ mod tests {
                             },
                             r#type.clone(),
                             &session,
-                            program_mesh.clone(),
+                            Options::new(program_mesh.clone()),
                         );
                         let seed_type = if target.is_some() { pinned_seed(&output_type) } else { output_type.clone() };
                         let reverse: Result<CompiledFunction<(ArrayType, ArrayType), ArrayType>, _> = compile(
@@ -11514,7 +11514,7 @@ mod tests {
                             },
                             (r#type.clone(), seed_type),
                             &session,
-                            program_mesh.clone(),
+                            Options::new(program_mesh.clone()),
                         );
                         let input = Array::from_host_buffer(
                             &session,

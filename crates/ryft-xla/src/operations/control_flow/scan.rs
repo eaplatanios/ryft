@@ -4223,7 +4223,7 @@ mod tests {
             },
             (scalar_type.clone(), inputs_type.clone()),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let scalar = "f64[][sharding={mesh<['x'=1:auto]>, []}]";

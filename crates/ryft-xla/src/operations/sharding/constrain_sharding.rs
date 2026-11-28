@@ -78,7 +78,7 @@ mod tests {
     use crate::operations::Operation;
     use crate::sessions::tests::two_device_mesh;
     use crate::tests::{cpu_client, values_from_bytes, values_to_bytes};
-    use crate::{Array, CompiledFunction, Options, Session, compile_with_options};
+    use crate::{Array, CompiledFunction, Options, Session, compile};
 
     use super::*;
 
@@ -164,7 +164,7 @@ mod tests {
         // The user invokes `constrain_sharding` directly inside the staged closure, so it is compiled into the same
         // MLIR program as the rest of the function body. Types record no placement over auto mesh axes,
         // so the input placement is an `input_shardings` override.
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile_with_options(
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             move |x| {
                 let constrained = x.constrain_sharding(&target_sharding).unwrap();
                 constrained.sin().unwrap()

@@ -5912,7 +5912,7 @@ pub(crate) mod tests {
                 },
                 input_type.clone(),
                 &session,
-                device_mesh,
+                Options::new(device_mesh),
             )
         };
 
@@ -5989,7 +5989,7 @@ pub(crate) mod tests {
             },
             input_type.clone(),
             &session,
-            device_mesh(),
+            Options::new(device_mesh()),
         )
         .unwrap();
         let input = Array::from_host_buffer(&session, input_type, device_mesh(), None, 0f32.to_ne_bytes()).unwrap();
@@ -6062,7 +6062,7 @@ pub(crate) mod tests {
                 },
                 input_type.clone().with_memory(input_memory),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let output_type = |memory: Memory| input_type.clone().with_memory(memory);

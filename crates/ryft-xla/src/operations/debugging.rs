@@ -876,7 +876,7 @@ mod tests {
             },
             input_type.clone(),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
 

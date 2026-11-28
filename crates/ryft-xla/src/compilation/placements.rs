@@ -804,7 +804,7 @@ mod tests {
     use crate::tests::{cpu_client, other_cpu_client, session_with_remote_devices, values_to_bytes};
     use crate::{
         Array, ArrayError, CompileTracer, Constant, Error, FromPjrt, Operation, Options, PlacementOptions,
-        RetainedArray, Session, Type, Value, compile, compile_statefully_with_captures,
+        RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile,
     };
 
     #[cfg(feature = "mps")]
@@ -864,7 +864,7 @@ mod tests {
                 |input: CompileTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
                 input_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .err()
             .unwrap()
@@ -944,7 +944,7 @@ mod tests {
                 |input: CompileTracer| session.place(input, options.clone()).unwrap(),
                 input_type.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(compiled.source_program().program().to_string(), rendering);
@@ -1087,8 +1087,8 @@ mod tests {
         let capture = upload(None);
         assert!(!capture.is_committed());
         assert!(capture.is_locally_assigned());
-        let function = crate::compile_statefully_with_captures::<_, Type, Type>(
-            |captures, _| Ok(captures[0].clone()),
+        let function = crate::StatefulCompiledFunction::<Type, Type>::compile(
+            |_, captures, _| Ok(captures[0].clone()),
             vec![Value::Array(capture)],
             Type::Array(r#type.clone()),
             &session,
@@ -1100,8 +1100,13 @@ mod tests {
         };
         let direct = upload(Some(mesh.clone()));
         let first = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
-        let identity =
-            crate::compile::<_, ArrayType, ArrayType>(|input| input, r#type.clone(), &session, first.clone()).unwrap();
+        let identity = crate::compile::<_, ArrayType, ArrayType>(
+            |input| input,
+            r#type.clone(),
+            &session,
+            Options::new(first.clone()),
+        )
+        .unwrap();
         let facts = |array: &Array| {
             let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
             let executed = identity.executable().execute(&session, array.clone()).map_err(|error| error.to_string());
@@ -1134,8 +1139,8 @@ mod tests {
         // started on the devices of the function or elsewhere (e.g., the same capture without a target, on the first
         // device of the process that holds the function and on the device of another process).
         let capture = upload(None);
-        let function = crate::compile_statefully_with_captures::<_, Type, Type>(
-            |captures, _| Ok(captures[0].clone()),
+        let function = crate::StatefulCompiledFunction::<Type, Type>::compile(
+            |_, captures, _| Ok(captures[0].clone()),
             vec![Value::Array(capture.clone())],
             Type::Array(r#type.clone()),
             &session,
@@ -1255,8 +1260,8 @@ mod tests {
             let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
             let capture =
                 Array::from_addressable_buffers(&session, r#type, mesh.clone(), Some(sharding), vec![buffer]).unwrap();
-            let function = compile_statefully_with_captures::<_, Type, Type>(
-                |captures, _| Ok(captures[0].clone()),
+            let function = StatefulCompiledFunction::<Type, Type>::compile(
+                |_, captures, _| Ok(captures[0].clone()),
                 vec![Value::Array(capture.clone())],
                 Type::Array(ArrayType::scalar(DataType::F32)),
                 &session,

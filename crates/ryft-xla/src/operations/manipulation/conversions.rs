@@ -3526,7 +3526,7 @@ mod tests {
             |input| input.clone() + input,
             input.r#type().into_owned(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         for output in [input.cast(target.clone(), &[]).unwrap(), input.cast_unchecked(target, &[]).unwrap()] {

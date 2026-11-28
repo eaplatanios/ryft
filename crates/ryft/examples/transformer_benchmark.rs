@@ -30,7 +30,9 @@ mod benchmark {
     use std::time::{Duration, Instant};
 
     use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
-    use ryft::xla::{Array, CompileTracer, CompiledFunctionDispatcher, Error as XlaError, Platform, Session, jit};
+    use ryft::xla::{
+        Array, CompileTracer, CompiledFunctionDispatcher, Error as XlaError, Options, Platform, Session, jit,
+    };
     use ryft::{
         Add, ArrayMemberType, ArrayOperations, ArrayType, AttentionConfiguration, AttentionInputs, DataType,
         DeviceMesh, Div, DotDimensionNumbers, GatherDimensionNumbers, GatherOptions, MeshAxis, MeshAxisType, Mul,
@@ -957,7 +959,7 @@ mod benchmark {
                     forward(&model, &inputs, &plan, attention, &configuration, &Unrecorded)
                 },
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             );
             let (model, inputs) = (&model, &inputs);
             let call = move || -> BenchmarkResult<(f32, f64)> {

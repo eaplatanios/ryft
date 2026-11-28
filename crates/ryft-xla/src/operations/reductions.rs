@@ -966,7 +966,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions, Session, compile,
+        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+        compile,
     };
 
     use super::*;
@@ -1203,8 +1204,13 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 3);
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value.reduce_product(&[0]).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |value| value.reduce_product(&[0]).unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let gradient = compiled.gradient(&engine).unwrap();
 
         // A zero factor retains the product of the other factors in its derivative, while two zeros erase every term.
@@ -1230,8 +1236,13 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value.reduce_product(&[0]).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |value| value.reduce_product(&[0]).unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let gradient = compiled.gradient(&engine).unwrap();
 
         // Each input cotangent depends on factors held by the other device, including the sole zero's cotangent.
@@ -1328,7 +1339,7 @@ mod tests {
             |value| value.reduce(&[0], ReductionKind::Mean).unwrap(),
             input_type.clone(),
             &engine,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(&engine, input_type, mesh, None, []).unwrap();
@@ -1356,7 +1367,7 @@ mod tests {
                 |value| value.convert_element_type(DataType::F16).unwrap().reduce(&[0], kind).unwrap(),
                 input_type.clone(),
                 &engine,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap();
             let input =
@@ -1809,8 +1820,13 @@ mod tests {
             let input_type = ArrayType::new_static(DataType::C64, [components.len() / 2])
                 .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
                 .unwrap();
-            let compiled: CompiledFunction<ArrayType, ArrayType> =
-                compile(|value| value.reduce(&[0], kind).unwrap(), input_type.clone(), &engine, mesh.clone()).unwrap();
+            let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+                |value| value.reduce(&[0], kind).unwrap(),
+                input_type.clone(),
+                &engine,
+                Options::new(mesh.clone()),
+            )
+            .unwrap();
             let input =
                 Array::from_host_buffer(&engine, input_type, mesh.clone(), None, values_to_bytes(&components)).unwrap();
             let output = compiled.executable().execute(&engine, input).unwrap();
@@ -2402,9 +2418,13 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F64, [2])
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value.reduce_log_sum_exp(&[0]).unwrap(), input_type.clone(), &engine, mesh.clone())
-                .unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |value| value.reduce_log_sum_exp(&[0]).unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let gradient = compiled.gradient(&engine).unwrap();
 
         // Rounding the primal output at a large offset must not erase the derivative's normalization.
@@ -2434,9 +2454,13 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F16, [65536])
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value.reduce_log_sum_exp(&[0]).unwrap(), input_type.clone(), &engine, mesh.clone())
-                .unwrap();
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |value| value.reduce_log_sum_exp(&[0]).unwrap(),
+            input_type.clone(),
+            &engine,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
         let differentiated = compiled.jvp(&engine).unwrap();
         // The normalization count exceeds the largest finite `f16`, so derivative intermediates must stay widened.
         let input =

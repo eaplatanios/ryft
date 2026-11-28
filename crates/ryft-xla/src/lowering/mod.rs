@@ -1155,8 +1155,8 @@ pub(crate) mod tests {
         let lowered = staged.map_err(|error| error.to_string())?.into_inner().lower(&session);
         let module = lowered.map_err(|error| error.to_string())?.lowered_program().stable_hlo().to_string();
         let top_level: CompiledFunction<Vec<ArrayType>, ArrayType> =
-            compile(apply, types.clone(), &session, mesh.clone()).map_err(|error| error.to_string())?;
-        let output_type = <&ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
+            compile(apply, types.clone(), &session, Options::new(mesh.clone())).map_err(|error| error.to_string())?;
+        let output_type = <&mut ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
         let scanned: CompiledFunction<Vec<ArrayType>, ArrayType> = compile(
             |inputs: Vec<CompileTracer>| {
                 let carry = inputs.into_iter().map(CompileTracer::into_value).collect::<Vec<_>>();
@@ -1179,11 +1179,11 @@ pub(crate) mod tests {
             },
             types.clone(),
             &session,
-            mesh.clone(),
+            Options::new(mesh.clone()),
         )
         .map_err(|error| error.to_string())?;
         let called: CompiledFunction<Vec<ArrayType>, ArrayType> =
-            compile(|inputs| top_level.call(inputs).unwrap(), types, &session, mesh.clone())
+            compile(|inputs| top_level.call(inputs).unwrap(), types, &session, Options::new(mesh.clone()))
                 .map_err(|error| error.to_string())?;
         let arrays = inputs
             .iter()

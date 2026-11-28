@@ -4338,7 +4338,7 @@ mod tests {
         cpu_client, four_device_mesh_x, logical_mesh_2x2, native_buffer_addresses, peer_devices,
         session_with_remote_devices, sessions_of_processes, shard_values, values_from_bytes, values_to_bytes,
     };
-    use crate::{ExecutionError, PlacementOptions, StagedFunction, compile_with_options};
+    use crate::{ExecutionError, PlacementOptions, StagedFunction, compile};
 
     #[cfg(feature = "cuda-13")]
     use crate::arrays::tests::cuda_rank_session;
@@ -4619,7 +4619,7 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(1024)).unwrap());
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let identity: CompiledFunction<ArrayType, ArrayType> =
-            compile_with_options(|input| input, dynamic_type, session, Options::new(mesh.clone())).unwrap();
+            compile(|input| input, dynamic_type, session, Options::new(mesh.clone())).unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [values.len()]);
         let input = Array::from_host_buffer(session, r#type, mesh.clone(), None, values_to_bytes(values)).unwrap();
         let padded = identity.executable().execute(session, input).unwrap();
@@ -7361,7 +7361,7 @@ mod tests {
         assert!(matches!(strategy, DevicePlacementStrategy::CompiledReshardAcrossMeshes { gather: Some(_), .. }));
         let options = Options::new(target_mesh.clone()).with_input_shardings(vec![replicated.clone()]);
         let identity: CompiledFunction<ArrayType, ArrayType> =
-            crate::compile_with_options(|input| input, r#type.clone(), &session, options).unwrap();
+            crate::compile(|input| input, r#type.clone(), &session, options).unwrap();
         let target = Placement::new(target_mesh.clone(), replicated.clone()).unwrap();
         let placed = [
             input.clone().reshard_on_devices(&session, &target_mesh, &replicated, false),
@@ -7405,7 +7405,7 @@ mod tests {
                     ArrayType::new_static(DataType::F32, [4, 4]).with_layout(layout.clone()).with_memory(memory);
                 let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
                 let identity: CompiledFunction<ArrayType, ArrayType> =
-                    crate::compile_with_options(|input| input, r#type.clone(), &session, options).unwrap();
+                    crate::compile(|input| input, r#type.clone(), &session, options).unwrap();
                 let bytes = values_to_bytes(&values);
                 let input = Array::from_host_buffer(&session, r#type, mesh.clone(), Some(columns.clone()), bytes);
                 let input = input.unwrap();

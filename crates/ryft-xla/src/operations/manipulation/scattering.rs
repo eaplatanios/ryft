@@ -1108,7 +1108,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                mesh.clone(),
+                Options::new(mesh.clone()),
             )
             .unwrap_or_else(|error| panic!("n={size} compilation: {error}"));
             let bytes = [
