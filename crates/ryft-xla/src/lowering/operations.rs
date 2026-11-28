@@ -1,14 +1,11 @@
 use ryft_core::{
-    NamedCompositeOperation, Operation as CoreOperation, OperationPayloadProjection, ProgramError, ScanOperation,
-    Type as CoreType,
+    NamedCompositeOperation, Operation as CoreOperation, OperationPayloadProjection, ScanOperation, Type as CoreType,
 };
 use ryft_mlir::ValueRef;
 
 use crate::lowering::contexts::LoweringContext;
 use crate::operations::composites::NamedCompositeImplementation;
 use crate::{Error, Type};
-
-pub use crate::lower_operation_variants;
 
 /// Operations that can be lowered to StableHLO for XLA compilation. In [`Self::lower`], `Self` is the operation being
 /// lowered. Its [`CoreOperation`](ryft_core::Operation) contract determines `Self::Type`, the type of its input and
@@ -17,9 +14,9 @@ pub use crate::lower_operation_variants;
 /// enclosing program's operation family, which [`LoweringContext`] uses to lower attached regions. Both kinds of
 /// operation can be lowered inside a program whose family uses [`Type`].
 ///
-/// Families such as [`ArrayOperation`](ryft_core::ArrayOperation) and [`Operation`](crate::Operation) implement this
-/// trait by dispatching each variant to its payload through
-/// [`lower_operation_variants`](crate::lower_operation_variants), which also handles projected and mixed members.
+/// Operation families implement this trait by matching each variant and calling the payload's lowering rule.
+/// A family projects the input and output types for a payload that operates on a single member type. For a payload
+/// with a mixed signature, the family passes its own types to [`MemberLowerableOperation::lower_in_parent`].
 /// Downstream families that meet the bounds of [`ProgramLoweringOperation`] can lower whole programs through
 /// [`ProgramLoweringExtension`](crate::ProgramLoweringExtension).
 ///
@@ -48,8 +45,7 @@ pub trait LowerableOperation: CoreOperation {
 /// Operations whose own type universe is a member universe of an enclosing operation family that lowers them at the
 /// family's parent universe `T` (e.g., [`ZeroOperation<ArrayType>`](ryft_core::ZeroOperation) stored in a [`Type`]
 /// family receives first-class dimension inputs that size its dynamic output axes). This is the lowering counterpart
-/// of [`MemberOperation`](ryft_core::MemberOperation), and families dispatch their mixed member variants to it through
-/// [`lower_operation_variants`](crate::lower_operation_variants).
+/// of [`MemberOperation`](ryft_core::MemberOperation). Families call [`Self::lower_in_parent`] for mixed members.
 pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
     /// Lowers this operation, applied by an instruction of the parent universe `T`, to one or more StableHLO operations
     /// emitted into the block of `lowering_context`, returning one MLIR value per output.
@@ -109,120 +105,6 @@ pub trait ProgramLoweringOperation:
 impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedCompositeOperation> ProgramLoweringOperation
     for O
 {
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
-/// Lowers a payload that a family stores as a projected member of universe `U` by projecting the instruction's
-/// parent-universe types to `U` before delegating to the payload's [`LowerableOperation`] implementation. This function
-/// supports the expansion of [`lower_operation_variants`].
-#[doc(hidden)]
-pub fn lower_projected_operation<'b, 'c: 'b, 't: 'c, U, T, P, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-    operation: &P,
-    input_values: &[ValueRef<'b, 'c, 't>],
-    input_types: &[T],
-    output_types: &[T],
-) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
-where
-    U: CoreType,
-    P: LowerableOperation<Type = U>,
-    for<'o> &'o U: TryFrom<&'o T, Error: Into<ProgramError>>,
-{
-    let input_types = input_types
-        .iter()
-        .map(|r#type| <&U>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    let output_types = output_types
-        .iter()
-        .map(|r#type| <&U>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    operation.lower(lowering_context, input_values, input_types.as_slice(), output_types.as_slice())
-}
-
-/// Dispatches [`LowerableOperation::lower`] for an operation family to the payload of its active variant.
-///
-/// The macro takes the family value, the family's type name, the [`LoweringContext`], the lowered input values, and the
-/// input and output types, followed by every variant of the family with the way its payload lowers:
-///
-///   - A bare variant lowers its payload at the family's own type universe.
-///   - `projected(U)` first projects the instruction types to the member universe `U` (e.g., an `Array` variant that
-///     stores an [`ArrayOperation`](ryft_core::ArrayOperation) in a [`Type`] family).
-///   - `member` lowers a payload of a member universe at the family's universe through [`MemberLowerableOperation`].
-///   - `boxed` lowers a boxed payload at the family's universe.
-///
-/// The generated `match` is exhaustive, so adding a variant to a family fails to compile until the family states how
-/// that variant lowers.
-///
-/// # Example
-///
-/// A downstream family that extends [`Operation`](crate::Operation) with its own payload:
-///
-/// ```ignore
-/// impl LowerableOperation for MyOperation {
-///     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-///         &self,
-///         lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-///         input_values: &[ValueRef<'b, 'c, 't>],
-///         input_types: &[Type],
-///         output_types: &[Type],
-///     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-///         ryft_xla::lower_operation_variants!(
-///             self, MyOperation, lowering_context, input_values, input_types, output_types;
-///             Xla, Custom,
-///         )
-///     }
-/// }
-/// ```
-#[macro_export]
-macro_rules! lower_operation_variants {
-    // Public form: `lower_operation_variants!(operation, Family, lowering_context, inputs, input_types, output_types; ...)`.
-    (
-        $operation:expr, $family:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr;
-        $($variant:ident $(=> $kind:ident $(($universe:ty))?)?),* $(,)?
-    ) => {
-        match $operation {
-            $(
-                $family::$variant(operation) => $crate::lower_operation_variants!(
-                    @arm operation, $lowering_context, $inputs, $input_types, $output_types $(, $kind $(($universe))?)?
-                ),
-            )*
-        }
-    };
-    // Payload lowered at the family's universe.
-    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr) => {
-        $crate::LowerableOperation::lower($payload, $lowering_context, $inputs, $input_types, $output_types)
-    };
-    // Projected member payload lowered at its own universe.
-    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, projected($universe:ty)) => {
-        $crate::lowering::lower_projected_operation::<$universe, _, _, _>(
-            $lowering_context,
-            $payload,
-            $inputs,
-            $input_types,
-            $output_types,
-        )
-    };
-    // Mixed member payload lowered at the family's universe.
-    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, member) => {
-        $crate::MemberLowerableOperation::lower_in_parent(
-            $payload,
-            $lowering_context,
-            $inputs,
-            $input_types,
-            $output_types,
-        )
-    };
-    // Boxed payload lowered at the family's universe.
-    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, boxed) => {
-        $crate::LowerableOperation::lower(
-            $payload.as_ref(),
-            $lowering_context,
-            $inputs,
-            $input_types,
-            $output_types,
-        )
-    };
 }
 
 #[cfg(test)]
