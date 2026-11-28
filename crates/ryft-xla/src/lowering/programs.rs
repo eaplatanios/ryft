@@ -23,7 +23,10 @@ use ryft_mlir::{
 
 use crate::arrays::host::ReductionChange;
 use crate::devices::MemoryExtension;
-use crate::lowering::contexts::{PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext};
+use crate::lowering::contexts::{
+    InstructionLoweringContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext,
+};
+use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{
     LogicalMeshExtension, OpenDimensions, SHARDY_MESH_SYMBOL_NAME, ShardingExtension,
     validate_declared_pending_reduction, validate_partial_completion, validate_pending_reduction_change,
@@ -31,8 +34,7 @@ use crate::lowering::sharding::{
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{
-    EffectTokens, FamilyLoweringRuleContext, LoweringContext, LoweringError, LoweringRule, LoweringRules,
-    ProgramLoweringOperation, RaggedDotLoweringStrategy,
+    EffectTokens, LoweringContext, LoweringError, ProgramLoweringOperation, RaggedDotLoweringStrategy,
 };
 use crate::operations::call::{NamedFunctionKey, plan_call_functions};
 use crate::operations::composites::NamedCompositeImplementation;
@@ -3163,13 +3165,13 @@ where
                 // A rule of the module lowers the instruction in place of its operation family (refer to
                 // `ProgramLoweringOptions::with_lowering_rule`).
                 let mut outputs = match program_context.lowering_rule(operation.name()) {
-                    Some(rule) => rule.lower(&mut FamilyLoweringRuleContext {
-                        operation,
+                    Some(rule) => rule.lower(&mut InstructionLoweringContext::new(
                         lowering_context,
+                        operation,
                         input_values,
-                        input_types: &input_types,
-                        output_types: &output_types,
-                    })?,
+                        &input_types,
+                        &output_types,
+                    ))?,
                     None => operation.lower(lowering_context, input_values, &input_types, &output_types)?,
                 };
 

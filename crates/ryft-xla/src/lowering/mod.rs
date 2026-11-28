@@ -40,35 +40,32 @@
 //! platforms. Its entry function takes a platform index as its last input and calls the body of the platform that the
 //! index selects, and [platforms](MlirProgram::platforms) on which the program lowers alike share one body.
 
-use std::any::{Any, TypeId};
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::rc::Rc;
 
 use ryft_core::{
     DataType, EffectClass, EffectClasses, LogicalMesh, NamedCompositeOperation, Operation as CoreOperation,
     OperationPayloadProjection, ProgramError, ScanOperation, Sharding, ShardingDimension, Type as CoreType,
 };
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
-};
+use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::composites::NamedCompositeImplementation;
-use crate::{Error, RuntimeRequirement, Type};
+use crate::{Error, Type};
 
 pub mod contexts;
 pub mod programs;
+pub mod rules;
 pub mod sharding;
 pub mod types;
 pub mod values;
 
-pub use contexts::{LoweringContext, NamedCompositionKey};
+pub use contexts::{LoweringContext, LoweringRuleContext, NamedCompositionKey};
 pub use programs::{
     EntryShardingOverride, MlirProgram, MlirProgramBoundaryMapping, MlirProgramBoundaryMappingInputDimension,
     MlirProgramBoundaryMappingOutputDimension, ProgramLoweringExtension, ProgramLoweringOptions,
 };
+pub use rules::LoweringRule;
 pub use sharding::{
     LogicalMeshExtension, OpenDimensions, SHARDY_MESH_SYMBOL_NAME, ShardingExtension, UnreducedKindExtension,
 };
@@ -234,210 +231,6 @@ impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedComp
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-/// Context in which a [`LoweringRule`] lowers one instruction of a program of any operation family. It exposes what
-/// the [`LoweringContext`] of the instruction exposes, together with the operation and the boundary of the
-/// instruction, without naming the operation family, so that one rule applies to every program of a module.
-pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
-    /// Returns the name of the operation of the instruction.
-    fn operation_name(&self) -> &'static str;
-
-    /// Returns the payload of the operation of the instruction whose [`TypeId`] is `payload`, if the operation
-    /// holds one (refer to [`OperationPayloadProjection::project_payload`]). Rules usually call `payload` on this
-    /// trait object instead, which returns the payload with its type.
-    fn project_payload(&self, payload: TypeId) -> Option<&dyn Any>;
-
-    /// Returns the lowered MLIR values of the instruction inputs, one per input.
-    fn input_values(&self) -> &[ValueRef<'b, 'c, 't>];
-
-    /// Returns the declared types of the instruction inputs, in input order.
-    fn input_types(&self) -> &[Type];
-
-    /// Returns the declared types of the instruction outputs, in output order.
-    fn output_types(&self) -> &[Type];
-
-    /// Returns the block that receives the operations of the instruction (refer to [`LoweringContext::block`]).
-    fn block(&self) -> BlockRef<'b, 'c, 't>;
-
-    /// Returns the MLIR context that owns the block and the operations emitted into it.
-    fn mlir_context(&self) -> &'c MlirContext<'t>;
-
-    /// Returns the location of the emitted operations, which carries the provenance of the instruction.
-    fn location(&self) -> LocationRef<'c, 't>;
-
-    /// Declares a runtime contract required by an emitted operation (refer to [`LoweringContext::require_runtime`]).
-    fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error>;
-
-    /// Declares `mesh` as the mesh that an emitted operation refers to (refer to [`LoweringContext::require_mesh`]).
-    fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error>;
-
-    /// Returns the current token of the `effect_class` chain of the enclosing lowering scope (refer to
-    /// [`LoweringContext::effect_token`]).
-    fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error>;
-
-    /// Records `token` as the current token of the `effect_class` chain of the enclosing lowering scope (refer to
-    /// [`LoweringContext::set_effect_token`]).
-    fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>);
-
-    /// Lowers the attached region at `index` inline into the block of the instruction (refer to
-    /// [`LoweringContext::lower_region_inline`]).
-    fn lower_region_inline(
-        &mut self,
-        index: usize,
-        input_values: &[ValueRef<'b, 'c, 't>],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-
-    /// Lowers the instruction as its operation family lowers it (refer to [`LowerableOperation::lower`]), without
-    /// consulting the rule again, and returns one MLIR value per output. A rule calls this for the instructions that
-    /// it leaves alone, or to wrap the operations that the family emits.
-    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl<'b, 'c: 'b, 't: 'c> dyn LoweringRuleContext<'b, 'c, 't> + '_ {
-    /// Returns the payload of type `P` of the operation of the instruction, if the operation holds one directly or
-    /// through a projected member variant, and [`None`] otherwise.
-    #[inline]
-    pub fn payload<P: 'static>(&self) -> Option<&P> {
-        self.project_payload(TypeId::of::<P>()).and_then(|payload| payload.downcast_ref::<P>())
-    }
-}
-
-/// [`LoweringRuleContext`] of an instruction of the operation family `O`, which pairs the [`LoweringContext`] of
-/// the instruction with its operation and its boundary.
-pub(crate) struct FamilyLoweringRuleContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
-    /// Operation of the instruction.
-    pub(crate) operation: &'l O,
-
-    /// Lowering state of the instruction.
-    pub(crate) lowering_context: &'l mut LoweringContext<'b, 'c, 't, O>,
-
-    /// Lowered MLIR values of the instruction inputs.
-    pub(crate) input_values: &'l [ValueRef<'b, 'c, 't>],
-
-    /// Declared types of the instruction inputs.
-    pub(crate) input_types: &'l [Type],
-
-    /// Declared types of the instruction outputs.
-    pub(crate) output_types: &'l [Type],
-}
-
-impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c, 't>
-    for FamilyLoweringRuleContext<'_, 'b, 'c, 't, O>
-{
-    #[inline]
-    fn operation_name(&self) -> &'static str {
-        self.operation.name()
-    }
-
-    #[inline]
-    fn project_payload(&self, payload: TypeId) -> Option<&dyn Any> {
-        self.operation.project_payload(payload)
-    }
-
-    #[inline]
-    fn input_values(&self) -> &[ValueRef<'b, 'c, 't>] {
-        self.input_values
-    }
-
-    #[inline]
-    fn input_types(&self) -> &[Type] {
-        self.input_types
-    }
-
-    #[inline]
-    fn output_types(&self) -> &[Type] {
-        self.output_types
-    }
-
-    #[inline]
-    fn block(&self) -> BlockRef<'b, 'c, 't> {
-        self.lowering_context.block()
-    }
-
-    #[inline]
-    fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.lowering_context.mlir_context()
-    }
-
-    #[inline]
-    fn location(&self) -> LocationRef<'c, 't> {
-        self.lowering_context.location()
-    }
-
-    #[inline]
-    fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.lowering_context.require_runtime(requirement)
-    }
-
-    #[inline]
-    fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error> {
-        self.lowering_context.require_mesh(mesh)
-    }
-
-    #[inline]
-    fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        self.lowering_context.effect_token(effect_class)
-    }
-
-    #[inline]
-    fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
-        self.lowering_context.set_effect_token(effect_class, token);
-    }
-
-    #[inline]
-    fn lower_region_inline(
-        &mut self,
-        index: usize,
-        input_values: &[ValueRef<'b, 'c, 't>],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lowering_context.lower_region_inline(index, input_values)
-    }
-
-    #[inline]
-    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.operation.lower(self.lowering_context, self.input_values, self.input_types, self.output_types)
-    }
-}
-
-/// Lowering of the instructions of one operation that replaces the lowering of their operation family for one
-/// module (refer to [`ProgramLoweringOptions::with_lowering_rule`]). A rule sees an instruction through a
-/// [`LoweringRuleContext`], so it applies to the instructions of every program that the module lowers, whatever
-/// their operation family is, including the bodies of the private functions of the module.
-pub trait LoweringRule {
-    /// Lowers the instruction of `context` to one or more StableHLO operations emitted into its block, and returns
-    /// one MLIR value per output.
-    fn lower<'b, 'c: 'b, 't: 'c>(
-        &self,
-        context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-/// [`LoweringRule`]s of one module, by the name of the operation whose instructions they lower.
-#[derive(Clone, Default)]
-pub(crate) struct LoweringRules(Rc<HashMap<String, Rc<dyn LoweringRule>>>);
-
-impl LoweringRules {
-    /// Returns these rules with `rule` lowering the instructions of the operation named `operation_name`, in place
-    /// of any rule that they held for that operation.
-    pub(crate) fn with_rule(mut self, operation_name: String, rule: Rc<dyn LoweringRule>) -> Self {
-        Rc::make_mut(&mut self.0).insert(operation_name, rule);
-        self
-    }
-
-    /// Returns the rule that lowers the instructions of the operation named `operation_name`, if any.
-    #[inline]
-    pub(crate) fn get(&self, operation_name: &str) -> Option<&Rc<dyn LoweringRule>> {
-        if self.0.is_empty() { None } else { self.0.get(operation_name) }
-    }
-}
-
-impl Debug for LoweringRules {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut operation_names = self.0.keys().collect::<Vec<_>>();
-        operation_names.sort();
-        formatter.debug_set().entries(operation_names).finish()
-    }
-}
 
 /// Per-class StableHLO tokens owned by one lowering scope.
 ///
@@ -1156,7 +949,7 @@ pub(crate) mod tests {
         let module = lowered.map_err(|error| error.to_string())?.lowered_program().stable_hlo().to_string();
         let top_level: CompiledFunction<Vec<ArrayType>, ArrayType> =
             compile(apply, types.clone(), &session, Options::new(mesh.clone())).map_err(|error| error.to_string())?;
-        let output_type = <&mut ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
+        let output_type = <&ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
         let scanned: CompiledFunction<Vec<ArrayType>, ArrayType> = compile(
             |inputs: Vec<CompileTracer>| {
                 let carry = inputs.into_iter().map(CompileTracer::into_value).collect::<Vec<_>>();
