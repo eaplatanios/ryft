@@ -129,6 +129,7 @@ pub enum RaggedDotLoweringStrategy {
     Instruction,
 }
 
+// TODO(eaplatanios): Should this and its tests be moved to a new `ryft_xla::lowering::operations` module?
 /// Operations that can be lowered to StableHLO for XLA compilation. In [`Self::lower`], `Self` is the operation being
 /// lowered. Its [`CoreOperation`](ryft_core::Operation) contract determines `Self::Type`, the type of its input and
 /// output descriptors. For example, an array operation receives [`ArrayType`](ryft_core::ArrayType) descriptors, and
@@ -164,6 +165,7 @@ pub trait LowerableOperation: CoreOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
+// TODO(eaplatanios): Should this and its tests be moved to a new `ryft_xla::lowering::operations` module?
 /// Operations whose own type universe is a member universe of an enclosing operation family that lowers them at the
 /// family's parent universe `T` (e.g., [`ZeroOperation<ArrayType>`](ryft_core::ZeroOperation) stored in an [`Type`]
 /// family receives first-class dimension inputs that size its dynamic output axes). This is the lowering counterpart
@@ -188,6 +190,7 @@ pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
+// TODO(eaplatanios): Should this and its tests be moved to a new `ryft_xla::lowering::operations` module?
 /// Enclosing operation families for programs lowered by [`ProgramLoweringExtension`]. This is the bound on `O` in
 /// [`LowerableOperation::lower`]. The family lowers program instructions at [`Type`] and exposes its payloads through
 /// [`OperationPayloadProjection`] so that lowering passes can recognize operations inside the family, for example when
@@ -225,20 +228,17 @@ pub trait ProgramLoweringOperation:
     }
 }
 
+// TODO(eaplatanios): Should this and its tests be moved to a new `ryft_xla::lowering::operations` module?
 impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedCompositeOperation> ProgramLoweringOperation
     for O
 {
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Per-class StableHLO tokens owned by one lowering scope.
-///
-/// Ordered assertions and ordered I/O intentionally use independent chains. This preserves program order within
-/// each observable class without introducing an ordering relationship between unrelated classes. Unordered I/O has
-/// no token slot. Region input guards are the exception, because input validation must precede every operation in the
-/// invoked region, so their lowering joins the assertion chain into the ordered I/O chain (refer to
-/// [`lower_guard`](crate::operations::assertions::lower_guard)).
+/// Per-class StableHLO tokens owned by one lowering scope. Ordered assertions and ordered I/O intentionally use
+/// independent chains. This preserves program order within each observable class without introducing an ordering
+/// relationship between unrelated classes. Unordered I/O has no token slot. Region input guards are the exception,
+/// because input validation must precede every operation in the invoked region, so their lowering joins the assertion
+/// chain into the ordered I/O chain.
 #[derive(Copy, Clone, Default)]
 pub(crate) struct EffectTokens<'b, 'c: 'b, 't: 'c> {
     /// Current ordered assertion token, created lazily by the first runtime assertion in this scope.
@@ -251,6 +251,7 @@ pub(crate) struct EffectTokens<'b, 'c: 'b, 't: 'c> {
 impl<'b, 'c: 'b, 't: 'c> EffectTokens<'b, 'c, 't> {
     /// Returns the current token for `effect_class`. Both ordered I/O classes share the ordered I/O slot, because they
     /// form one ordering domain on any given device and differ only in whether that order also spans devices.
+    #[inline]
     pub(crate) fn get(&self, effect_class: EffectClass) -> Option<ValueRef<'b, 'c, 't>> {
         match effect_class {
             EffectClass::OrderedState => unreachable!("ordered state effects must be discharged before XLA lowering"),
@@ -267,6 +268,7 @@ impl<'b, 'c: 'b, 't: 'c> EffectTokens<'b, 'c, 't> {
     }
 
     /// Replaces the current token for one ordered effect class.
+    #[inline]
     pub(crate) fn set(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
         match effect_class {
             EffectClass::OrderedState => unreachable!("ordered state effects must be discharged before XLA lowering"),
@@ -276,6 +278,8 @@ impl<'b, 'c: 'b, 't: 'c> EffectTokens<'b, 'c, 't> {
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the effect classes that have StableHLO token slots, in canonical token and result order.
 ///
