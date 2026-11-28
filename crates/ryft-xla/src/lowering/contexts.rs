@@ -268,17 +268,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         &self.captured_values
     }
 
-    /// Replaces the hidden capture inputs of this scope with `captured_values` and returns the ones that it held, so
-    /// that a region with captures of its own (e.g., the callee of an inlined `call`) is lowered into the same block
-    /// with the same effect tokens, and the captures of the scope are put back afterwards.
-    #[inline]
-    pub(crate) fn replace_captured_values(
-        &mut self,
-        captured_values: Rc<[ValueRef<'b, 'c, 't>]>,
-    ) -> Rc<[ValueRef<'b, 'c, 't>]> {
-        std::mem::replace(&mut self.captured_values, captured_values)
-    }
-
     /// Returns the suffix of the captured values that holds the values of the session constants of this scope. A
     /// scope whose captured values cannot hold them has no such values.
     #[inline]
@@ -289,21 +278,23 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
             .map_or(&[], |start| &self.captured_values[start..])
     }
 
-    // TODO(eaplatanios): Review the rest of this block.
-
-    /// Returns the value of `constant` in this scope.
+    /// Returns the current token of the `effect_class` chain of the enclosing lowering scope, creating that chain with
+    /// a zero-operand `stablehlo.after_all` operation the first time the scope uses it. An effectful operation consumes
+    /// this token and records the token that it produces through [`Self::set_effect_token`], so that the effects of
+    /// each ordered class stay in program order without ordering unrelated classes.
     ///
     /// # Errors
     ///
-    /// Returns [`LoweringError::UnboundSessionConstant`] when this scope binds no value for `constant`.
-    pub(crate) fn lower_session_constant(&self, constant: &RetainedArray) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let values = self.session_constant_values();
-        self.session_constant_indices
-            .get(constant.identity())
-            .copied()
-            .filter(|_| values.len() == self.session_constant_indices.len())
-            .map(|index| values[index])
-            .ok_or_else(|| Error::Lowering(LoweringError::UnboundSessionConstant { constant: constant.to_string() }))
+    /// Returns an [`Error`] when the `stablehlo.after_all` operation cannot be created.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
+    /// [`EffectClass::UnorderedIo`], which has no token chain.
+    #[inline]
+    pub fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        assert_ne!(effect_class, EffectClass::UnorderedIo, "unordered effects do not have token chains");
+        current_or_new_token(effect_class, &mut self.effect_tokens, &mut self.block, self.location)
     }
 
     /// Returns the current per-class effect tokens of this scope.
@@ -316,6 +307,107 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     #[inline]
     pub(crate) fn effect_tokens_mut(&mut self) -> &mut EffectTokens<'b, 'c, 't> {
         &mut self.effect_tokens
+    }
+
+    /// Returns the MLIR context that owns the block of this context and the operations emitted into it.
+    #[inline]
+    pub fn mlir_context(&self) -> &'c MlirContext<'t> {
+        self.block().context()
+    }
+
+    /// Returns the block that receives the StableHLO operations of the instruction being lowered. [`BlockRef`] is a
+    /// copyable handle, so operations appended through the returned handle land in the block of this context.
+    #[inline]
+    pub fn block(&self) -> BlockRef<'b, 'c, 't> {
+        self.block
+    }
+
+    /// Returns the location of the emitted operations, which carries the provenance of the instruction being lowered.
+    #[inline]
+    pub fn location(&self) -> LocationRef<'c, 't> {
+        self.location
+    }
+
+    /// Returns the attached regions of the instruction being lowered as flat programs, in region-slot order.
+    #[inline]
+    pub fn regions(&self) -> &[FlatProgram<EagerContext<Constant, O>>] {
+        &self.regions
+    }
+
+    /// Returns the symbol of the private function that the module holds for `key`, and declares that this emitted
+    /// operation refers to that function (e.g., as the decomposition of a `stablehlo.composite` that it emits, or as
+    /// the callee of a `func.call`). A module holds one such function for each key, which every nested lowering scope
+    /// shares, and it holds the function only when an emitted operation requests it here. Keys of any type that can key
+    /// a hash map are accepted (e.g., a [`NamedCompositionKey`]), and keys of different types never share a function.
+    /// The first request for a key calls `program`, which returns what the function computes as a program whose inputs
+    /// and outputs are those of the function, over any operation family that lowers, and every later request returns
+    /// the same symbol without calling it. The symbol is `name`, with a numeric suffix when the module already holds
+    /// a function of that name.
+    ///
+    /// The program is lowered outside any manual region, into a function without an effect token or hidden inputs.
+    /// It must therefore have no effects when it is lowered and import no array, which this function does not check.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `program` when it fails, in which case nothing is registered for `key`.
+    #[inline]
+    pub fn require_function<K, P, F>(&self, key: K, name: &str, program: F) -> Result<Rc<str>, Error>
+    where
+        K: Eq + Hash + 'static,
+        P: ProgramLoweringOperation + 'static,
+        F: FnOnce() -> Result<FlatProgram<EagerContext<Constant, P>>, Error>,
+    {
+        let body = || Ok(PrivateFunctionBody::Program(Rc::new(program()?)));
+        Ok(Rc::clone(self.program.require_function(key, name, body)?.symbol()))
+    }
+
+    /// Declares `mesh` as the mesh that this emitted operation refers to (e.g., through the Shardy attribute of a
+    /// [`Sharding`] that it lowers with [`ShardingExtension`]). A module declares one mesh, under
+    /// [`SHARDY_MESH_SYMBOL_NAME`](crate::SHARDY_MESH_SYMBOL_NAME), which every nested lowering scope shares, and it
+    /// declares that mesh only when an emitted operation refers to it. An operation that lowers a sharding itself must
+    /// therefore declare the mesh of that sharding here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::MeshTopologyMismatch`] when the axis names or sizes of `mesh` differ from those of
+    /// the mesh that the module already refers to, including in order.
+    #[inline]
+    pub fn require_mesh(&self, mesh: &LogicalMesh) -> Result<(), Error> {
+        self.program.require_mesh(mesh)
+    }
+
+    /// Adds `requirement` to the module's runtime requirements. Repeated declarations of the same requirement are
+    /// recorded once. Requirements are shared by every nested lowering scope and retained with the compiled artifact.
+    /// Runtime providers are resolved by the invoking session before compilation, loading, or execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this declaration conflicts with an earlier requirement for the same identifier.
+    #[inline]
+    pub fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
+        self.program.add_runtime_requirement(requirement)
+    }
+
+    /// Replaces the hidden capture inputs of this scope with `captured_values` and returns the ones that it held, so
+    /// that a region with captures of its own (e.g., the callee of an inlined `call`) is lowered into the same block
+    /// with the same effect tokens, and the captures of the scope are put back afterwards.
+    #[inline]
+    pub(crate) fn replace_captured_values(
+        &mut self,
+        captured_values: Rc<[ValueRef<'b, 'c, 't>]>,
+    ) -> Rc<[ValueRef<'b, 'c, 't>]> {
+        std::mem::replace(&mut self.captured_values, captured_values)
+    }
+
+    /// Records `token` as the current token of the `effect_class` chain of the enclosing lowering scope.
+    ///
+    /// # Panics
+    ///
+    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
+    /// [`EffectClass::UnorderedIo`], which has no token chain.
+    #[inline]
+    pub fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
+        self.effect_tokens.set(effect_class, token);
     }
 
     /// Sets the location of the emitted operations and returns the one that this context held.
@@ -345,9 +437,37 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         self.shares_functions.then(|| self.program.registered_function(key)).flatten()
     }
 
+    /// Returns the StableHLO tensor type that represents values of `array_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::UnsupportedDataType`] when an element type has no StableHLO tensor representation,
+    /// and propagates native construction failures through [`Error::Mlir`].
+    #[inline]
+    pub fn lower_tensor_type(&self, array_type: &ArrayType) -> Result<ryft_mlir::TensorTypeRef<'c, 't>, Error> {
+        array_type.lower(self.mlir_context(), self.location)
+    }
+
+    /// Returns the value of `constant` in this scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::UnboundSessionConstant`] when this scope binds no value for `constant`.
+    #[inline]
+    pub(crate) fn lower_session_constant(&self, constant: &RetainedArray) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let values = self.session_constant_values();
+        self.session_constant_indices
+            .get(constant.identity())
+            .copied()
+            .filter(|_| values.len() == self.session_constant_indices.len())
+            .map(|index| values[index])
+            .ok_or_else(|| Error::Lowering(LoweringError::UnboundSessionConstant { constant: constant.to_string() }))
+    }
+
     /// Lowers a tensor placement constraint of `input_value` to `sharding` in this scope and returns the constrained
     /// value. The constraint is that of [`ShardingExtension::lower_sharding_constraint`] without the mesh axes that
     /// the enclosing manual regions bind, and the mesh of `sharding` is recorded as the mesh of the module.
+    #[inline]
     pub(crate) fn lower_sharding_constraint<'vb, 'vc: 'vb, 'vt: 'vc>(
         &self,
         sharding: &Sharding,
@@ -364,6 +484,7 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// is `sharding`, along `axes` in this scope and returns the constrained value. The constraint is that of
     /// [`ShardingExtension::lower_replication_constraint`] without the mesh axes that the enclosing manual regions
     /// bind, and the mesh of `sharding` is recorded as the mesh of the module.
+    #[inline]
     pub(crate) fn lower_replication_constraint<'vb, 'vc: 'vb, 'vt: 'vc>(
         &self,
         sharding: &Sharding,
@@ -380,9 +501,10 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// closed, including dimensions split along auto axes. Unconstrained dimensions become replicated. Leaving a
     /// dimension open lets Shardy reduce the operands before the operation and then recreate a pending reduction on
     /// its result. For example, doubling contributions of 1 and 2 can then yield a global sum of 12 instead of 6.
-    /// [Inline lowering](crate::lowering::programs::ProgramInlineLoweringExtension::lower_inline) retains known
-    /// splits along auto axes for intermediate values, so closing these dimensions preserves their placement.
-    /// As with [`Self::lower_sharding_constraint`], the module records the mesh and excludes enclosing manual axes.
+    /// [Inline lowering](ProgramInlineLoweringExtension::lower_inline) retains known splits along auto axes for
+    /// intermediate values, so closing these dimensions preserves their placement. As with
+    /// [`Self::lower_sharding_constraint`], the module records the mesh and excludes enclosing manual axes.
+    #[inline]
     pub(super) fn lower_pending_reduction_constraint<'vb, 'vc: 'vb, 'vt: 'vc>(
         &self,
         sharding: &Sharding,
@@ -394,121 +516,6 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         self.lower_sharding_constraint(&closed, input_value, OpenDimensions::None, block, location)
     }
 
-    /// Returns the block that receives the StableHLO operations of the instruction being lowered. [`BlockRef`] is a
-    /// copyable handle, so operations appended through the returned handle land in the block of this context.
-    pub fn block(&self) -> BlockRef<'b, 'c, 't> {
-        self.block
-    }
-
-    /// Returns the MLIR context that owns the block of this context and the operations emitted into it.
-    pub fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.block().context()
-    }
-
-    /// Returns the location of the emitted operations, which carries the provenance of the instruction being lowered.
-    pub fn location(&self) -> LocationRef<'c, 't> {
-        self.location
-    }
-
-    /// Returns the attached regions of the instruction being lowered as flat programs, in region-slot order.
-    pub fn regions(&self) -> &[FlatProgram<EagerContext<Constant, O>>] {
-        &self.regions
-    }
-
-    /// Adds `requirement` to the module's runtime requirements. Repeated declarations of the same requirement are
-    /// recorded once.
-    ///
-    /// Requirements are shared by every nested lowering scope and retained with the compiled artifact. Runtime
-    /// providers are resolved by the invoking session before compilation, loading, or execution.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this declaration conflicts with an earlier requirement for the same identifier.
-    pub fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.program.add_runtime_requirement(requirement)
-    }
-
-    /// Declares `mesh` as the mesh that this emitted operation refers to (e.g., through the Shardy attribute of a
-    /// [`Sharding`] that it lowers with [`ShardingExtension`]).
-    ///
-    /// A module declares one mesh, under [`SHARDY_MESH_SYMBOL_NAME`](crate::SHARDY_MESH_SYMBOL_NAME), which every nested lowering scope shares, and it
-    /// declares that mesh only when an emitted operation refers to it. An operation that lowers a sharding itself must
-    /// therefore declare the mesh of that sharding here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoweringError::MeshTopologyMismatch`] when the axis names or sizes of `mesh` differ from those of
-    /// the mesh that the module already refers to, including in order.
-    pub fn require_mesh(&self, mesh: &LogicalMesh) -> Result<(), Error> {
-        self.program.require_mesh(mesh)
-    }
-
-    /// Returns the symbol of the private function that the module holds for `key`, and declares that this emitted
-    /// operation refers to that function (e.g., as the decomposition of a `stablehlo.composite` that it emits, or as
-    /// the callee of a `func.call`).
-    ///
-    /// A module holds one such function for each key, which every nested lowering scope shares, and it holds the
-    /// function only when an emitted operation requests it here. Keys of any type that can key a hash map are
-    /// accepted (e.g., a [`NamedCompositionKey`]), and keys of different types never share a function. The first
-    /// request for a key calls `program`, which returns what the function computes as a program whose inputs and
-    /// outputs are those of the function, over any operation family that lowers, and every later request returns the
-    /// same symbol without calling it. The symbol is `name`, with a numeric suffix when the module already holds a
-    /// function of that name.
-    ///
-    /// The program is lowered outside any manual region, into a function without an effect token or hidden inputs.
-    /// It must therefore have no effects when it is lowered and import no array, which this function does not check.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `program` when it fails, in which case nothing is registered for `key`.
-    pub fn require_function<K, P, F>(&self, key: K, name: &str, program: F) -> Result<Rc<str>, Error>
-    where
-        K: Eq + Hash + 'static,
-        P: ProgramLoweringOperation + 'static,
-        F: FnOnce() -> Result<FlatProgram<EagerContext<Constant, P>>, Error>,
-    {
-        let body = || Ok(PrivateFunctionBody::Program(Rc::new(program()?)));
-        Ok(Rc::clone(self.program.require_function(key, name, body)?.symbol()))
-    }
-
-    /// Returns the StableHLO tensor type that represents values of `array_type`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoweringError::UnsupportedDataType`] when an element type has no StableHLO tensor representation,
-    /// and propagates native construction failures through [`Error::Mlir`].
-    pub fn lower_tensor_type(&self, array_type: &ArrayType) -> Result<ryft_mlir::TensorTypeRef<'c, 't>, Error> {
-        array_type.lower(self.mlir_context(), self.location)
-    }
-
-    /// Returns the current token of the `effect_class` chain of the enclosing lowering scope, creating that chain with
-    /// a zero-operand `stablehlo.after_all` operation the first time the scope uses it. An effectful operation consumes
-    /// this token and records the token that it produces through [`Self::set_effect_token`], so that the effects of
-    /// each ordered class stay in program order without ordering unrelated classes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the `stablehlo.after_all` operation cannot be created.
-    ///
-    /// # Panics
-    ///
-    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
-    /// [`EffectClass::UnorderedIo`], which has no token chain.
-    pub fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        assert_ne!(effect_class, EffectClass::UnorderedIo, "unordered effects do not have token chains");
-        current_or_new_token(effect_class, &mut self.effect_tokens, &mut self.block, self.location)
-    }
-
-    /// Records `token` as the current token of the `effect_class` chain of the enclosing lowering scope.
-    ///
-    /// # Panics
-    ///
-    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
-    /// [`EffectClass::UnorderedIo`], which has no token chain.
-    pub fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
-        self.effect_tokens.set(effect_class, token);
-    }
-
     /// Lowers the attached region at `index` inline into the block of this context, binding `input_values` to the
     /// region inputs and returning the lowered region outputs. The region shares the capture scope and the effect
     /// chains of the enclosing lowering scope, like the nested-traced regions of `while`, `scan`, `condition`, and
@@ -516,8 +523,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::MalformedProgram`] when the instruction being lowered has no region at `index`, and
-    /// propagates the errors of lowering the region.
+    /// Returns [`ProgramError::MalformedProgram`] when the instruction being lowered has no region at `index`,
+    /// and propagates the errors of lowering the region.
     pub fn lower_region_inline(
         &mut self,
         index: usize,
@@ -528,7 +535,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     {
         if index >= self.regions.len() {
             return Err(ProgramError::MalformedProgram(format!(
-                "region #{index} requested from an instruction with {} attached regions",
+                "region #{} requested from an instruction with {} attached regions",
+                index,
                 self.regions.len()
             ))
             .into());
