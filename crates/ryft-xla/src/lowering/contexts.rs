@@ -410,7 +410,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
         &self.regions
     }
 
-    /// Declares a runtime contract required by this emitted operation.
+    /// Adds `requirement` to the module's runtime requirements. Repeated declarations of the same requirement are
+    /// recorded once.
     ///
     /// Requirements are shared by every nested lowering scope and retained with the compiled artifact. Runtime
     /// providers are resolved by the invoking session before compilation, loading, or execution.
@@ -418,8 +419,8 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     /// # Errors
     ///
     /// Returns an error when this declaration conflicts with an earlier requirement for the same identifier.
-    pub fn require_runtime(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.program.require_runtime_requirement(requirement)
+    pub fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
+        self.program.add_runtime_requirement(requirement)
     }
 
     /// Declares `mesh` as the mesh that this emitted operation refers to (e.g., through the Shardy attribute of a
@@ -570,8 +571,8 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
 
-    /// Declares a runtime contract required by an emitted operation (refer to [`LoweringContext::require_runtime`]).
-    fn require_runtime(&self, requirement: RuntimeRequirement) -> Result<(), Error>;
+    /// Adds `requirement` to the module's runtime requirements (refer to [`LoweringContext::add_runtime_requirement`]).
+    fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error>;
 
     /// Declares `mesh` as the mesh that an emitted operation refers to (refer to [`LoweringContext::require_mesh`]).
     fn require_mesh(&self, mesh: &LogicalMesh) -> Result<(), Error>;
@@ -584,6 +585,10 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// [`LoweringContext::set_effect_token`]).
     fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>);
 
+    /// Calls the operation family's [`LowerableOperation::lower`](crate::LowerableOperation::lower) directly,
+    /// bypassing the registered rule for this instruction. Returns one MLIR value per output.
+    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
+
     /// Lowers the attached region at `index` inline into the block of the instruction (refer to
     /// [`LoweringContext::lower_region_inline`]).
     fn lower_region_inline(
@@ -591,24 +596,8 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
         index: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-
-    /// Calls the operation family's [`LowerableOperation::lower`](crate::LowerableOperation::lower) for this
-    /// instruction and returns one MLIR value per output. A rule can use this to delegate to the family or wrap the
-    /// operations it emits. The current instruction bypasses the rule on this call.
-    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
-// TODO(eaplatanios): Review this.
-impl<'b, 'c: 'b, 't: 'c> dyn LoweringRuleContext<'b, 'c, 't> + '_ {
-    /// Returns the payload of type `P` of the operation of the instruction, if the operation holds one directly or
-    /// through a projected member variant, and [`None`] otherwise.
-    #[inline]
-    pub fn payload<P: 'static>(&self) -> Option<&P> {
-        self.operation().project_payload(TypeId::of::<P>()).and_then(|payload| payload.downcast_ref::<P>())
-    }
-}
-
-// TODO(eaplatanios): Review this.
 /// [`LoweringRuleContext`] that pairs the parent [`LoweringContext`] with one instruction of the operation family
 /// `O` and its boundary.
 pub(super) struct InstructionLoweringRuleContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
@@ -628,7 +617,6 @@ pub(super) struct InstructionLoweringRuleContext<'l, 'b, 'c: 'b, 't: 'c, O: Prog
     output_types: &'l [Type],
 }
 
-// TODO(eaplatanios): Review this.
 impl<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLoweringRuleContext<'l, 'b, 'c, 't, O> {
     /// Pairs `parent` with the instruction's `operation`, lowered inputs, and declared input and output types.
     pub(super) fn new(
@@ -642,7 +630,6 @@ impl<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLoweringRul
     }
 }
 
-// TODO(eaplatanios): Review this.
 impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c, 't>
     for InstructionLoweringRuleContext<'_, 'b, 'c, 't, O>
 {
@@ -682,8 +669,8 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
     }
 
     #[inline]
-    fn require_runtime(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.parent.require_runtime(requirement)
+    fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
+        self.parent.add_runtime_requirement(requirement)
     }
 
     #[inline]
@@ -702,17 +689,17 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
     }
 
     #[inline]
+    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        self.operation.lower(self.parent, self.input_values, self.input_types, self.output_types)
+    }
+
+    #[inline]
     fn lower_region_inline(
         &mut self,
         index: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         self.parent.lower_region_inline(index, input_values)
-    }
-
-    #[inline]
-    fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.operation.lower(self.parent, self.input_values, self.input_types, self.output_types)
     }
 }
 
@@ -904,7 +891,7 @@ impl ProgramLoweringContext {
     /// Returns the errors of `normalize_runtime_requirements` when `requirement` conflicts with a requirement
     /// that is already recorded.
     #[inline]
-    pub(super) fn require_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
+    pub(super) fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error> {
         let mut requirements = self.state.module.runtime_requirements.borrow_mut();
         let mut updated = requirements.clone();
         updated.push(requirement);
@@ -1306,7 +1293,7 @@ mod tests {
         inner.require_mesh(&mesh).unwrap();
         assert_eq!(root.program().mesh(), Some(mesh));
         let requirement = RuntimeRequirement::new("ryft.tests.nested", 1).unwrap();
-        sibling.require_runtime(requirement.clone()).unwrap();
+        sibling.add_runtime_requirement(requirement.clone()).unwrap();
         assert_eq!(inner.program().runtime_requirements(), vec![requirement]);
         inner.program().require_assertion_handler();
         assert!(root.program().requires_assertion_handler());
@@ -1734,22 +1721,22 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_context_require_runtime_requirement() {
+    fn test_program_lowering_context_add_runtime_requirement() {
         // Requirements are recorded in canonical order (i.e., sorted by identifier), and one that is recorded again is
         // recorded once.
         let lowering_context = ProgramLoweringContext::new();
         let second = RuntimeRequirement::new("ryft.tests.second", 1).unwrap();
         let first = RuntimeRequirement::new("ryft.tests.first", 2).unwrap();
-        assert_eq!(lowering_context.require_runtime_requirement(second.clone()), Ok(()));
-        assert_eq!(lowering_context.require_runtime_requirement(first.clone()), Ok(()));
-        assert_eq!(lowering_context.require_runtime_requirement(second.clone()), Ok(()));
+        assert_eq!(lowering_context.add_runtime_requirement(second.clone()), Ok(()));
+        assert_eq!(lowering_context.add_runtime_requirement(first.clone()), Ok(()));
+        assert_eq!(lowering_context.add_runtime_requirement(second.clone()), Ok(()));
         assert_eq!(lowering_context.runtime_requirements(), vec![first.clone(), second.clone()]);
 
         // A requirement that conflicts with a recorded one (i.e., another ABI version of the same identifier) is
         // rejected, and the recorded requirements stay as they were.
         let conflicting = RuntimeRequirement::new("ryft.tests.first", 3).unwrap();
         assert_eq!(
-            lowering_context.require_runtime_requirement(conflicting),
+            lowering_context.add_runtime_requirement(conflicting),
             Err(Error::from(RuntimeError::ConflictingRequirements { identifier: "ryft.tests.first".to_string() })),
         );
         assert_eq!(lowering_context.runtime_requirements(), vec![first, second]);
