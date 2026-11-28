@@ -54,7 +54,7 @@ use crate::arrays::metadata::{ArrayMetadata, ArrayOutputPlan};
 use crate::arrays::retained::PlacementIndex;
 use crate::arrays::shards::validate_addressable_buffer;
 use crate::arrays::statistics::ArrayRegistration;
-use crate::compilation::domains::relocated_input_type;
+use crate::compilation::placements::relocated_input_type;
 use crate::{ArrayTypeExtension, Error, Session, Type};
 
 pub mod host;

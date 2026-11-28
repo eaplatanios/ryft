@@ -257,8 +257,8 @@ use ryft_core::{
 use ryft_pjrt::Execution;
 
 use crate::compilation::CompilationError;
-use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::Options;
+use crate::compilation::placements::with_input_shardings;
 use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::execution::{validate_input_type, validate_runtime_outputs};
@@ -4750,7 +4750,7 @@ mod tests {
             assert_eq!(function.output_types(), [vector_type.clone()]);
             // The capture never changes the public signature of the executable.
             let lowered = function.function.lowered().lowered_program();
-            assert_eq!(lowered.input_types()[lowered.input_types().len() - 1], vector_type);
+            assert_eq!(lowered.invocation().input_types()[lowered.invocation().input_types().len() - 1], vector_type);
             assert_eq!(lowered.session_constants().len(), 1);
             program_counts.push(session.cached_program_count());
             let callee = function.clone();

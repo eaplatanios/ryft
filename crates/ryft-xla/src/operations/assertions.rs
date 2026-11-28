@@ -2514,8 +2514,8 @@ mod tests {
             .unwrap();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
         // Only assertions create a local chain. Ordered I/O is seeded from the hidden physical input.
-        assert!(lowered.boundary_mapping().has_ordered_io());
-        assert!(lowered.boundary_mapping().requires_assertion_handler());
+        assert!(lowered.invocation().boundary_mapping().has_ordered_io());
+        assert!(lowered.invocation().boundary_mapping().requires_assertion_handler());
         assert_eq!(lowered.stable_hlo().matches("stablehlo.after_all").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let input = |value: i64| {

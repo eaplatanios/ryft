@@ -10,23 +10,20 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
-use prost::Message;
 use ryft_core::{
     ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs, ProgramError,
     RegionKey, Shape, Sharding, Typed,
 };
-use ryft_pjrt::protos::{AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions};
 use serde::Serialize;
 
 use crate::compilation::CompilationError;
-use crate::compilation::domains::{apply_input_shardings, relocated_input_type};
-use crate::compilation::options::{InputBoundBucketing, Options};
+use crate::compilation::options::{InputBoundBucketing, Options, canonical_compilation_options_bytes};
 use crate::compilation::persistence::{
-    PersistentArraySignature, PersistentBoundaryDimension, PersistentCanonicalArraySignature, PersistentDeviceMesh,
-    PersistentReferenceState, PersistentSharding, persistent_mapping,
+    PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
-use crate::compilation::programs::LoweredProgram;
-use crate::{Constant, Error, Operation, RuntimeRequirement, Type, Value};
+use crate::compilation::placements::{apply_input_shardings, relocated_input_type};
+use crate::compilation::programs::{LoweredProgram, TargetIdentity};
+use crate::{Constant, Error, Operation, Type, Value};
 
 // TODO(eaplatanios): Review this module.
 
@@ -94,37 +91,16 @@ impl CompilationKey {
 impl LoweredProgram {
     /// Encodes the complete compilation contract as a deterministic cache key.
     pub(super) fn compilation_key(&self) -> Result<CompilationKey, Error> {
-        let compilation_options = canonical_compilation_options_bytes(self.compilation_options());
+        let invocation = self.invocation();
+        let compilation_options = canonical_compilation_options_bytes(invocation.compilation_options());
         let key = PersistentKey {
             schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
             stable_hlo: self.stable_hlo(),
             compilation_options: compilation_options.as_slice(),
-            signature: PersistentArraySignature::encode(self.input_types(), self.all_output_types()).into_canonical(),
-            input_mapping: persistent_mapping(self.boundary_mapping().input_mapping())?,
-            unread_inputs: self.boundary_mapping().unread_inputs(),
-            output_mapping: persistent_mapping(self.boundary_mapping().output_mapping())?,
-            input_dimensions: PersistentBoundaryDimension::from_input_dimensions(self.boundary_mapping()),
-            output_dimensions: PersistentBoundaryDimension::from_output_dimensions(self.boundary_mapping()),
-            output_count: self.output_count() as u64,
-            reference_states: PersistentReferenceState::encode(self.reference_states(), self.capture_count())?,
-            requires_assertion_handler: self.requires_assertion_handler(),
-            runtime_requirements: self.runtime_requirements().to_vec(),
-            ordered_io: self.boundary_mapping().has_ordered_io(),
-            unordered_io: self.boundary_mapping().has_unordered_io(),
-            device_ordered_io: self.boundary_mapping().has_device_ordered_io(),
-            effect_abi_version: 1,
-            donation_flags: self.donation_flags(),
-            capture_count: self.capture_count() as u64,
-            expected_input_shardings: self.expected_input_shardings().iter().map(PersistentSharding::from).collect(),
-            output_shardings: self.output_shardings().iter().map(PersistentSharding::from).collect(),
-            committed_outputs: self.committed_outputs(),
-            mesh: PersistentDeviceMesh::from(self.mesh()),
-            device_kinds: self.device_kinds(),
-            kernel_execution_facts: self.kernel_execution_facts(),
-            platform_name: self.platform_name(),
-            platform_version: self.platform_version(),
-            compiler_identity: self.compiler_identity(),
-            xla_flags: self.xla_flags(),
+            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types())
+                .into_canonical(),
+            invocation: PersistentInvocation::encode(invocation)?,
+            identity: self.identity(),
         };
         let canonical_bytes = serde_json::to_vec(&key).map_err(|error| {
             Error::Compilation(CompilationError::InvalidPersistentExecutable {
@@ -470,7 +446,8 @@ enum BucketedDimensionKey {
     Variable(usize),
 }
 
-/// Stable cache key payload covering the complete executable and the ABI of external references.
+/// Stable cache key payload covering the complete executable and the ABI of external references. How an invocation
+/// assigns its output devices belongs to each request for the executable, so it is not part of the key.
 #[derive(Serialize)]
 struct PersistentKey<'o> {
     /// Version of this persistent record schema.
@@ -482,203 +459,14 @@ struct PersistentKey<'o> {
     /// Canonical encoding of the complete PJRT compilation options.
     compilation_options: &'o [u8],
 
-    /// Logical array types with shared dynamic dimension variables.
+    /// Logical array types with shared dynamic dimension variables, without the diagnostic names of the variables.
     signature: PersistentCanonicalArraySignature,
 
-    /// Executable input slot for each logical input, or `None` for erased arrays.
-    input_mapping: Vec<Option<u64>>,
+    /// Invocation contract of the executable.
+    invocation: PersistentInvocation,
 
-    /// Whether each logical input is erased because the executable never reads it, or empty when every input is read,
-    /// in which case it is omitted, so that the key of such a program is what it was before unread inputs were
-    /// recorded.
-    #[serde(skip_serializing_if = "<[bool]>::is_empty")]
-    unread_inputs: &'o [bool],
-
-    /// Executable output slot for each logical output, or `None` for erased arrays.
-    output_mapping: Vec<Option<u64>>,
-
-    /// Hidden extent inputs for bounded dynamic input dimensions.
-    input_dimensions: Vec<PersistentBoundaryDimension>,
-
-    /// Hidden extent outputs for bounded dynamic output dimensions.
-    output_dimensions: Vec<PersistentBoundaryDimension>,
-
-    /// Number of leading program outputs exposed in the public result.
-    output_count: u64,
-
-    /// External reference binding recipes without live reference handles.
-    reference_states: Vec<PersistentReferenceState>,
-
-    /// Whether the executable requires the host runtime assertion handler.
-    requires_assertion_handler: bool,
-
-    /// Canonical runtime contracts resolved against the invoking session.
-    runtime_requirements: Vec<RuntimeRequirement>,
-
-    /// Whether a native ordered I/O slot is present after the array and extent slots.
-    ordered_io: bool,
-
-    /// Whether completion includes unordered I/O without a boundary slot.
-    unordered_io: bool,
-
-    /// Whether every ordered I/O occurrence is `DeviceOrderedIo`, permitting per-device execution.
-    device_ordered_io: bool,
-
-    /// Version of the hidden effect calling convention.
-    effect_abi_version: u32,
-
-    /// Donation flags for public inputs.
-    donation_flags: &'o [bool],
-
-    /// Number of leading program inputs supplied by captures.
-    capture_count: u64,
-
-    /// Array input shardings in executable order.
-    expected_input_shardings: Vec<PersistentSharding>,
-
-    /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
-    output_shardings: Vec<PersistentSharding>,
-
-    /// Whether executions commit each program output whatever the commitment of their inputs. Lowerings of the same
-    /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
-    /// as the identity but commits the output.
-    committed_outputs: &'o [bool],
-
-    /// Concrete compilation and execution mesh.
-    mesh: PersistentDeviceMesh,
-
-    /// PJRT device kinds in the concrete mesh order.
-    device_kinds: &'o [String],
-
-    /// Exact execution facts for selected kernels, absent for ordinary executables.
-    kernel_execution_facts: Option<&'o [u8]>,
-
-    /// PJRT platform name that must match the loading client.
-    platform_name: &'o str,
-
-    /// PJRT platform version that must match the loading client.
-    platform_version: &'o str,
-
-    /// Exact Ryft, OpenXLA, and JAX build identity required when loading.
-    compiler_identity: &'o str,
-
-    /// Process-level XLA flags required when loading.
-    xla_flags: &'o str,
-}
-
-/// Encodes compilation options deterministically even though Prost represents protobuf maps as randomly seeded
-/// `HashMap`s. Map entries are removed from a clone before normal protobuf encoding and appended as records that are
-/// delimited by lengths, qualified by paths, and sorted by their encoded keys and values.
-pub(crate) fn canonical_compilation_options_bytes(options: &CompilationOptions) -> Vec<u8> {
-    /// Appends one sorted protobuf map record with an explicit path and length delimiters.
-    fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
-        entries.sort_unstable();
-        output.extend_from_slice(&(path.len() as u64).to_le_bytes());
-        output.extend_from_slice(path);
-        output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-        for (key, value) in entries {
-            output.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            output.extend_from_slice(key.as_slice());
-            output.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            output.extend_from_slice(value.as_slice());
-        }
-    }
-
-    /// Removes tuning knobs from a protobuf algorithm key and appends their sorted canonical record.
-    fn drain_algorithm_map(output: &mut Vec<u8>, path: &[u8], algorithm: &mut ryft_pjrt::protos::AutoTuneAlgorithmKey) {
-        append_record(
-            output,
-            path,
-            std::mem::take(&mut algorithm.tuning_knobs)
-                .into_iter()
-                .map(|(key, value)| (key.to_le_bytes().to_vec(), value.to_le_bytes().to_vec()))
-                .collect(),
-        );
-    }
-
-    let mut options = options.clone();
-    let mut maps = Vec::new();
-    append_record(
-        &mut maps,
-        b"compilation.environment_option_overrides",
-        std::mem::take(&mut options.environment_option_overrides)
-            .into_iter()
-            .map(|(key, value)| (key.into_bytes(), value.encode_to_vec()))
-            .collect(),
-    );
-    if let Some(debug_options) =
-        options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
-    {
-        append_record(
-            &mut maps,
-            b"executable.debug.analytical_latency_estimator",
-            std::mem::take(&mut debug_options.xla_gpu_analytical_latency_estimator_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-        append_record(
-            &mut maps,
-            b"executable.debug.experimental_cost_model_gemm_tiling",
-            std::mem::take(&mut debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-        append_record(
-            &mut maps,
-            b"executable.debug.backend_extra_options",
-            std::mem::take(&mut debug_options.xla_backend_extra_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-    }
-    if let Some(target) = options.target_config.as_mut() {
-        if let Some(device) = target.gpu_device_information.as_mut() {
-            for (name, description) in [
-                (b"target.device.scalar_rates".as_slice(), device.scalar_unit_description.as_mut()),
-                (b"target.device.matrix_rates".as_slice(), device.matrix_unit_description.as_mut()),
-            ] {
-                if let Some(description) = description {
-                    append_record(
-                        &mut maps,
-                        name,
-                        std::mem::take(&mut description.rate_information)
-                            .into_iter()
-                            .map(|(key, value)| (key.to_le_bytes().to_vec(), value.encode_to_vec()))
-                            .collect(),
-                    );
-                }
-            }
-        }
-        if let Some(autotune_results) = target.autotune_results.as_mut() {
-            for (index, entry) in autotune_results.results.iter_mut().enumerate() {
-                let Some(result) = entry.result.as_mut() else {
-                    continue;
-                };
-                if let Some(AutoTuneResultKey::Algorithm(algorithm)) = result.key.as_mut() {
-                    drain_algorithm_map(&mut maps, format!("target.autotune.{index}.algorithm").as_bytes(), algorithm);
-                }
-                if let Some(AutoTuneReferenceKey::ReferenceAlgorithm(algorithm)) =
-                    result.failure.as_mut().and_then(|failure| failure.key.as_mut())
-                {
-                    drain_algorithm_map(
-                        &mut maps,
-                        format!("target.autotune.{index}.reference_algorithm").as_bytes(),
-                        algorithm,
-                    );
-                }
-            }
-        }
-    }
-
-    let protobuf = options.encode_to_vec();
-    let mut bytes = b"RYFT_XLA_COMPILATION_OPTIONS_V1".to_vec();
-    bytes.extend_from_slice(&(protobuf.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(protobuf.as_slice());
-    bytes.extend_from_slice(maps.as_slice());
-    bytes
+    /// Identity of the target and of the compiler that the executable is compiled for.
+    identity: &'o TargetIdentity,
 }
 
 /// Applies input sharding declarations and optional executable bucketing, without inspecting runtime values.
@@ -790,7 +578,7 @@ mod tests {
         ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding, ShardingDimension, Sin, StaticShape,
         ValueProjection, batch_in_parent, differentiate_in_parent_at,
     };
-    use ryft_pjrt::protos::{CompilationOptions, DebugOptions, ExecutableCompilationOptions, OptionOverride};
+
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
@@ -1206,11 +994,12 @@ mod tests {
         assert_eq!(session.persistent_cache_key(&key), Some(key.canonical_bytes.to_vec()));
         let decoded: serde_json::Value = serde_json::from_slice(&key.canonical_bytes).unwrap();
         assert_eq!(decoded["schema_version"], PERSISTENT_KEY_SCHEMA_VERSION);
-        assert_eq!(decoded["runtime_requirements"], serde_json::json!([]));
-        assert_eq!(decoded["compiler_identity"], COMPILER_IDENTITY.as_str());
-        assert!(decoded["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::XLA_COMMIT));
-        assert!(decoded["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::JAX_COMMIT));
-        assert_eq!(decoded["platform_name"], client.platform_name().unwrap().as_ref());
+        assert_eq!(decoded["invocation"]["runtime_requirements"], serde_json::json!([]));
+        let identity = &decoded["identity"];
+        assert_eq!(identity["compiler_identity"], COMPILER_IDENTITY.as_str());
+        assert!(identity["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::XLA_COMMIT));
+        assert!(identity["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::JAX_COMMIT));
+        assert_eq!(identity["platform_name"], client.platform_name().unwrap().as_ref());
         assert!(decoded["compilation_options"].as_array().is_some_and(|bytes| !bytes.is_empty()));
         assert!(decoded["stable_hlo"].as_str().is_some_and(|module| module.contains("stablehlo.sine")));
     }
@@ -1269,7 +1058,10 @@ mod tests {
         let placed = lower(memory_placement);
         let identity = lower(|x| x);
         assert_eq!(placed.stable_hlo(), identity.stable_hlo());
-        assert_eq!((placed.committed_outputs(), identity.committed_outputs()), (&[true][..], &[false][..]));
+        assert_eq!(
+            (placed.invocation().committed_outputs(), identity.invocation().committed_outputs()),
+            (&[true][..], &[false][..])
+        );
         assert!(session.compilation_key(&placed).unwrap() != session.compilation_key(&identity).unwrap());
 
         // An eager call therefore commits the outputs of each function as its direct execution does, whichever of the
@@ -1643,33 +1435,6 @@ mod tests {
         let canonical = |r#type: &ArrayType| canonical_boundary_types(std::slice::from_ref(r#type), &[]);
         assert_eq!(canonical(&shared), canonical(&shared_renamed));
         assert_ne!(canonical(&shared), canonical(&independent));
-    }
-
-    #[test]
-    fn test_canonical_compilation_options_bytes() {
-        let mut left = CompilationOptions::default();
-        left.environment_option_overrides.insert("z".into(), OptionOverride::default());
-        left.environment_option_overrides.insert("a".into(), OptionOverride::default());
-        left.executable_build_options = Some(ExecutableCompilationOptions {
-            debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("z".into(), "2".into()), ("a".into(), "1".into())].into_iter().collect(),
-                ..DebugOptions::default()
-            }),
-            ..ExecutableCompilationOptions::default()
-        });
-        let mut right = CompilationOptions::default();
-        right.environment_option_overrides.insert("a".into(), OptionOverride::default());
-        right.environment_option_overrides.insert("z".into(), OptionOverride::default());
-        right.executable_build_options = Some(ExecutableCompilationOptions {
-            debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("a".into(), "1".into()), ("z".into(), "2".into())].into_iter().collect(),
-                ..DebugOptions::default()
-            }),
-            ..ExecutableCompilationOptions::default()
-        });
-
-        assert_eq!(left, right);
-        assert_eq!(canonical_compilation_options_bytes(&left), canonical_compilation_options_bytes(&right));
     }
 
     #[test]

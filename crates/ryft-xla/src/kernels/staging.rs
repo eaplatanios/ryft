@@ -3455,6 +3455,7 @@ pub(crate) mod tests {
             session
                 .lower_program(&program, 0, &Options::new(mesh.clone()))
                 .unwrap()
+                .invocation()
                 .kernel_execution_facts()
                 .is_some()
         };

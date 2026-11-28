@@ -41,7 +41,7 @@ use crate::arrays::host::{
 };
 use crate::arrays::shards::ArrayShard;
 use crate::arrays::{Array, ArrayError};
-use crate::compilation::domains::captured_type;
+use crate::compilation::placements::captured_type;
 use crate::devices::{PjrtDeviceExtension, devices_span_processes};
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
 use crate::{CompileTracer, Error, FromPjrt, Session, Value};

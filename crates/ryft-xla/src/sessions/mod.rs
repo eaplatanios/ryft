@@ -123,8 +123,8 @@ use ryft_pjrt::{Client, ClientOptions, Error as PjrtError, MemoryStatistics, Plu
 use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devices};
 use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::statistics::ArrayTracker;
-use crate::compilation::domains::{captured_type, placed_constant};
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
+use crate::compilation::placements::{captured_type, imported_constant, placed_constant};
 use crate::compilation::programs::EagerDispatchProgram;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -2459,11 +2459,12 @@ impl Context for Session {
         // committed, as JAX commits the output of an eager operation on a committed array, or when the program runs on
         // more than one device (refer to `Array::commit_if`). Capture order and cache hits preserve that commitment.
         // An operation with regions also commits its outputs when a region requests a placement (refer to
-        // `CompiledProgram::committed_outputs`), as an execution of a compiled function commits them and as JAX commits
-        // the output of a `lax.cond` whose branches place their values. The outputs of a call are committed exactly as
-        // its decision states (refer to `CallEagerExtension::eager_decision`), so that neither the mesh of this session
-        // nor a capture commits them. The commitment of the outputs of an operation without regions follows its inputs
-        // alone, even when the operation is itself a placement request (e.g., a sharding constraint).
+        // `InvocationMetadata::committed_outputs`), as an execution of a compiled function commits them and as JAX
+        // commits the output of a `lax.cond` whose branches place their values. The outputs of a call are committed
+        // exactly as its decision states (refer to `CallEagerExtension::eager_decision`), so that neither the mesh of
+        // this session nor a capture commits them. The commitment of the outputs of an operation without regions
+        // follows its inputs alone, even when the operation is itself a placement request (e.g., a sharding
+        // constraint).
         let mut logical_inputs = compiled
             .constants
             .iter()
@@ -3127,7 +3128,7 @@ pub struct ThroughSession;
 impl ImportingContext<Session, ThroughSession> for TracingContext<Constant, Operation, Constant> {
     #[inline]
     fn import(&self, value: Value) -> Result<Self::Value, ProgramError> {
-        self.lift(crate::compilation::domains::imported_constant(value, self.capture_placement())?)
+        self.lift(imported_constant(value, self.capture_placement())?)
     }
 }
 
@@ -3137,7 +3138,7 @@ where
 {
     #[inline]
     fn import(&self, value: Value) -> Result<Self::Value, ProgramError> {
-        self.lift(crate::compilation::domains::imported_constant(value, self.capture_placement())?)
+        self.lift(imported_constant(value, self.capture_placement())?)
     }
 }
 
@@ -3147,7 +3148,7 @@ impl ImportingContext<Session, ThroughSession> for NestedTracingContext<Session>
         // The regions of an eager operation (e.g., the branches of an eager `condition`) are traced in a context nested
         // directly in a session, which holds runtime values rather than a capture table, so an array that such a region
         // imports (e.g., a capture of a compiled function that the region calls) enters it as a session constant too.
-        self.lift(crate::compilation::domains::imported_constant(value, self.capture_placement())?)
+        self.lift(imported_constant(value, self.capture_placement())?)
     }
 }
 
@@ -8809,7 +8810,7 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|key| cache.get(key))
             .map(|entry| match &entry.program {
-                EagerDispatchProgram::Local(program) => program.expected_input_shardings().to_vec(),
+                EagerDispatchProgram::Local(program) => program.invocation().expected_input_shardings().to_vec(),
                 EagerDispatchProgram::Remote(_) => {
                     panic!("an eager program on the local client must have an executable")
                 }
@@ -9689,8 +9690,8 @@ pub(crate) mod tests {
                 .iter()
                 .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
         );
-        assert!(lowered.kernel_execution_facts().is_some());
-        assert!(!lowered.boundary_mapping().has_effects());
+        assert!(lowered.invocation().kernel_execution_facts().is_some());
+        assert!(!lowered.invocation().boundary_mapping().has_effects());
 
         let compiled = session.compile_program(&lowered).unwrap();
         let input = Array::from_host_buffer(&session, scalar, None, None, 42i32.to_ne_bytes()).unwrap();

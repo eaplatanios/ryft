@@ -3,10 +3,12 @@
 //! This module mirrors [`ryft_core::compilation`]. [`functions`] holds the typed entry points (i.e., [`stage`],
 //! [`compile`], and [`jit`]) and the function handles that they return. [`domains`] implements the lifecycle of
 //! [`ryft_core::CompilationDomain`] for the session, which lowers a staged program into a [`LoweredProgram`] and
-//! compiles it into a [`CompiledProgram`]. [`options`] configures a compilation, [`keys`] identifies retained
-//! specializations and cached artifacts, [`persistence`] serializes compiled programs, [`analysis`] exposes compiler
-//! diagnostics, and [`profile_guided`] recompiles a function from execution profiles. Compilation and StableHLO
-//! export share placement preparation and analysis through the [`lowering`](crate::lowering) module.
+//! compiles it into a [`CompiledProgram`], both of which are defined in [`programs`] together with the invocation
+//! contract that they share. [`placements`] holds the rules by which lowering places the inputs, the captures, and the
+//! outputs of an executable. [`options`] configures a compilation, [`keys`] identifies retained specializations and
+//! cached artifacts, [`persistence`] serializes compiled programs, [`analysis`] exposes compiler diagnostics, and
+//! [`profile_guided`] recompiles a function from execution profiles. Compilation and StableHLO export share placement
+//! preparation and analysis through the [`lowering`](crate::lowering) module.
 
 // TODO(eaplatanios): Review this module.
 
@@ -18,11 +20,11 @@ pub mod functions;
 pub mod keys;
 pub mod options;
 pub mod persistence;
+pub mod placements;
 pub mod profile_guided;
 pub mod programs;
 
 pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis, OptimizedProgram};
-pub use domains::with_input_shardings;
 pub use functions::{
     CompileTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
     StatefulCompileTracer, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue, compile,
@@ -31,6 +33,7 @@ pub use functions::{
 };
 pub use keys::{CompilationKey, DispatchKey};
 pub use options::{FeedbackDirectedProfile, InputBoundBucketing, Options};
+pub use placements::with_input_shardings;
 pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,

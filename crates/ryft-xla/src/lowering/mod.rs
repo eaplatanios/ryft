@@ -35,7 +35,7 @@
 //!
 //! [`RaggedDotLoweringStrategy`] selects how a compilation lowers ragged dots.
 //! [`ProgramLoweringOptions::with_lowering_rule`] replaces the lowering of the instructions of one operation with a
-//! [`LoweringRule`], which sees each instruction through an [`InstructionLowerer`] and therefore applies to every
+//! [`LoweringRule`], which sees each instruction through a [`LoweringRuleContext`] and therefore applies to every
 //! operation family of the module. [`ProgramLoweringOptions::with_target_platforms`] lowers one module for several
 //! platforms. Its entry function takes a platform index as its last input and calls the body of the platform that the
 //! index selects, and [platforms](MlirProgram::platforms) on which the program lowers alike share one body.
@@ -134,32 +134,33 @@ pub enum RaggedDotLoweringStrategy {
 
 /// Operations that can be lowered to StableHLO for XLA compilation. In [`Self::lower`], `Self` is the operation being
 /// lowered. Its [`CoreOperation`](ryft_core::Operation) contract determines `Self::Type`, the type of its input and
-/// output descriptors. For example, an array operation receives [`ArrayType`] descriptors, and a first-class dimension
-/// operation receives [`DimensionType`](ryft_core::DimensionType) descriptors. `0` is the enclosing program's operation
-/// family, which [`LoweringContext`] uses to lower attached regions. Both kinds of operation can be lowered inside a
-/// program whose family uses [`Type`].
+/// output descriptors. For example, an array operation receives [`ArrayType`](ryft_core::ArrayType) descriptors, and
+/// a first-class dimension operation receives [`DimensionType`](ryft_core::DimensionType) descriptors. `0` is the
+/// enclosing program's operation family, which [`LoweringContext`] uses to lower attached regions. Both kinds of
+/// operation can be lowered inside a program whose family uses [`Type`].
 ///
-/// Families such as [`ArrayOperation`](ryft_core::ArrayOperation) and [`Operation`] implement this trait by dispatching
-/// each variant to its payload through [`lower_operation_variants`](crate::lower_operation_variants), which also
-/// handles projected and mixed members. Downstream families that meet the bounds of [`ProgramLoweringOperation`]
-/// can lower whole programs through [`ProgramLoweringExtension`].
+/// Families such as [`ArrayOperation`](ryft_core::ArrayOperation) and [`Operation`](crate::Operation) implement this
+/// trait by dispatching each variant to its payload through
+/// [`lower_operation_variants`](crate::lower_operation_variants), which also handles projected and mixed members.
+/// Downstream families that meet the bounds of [`ProgramLoweringOperation`] can lower whole programs through
+/// [`ProgramLoweringExtension`].
 ///
 /// Operations lower attached regions through methods such as [`LoweringContext::lower_region_inline`]. This keeps the
 /// bounds of a family's lowering implementation from depending recursively on its own lowering rules.
 pub trait LowerableOperation: CoreOperation {
-    /// Lowers this operation to one or more StableHLO operations emitted into the block of `lowerer`, returning one
-    /// MLIR value per output.
+    /// Lowers this operation to one or more StableHLO operations emitted into the block of `lowering_context`,
+    /// returning one MLIR value per output.
     ///
     /// # Parameters
     ///
-    ///   - `lowerer`: Lowering state of the instruction applying this operation, with access to attached regions of the
-    ///     enclosing program's operation family, `O`.
+    ///   - `lowering_context`: Lowering state of the instruction applying this operation, with access to attached
+    ///     regions of the enclosing program's operation family, `O`.
     ///   - `input_values`: Lowered MLIR values of the instruction inputs, one per input.
     ///   - `input_types`: Declared types of the instruction inputs, in input order.
     ///   - `output_types`: Declared types of the instruction outputs, in output order.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut LoweringContext<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Self::Type],
         output_types: &[Self::Type],
@@ -173,17 +174,17 @@ pub trait LowerableOperation: CoreOperation {
 /// [`lower_operation_variants`](crate::lower_operation_variants).
 pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
     /// Lowers this operation, applied by an instruction of the parent universe `T`, to one or more StableHLO operations
-    /// emitted into the block of `lowerer`, returning one MLIR value per output.
+    /// emitted into the block of `lowering_context`, returning one MLIR value per output.
     ///
     /// # Parameters
     ///
-    ///   - `lowerer`: Lowering state of the instruction applying this operation.
+    ///   - `lowering_context`: Lowering state of the instruction applying this operation.
     ///   - `input_values`: Lowered MLIR values of the instruction inputs, one per input.
     ///   - `input_types`: Declared parent-universe types of the instruction inputs, in input order.
     ///   - `output_types`: Declared parent-universe types of the instruction outputs, in output order.
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut LoweringContext<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
         output_types: &[T],
@@ -197,9 +198,9 @@ pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
 /// [`NamedCompositeOperation`], because their payloads name the family that holds them.
 ///
 /// The blanket implementation covers every type that meets these bounds, including downstream operation families.
-/// A downstream family that holds another family in a variant (e.g., one that wraps [`Operation`]) must declare
-/// `#[ryft(family)]` on that variant, so that payload projection and [`NamedCompositeOperation`] reach the
-/// operations of the nested family. Lowering passes would otherwise not see its calls and named composites.
+/// A downstream family that holds another family in a variant (e.g., one that wraps [`Operation`](crate::Operation))
+/// must declare `#[ryft(family)]` on that variant, so that payload projection and [`NamedCompositeOperation`] reach
+/// the operations of the nested family. Lowering passes would otherwise not see its calls and named composites.
 pub trait ProgramLoweringOperation:
     LowerableOperation<Type = Type> + OperationPayloadProjection + NamedCompositeOperation
 {
@@ -234,10 +235,10 @@ impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedComp
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Lowering state of one instruction of a program of any operation family, which a [`LoweringRule`] receives. It
-/// exposes what the [`LoweringContext`] of the instruction exposes, together with the operation and the boundary of the
+/// Context in which a [`LoweringRule`] lowers one instruction of a program of any operation family. It exposes what
+/// the [`LoweringContext`] of the instruction exposes, together with the operation and the boundary of the
 /// instruction, without naming the operation family, so that one rule applies to every program of a module.
-pub trait InstructionLowerer<'b, 'c: 'b, 't: 'c> {
+pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// Returns the name of the operation of the instruction.
     fn operation_name(&self) -> &'static str;
 
@@ -292,7 +293,7 @@ pub trait InstructionLowerer<'b, 'c: 'b, 't: 'c> {
     fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
-impl<'b, 'c: 'b, 't: 'c> dyn InstructionLowerer<'b, 'c, 't> + '_ {
+impl<'b, 'c: 'b, 't: 'c> dyn LoweringRuleContext<'b, 'c, 't> + '_ {
     /// Returns the payload of type `P` of the operation of the instruction, if the operation holds one directly or
     /// through a projected member variant, and [`None`] otherwise.
     #[inline]
@@ -301,14 +302,14 @@ impl<'b, 'c: 'b, 't: 'c> dyn InstructionLowerer<'b, 'c, 't> + '_ {
     }
 }
 
-/// [`InstructionLowerer`] of an instruction of the operation family `O`, which pairs the [`LoweringContext`] of the
-/// instruction with its operation and its boundary.
-pub(crate) struct FamilyInstructionLowerer<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
+/// [`LoweringRuleContext`] of an instruction of the operation family `O`, which pairs the [`LoweringContext`] of
+/// the instruction with its operation and its boundary.
+pub(crate) struct FamilyLoweringRuleContext<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
     /// Operation of the instruction.
     pub(crate) operation: &'l O,
 
     /// Lowering state of the instruction.
-    pub(crate) lowerer: &'l mut LoweringContext<'b, 'c, 't, O>,
+    pub(crate) lowering_context: &'l mut LoweringContext<'b, 'c, 't, O>,
 
     /// Lowered MLIR values of the instruction inputs.
     pub(crate) input_values: &'l [ValueRef<'b, 'c, 't>],
@@ -320,8 +321,8 @@ pub(crate) struct FamilyInstructionLowerer<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLow
     pub(crate) output_types: &'l [Type],
 }
 
-impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLowerer<'b, 'c, 't>
-    for FamilyInstructionLowerer<'_, 'b, 'c, 't, O>
+impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c, 't>
+    for FamilyLoweringRuleContext<'_, 'b, 'c, 't, O>
 {
     #[inline]
     fn operation_name(&self) -> &'static str {
@@ -350,37 +351,37 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLowerer<'b, 'c,
 
     #[inline]
     fn block(&self) -> BlockRef<'b, 'c, 't> {
-        self.lowerer.block()
+        self.lowering_context.block()
     }
 
     #[inline]
     fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.lowerer.mlir_context()
+        self.lowering_context.mlir_context()
     }
 
     #[inline]
     fn location(&self) -> LocationRef<'c, 't> {
-        self.lowerer.location()
+        self.lowering_context.location()
     }
 
     #[inline]
     fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.lowerer.require_runtime(requirement)
+        self.lowering_context.require_runtime(requirement)
     }
 
     #[inline]
     fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error> {
-        self.lowerer.require_mesh(mesh)
+        self.lowering_context.require_mesh(mesh)
     }
 
     #[inline]
     fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        self.lowerer.effect_token(effect_class)
+        self.lowering_context.effect_token(effect_class)
     }
 
     #[inline]
     fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
-        self.lowerer.set_effect_token(effect_class, token);
+        self.lowering_context.set_effect_token(effect_class, token);
     }
 
     #[inline]
@@ -389,25 +390,25 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> InstructionLowerer<'b, 'c,
         index: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lowerer.lower_region_inline(index, input_values)
+        self.lowering_context.lower_region_inline(index, input_values)
     }
 
     #[inline]
     fn lower_default(&mut self) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.operation.lower(self.lowerer, self.input_values, self.input_types, self.output_types)
+        self.operation.lower(self.lowering_context, self.input_values, self.input_types, self.output_types)
     }
 }
 
 /// Lowering of the instructions of one operation that replaces the lowering of their operation family for one
-/// module (refer to [`ProgramLoweringOptions::with_lowering_rule`]). A rule sees an instruction through an
-/// [`InstructionLowerer`], so it applies to the instructions of every program that the module lowers, whatever
+/// module (refer to [`ProgramLoweringOptions::with_lowering_rule`]). A rule sees an instruction through a
+/// [`LoweringRuleContext`], so it applies to the instructions of every program that the module lowers, whatever
 /// their operation family is, including the bodies of the private functions of the module.
 pub trait LoweringRule {
-    /// Lowers `instruction` to one or more StableHLO operations emitted into its block, and returns one MLIR value
-    /// per output.
+    /// Lowers the instruction of `context` to one or more StableHLO operations emitted into its block, and returns
+    /// one MLIR value per output.
     fn lower<'b, 'c: 'b, 't: 'c>(
         &self,
-        instruction: &mut dyn InstructionLowerer<'b, 'c, 't>,
+        context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
@@ -511,8 +512,8 @@ pub(crate) fn token_threaded_effects(effects: EffectClasses) -> impl Iterator<It
 /// supports the expansion of [`lower_operation_variants`](crate::lower_operation_variants).
 #[doc(hidden)]
 pub fn lower_projected_operation<'b, 'c: 'b, 't: 'c, U, T, P, O: ProgramLoweringOperation>(
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
     operation: &P,
-    lowerer: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[T],
     output_types: &[T],
@@ -530,7 +531,7 @@ where
     };
     let input_types = project(input_types)?;
     let output_types = project(output_types)?;
-    operation.lower(lowerer, input_values, input_types.as_slice(), output_types.as_slice())
+    operation.lower(lowering_context, input_values, input_types.as_slice(), output_types.as_slice())
 }
 
 /// Dispatches [`LowerableOperation::lower`] for an operation family to the payload of its active variant.
@@ -549,19 +550,19 @@ where
 ///
 /// # Example
 ///
-/// A downstream family that extends [`Operation`] with its own payload:
+/// A downstream family that extends [`Operation`](crate::Operation) with its own payload:
 ///
 /// ```ignore
 /// impl LowerableOperation for MyOperation {
 ///     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 ///         &self,
-///         lowerer: &mut LoweringContext<'b, 'c, 't, O>,
+///         lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
 ///         input_values: &[ValueRef<'b, 'c, 't>],
 ///         input_types: &[Type],
 ///         output_types: &[Type],
 ///     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
 ///         ryft_xla::lower_operation_variants!(
-///             self, MyOperation, lowerer, input_values, input_types, output_types;
+///             self, MyOperation, lowering_context, input_values, input_types, output_types;
 ///             Xla, Custom,
 ///         )
 ///     }
@@ -569,48 +570,48 @@ where
 /// ```
 #[macro_export]
 macro_rules! lower_operation_variants {
-    // Public form: `lower_operation_variants!(operation, Family, lowerer, inputs, input_types, output_types; ...)`.
+    // Public form: `lower_operation_variants!(operation, Family, lowering_context, inputs, input_types, output_types; ...)`.
     (
-        $operation:expr, $family:ident, $lowerer:expr, $inputs:expr, $input_types:expr, $output_types:expr;
+        $operation:expr, $family:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr;
         $($variant:ident $(=> $kind:ident $(($universe:ty))?)?),* $(,)?
     ) => {
         match $operation {
             $(
                 $family::$variant(operation) => $crate::lower_operation_variants!(
-                    @arm operation, $lowerer, $inputs, $input_types, $output_types $(, $kind $(($universe))?)?
+                    @arm operation, $lowering_context, $inputs, $input_types, $output_types $(, $kind $(($universe))?)?
                 ),
             )*
         }
     };
     // Payload lowered at the family's universe.
-    (@arm $payload:ident, $lowerer:expr, $inputs:expr, $input_types:expr, $output_types:expr) => {
-        $crate::LowerableOperation::lower($payload, $lowerer, $inputs, $input_types, $output_types)
+    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr) => {
+        $crate::LowerableOperation::lower($payload, $lowering_context, $inputs, $input_types, $output_types)
     };
     // Projected member payload lowered at its own universe.
-    (@arm $payload:ident, $lowerer:expr, $inputs:expr, $input_types:expr, $output_types:expr, projected($universe:ty)) => {
+    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, projected($universe:ty)) => {
         $crate::lowering::lower_projected_operation::<$universe, _, _, _>(
+            $lowering_context,
             $payload,
-            $lowerer,
             $inputs,
             $input_types,
             $output_types,
         )
     };
     // Mixed member payload lowered at the family's universe.
-    (@arm $payload:ident, $lowerer:expr, $inputs:expr, $input_types:expr, $output_types:expr, member) => {
+    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, member) => {
         $crate::MemberLowerableOperation::lower_in_parent(
             $payload,
-            $lowerer,
+            $lowering_context,
             $inputs,
             $input_types,
             $output_types,
         )
     };
     // Boxed payload lowered at the family's universe.
-    (@arm $payload:ident, $lowerer:expr, $inputs:expr, $input_types:expr, $output_types:expr, boxed) => {
+    (@arm $payload:ident, $lowering_context:expr, $inputs:expr, $input_types:expr, $output_types:expr, boxed) => {
         $crate::LowerableOperation::lower(
             $payload.as_ref(),
-            $lowerer,
+            $lowering_context,
             $inputs,
             $input_types,
             $output_types,
@@ -689,6 +690,7 @@ pub(crate) mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayOperation, ArrayOperations, ArrayType, AtomId, CallOperation, CastOperation, CompositeKey, DataType,
         Device, DeviceMesh, Dimension, DimensionBounds, DimensionVariable, DomainTracingContext, ErasedOperation,
@@ -699,7 +701,6 @@ pub(crate) mod tests {
         ShardMapOptions, Sharding, ShardingDimension, TypeError, Typed, TypedProgram, UnreducedKind, ValueProjection,
         scan,
     };
-
     use ryft_mlir::ValueRef;
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
@@ -986,9 +987,9 @@ pub(crate) mod tests {
     impl LoweringRule for DefaultLoweringRule {
         fn lower<'b, 'c: 'b, 't: 'c>(
             &self,
-            instruction: &mut dyn InstructionLowerer<'b, 'c, 't>,
+            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            instruction.lower_default()
+            context.lower_default()
         }
     }
 
@@ -1305,12 +1306,12 @@ pub(crate) mod tests {
     impl LowerableOperation for BorrowingOperation<'_> {
         fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             &self,
-            lowerer: &mut LoweringContext<'b, 'c, 't, O>,
+            lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
             input_values: &[ValueRef<'b, 'c, 't>],
             input_types: &[Type],
             output_types: &[Type],
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            let _ = (lowerer, input_types, output_types);
+            let _ = (lowering_context, input_types, output_types);
             Ok(self.positions.iter().map(|position| input_values[*position]).collect())
         }
     }

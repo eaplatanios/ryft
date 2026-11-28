@@ -392,7 +392,7 @@ pub struct LoadedKernel {
 impl LoadedKernel {
     /// Borrows the existing session, canonical boundary, and identities for execution coordinated by the host.
     pub(crate) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &[u8]) {
-        (&self.session, self.program.input_types(), self.program.mesh(), &self.identity, &self.execution)
+        (&self.session, self.program.invocation().input_types(), self.program.mesh(), &self.identity, &self.execution)
     }
 
     /// Rejects external effects which cannot be rolled back by discarding functional outputs.

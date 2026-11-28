@@ -24,7 +24,7 @@ use ryft_core::{
     ProgramError, ReadyOrPendingReferenceGuard, ReferenceCompletion as CoreReferenceCompletion,
     ReferenceCompletionBackend, ReferenceError, ReferenceId, ReferenceReplacementPreparation, ReferenceType, Shape,
     Sharding, ShardingDimension, ShardingError, StatefulCompilationDomain, StatefulExecution, Type as CoreType,
-    TypeRefinements, Typed, TypedProgram, UnreducedKind, ValueProjection, validate_reference_boundary,
+    TypeRefinements, Typed, UnreducedKind, ValueProjection, validate_reference_boundary,
 };
 use ryft_pjrt::{
     Buffer, BufferSpecification, BufferType, Error as PjrtError, Execution, ExecutionDeviceInputs, ExecutionFence,
@@ -550,13 +550,18 @@ impl Session {
             program,
             &mut physical_outputs,
             fence.clone(),
-            0..program.all_output_types().len(),
+            0..program.invocation().all_output_types().len(),
             output_assignment,
         )?;
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
         if program.plan().output_plans.is_none() || cfg!(debug_assertions) {
-            validate_compiled_output_refinements(program, &input_refinements, program.all_output_types(), &outputs)?;
+            validate_compiled_output_refinements(
+                program,
+                &input_refinements,
+                program.invocation().all_output_types(),
+                &outputs,
+            )?;
         }
         if physical_outputs.iter().any(Option::is_some) {
             return Err(
@@ -582,8 +587,8 @@ impl Session {
         if program.requires_stateful_call() {
             return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
         }
-        check_count!("input", inputs, program.input_types().len(), ProgramError);
-        for (declared, input) in program.input_types().iter().zip(&inputs) {
+        check_count!("input", inputs, program.invocation().input_types().len(), ProgramError);
+        for (declared, input) in program.invocation().input_types().iter().zip(&inputs) {
             // Array inputs borrow their types, while the array IR type of other inputs is built only to report them.
             match input {
                 Value::Array(array) => validate_input_type(declared, &array.r#type())?,
@@ -599,7 +604,7 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
         let execution = self.execute_compiled_async(program, inputs)?;
-        if execution.output().is_empty() && !program.boundary_mapping().has_effects() {
+        if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
             execution.fence().block_until_ready()?;
         }
         let (outputs, fence) = execution.into_parts();
@@ -611,7 +616,7 @@ impl Session {
     /// effects waits here so failures remain observable.
     pub(crate) fn execute_program(&self, program: &CompiledProgram, inputs: Vec<Array>) -> Result<Vec<Array>, Error> {
         let execution = self.execute_compiled_async(program, inputs)?;
-        if execution.output().is_empty() && !program.boundary_mapping().has_effects() {
+        if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
             // No output array carries the execution fence out of this call, so an asynchronous execution error would
             // otherwise be unobservable. Block here so this synchronous entry point still reports it.
             let (outputs, fence) = execution.into_parts();
@@ -625,7 +630,7 @@ impl Session {
     fn prepare_execution_resources(&self, program: &CompiledProgram) -> Result<ExecutionResources, Error> {
         ensure_effect_dispatch_is_allowed()?;
         self.validate_program_owner(program)?;
-        if program.kernel_execution_facts().is_some() {
+        if program.invocation().kernel_execution_facts().is_some() {
             crate::kernels::distributed::validate_kernel_participants(self.client(), program.mesh())?;
         }
         self.runtimes().prepare(program.runtime_requirements(), program.mesh())
@@ -638,9 +643,9 @@ impl Session {
         inputs: Vec<Array>,
         donation_overrides: &[(usize, bool)],
     ) -> Result<PreparedExecution, Error> {
-        if inputs.len() != program.input_types().len() {
+        if inputs.len() != program.invocation().input_types().len() {
             return Err(Error::from(ProgramError::InvalidInputCount {
-                expected: program.input_types().len(),
+                expected: program.invocation().input_types().len(),
                 actual: inputs.len(),
             }));
         }
@@ -648,11 +653,11 @@ impl Session {
         // (refer to `unread_logical_inputs`), so it is neither checked, nor required to hold buffers, nor waited for,
         // whatever its data type. An erased input of the zero data type that the executable reads is not unread, and
         // its producer is still observed below.
-        let is_unread = |index: usize| program.boundary_mapping().is_unread_input(index);
+        let is_unread = |index: usize| program.invocation().boundary_mapping().is_unread_input(index);
         // Check every input, captures included, before anything observes, erases, converts, or donates it. The session
         // owns the program (refer to `Self::validate_program_owner`).
         let checked = inputs.iter().enumerate().map(|(index, input)| (!is_unread(index)).then_some(input));
-        validate_input_clients(self, checked, program.capture_count())?;
+        validate_input_clients(self, checked, program.invocation().capture_count())?;
         // Outputs are committed when a public input is (refer to `Self::reconstruct_compiled_outputs`), which is
         // decided here, once, for every execution path. An input that the executable never reads (i.e., a capture
         // that the program of an eager call passes on to a callee that never reads it, refer to
@@ -661,11 +666,11 @@ impl Session {
             inputs
                 .iter()
                 .enumerate()
-                .skip(program.capture_count())
+                .skip(program.invocation().capture_count())
                 .filter_map(|(index, input)| (!is_unread(index)).then_some(input))
         };
         let committed = public_inputs().any(Array::is_committed);
-        let locally_assigned = match program.output_device_assignment() {
+        let locally_assigned = match program.invocation().output_device_assignment() {
             OutputDeviceAssignment::FromCaller if committed => {
                 // The committed inputs select the same devices as the executable, by admission below. Where an
                 // uncommitted input must move, it contributes nothing to the assignment of those devices.
@@ -681,7 +686,7 @@ impl Session {
         // the sharding, which is normalized separately at the executable boundary. Inputs that differ, as well as
         // dynamic input types, take the general path below, which also produces the precise diagnostic.
         let static_inputs_match = plan.static_inputs
-            && program.input_types().iter().zip(inputs.iter()).all(|(declared, input)| {
+            && program.invocation().input_types().iter().zip(inputs.iter()).all(|(declared, input)| {
                 let actual = input.r#type();
                 declared.data_type() == actual.data_type()
                     && declared.shape() == actual.shape()
@@ -693,6 +698,7 @@ impl Session {
         } else {
             let actual_input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             let refinement_input_types = program
+                .invocation()
                 .input_types()
                 .iter()
                 .zip(actual_input_types.iter())
@@ -703,7 +709,7 @@ impl Session {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let input_refinements = <ArrayType as CoreType>::Refinements::from_local_declarations(
-                program.input_types().iter(),
+                program.invocation().input_types().iter(),
                 refinement_input_types.iter(),
             )
             .map_err(ProgramError::from)?;
@@ -712,8 +718,8 @@ impl Session {
 
         // Validate the logical public inputs before padding, erasing, donating, or moving any buffers.
         // Captures, including hidden session constants, are placed on the executable's mesh.
-        for (index, input) in inputs.iter().skip(program.capture_count()).enumerate() {
-            if !is_unread(program.capture_count() + index) {
+        for (index, input) in inputs.iter().skip(program.invocation().capture_count()).enumerate() {
+            if !is_unread(program.invocation().capture_count() + index) {
                 validate_committed_input_devices(input, index, program.mesh())?;
             }
         }
@@ -726,19 +732,19 @@ impl Session {
         // receives such an input as its declared type states. A capture that the executable never reads is not
         // admitted.
         for (index, (input, physical_index)) in
-            inputs.iter().zip(program.boundary_mapping().input_mapping()).enumerate()
+            inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
         {
             match physical_index {
                 Some(physical_index) => {
-                    let expected = &program.expected_input_shardings()[*physical_index];
-                    validate_input_reduction(input, expected, index, program.capture_count())?;
+                    let expected = &program.invocation().expected_input_shardings()[*physical_index];
+                    validate_input_reduction(input, expected, index, program.invocation().capture_count())?;
                 }
                 None if input.sharding().unreduced_axes().is_empty() || is_unread(index) => {}
                 None => {
-                    let expected = program.input_types()[index].sharding().cloned().unwrap_or_else(|| {
+                    let expected = program.invocation().input_types()[index].sharding().cloned().unwrap_or_else(|| {
                         Sharding::replicated(input.sharding().mesh().clone(), input.sharding().rank())
                     });
-                    validate_input_reduction(input, &expected, index, program.capture_count())?;
+                    validate_input_reduction(input, &expected, index, program.invocation().capture_count())?;
                 }
             }
         }
@@ -746,7 +752,7 @@ impl Session {
         // Erased inputs of the zero data type have no buffers through which PJRT could order consumer work after their
         // producers. Observe completion before dropping those inputs, including before any consumer effects run.
         for (index, (input, physical_index)) in
-            inputs.iter().zip(program.boundary_mapping().input_mapping()).enumerate()
+            inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
         {
             if physical_index.is_none() && !is_unread(index) {
                 input.block_until_ready()?;
@@ -755,7 +761,7 @@ impl Session {
 
         // Without hidden extent scalars, physical inputs are a projection of the logical inputs, which is the identity
         // for most programs. Bounded dynamic inputs are padded to their physical bounds instead.
-        let inputs = if program.boundary_mapping().input_dimensions().is_empty() {
+        let inputs = if program.invocation().boundary_mapping().input_dimensions().is_empty() {
             if plan.physical_input_logical_indices.iter().copied().eq(0..inputs.len()) {
                 inputs
             } else {
@@ -775,12 +781,12 @@ impl Session {
             // not introduce a pending reduction below the bound"). Such an input is rejected here, from global facts
             // alone, so every process rejects it alike, before any input is placed.
             for (logical_input_index, (input, physical_index)) in
-                inputs.iter().zip(program.boundary_mapping().input_mapping()).enumerate()
+                inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
             {
                 let Some(physical_index) = physical_index else {
                     continue;
                 };
-                let expected = &program.expected_input_shardings()[*physical_index];
+                let expected = &program.invocation().expected_input_shardings()[*physical_index];
                 let actual_shape = actual_input_types[logical_input_index].static_shape();
                 let bound_shape = plan.physical_input_types[*physical_index].static_shape();
                 if let (Some(actual_shape), Some(bound_shape)) = (actual_shape, bound_shape)
@@ -805,11 +811,11 @@ impl Session {
             }
             let inputs = inputs
                 .into_iter()
-                .zip(program.boundary_mapping().input_mapping())
+                .zip(program.invocation().boundary_mapping().input_mapping())
                 .map(|(input, physical_index)| match physical_index {
                     Some(physical_index) if !input.data_type().is_zero() => self.reshard_input_if_needed(
                         program.mesh(),
-                        &program.expected_input_shardings()[*physical_index],
+                        &program.invocation().expected_input_shardings()[*physical_index],
                         input,
                     ),
                     _ => Ok(input),
@@ -817,8 +823,8 @@ impl Session {
                 .collect::<Result<Vec<_>, Error>>()?;
             self.materialize_bounded_dynamic_inputs(
                 program.mesh(),
-                program.boundary_mapping(),
-                program.input_types(),
+                program.invocation().boundary_mapping(),
+                program.invocation().input_types(),
                 actual_input_types.as_slice(),
                 inputs,
             )?
@@ -828,7 +834,8 @@ impl Session {
         } else {
             inputs
         };
-        let mut inputs = self.reshard_inputs_if_needed(program.mesh(), program.expected_input_shardings(), inputs)?;
+        let mut inputs =
+            self.reshard_inputs_if_needed(program.mesh(), program.invocation().expected_input_shardings(), inputs)?;
         // A logical input without a layout constraint admits any physical representation. Match the compiled
         // signature before handing buffers to PJRT, which otherwise reads their storage in its expected order. A
         // declared layout that differs from the expected one always needs a conversion, and an input without a
@@ -866,8 +873,8 @@ impl Session {
         let donation_flags = if donation_overrides.is_empty() {
             plan.default_donation_flags.clone()
         } else {
-            let mut logical_donation_flags = std::iter::repeat_n(false, program.capture_count())
-                .chain(program.donation_flags().iter().copied())
+            let mut logical_donation_flags = std::iter::repeat_n(false, program.invocation().capture_count())
+                .chain(program.invocation().donation_flags().iter().copied())
                 .collect::<Vec<_>>();
             for &(logical_input_index, donation) in donation_overrides {
                 let flag = logical_donation_flags.get_mut(logical_input_index).ok_or_else(|| {
@@ -878,8 +885,9 @@ impl Session {
                 *flag = donation;
             }
             let mut donation_flags =
-                program.boundary_mapping().select_input_entries(logical_donation_flags.as_slice())?;
-            donation_flags.extend(std::iter::repeat_n(false, program.boundary_mapping().input_dimensions().len()));
+                program.invocation().boundary_mapping().select_input_entries(logical_donation_flags.as_slice())?;
+            donation_flags
+                .extend(std::iter::repeat_n(false, program.invocation().boundary_mapping().input_dimensions().len()));
             for (donation, input_type) in donation_flags.iter_mut().zip(plan.physical_input_types.iter()) {
                 if input_type.data_type().is_zero() {
                     *donation = false;
@@ -892,7 +900,7 @@ impl Session {
             addressable_device_ids: Arc::clone(&plan.addressable_device_ids),
             donation_flags,
             input_refinements,
-            physical_output_count: program.boundary_mapping().output_array_count(),
+            physical_output_count: program.invocation().boundary_mapping().output_array_count(),
             output_assignment: OutputAssignment { committed, locally_assigned },
         })
     }
@@ -921,7 +929,7 @@ impl Session {
         if let Err(error) = ensure_effect_dispatch_is_allowed() {
             return StatefulExecution::ready(Err(error));
         }
-        if program.reference_states().is_empty() {
+        if program.invocation().reference_states().is_empty() {
             // A reference-free invocation binds no holders, but the completion contract still promises that awaiting
             // the result observes completion of the whole invocation, so the execution fence rides along as the
             // completion.
@@ -935,17 +943,18 @@ impl Session {
             };
         }
         let prepared = (|| -> Result<_, Error> {
-            check_count!("input", inputs, program.input_types().len(), ProgramError);
+            check_count!("input", inputs, program.invocation().input_types().len(), ProgramError);
             let reference_state_input_indices = program
+                .invocation()
                 .reference_states()
                 .iter()
-                .map(|state| state.source().flat_input_index(program.capture_count()))
+                .map(|state| state.source().flat_input_index(program.invocation().capture_count()))
                 .collect::<Result<Vec<_>, _>>()?;
 
             // Discharge retains each reference's position but replaces its type with the referent's array type.
             // The compiled binding table restores that distinction without a signature supplied by the caller. Its
             // indices are validated in increasing order during lowering and persistent executable restoration.
-            for (index, (declared, input)) in program.input_types().iter().zip(&inputs).enumerate() {
+            for (index, (declared, input)) in program.invocation().input_types().iter().zip(&inputs).enumerate() {
                 let expects_reference = reference_state_input_indices.binary_search(&index).is_ok();
                 match (expects_reference, input) {
                     (false, Value::Array(array)) => validate_input_type(declared, &array.r#type())?,
@@ -967,10 +976,11 @@ impl Session {
                 }
             }
 
-            let (captures, public_inputs) = inputs.split_at(program.capture_count().min(inputs.len()));
+            let (captures, public_inputs) = inputs.split_at(program.invocation().capture_count().min(inputs.len()));
             validate_reference_boundary(public_inputs.iter(), captures.iter()).map_err(ProgramError::from)?;
-            let mut bindings =
-                Vec::<(ReferenceId, ArrayReference<Array>)>::with_capacity(program.reference_states().len());
+            let mut bindings = Vec::<(ReferenceId, ArrayReference<Array>)>::with_capacity(
+                program.invocation().reference_states().len(),
+            );
             for &logical_input_index in &reference_state_input_indices {
                 let reference = match inputs.get(logical_input_index) {
                     Some(Value::Reference(reference)) => reference.handle(),
@@ -984,15 +994,16 @@ impl Session {
                     }
                     None => {
                         return Err(ProgramError::InvalidInputCount {
-                            expected: program.input_types().len(),
+                            expected: program.invocation().input_types().len(),
                             actual: inputs.len(),
                         }
                         .into());
                     }
                 };
-                let physical_input_index = program.boundary_mapping().input_mapping()[logical_input_index].unwrap();
-                let expected_sharding = &program.expected_input_shardings()[physical_input_index];
-                let declared_type = &program.input_types()[logical_input_index];
+                let physical_input_index =
+                    program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
+                let expected_sharding = &program.invocation().expected_input_shardings()[physical_input_index];
+                let declared_type = &program.invocation().input_types()[logical_input_index];
                 let effective_type = if declared_type.sharding().is_some() {
                     declared_type.clone()
                 } else {
@@ -1027,7 +1038,9 @@ impl Session {
                 bindings.iter().enumerate().map(|(index, (id, _))| (*id, index)).collect::<BTreeMap<_, _>>();
 
             let mut mutated_outputs = BTreeMap::new();
-            for (state, &logical_input_index) in program.reference_states().iter().zip(&reference_state_input_indices) {
+            for (state, &logical_input_index) in
+                program.invocation().reference_states().iter().zip(&reference_state_input_indices)
+            {
                 let Value::Reference(reference) = &inputs[logical_input_index] else {
                     unreachable!("reference bindings were validated before holder acquisition")
                 };
@@ -1211,10 +1224,11 @@ impl Session {
                     program,
                     &mut physical_outputs,
                     fence.clone(),
-                    program.output_count()..program.all_output_types().len(),
+                    program.invocation().output_count()..program.invocation().all_output_types().len(),
                     output_assignment,
                 )?;
-                let mut hidden_outputs = (program.output_count()..program.all_output_types().len())
+                let mut hidden_outputs = (program.invocation().output_count()
+                    ..program.invocation().all_output_types().len())
                     .zip(hidden_outputs)
                     .collect::<BTreeMap<_, _>>();
                 if replacement_transactions.len() != mutated_outputs.len() {
@@ -1292,7 +1306,7 @@ impl Session {
                     program,
                     &mut physical_outputs,
                     fence,
-                    0..program.output_count(),
+                    0..program.invocation().output_count(),
                     output_assignment,
                 )?;
                 validate_compiled_output_refinements(
@@ -1353,19 +1367,22 @@ impl Session {
     ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
         ensure_effect_dispatch_is_allowed()?;
         let addressable_device_count = arguments.addressable_device_ids().len();
-        let ordered = program.boundary_mapping().has_ordered_io();
+        let ordered = program.invocation().boundary_mapping().has_ordered_io();
         if ordered {
             if !self.target()?.is_fully_addressable_single_process_mesh(program.mesh()) {
                 return Err(ExecutionError::UnsupportedEffectDeviceAssignment.into());
             }
-            if addressable_device_count > 1 && !program.boundary_mapping().has_device_ordered_io() {
+            if addressable_device_count > 1 && !program.invocation().boundary_mapping().has_device_ordered_io() {
                 return Err(ExecutionError::MissingDeviceOrderedEffect.into());
             }
         }
         let devices = ordered.then_some(arguments.addressable_device_ids());
         let mut work = self.reserve_work();
-        let mut reservation =
-            if program.boundary_mapping().has_effects() { Some(self.reserve_effects(devices)?) } else { None };
+        let mut reservation = if program.invocation().boundary_mapping().has_effects() {
+            Some(self.reserve_effects(devices)?)
+        } else {
+            None
+        };
         if reservation.is_some()
             && !input_fences.is_empty()
             && let Err(error) = ExecutionFence::join(input_fences.iter().cloned()).block_until_ready()
@@ -1414,7 +1431,7 @@ impl Session {
             arguments
                 .inputs_by_device()
                 .iter()
-                .all(|inputs| inputs.len() == program.boundary_mapping().executable_input_count())
+                .all(|inputs| inputs.len() == program.invocation().boundary_mapping().executable_input_count())
         );
         #[cfg(test)]
         if tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeSubmission) {
@@ -1437,8 +1454,8 @@ impl Session {
             .then(|| ExecutionFence::join(std::iter::once(fence.clone()).chain(input_fences)));
         // Reference publication must happen after every successful handoff, including a subsequent marshalling error.
         after_submission(joined_fence.as_ref().unwrap_or(&fence));
-        let output_count = program.boundary_mapping().executable_output_count();
-        debug_assert_eq!(array_output_count, program.boundary_mapping().output_array_count());
+        let output_count = program.invocation().boundary_mapping().executable_output_count();
+        debug_assert_eq!(array_output_count, program.invocation().boundary_mapping().output_array_count());
         let invalid_outputs = device_outputs
             .iter()
             .find(|outputs| outputs.outputs.len() != output_count)
@@ -1457,7 +1474,9 @@ impl Session {
                         .iter_mut()
                         .map(|outputs| {
                             Arc::new(
-                                outputs.outputs.remove(program.boundary_mapping().ordered_io_output_index().unwrap()),
+                                outputs
+                                    .outputs
+                                    .remove(program.invocation().boundary_mapping().ordered_io_output_index().unwrap()),
                             )
                         })
                         .collect(),
@@ -1749,7 +1768,7 @@ impl Session {
 
     /// Reconstructs selected logical outputs from one submitted execution's physical buffers. The outputs are
     /// [committed](Array::is_committed) when the assignment records a committed public input. The arrays that the
-    /// program captures never commit them. The outputs that [`CompiledProgram::committed_outputs`] flags (e.g., the
+    /// program captures never commit them. The outputs that `InvocationMetadata::committed_outputs` flags (e.g., the
     /// public outputs of a program that requests a
     /// placement explicitly or of a function compiled for a named mesh, or all of them when the program runs on more
     /// than one device, refer to `commits_public_outputs`) are committed in either case, which both the plain and the
@@ -1763,7 +1782,8 @@ impl Session {
         logical_indices: impl IntoIterator<Item = usize>,
         assignment: OutputAssignment,
     ) -> Result<Vec<Array>, Error> {
-        let committed = |logical_index: usize| assignment.committed || program.committed_outputs()[logical_index];
+        let committed =
+            |logical_index: usize| assignment.committed || program.invocation().committed_outputs()[logical_index];
         let locally_assigned =
             |logical_index| assignment.locally_assigned && logical_index < program.output_types().len();
         // Programs with only static outputs build each output directly from its plan, without querying the returned
@@ -1772,7 +1792,7 @@ impl Session {
             return logical_indices
                 .into_iter()
                 .map(|logical_index| {
-                    let buffers = match program.boundary_mapping().output_mapping()[logical_index] {
+                    let buffers = match program.invocation().boundary_mapping().output_mapping()[logical_index] {
                         Some(physical_index) => {
                             physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
@@ -1795,6 +1815,7 @@ impl Session {
         let scalar_type = ArrayType::scalar(DataType::I64).replicated(program.mesh())?;
         let mut output_extents = BTreeMap::new();
         for output_dimension in program
+            .invocation()
             .boundary_mapping()
             .output_dimensions()
             .iter()
@@ -1836,8 +1857,8 @@ impl Session {
         logical_indices
             .into_iter()
             .map(|logical_index| {
-                let output_type = &program.all_output_types()[logical_index];
-                match program.boundary_mapping().output_mapping()[logical_index] {
+                let output_type = &program.invocation().all_output_types()[logical_index];
+                match program.invocation().boundary_mapping().output_mapping()[logical_index] {
                     Some(physical_index) => {
                         let dimensions = output_type
                             .shape()
@@ -1863,7 +1884,7 @@ impl Session {
                         Ok(Array::from_canonical_addressable_buffers(
                             self,
                             output_type,
-                            Some(program.output_shardings()[logical_index].clone()),
+                            Some(program.invocation().output_shardings()[logical_index].clone()),
                             program.mesh().clone(),
                             physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
@@ -1879,7 +1900,7 @@ impl Session {
                     None => Ok(Array::zero(
                         self,
                         output_type.clone(),
-                        Some(program.output_shardings()[logical_index].clone()),
+                        Some(program.invocation().output_shardings()[logical_index].clone()),
                         program.mesh().clone(),
                     )?
                     .with_execution_fence(fence.clone())
@@ -1971,7 +1992,7 @@ pub(crate) fn validate_input_reduction(
 /// whose runtime array is placed as `sharding`, can enter the executable of that function as its input at `index`,
 /// whose first `capture_count` inputs are captures, by the rule of [`validate_input_reduction`]. The executable
 /// receives a capture as it receives a public input without an input sharding override, which drops a pending reduction
-/// over auto mesh axes (refer to `receivable_input_sharding` in `crate::compilation::domains`), so such a capture is
+/// over auto mesh axes (refer to `receivable_input_sharding` in `crate::compilation::placements`), so such a capture is
 /// rejected with [`ExecutionError::UnreducedAutoAxisCapture`], whatever the mesh of the function. Compilation applies
 /// it before it places a capture on the mesh of the function, because that placement would otherwise complete the
 /// reduction silently, as an execution never does for a public input.
@@ -2138,8 +2159,12 @@ fn validate_compiled_output_refinements(
     outputs: &[Array],
 ) -> Result<(), Error> {
     let mut closed_identities = Vec::new();
-    for (_, identity) in
-        program.input_types().iter().chain(program.all_output_types().iter()).flat_map(CoreType::identities)
+    for (_, identity) in program
+        .invocation()
+        .input_types()
+        .iter()
+        .chain(program.invocation().all_output_types().iter())
+        .flat_map(CoreType::identities)
     {
         if !closed_identities.contains(identity) {
             closed_identities.push(identity.clone());
@@ -3700,7 +3725,7 @@ mod tests {
                 )
                 .unwrap();
             let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-            assert_eq!(lowered.boundary_mapping().input_mapping(), &[None, Some(0)]);
+            assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), &[None, Some(0)]);
             let compiled = session.compile_program(&lowered).unwrap();
             let (event, promise) = client.event(()).unwrap();
             promise.set(Some(ryft_pjrt::Error::invalid_argument("erased producer failed"))).unwrap();

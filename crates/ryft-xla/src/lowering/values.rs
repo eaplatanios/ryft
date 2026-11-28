@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use ryft_core::{
-    Array, ArrayType, CaptureReference, DataType, Dimension, DimensionValue, Memory, ProgramError, Type as CoreType,
-    Typed, Value,
+    Array, ArrayType, CaptureReference, DataType, Dimension, DimensionValue, Memory, Operation as CoreOperation,
+    ProgramError, Type as CoreType, Typed, Value,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
@@ -11,11 +11,11 @@ use ryft_mlir::{
 };
 
 use crate::lowering::LoweringError;
-use crate::lowering::contexts::ProgramLoweringContext;
+use crate::lowering::contexts::LoweringContext;
 use crate::lowering::types::{
     ArrayTypeLoweringExtension, DataTypeLoweringExtension, MemoryLoweringExtension, dimension_extent_to_i64,
 };
-use crate::{ArrayConstant, Constant, Error};
+use crate::{ArrayConstant, Constant, Error, Type};
 
 /// Extends MLIR [`ValueRef`]s with StableHLO operations used by the XLA lowering.
 pub trait ValueRefExtension<'b, 'c: 'b, 't: 'c> {
@@ -273,23 +273,24 @@ impl Constant {
     /// in this scope. Immediate dimension extents are materialized in place, so they are available inside a
     /// `shard_map` manual region as well.
     #[inline]
-    pub(crate) fn lower<'b, 'c: 'b, 't: 'c, B, L>(
+    pub(crate) fn lower<'b, 'c: 'b, 't: 'c, O, B, L>(
         &self,
-        captured_values: &[ValueRef<'b, 'c, 't>],
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'b, 'c, 't, O>,
         block: &mut B,
-        mlir_context: &'c MlirContext<'t>,
         location: L,
     ) -> Result<ValueRef<'b, 'c, 't>, Error>
     where
+        O: CoreOperation<Type = Type>,
         B: Block<'b, 'c, 't>,
         L: Copy + Location<'c, 't>,
     {
         match self {
-            Constant::Captured(value) => value.lower(captured_values),
-            Constant::Session(value) => lowering_context.lower_session_constant(value, captured_values),
+            Constant::Captured(value) => value.lower(lowering_context.captured_values()),
+            Constant::Session(value) => lowering_context.lower_session_constant(value),
             Constant::Dimension(value) => value.lower(block, location),
-            Constant::Boolean(value) => ArrayConstant::Boolean(*value).lower_constant(block, mlir_context, location),
+            Constant::Boolean(value) => {
+                ArrayConstant::Boolean(*value).lower_constant(block, lowering_context.mlir_context(), location)
+            }
         }
     }
 }
@@ -390,6 +391,7 @@ mod tests {
     use ryft_mlir::dialects::builtin::attributes::DenseElementsAttribute;
     use ryft_mlir::dialects::func;
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{ProgramBuilder, dynamic_dimension, test_vector_type, unproject_plain_program};
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::{cpu_client, values_to_bytes};
@@ -795,11 +797,12 @@ mod tests {
         let scalar_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
         let block = context.block(&[(vector_type, location), (scalar_type, location)]);
         let captured_values = [block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
-        let lowering_context = ProgramLoweringContext::new().with_session_constants(std::slice::from_ref(&retained));
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref())
+                .with_session_constants(std::slice::from_ref(&retained))
+                .with_captured_values(&captured_values);
         let mut block_ref = block.as_ref();
-        let mut lower = |constant: Constant| {
-            constant.lower(&captured_values, &lowering_context, &mut block_ref, &context, location).unwrap()
-        };
+        let mut lower = |constant: Constant| constant.lower(&lowering_context, &mut block_ref, location).unwrap();
         let captured = lower(Constant::Captured(CaptureReference::new(0, Type::Array(test_vector_type(2)))));
         let retained = lower(Constant::Session(retained));
         let dimension = lower(Constant::Dimension(DimensionValue::constant(3).unwrap()));

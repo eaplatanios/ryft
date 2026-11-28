@@ -31,7 +31,7 @@ use crate::lowering::sharding::{
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{
-    EffectTokens, FamilyInstructionLowerer, Lowerer, LoweringError, LoweringRule, LoweringRules,
+    EffectTokens, FamilyLoweringRuleContext, LoweringContext, LoweringError, LoweringRule, LoweringRules,
     ProgramLoweringOperation, RaggedDotLoweringStrategy,
 };
 use crate::operations::call::{NamedFunctionKey, plan_call_functions};
@@ -1006,8 +1006,7 @@ where
     // constants in the table, and the entry function binds them to values that require no buffer.
     let module_context = ProgramLoweringContext::new()
         .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy())
-        .with_lowering_rules(options.lowering_rules.clone())
-        .with_session_constants(boundary.session_constants.inputs.iter().chain(&boundary.session_constants.forwarded));
+        .with_lowering_rules(options.lowering_rules.clone());
 
     // The module declares the mesh that the lowered shardings refer to, which is recorded as they are lowered
     // (refer to `ProgramLoweringContext::require_mesh`). The signature shardings are recorded first, so that the
@@ -2124,7 +2123,12 @@ impl ProgramBoundary {
     {
         let Self { boundary_mapping, session_constants, logical_input_types, executable_input_types, .. } = self;
 
+        // The entry function is the outermost scope of its body. It binds the session constants of the boundary,
+        // whose values are the last of its captured values.
         let session_count = session_constants.inputs.len();
+        let entry_context =
+            LoweringContext::<O>::new(lowering_context.clone(), function_block.as_ref(), mlir_context, location)
+                .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded));
         let mut function_block_ref = function_block.as_ref();
         let mut logical_input_values = Vec::with_capacity(logical_input_types.len());
         for (logical_index, array_type) in logical_input_types.iter().enumerate() {
@@ -2206,7 +2210,7 @@ impl ProgramBoundary {
                     let reduced = sharding.clone().with_unreduced_axes(array_type.unreduced_axes().iter().cloned())?;
                     let block = &mut function_block_ref;
 
-                    lowering_context.lower_pending_reduction_constraint(&reduced, value, block, location.as_ref())?
+                    entry_context.lower_pending_reduction_constraint(&reduced, value, block, location.as_ref())?
                 }
                 _ => value,
             };
@@ -2222,7 +2226,7 @@ impl ProgramBoundary {
         // while the leading prefix still serves attached `CaptureReference` constants. No third boundary form exists,
         // so the entry input count must match one of those two shapes exactly. Session constants are not program
         // inputs, so the lifted form omits the trailing session constants of the capture prefix from the entry inputs,
-        // while `capture_values` keeps them as its suffix for `ProgramLoweringContext::lower_session_constant`.
+        // while `capture_values` keeps them as its suffix for `LoweringContext::lower_session_constant`.
         debug_assert!(
             program.input_count() + session_count == logical_input_values.len()
                 || program.input_count() == public_input_values.len(),
@@ -2253,14 +2257,9 @@ impl ProgramBoundary {
             effect_tokens.set(EffectClass::OrderedIo, function_block.argument(index).unwrap().as_ref());
         }
 
-        let logical_outputs = program.lower_inline(
-            &captured_values,
-            input_values,
-            lowering_context,
-            &mut effect_tokens,
-            function_block_ref,
-            location.as_ref(),
-        )?;
+        let mut entry_context = entry_context.with_captured_values(&captured_values).with_effect_tokens(effect_tokens);
+        let logical_outputs = program.lower_inline(&mut entry_context, input_values)?;
+        let effect_tokens = *entry_context.effect_tokens();
 
         let mut executable_outputs = boundary_mapping.select_output_entries(logical_outputs.as_slice())?;
 
@@ -3036,15 +3035,16 @@ pub(crate) trait ProgramInlineLoweringExtension {
     /// Operation family of the program.
     type Operation: ProgramLoweringOperation;
 
-    /// Appends the program body to `block` and returns its flat outputs. Captured constants resolve against
-    /// `captured_values` and the program's input atoms bind to `input_values`. Each instruction inherits its
-    /// location from `location` and its provenance. Calls may use the private functions that the module of
-    /// `lowering_context` plans for their callees. Refer to [`ProgramLoweringContext::shared_function`]
-    /// for more information.
+    /// Appends the program body to the block of `lowering_context` and returns its flat outputs. Captured constants
+    /// resolve against the captured values of `lowering_context` and the program's input atoms bind to `input_values`.
+    /// Each instruction inherits its location from the location of `lowering_context` and its provenance, and
+    /// `lowering_context` holds its regions while it is lowered. The location and the regions that `lowering_context`
+    /// held are put back when the body is lowered. Calls may use the private functions that the module plans for their
+    /// callees. Refer to [`LoweringContext::shared_function`] for more information.
     ///
-    /// Ordered effects consume and update the caller's `effect_tokens` in program order. The caller continues from
-    /// the final token of each chain after the body returns. An instruction that uses the assertion token marks the
-    /// module as requiring the runtime assertion handler.
+    /// Ordered effects consume and update the effect tokens of `lowering_context` in program order. The caller
+    /// continues from the final token of each chain after the body returns. An instruction that uses the assertion
+    /// token marks the module as requiring the runtime assertion handler.
     ///
     /// Shardy needs explicit constraints to preserve pending reductions across most operations. Intermediate values
     /// inherit pending reductions through the emitted operations, since marking a replicated intermediate unreduced
@@ -3056,15 +3056,10 @@ pub(crate) trait ProgramInlineLoweringExtension {
     ///
     /// Returns [`ProgramError::InvalidInputCount`] before emitting any operations when the input count differs from
     /// the program's input count. Propagates errors from lowering constants and instructions.
-    #[allow(clippy::too_many_arguments)]
     fn lower_inline<'b, 'c: 'b, 't: 'c>(
         &self,
-        captured_values: &[ValueRef<'b, 'c, 't>],
+        lowering_context: &mut LoweringContext<'b, 'c, 't, Self::Operation>,
         input_values: &[ValueRef<'b, 'c, 't>],
-        lowering_context: &ProgramLoweringContext,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
@@ -3078,12 +3073,8 @@ where
 
     fn lower_inline<'b, 'c: 'b, 't: 'c>(
         &self,
-        captured_values: &[ValueRef<'b, 'c, 't>],
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
-        lowering_context: &ProgramLoweringContext,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         /// How the emitted operation relates its operand and result shardings.
         #[derive(Copy, Clone, PartialEq, Eq)]
@@ -3097,17 +3088,29 @@ where
         }
 
         let region = self.entry_region_ref();
-        let context = block.context();
-        let target_platform = lowering_context.target_platform();
+        let (block, context) = (lowering_context.block(), lowering_context.mlir_context());
+        let program_context = lowering_context.program().clone();
+        let target_platform = program_context.target_platform();
+        let bound_manual_axes = lowering_context.shared_bound_manual_axes();
+        let bound_manual_axes = bound_manual_axes.as_ref();
         let mut constant_block = block;
-        region.interpret_with(
+
+        // Each instruction is lowered with its own location and regions, and the ones that the context holds for the
+        // instruction that this body belongs to, if any, are put back afterwards. The interpreter lowers constants and
+        // instructions through separate callbacks, one at a time, so they share the context through a cell.
+        let scope_location = lowering_context.location();
+        let scope_regions = lowering_context.replace_regions(Vec::new());
+        let scope = RefCell::new(&mut *lowering_context);
+        let outputs = region.interpret_with(
             input_values.to_vec(),
-            |_, value| value.lower(captured_values, lowering_context, &mut constant_block, context, location),
+            |_, value| value.lower(&**scope.borrow(), &mut constant_block, scope_location),
             |instruction, input_values| {
+                let mut scope = scope.borrow_mut();
+                let lowering_context = &mut **scope;
                 let (input_types, output_types) = region.instruction_boundary_types(instruction);
 
                 // All operations emitted for this instruction inherit its provenance on top of the ambient location.
-                let location = lowering_context.lower_provenance(context, instruction.provenance(), location);
+                let location = program_context.lower_provenance(context, instruction.provenance(), scope_location);
                 let operation = instruction.operation();
 
                 // A named composite with a backend implementation or a shared function needs no copy of its body.
@@ -3130,13 +3133,10 @@ where
                         .collect::<Result<Vec<_>, _>>()?
                 };
 
-                let mut lowerer = Lowerer::new(block, context, location, lowering_context.clone())
-                    .with_regions(regions)
-                    .with_captured_values(captured_values)
-                    .with_effect_tokens(*effect_tokens);
+                lowering_context.replace_location(location);
+                lowering_context.replace_regions(regions);
 
                 let mut block = block;
-                let bound_manual_axes = lowering_context.bound_manual_axes();
 
                 // Every placed value in the program uses the same mesh. An unreduced input names that mesh and means
                 // the operations emitted for this instruction can carry a pending reduction outside manual regions.
@@ -3162,15 +3162,15 @@ where
 
                 // A rule of the module lowers the instruction in place of its operation family (refer to
                 // `ProgramLoweringOptions::with_lowering_rule`).
-                let mut outputs = match lowering_context.lowering_rule(operation.name()) {
-                    Some(rule) => rule.lower(&mut FamilyInstructionLowerer {
+                let mut outputs = match program_context.lowering_rule(operation.name()) {
+                    Some(rule) => rule.lower(&mut FamilyLoweringRuleContext {
                         operation,
-                        lowerer: &mut lowerer,
+                        lowering_context,
                         input_values,
                         input_types: &input_types,
                         output_types: &output_types,
                     })?,
-                    None => operation.lower(&mut lowerer, input_values, &input_types, &output_types)?,
+                    None => operation.lower(lowering_context, input_values, &input_types, &output_types)?,
                 };
 
                 let output_dimensions = if let Some((mesh, anchor)) = intermediate_anchor {
@@ -3553,15 +3553,18 @@ where
                     }
                 }
 
-                if lowerer.effect_tokens.ordered_assertion.is_some() {
-                    lowering_context.require_assertion_handler();
+                if lowering_context.effect_tokens().ordered_assertion().is_some() {
+                    program_context.require_assertion_handler();
                 }
-
-                *effect_tokens = lowerer.effect_tokens;
 
                 Ok(outputs)
             },
-        )
+        );
+
+        lowering_context.replace_location(scope_location);
+        lowering_context.replace_regions(scope_regions);
+
+        outputs
     }
 }
 
@@ -4176,17 +4179,12 @@ fn lower_private_function<'c, 't: 'c, O: ProgramLoweringOperation>(
     for constant in &session_constants.forwarded {
         captured_values.push(constant.r#type().lower_i64_splat(0, &mut function_block_ref, location)?);
     }
-    let lowering_context = lowering_context
-        .clone()
-        .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded));
-    let outputs = program.lower_inline(
-        captured_values.as_slice(),
-        input_values,
-        &lowering_context,
-        &mut EffectTokens::default(),
-        function_block_ref,
-        location,
-    )?;
+
+    let mut function_context =
+        LoweringContext::new(lowering_context.clone(), function_block_ref, mlir_context, location)
+            .with_session_constants(session_constants.inputs.iter().chain(&session_constants.forwarded))
+            .with_captured_values(captured_values.as_slice());
+    let outputs = program.lower_inline(&mut function_context, input_values)?;
 
     function_block_ref.append_operation(func::r#return(outputs.as_slice(), location)?)?;
     let mut function_region = mlir_context.region();
@@ -4214,7 +4212,7 @@ fn lower_private_function<'c, 't: 'c, O: ProgramLoweringOperation>(
 /// along auto mesh axes, which no type records, or [`None`] when `value` is not the result of such a constraint or the
 /// constraint partitions a dimension along a part of an axis. An empty dimension is replicated when it is closed and
 /// unconstrained when it is open.
-/// [Constraints for pending reductions](ProgramLoweringContext::lower_pending_reduction_constraint) record a value's
+/// [Constraints for pending reductions](LoweringContext::lower_pending_reduction_constraint) record a value's
 /// placement along auto mesh axes, so the placement of an input or earlier result can be read directly from the
 /// program.
 fn constrained_dimensions(value: ValueRef<'_, '_, '_>) -> Result<Option<Rc<[ShardingDimension]>>, Error> {
@@ -7751,16 +7749,9 @@ mod tests {
             let left = block.argument(0).unwrap().as_ref();
             let right = block.argument(1).unwrap().as_ref();
             let mut block_ref = block.as_ref();
-            let outputs = program
-                .lower_inline(
-                    &[],
-                    &[left, right],
-                    &ProgramLoweringContext::new(),
-                    &mut EffectTokens::default(),
-                    block_ref,
-                    location.as_ref(),
-                )
-                .unwrap();
+            let mut lowering_context: LoweringContext =
+                LoweringContext::new(ProgramLoweringContext::new(), block_ref, &context, location.as_ref());
+            let outputs = program.lower_inline(&mut lowering_context, &[left, right]).unwrap();
             let multiply = block.operations().unwrap().next().unwrap().unwrap();
             assert_eq!(outputs, vec![multiply.result(0).unwrap().as_ref()]);
             block_ref.append_operation(func::r#return(outputs.as_slice(), location).unwrap()).unwrap();
@@ -7795,14 +7786,9 @@ mod tests {
         let context = MlirContext::new();
         let location = context.unknown_location();
         let block = context.block_with_no_arguments();
-        let result = program.lower_inline(
-            &[],
-            &[],
-            &ProgramLoweringContext::new(),
-            &mut EffectTokens::default(),
-            block.as_ref(),
-            location.as_ref(),
-        );
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+        let result = program.lower_inline(&mut lowering_context, &[]);
         assert_eq!(result.err(), Some(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })));
         assert!(block.is_empty());
     }

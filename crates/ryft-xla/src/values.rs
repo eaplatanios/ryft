@@ -34,7 +34,7 @@ use ryft_core::{
 };
 use ryft_macros::Parameter;
 
-use crate::compilation::domains::relocated_input_type;
+use crate::compilation::placements::relocated_input_type;
 use crate::{Array, RetainedArray, Session};
 
 /// Type of an XLA [`Value`], which is the [`ArrayIrType`] of `ryft-core` used as it is. XLA defines its own values,
