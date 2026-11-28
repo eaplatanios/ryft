@@ -69,7 +69,7 @@ pub use kernels::{
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, DataTypeLoweringExtension, DimensionExtension, EntryShardingOverride,
-    InstructionLowerer, LogicalMeshExtension, LowerableOperation, Lowerer, LoweringError, LoweringRule,
+    LogicalMeshExtension, LowerableOperation, LoweringContext, LoweringError, LoweringRule, LoweringRuleContext,
     MemberLowerableOperation, MemoryLoweringExtension, MlirProgram, MlirProgramBoundaryMapping,
     MlirProgramBoundaryMappingInputDimension, MlirProgramBoundaryMappingOutputDimension, NamedCompositionKey,
     OpenDimensions, PhysicalStoragePadding, ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions,

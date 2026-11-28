@@ -11,13 +11,12 @@ use ryft_mlir::{
     Type as MlirType, TypeRef, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, RegionLoweringExtension};
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::types::{ArrayTypeLoweringExtension, dimension_extent_to_i32, dimension_extent_to_i64};
 use crate::lowering::{EffectTokens, current_or_new_token, token_threaded_effects};
 use crate::operations::assertions::{lower_guard, validates_output_extents};
-use crate::{ArrayTypeExtension, Constant, Error, Lowerer, LoweringError, ProgramLoweringOperation, Type};
+use crate::{ArrayTypeExtension, Constant, Error, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
@@ -26,7 +25,7 @@ pub(crate) mod scan;
 pub(crate) mod select;
 pub(crate) mod r#while;
 
-impl<O: CoreOperation<Type = Type>> Lowerer<'_, '_, '_, O> {
+impl<O: CoreOperation<Type = Type>> LoweringContext<'_, '_, '_, O> {
     /// Validates the instruction boundary of a branch or loop whose regions must agree on the placement of their
     /// inputs and outputs. Shardy cannot enforce that agreement for a value that carries a pending reduction on a mesh
     /// with an auto axis, because the value's type does not record its placement along the auto axis. A loop over a
@@ -47,7 +46,7 @@ impl<O: CoreOperation<Type = Type>> Lowerer<'_, '_, '_, O> {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<(), Error> {
-        let bound_manual_axes = self.lowering_context().bound_manual_axes();
+        let bound_manual_axes = self.bound_manual_axes();
         let unbound = |axis: &str| !bound_manual_axes.iter().any(|bound| bound == axis);
         for r#type in input_types.iter().chain(output_types) {
             let Type::Array(r#type) = r#type else { continue };
@@ -390,45 +389,36 @@ pub(crate) trait ControlFlowRegionLoweringExtension<O: ProgramLoweringOperation>
     /// cannot return the token of any other class, so an advanced token of such a class is reported as a
     /// [`ProgramError::MalformedProgram`] instead of being dropped, which would leave later effects of that class
     /// unordered with respect to the effects of the region.
+    ///
+    /// The region is lowered in the scope of `lowering_context`, whose captured values and manual regions it shares,
+    /// with the MLIR context and the location of `lowering_context`.
     fn lower_control_flow_region<'b, 'c: 'b, 't: 'c>(
         &self,
+        lowering_context: &LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         output_types: &[Type],
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-        captured_values: &[ValueRef<'b, 'c, 't>],
-        lowering_context: &ProgramLoweringContext,
         entry_effect_tokens: EffectTokens<'b, 'c, 't>,
         threaded_effects: EffectClasses,
     ) -> Result<DetachedRegion<'c, 't>, Error>;
 }
 
 impl<O: ProgramLoweringOperation> ControlFlowRegionLoweringExtension<O> for FlatProgram<EagerContext<Constant, O>> {
-    #[allow(clippy::too_many_arguments)]
     fn lower_control_flow_region<'b, 'c: 'b, 't: 'c>(
         &self,
+        lowering_context: &LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         output_types: &[Type],
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-        captured_values: &[ValueRef<'b, 'c, 't>],
-        lowering_context: &ProgramLoweringContext,
         entry_effect_tokens: EffectTokens<'b, 'c, 't>,
         threaded_effects: EffectClasses,
     ) -> Result<DetachedRegion<'c, 't>, Error> {
+        let (mlir_context, location) = (lowering_context.mlir_context(), lowering_context.location());
         let mut region = mlir_context.region();
         let block = mlir_context.block_with_no_arguments();
         {
             let mut block_ref = block.as_ref();
-            let mut region_effect_tokens = entry_effect_tokens;
-            let mut outputs = self.lower_inline(
-                captured_values,
-                input_values,
-                lowering_context,
-                &mut region_effect_tokens,
-                block_ref,
-                location,
-            )?;
+            let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
+            let mut outputs = self.lower_inline(&mut region_context, input_values)?;
+            let region_effect_tokens = *region_context.effect_tokens();
             validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
             // Normalize ordinary outputs before appending tokens so both conditional branches return the instruction's
             // common refined shapes even when their declared dynamic and static output types differ.
@@ -530,12 +520,12 @@ pub(crate) fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
 /// region may return a replicated constant), so propagation could otherwise assign the output a placement other than
 /// the one that its type states. Outputs without a sharding, outputs whose mesh has no explicit axis (e.g., only `Auto`
 /// or `Manual` axes), references, and first-class dimensions remain unconstrained. The constraints are lowered in the
-/// scope of `lowering_context` (refer to [`ProgramLoweringContext::lower_sharding_constraint`]), which excludes the mesh
+/// scope of `lowering_context` (refer to [`LoweringContext::lower_sharding_constraint`]), which excludes the mesh
 /// axes that the enclosing manual regions bind and records the mesh of each constraint as the mesh of the module.
-pub(crate) fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c>(
+pub(crate) fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
     outputs: Vec<ValueRef<'b, 'c, 't>>,
     output_types: &[Type],
-    lowering_context: &ProgramLoweringContext,
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
@@ -570,6 +560,7 @@ mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{Client, Program as PjrtProgram};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{dynamic_dimension, test_vector_type};
     use crate::lowering::types::TypeLoweringExtension;
     use crate::operations::Operation;
@@ -931,15 +922,14 @@ mod tests {
         let input = scalar_type.lower_f64_splat(2.0, &mut block, location).unwrap();
 
         // The regions are rendered inside a conditional, because the program reads its input from the enclosing scope.
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location);
         let lower = || {
             program
                 .lower_control_flow_region(
+                    &lowering_context,
                     &[input],
                     &[scalar_type.clone().into()],
-                    &context,
-                    location,
-                    &[],
-                    &ProgramLoweringContext::new(),
                     EffectTokens::default(),
                     EffectClasses::NONE,
                 )
@@ -982,14 +972,13 @@ mod tests {
         let location = context.unknown_location().as_ref();
         let block = context.block(&[(scalar_type.lower(&context, location).unwrap(), location)]);
         let input = block.as_ref().argument(0).unwrap().as_ref();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
         let lower = |threaded_effects| {
             program.lower_control_flow_region(
+                &lowering_context,
                 &[input],
                 &[scalar_type.clone().into()],
-                &context,
-                location,
-                &[],
-                &ProgramLoweringContext::new(),
                 EffectTokens::default(),
                 threaded_effects,
             )

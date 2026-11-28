@@ -18,19 +18,19 @@ use crate::operations::control_flow::{
     ControlFlowRegionLoweringExtension, lower_explicit_sharding_constraints, lower_refined_region_input,
     lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
 };
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ConditionOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -44,7 +44,7 @@ impl LowerableOperation for ConditionOperation<ArrayType> {
 impl LowerableOperation for ConditionOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -64,10 +64,15 @@ impl LowerableOperation for ConditionOperation<Type> {
         //
         // The program that attaches the condition validated its region and input counts, so a mismatch here is an
         // internal error, reported as the operation's own region contract and input count would report it.
-        lowerer.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
-        self.validate_region_count(lowerer.regions().len())?;
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
-        let (effect_tokens, regions, captured_values, lowering_context) = lowerer.split_effect_tokens();
+        lowering_context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
+        self.validate_region_count(lowering_context.regions().len())?;
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        // The tokens of the enclosing scope are advanced on a copy, which is written back once the conditional is
+        // emitted, so that the branches can read the context while the tokens change.
+        let regions = lowering_context.replace_regions(Vec::new());
+        let mut scope_effect_tokens = *lowering_context.effect_tokens();
+        let effect_tokens = &mut scope_effect_tokens;
         let (true_branch, false_branch) = (&regions[0], &regions[1]);
         let branch_input_types = true_branch.input_types();
         let expected = branch_input_types.len() + 1;
@@ -112,12 +117,9 @@ impl LowerableOperation for ConditionOperation<Type> {
         // refinement, so each branch normalizes its outputs to the condition's output types.
         let [true_branch_region, false_branch_region] = [true_branch, false_branch].map(|branch| {
             branch.lower_control_flow_region(
+                &*lowering_context,
                 &branch_inputs,
                 output_types,
-                context,
-                location,
-                captured_values,
-                lowering_context,
                 entry_effect_tokens,
                 threaded_effects,
             )
@@ -132,8 +134,9 @@ impl LowerableOperation for ConditionOperation<Type> {
         set_threaded_effect_tokens(effect_tokens, threaded_effects, |offset| {
             operation.result(output_count + offset).unwrap().as_ref()
         });
+        *lowering_context.effect_tokens_mut() = scope_effect_tokens;
         let outputs = (0..output_count).map(|index| operation.result(index).unwrap().as_ref()).collect();
-        lower_explicit_sharding_constraints(outputs, output_types, lowering_context, &mut block, location)
+        lower_explicit_sharding_constraints(lowering_context, outputs, output_types, &mut block, location)
     }
 }
 
@@ -1042,14 +1045,15 @@ mod tests {
         let branch = unproject_plain_program(identity_branch(ArrayType::scalar(DataType::F32)));
 
         // The plain array family cannot carry branch regions, so conditions lower only from the array IR family.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(vec![branch.clone(); 2]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![branch.clone(); 2]);
         let expected_message = concat!(
             "higher-order operation `condition` must be stored directly ",
             "in the enclosing backend operation family",
         );
         assert!(matches!(
-            ConditionOperation::<ArrayType>::new().lower(&mut lowerer, &[], &[], &[]),
+            ConditionOperation::<ArrayType>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -1058,10 +1062,11 @@ mod tests {
         ));
 
         // An array IR condition needs exactly one region per branch.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(vec![branch.clone()]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![branch.clone()]);
         assert!(matches!(
-            ConditionOperation::<Type>::new().lower(&mut lowerer, &[], &[], &[]),
+            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::MalformedProgram(message))
@@ -1070,10 +1075,11 @@ mod tests {
         ));
 
         // It also needs the predicate followed by one input per branch input.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(vec![branch; 2]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![branch; 2]);
         assert!(matches!(
-            ConditionOperation::<Type>::new().lower(&mut lowerer, &[], &[], &[]),
+            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),

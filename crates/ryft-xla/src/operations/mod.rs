@@ -53,7 +53,7 @@ use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::lowering::{unsupported_data_derived_dimensions, validate_local_output_placement};
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::{
-    ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, Lowerer, LoweringError,
+    ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,
     ProgramLoweringOperation, Type, lower_operation_variants,
 };
 
@@ -706,7 +706,7 @@ impl_array_ir_operation_conversion!(PrintOperation<Type>);
 impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -716,7 +716,7 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
         // outputs that shard a local dimension over a bound manual mesh axis themselves (refer to
         // `validate_local_output_placement`).
         lower_operation_variants!(
-            self, ArrayOperation, lowerer, input_values, input_types, output_types;
+            self, ArrayOperation, lowering_context, input_values, input_types, output_types;
             Zero, ZeroLike, One, OneLike, Constant, FillLike, Iota, IotaLike,
             Min, Max, Clamp, Sign, Neg, Add, Sub, SaturatingSub,
             Mul, Div, Rem, Pow, Sqrt, Rsqrt, Abs, Sin, Cos, Tan, Tanh, Atan2, Exp, ExpM1, Log, Ln1p, LogAddExp, Logistic, Erf,
@@ -736,13 +736,13 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
 impl LowerableOperation for DimensionOperation<DimensionValue> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         lower_operation_variants!(
-            self, DimensionOperation, lowerer, input_values, input_types, output_types;
+            self, DimensionOperation, lowering_context, input_values, input_types, output_types;
             Constant, Max, Min, Add, Sub, SaturatingSub, Mul, Div, Rem, Pow,
         )
     }
@@ -818,7 +818,7 @@ impl Operation {
 impl LowerableOperation for Operation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -827,10 +827,10 @@ impl LowerableOperation for Operation {
         // exactly once. A nested `shard_map` instead validates its boundary shardings against the enclosing
         // manual axes itself, reporting the more specific `ShardMapError::ShardingNamesEnclosingManualAxis`.
         if !matches!(self, Self::ShardMap(_)) {
-            validate_local_output_placement(self.name(), output_types, lowerer.lowering_context().bound_manual_axes())?;
+            validate_local_output_placement(self.name(), output_types, lowering_context.bound_manual_axes())?;
         }
         lower_operation_variants!(
-            self, Operation, lowerer, input_values, input_types, output_types;
+            self, Operation, lowering_context, input_values, input_types, output_types;
             Kernel,
             Zero => member,
             DynamicOne => member,

@@ -7,17 +7,16 @@
 //! default options read the entry signature from the global input and output types of the program, pass the arrays that
 //! the program imports as hidden inputs that precede its public inputs, and prune the program first. Other options
 //! replace those types, attach `sdy.sharding` attributes to the arguments and results of the entry function, or lower
-//! the program as it is.
-//! [`ProgramLoweringExtension::to_mlir`] returns the [`MlirProgram`], which pairs the module with what executing it
-//! requires. Programs must have their references and mutable state discharged before lowering. Failures that only
-//! lowering can detect are reported as [`LoweringError`]s wrapped in [`Error::Lowering`].
+//! the program as it is. [`ProgramLoweringExtension::to_mlir`] returns the [`MlirProgram`], which pairs the module with
+//! what executing it requires. Programs must have their references and mutable state discharged before lowering.
+//! Failures that only lowering can detect are reported as [`LoweringError`]s wrapped in [`Error::Lowering`].
 //!
 //! # Lowering Custom Operations
 //!
-//! Each operation lowers itself through [`LowerableOperation::lower`], which receives a [`Lowerer`] that exposes the
-//! block receiving the emitted operations, the MLIR context and location, the regions of the instruction, and the
-//! ordered effect token chains of the enclosing lowering scope. Operation families dispatch to the payloads of their
-//! variants through the [`lower_operation_variants`](crate::lower_operation_variants) macro, so downstream crates
+//! Each operation lowers itself through [`LowerableOperation::lower`], which receives a [`LoweringContext`] that
+//! exposes the block receiving the emitted operations, the MLIR context and location, the regions of the instruction,
+//! and the ordered effect token chains of the enclosing lowering scope. Operation families dispatch to the payloads of
+//! their variants through the [`lower_operation_variants`](crate::lower_operation_variants) macro, so downstream crates
 //! extend lowering by implementing [`LowerableOperation`] for their own operations and families. An operation whose
 //! types are a member of the types of its family (e.g., an operation over array types in a family over [`Type`])
 //! implements [`MemberLowerableOperation`] instead, which lowers it with the types of the family. The remaining
@@ -26,11 +25,11 @@
 //! # Private Functions
 //!
 //! A module holds the private functions that its lowering refers to, in the order in which they were requested. The
-//! lowering of an operation requests one with [`Lowerer::require_function`], under any key that can key a hash map, and
-//! every request with an equal key shares one function (e.g., the decomposition of a `stablehlo.composite`). A `call`
-//! whose callee occurs more than once lowers to a `func.call` of such a function as well, including a callee with
-//! constants. The arrays that a shared callee imports are inputs of its function, so callees that differ only in the
-//! arrays that they import share one function.
+//! lowering of an operation requests one with [`LoweringContext::require_function`], under any key that can key a hash
+//! map, and every request with an equal key shares one function (e.g., the decomposition of a `stablehlo.composite`).
+//! A `call` whose callee occurs more than once lowers to a `func.call` of such a function as well, including a callee
+//! with constants. The arrays that a shared callee imports are inputs of its function, so callees that differ only in
+//! the arrays that they import share one function.
 //!
 //! # Options
 //!
@@ -48,19 +47,16 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use ryft_core::{
-    ArrayType, DataType, EagerContext, EffectClass, EffectClasses, FlatProgram, LogicalMesh, NamedCompositeOperation,
-    Operation as CoreOperation, OperationPayloadProjection, ProgramError, ScanOperation, Sharding, ShardingDimension,
-    Type as CoreType,
+    DataType, EffectClass, EffectClasses, LogicalMesh, NamedCompositeOperation, Operation as CoreOperation,
+    OperationPayloadProjection, ProgramError, ScanOperation, Sharding, ShardingDimension, Type as CoreType,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::{PrivateFunctionBody, ProgramLoweringContext};
-use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::operations::composites::NamedCompositeImplementation;
-use crate::{Constant, Error, Operation, RuntimeRequirement, Type};
+use crate::{Error, RuntimeRequirement, Type};
 
 pub mod contexts;
 pub mod programs;
@@ -68,7 +64,7 @@ pub mod sharding;
 pub mod types;
 pub mod values;
 
-pub use contexts::NamedCompositionKey;
+pub use contexts::{LoweringContext, NamedCompositionKey};
 pub use programs::{
     EntryShardingOverride, MlirProgram, MlirProgramBoundaryMapping, MlirProgramBoundaryMappingInputDimension,
     MlirProgramBoundaryMappingOutputDimension, ProgramLoweringExtension, ProgramLoweringOptions,
@@ -140,16 +136,16 @@ pub enum RaggedDotLoweringStrategy {
 /// lowered. Its [`CoreOperation`](ryft_core::Operation) contract determines `Self::Type`, the type of its input and
 /// output descriptors. For example, an array operation receives [`ArrayType`] descriptors, and a first-class dimension
 /// operation receives [`DimensionType`](ryft_core::DimensionType) descriptors. `0` is the enclosing program's operation
-/// family, which [`Lowerer`] uses to lower attached regions. Both kinds of operation can be lowered inside a program
-/// whose family uses [`Type`].
+/// family, which [`LoweringContext`] uses to lower attached regions. Both kinds of operation can be lowered inside a
+/// program whose family uses [`Type`].
 ///
 /// Families such as [`ArrayOperation`](ryft_core::ArrayOperation) and [`Operation`] implement this trait by dispatching
 /// each variant to its payload through [`lower_operation_variants`](crate::lower_operation_variants), which also
-/// handles projected and mixed members. Downstream families that meet the bounds of [`ProgramLoweringOperation`] can
-/// lower whole programs through [`ProgramLoweringExtension`].
+/// handles projected and mixed members. Downstream families that meet the bounds of [`ProgramLoweringOperation`]
+/// can lower whole programs through [`ProgramLoweringExtension`].
 ///
-/// Operations lower attached regions through methods such as [`Lowerer::lower_region_inline`]. This keeps the bounds of
-/// a family's lowering implementation from depending recursively on its own lowering rules.
+/// Operations lower attached regions through methods such as [`LoweringContext::lower_region_inline`]. This keeps the
+/// bounds of a family's lowering implementation from depending recursively on its own lowering rules.
 pub trait LowerableOperation: CoreOperation {
     /// Lowers this operation to one or more StableHLO operations emitted into the block of `lowerer`, returning one
     /// MLIR value per output.
@@ -163,7 +159,7 @@ pub trait LowerableOperation: CoreOperation {
     ///   - `output_types`: Declared types of the instruction outputs, in output order.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowerer: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Self::Type],
         output_types: &[Self::Type],
@@ -187,7 +183,7 @@ pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
     ///   - `output_types`: Declared parent-universe types of the instruction outputs, in output order.
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowerer: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
         output_types: &[T],
@@ -238,260 +234,8 @@ impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedComp
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Per-instruction StableHLO lowering state passed to [`LowerableOperation::lower`] while lowering a program of the
-/// operation family `O`.
-///
-/// A lowerer exposes the block that receives the emitted operations, together with the MLIR context and location that
-/// those operations use, the attached regions of the instruction being lowered, and the ordered effect chains of the
-/// enclosing lowering scope. The lowering entry points construct one lowerer per instruction. They copy the effect
-/// tokens of the scope in and read the updated tokens back out after the instruction lowers, so effectful
-/// operations thread their tokens through [`Self::effect_token`] and [`Self::set_effect_token`] without knowing the
-/// enclosing scope. The lifetimes are those of the MLIR block (`'b`), context (`'c`), and thread pool (`'t`).
-pub struct Lowerer<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = Operation> {
-    /// Owning block receiving the lowered operations.
-    block: BlockRef<'b, 'c, 't>,
-
-    /// MLIR context owning the block and created operations.
-    mlir_context: &'c MlirContext<'t>,
-
-    /// Shared MLIR location used for emitted operations.
-    location: LocationRef<'c, 't>,
-
-    /// Attached regions of the instruction currently being lowered, materialized as flat programs in region-slot order.
-    regions: Vec<FlatProgram<EagerContext<Constant, O>>>,
-
-    /// Hidden capture inputs of the function currently being lowered, in capture-table order.
-    captured_values: Vec<ValueRef<'b, 'c, 't>>,
-
-    /// Current per-class effect tokens of the lowering scope this lowerer emits into.
-    effect_tokens: EffectTokens<'b, 'c, 't>,
-
-    /// Program lowering context for the enclosing scope.
-    lowering_context: ProgramLoweringContext,
-}
-
-impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> Lowerer<'b, 'c, 't, O> {
-    /// Creates a lowerer that emits operations into `block` in the given program lowering context.
-    pub(crate) fn new(
-        block: BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-        lowering_context: ProgramLoweringContext,
-    ) -> Self {
-        Self {
-            block,
-            mlir_context,
-            location,
-            regions: Vec::new(),
-            captured_values: Vec::new(),
-            effect_tokens: EffectTokens::default(),
-            lowering_context,
-        }
-    }
-
-    /// Attaches the materialized attached regions of the instruction currently being lowered.
-    pub(crate) fn with_regions(mut self, regions: Vec<FlatProgram<EagerContext<Constant, O>>>) -> Self {
-        self.regions = regions;
-        self
-    }
-
-    /// Attaches the hidden capture inputs of the function currently being lowered.
-    pub(crate) fn with_captured_values(mut self, captured_values: &[ValueRef<'b, 'c, 't>]) -> Self {
-        self.captured_values = captured_values.to_vec();
-        self
-    }
-
-    /// Attaches the current per-class effect tokens of the enclosing lowering scope.
-    pub(crate) fn with_effect_tokens(mut self, effect_tokens: EffectTokens<'b, 'c, 't>) -> Self {
-        self.effect_tokens = effect_tokens;
-        self
-    }
-
-    /// Returns the current per-class effect tokens of the lowering scope this lowerer emits into.
-    #[inline]
-    pub(crate) fn effect_tokens(&self) -> &EffectTokens<'b, 'c, 't> {
-        &self.effect_tokens
-    }
-
-    /// Returns a mutable reference to the current per-class effect tokens of the lowering scope this lowerer emits into.
-    #[inline]
-    pub(crate) fn effect_tokens_mut(&mut self) -> &mut EffectTokens<'b, 'c, 't> {
-        &mut self.effect_tokens
-    }
-
-    /// Returns the program lowering context for the enclosing scope.
-    #[inline]
-    pub(crate) fn lowering_context(&self) -> &ProgramLoweringContext {
-        &self.lowering_context
-    }
-
-    /// Returns the effect tokens of the lowering scope mutably, together with the attached regions, the captured
-    /// values, and the program lowering context of this lowerer, in that order.
-    /// Lowering helpers thread the tokens while they read the rest of that state, which the separate accessors cannot
-    /// provide, because the mutable borrow of [`Self::effect_tokens_mut`] covers the whole lowerer.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn split_effect_tokens(
-        &mut self,
-    ) -> (
-        &mut EffectTokens<'b, 'c, 't>,
-        &[FlatProgram<EagerContext<Constant, O>>],
-        &[ValueRef<'b, 'c, 't>],
-        &ProgramLoweringContext,
-    ) {
-        (&mut self.effect_tokens, &self.regions, &self.captured_values, &self.lowering_context)
-    }
-
-    /// Returns the block that receives the StableHLO operations of the instruction being lowered. [`BlockRef`] is a
-    /// copyable handle, so operations appended through the returned handle land in the block of this lowerer.
-    pub fn block(&self) -> BlockRef<'b, 'c, 't> {
-        self.block
-    }
-
-    /// Returns the MLIR context that owns the block of this lowerer and the operations emitted into it.
-    pub fn mlir_context(&self) -> &'c MlirContext<'t> {
-        self.mlir_context
-    }
-
-    /// Returns the location of the emitted operations, which carries the provenance of the instruction being lowered.
-    pub fn location(&self) -> LocationRef<'c, 't> {
-        self.location
-    }
-
-    /// Returns the attached regions of the instruction being lowered as flat programs, in region-slot order.
-    pub fn regions(&self) -> &[FlatProgram<EagerContext<Constant, O>>] {
-        &self.regions
-    }
-
-    /// Declares a runtime contract required by this emitted operation.
-    ///
-    /// Requirements are shared by every nested lowering scope and retained with the compiled artifact. Runtime
-    /// providers are resolved by the invoking session before compilation, loading, or execution.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this declaration conflicts with an earlier requirement for the same identifier.
-    pub fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error> {
-        self.lowering_context.require_runtime_requirement(requirement)
-    }
-
-    /// Declares `mesh` as the mesh that this emitted operation refers to (e.g., through the Shardy attribute of a
-    /// [`Sharding`] that it lowers with [`ShardingExtension`]).
-    ///
-    /// A module declares one mesh, under [`SHARDY_MESH_SYMBOL_NAME`], which every nested lowering scope shares, and it
-    /// declares that mesh only when an emitted operation refers to it. An operation that lowers a sharding itself must
-    /// therefore declare the mesh of that sharding here.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoweringError::MeshTopologyMismatch`] when the axis names or sizes of `mesh` differ from those of
-    /// the mesh that the module already refers to, including in order.
-    pub fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error> {
-        self.lowering_context.require_mesh(mesh)
-    }
-
-    /// Returns the symbol of the private function that the module holds for `key`, and declares that this emitted
-    /// operation refers to that function (e.g., as the decomposition of a `stablehlo.composite` that it emits, or as
-    /// the callee of a `func.call`).
-    ///
-    /// A module holds one such function for each key, which every nested lowering scope shares, and it holds the
-    /// function only when an emitted operation requests it here. Keys of any type that can key a hash map are
-    /// accepted (e.g., a [`NamedCompositionKey`]), and keys of different types never share a function. The first
-    /// request for a key calls `program`, which returns what the function computes as a program whose inputs and
-    /// outputs are those of the function, over any operation family that lowers, and every later request returns the
-    /// same symbol without calling it. The symbol is `name`, with a numeric suffix when the module already holds a
-    /// function of that name.
-    ///
-    /// The program is lowered outside any manual region, into a function without an effect token or hidden inputs.
-    /// It must therefore have no effects when it is lowered and import no array, which this function does not check.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `program` when it fails, in which case nothing is registered for `key`.
-    pub fn require_function<K, P, F>(&mut self, key: K, name: &str, program: F) -> Result<Rc<str>, Error>
-    where
-        K: Eq + Hash + 'static,
-        P: ProgramLoweringOperation + 'static,
-        F: FnOnce() -> Result<FlatProgram<EagerContext<Constant, P>>, Error>,
-    {
-        let body = || Ok(PrivateFunctionBody::Program(Rc::new(program()?)));
-        Ok(Rc::clone(self.lowering_context.require_function(key, name, body)?.symbol()))
-    }
-
-    /// Returns the StableHLO tensor type that represents values of `array_type`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoweringError::UnsupportedDataType`] when an element type has no StableHLO tensor representation,
-    /// and propagates native construction failures through [`Error::Mlir`].
-    pub fn lower_tensor_type(&self, array_type: &ArrayType) -> Result<ryft_mlir::TensorTypeRef<'c, 't>, Error> {
-        array_type.lower(self.mlir_context, self.location)
-    }
-
-    /// Returns the current token of the `effect_class` chain of the enclosing lowering scope, creating that chain with
-    /// a zero-operand `stablehlo.after_all` operation the first time the scope uses it. An effectful operation consumes
-    /// this token and records the token that it produces through [`Self::set_effect_token`], so that the effects of
-    /// each ordered class stay in program order without ordering unrelated classes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an [`Error`] when the `stablehlo.after_all` operation cannot be created.
-    ///
-    /// # Panics
-    ///
-    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
-    /// [`EffectClass::UnorderedIo`], which has no token chain.
-    pub fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        assert_ne!(effect_class, EffectClass::UnorderedIo, "unordered effects do not have token chains");
-        current_or_new_token(effect_class, &mut self.effect_tokens, &mut self.block, self.location)
-    }
-
-    /// Records `token` as the current token of the `effect_class` chain of the enclosing lowering scope.
-    ///
-    /// # Panics
-    ///
-    /// Panics for [`EffectClass::OrderedState`], which reference discharge removes before lowering, and for
-    /// [`EffectClass::UnorderedIo`], which has no token chain.
-    pub fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>) {
-        self.effect_tokens.set(effect_class, token);
-    }
-
-    /// Lowers the attached region at `index` inline into the block of this lowerer, binding `input_values` to the
-    /// region inputs and returning the lowered region outputs. The region shares the capture scope and the effect
-    /// chains of the enclosing lowering scope, like the nested-traced regions of `while`, `scan`, `condition`, and
-    /// `linear_call`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProgramError::MalformedProgram`] when the instruction being lowered has no region at `index`, and
-    /// propagates the errors of lowering the region.
-    pub fn lower_region_inline(
-        &mut self,
-        index: usize,
-        input_values: &[ValueRef<'b, 'c, 't>],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
-    where
-        O: ProgramLoweringOperation,
-    {
-        let Some(region) = self.regions.get(index) else {
-            return Err(ProgramError::MalformedProgram(format!(
-                "region #{index} requested from an instruction with {} attached regions",
-                self.regions.len()
-            ))
-            .into());
-        };
-        region.lower_inline(
-            self.captured_values.as_slice(),
-            input_values,
-            &self.lowering_context,
-            &mut self.effect_tokens,
-            self.block,
-            self.location,
-        )
-    }
-}
-
 /// Lowering state of one instruction of a program of any operation family, which a [`LoweringRule`] receives. It
-/// exposes what the [`Lowerer`] of the instruction exposes, together with the operation and the boundary of the
+/// exposes what the [`LoweringContext`] of the instruction exposes, together with the operation and the boundary of the
 /// instruction, without naming the operation family, so that one rule applies to every program of a module.
 pub trait InstructionLowerer<'b, 'c: 'b, 't: 'c> {
     /// Returns the name of the operation of the instruction.
@@ -511,7 +255,7 @@ pub trait InstructionLowerer<'b, 'c: 'b, 't: 'c> {
     /// Returns the declared types of the instruction outputs, in output order.
     fn output_types(&self) -> &[Type];
 
-    /// Returns the block that receives the operations of the instruction (refer to [`Lowerer::block`]).
+    /// Returns the block that receives the operations of the instruction (refer to [`LoweringContext::block`]).
     fn block(&self) -> BlockRef<'b, 'c, 't>;
 
     /// Returns the MLIR context that owns the block and the operations emitted into it.
@@ -520,22 +264,22 @@ pub trait InstructionLowerer<'b, 'c: 'b, 't: 'c> {
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
 
-    /// Declares a runtime contract required by an emitted operation (refer to [`Lowerer::require_runtime`]).
+    /// Declares a runtime contract required by an emitted operation (refer to [`LoweringContext::require_runtime`]).
     fn require_runtime(&mut self, requirement: RuntimeRequirement) -> Result<(), Error>;
 
-    /// Declares `mesh` as the mesh that an emitted operation refers to (refer to [`Lowerer::require_mesh`]).
+    /// Declares `mesh` as the mesh that an emitted operation refers to (refer to [`LoweringContext::require_mesh`]).
     fn require_mesh(&mut self, mesh: &LogicalMesh) -> Result<(), Error>;
 
     /// Returns the current token of the `effect_class` chain of the enclosing lowering scope (refer to
-    /// [`Lowerer::effect_token`]).
+    /// [`LoweringContext::effect_token`]).
     fn effect_token(&mut self, effect_class: EffectClass) -> Result<ValueRef<'b, 'c, 't>, Error>;
 
     /// Records `token` as the current token of the `effect_class` chain of the enclosing lowering scope (refer to
-    /// [`Lowerer::set_effect_token`]).
+    /// [`LoweringContext::set_effect_token`]).
     fn set_effect_token(&mut self, effect_class: EffectClass, token: ValueRef<'b, 'c, 't>);
 
     /// Lowers the attached region at `index` inline into the block of the instruction (refer to
-    /// [`Lowerer::lower_region_inline`]).
+    /// [`LoweringContext::lower_region_inline`]).
     fn lower_region_inline(
         &mut self,
         index: usize,
@@ -557,14 +301,14 @@ impl<'b, 'c: 'b, 't: 'c> dyn InstructionLowerer<'b, 'c, 't> + '_ {
     }
 }
 
-/// [`InstructionLowerer`] of an instruction of the operation family `O`, which pairs the [`Lowerer`] of the
+/// [`InstructionLowerer`] of an instruction of the operation family `O`, which pairs the [`LoweringContext`] of the
 /// instruction with its operation and its boundary.
 pub(crate) struct FamilyInstructionLowerer<'l, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
     /// Operation of the instruction.
     pub(crate) operation: &'l O,
 
     /// Lowering state of the instruction.
-    pub(crate) lowerer: &'l mut Lowerer<'b, 'c, 't, O>,
+    pub(crate) lowerer: &'l mut LoweringContext<'b, 'c, 't, O>,
 
     /// Lowered MLIR values of the instruction inputs.
     pub(crate) input_values: &'l [ValueRef<'b, 'c, 't>],
@@ -768,7 +512,7 @@ pub(crate) fn token_threaded_effects(effects: EffectClasses) -> impl Iterator<It
 #[doc(hidden)]
 pub fn lower_projected_operation<'b, 'c: 'b, 't: 'c, U, T, P, O: ProgramLoweringOperation>(
     operation: &P,
-    lowerer: &mut Lowerer<'b, 'c, 't, O>,
+    lowerer: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[T],
     output_types: &[T],
@@ -791,7 +535,7 @@ where
 
 /// Dispatches [`LowerableOperation::lower`] for an operation family to the payload of its active variant.
 ///
-/// The macro takes the family value, the family's type name, the [`Lowerer`], the lowered input values, and the
+/// The macro takes the family value, the family's type name, the [`LoweringContext`], the lowered input values, and the
 /// input and output types, followed by every variant of the family with the way its payload lowers:
 ///
 ///   - A bare variant lowers its payload at the family's own type universe.
@@ -811,7 +555,7 @@ where
 /// impl LowerableOperation for MyOperation {
 ///     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 ///         &self,
-///         lowerer: &mut Lowerer<'b, 'c, 't, O>,
+///         lowerer: &mut LoweringContext<'b, 'c, 't, O>,
 ///         input_values: &[ValueRef<'b, 'c, 't>],
 ///         input_types: &[Type],
 ///         output_types: &[Type],
@@ -948,11 +692,12 @@ pub(crate) mod tests {
     use ryft_core::{
         ArrayOperation, ArrayOperations, ArrayType, AtomId, CallOperation, CastOperation, CompositeKey, DataType,
         Device, DeviceMesh, Dimension, DimensionBounds, DimensionVariable, DomainTracingContext, ErasedOperation,
-        Error as CoreError, LinearCallOperation, LogicalMesh, MeshAxis, MeshAxisType, MulOperation, NegOperation,
-        Operation as CoreOperation, OperationPayloadProjection, Parameterized, ParameterizedFamily, Placeholder,
-        Program, ProgramBuilder as CoreProgramBuilder, ProgramError, ProjectedContext, ReduceOperation, ReductionKind,
-        RegionInterface, Reshape, ScanOptions, Shape, ShardMap, ShardMapBoundary, ShardMapOperation, ShardMapOptions,
-        Sharding, ShardingDimension, TypeError, Typed, TypedProgram, UnreducedKind, ValueProjection, scan,
+        Error as CoreError, FlatProgram, LinearCallOperation, LogicalMesh, MeshAxis, MeshAxisType, MulOperation,
+        NegOperation, Operation as CoreOperation, OperationPayloadProjection, Parameterized, ParameterizedFamily,
+        Placeholder, Program, ProgramBuilder as CoreProgramBuilder, ProgramError, ProjectedContext, ReduceOperation,
+        ReductionKind, RegionInterface, Reshape, ScanOptions, Shape, ShardMap, ShardMapBoundary, ShardMapOperation,
+        ShardMapOptions, Sharding, ShardingDimension, TypeError, Typed, TypedProgram, UnreducedKind, ValueProjection,
+        scan,
     };
 
     use ryft_mlir::ValueRef;
@@ -1560,7 +1305,7 @@ pub(crate) mod tests {
     impl LowerableOperation for BorrowingOperation<'_> {
         fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             &self,
-            lowerer: &mut Lowerer<'b, 'c, 't, O>,
+            lowerer: &mut LoweringContext<'b, 'c, 't, O>,
             input_values: &[ValueRef<'b, 'c, 't>],
             input_types: &[Type],
             output_types: &[Type],

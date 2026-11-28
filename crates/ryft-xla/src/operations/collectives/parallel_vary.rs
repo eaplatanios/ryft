@@ -3,14 +3,14 @@ use ryft_core::{ArrayType, Operation, ParallelVaryOperation, ProgramError};
 use ryft_mlir::ValueRef;
 
 use crate::operations::collectives::CollectiveLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelVaryOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -21,7 +21,7 @@ impl LowerableOperation for ParallelVaryOperation {
         // Inference guarantees this input mesh and axis exist before the owning binder is checked.
         let inferred = self.infer_output_types(input_types, &[]).map_err(ProgramError::from)?;
         let mesh = input_types[0].sharding().unwrap().mesh();
-        lowerer.lowering_context().validate_manual_collective(
+        lowering_context.validate_manual_collective(
             self.name(),
             self.axis_name(),
             mesh.axis_size(self.axis_name()).unwrap(),

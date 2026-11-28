@@ -18,7 +18,7 @@ use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::lowering::{EffectTokens, current_or_new_token};
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
-    Error, ExecutionError, FromPjrt, LowerableOperation, Lowerer, ProgramLoweringOperation, RuntimeExtension,
+    Error, ExecutionError, FromPjrt, LowerableOperation, LoweringContext, ProgramLoweringOperation, RuntimeExtension,
     RuntimeProvider, RuntimeRequirement, ValueRefExtension,
 };
 
@@ -142,7 +142,7 @@ pub(crate) fn ordered_io_runtime_provider() -> Arc<dyn RuntimeProvider> {
 impl LowerableOperation for PrintOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -153,14 +153,15 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         // instead of the value data flow.
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input type", input_types, 1, TypeError);
-        lowerer.require_runtime(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+        lowering_context.require_runtime(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         lower_print_to_custom_call(
             self.label(),
             self.effect_class().is_ordered(),
             input_values[0],
             &input_types[0],
-            lowerer.effect_tokens_mut(),
+            lowering_context.effect_tokens_mut(),
             &mut block,
             context,
             location,

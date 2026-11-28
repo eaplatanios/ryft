@@ -4,7 +4,7 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::normalize_binary_elementwise_inputs;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation, Type, ValueRefExtension};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type, ValueRefExtension};
 
 // TODO(eaplatanios): Review this module.
 
@@ -57,7 +57,7 @@ impl ComparisonDirectionLoweringExtension for ComparisonDirection {
 impl LowerableOperation for CompareOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -68,7 +68,7 @@ impl LowerableOperation for CompareOperation<ArrayType> {
         let mut inputs = [input_values[0], input_values[1]];
         for (input, input_type) in inputs.iter_mut().zip(input_types) {
             if input_type.data_type() == DataType::I1 {
-                *input = input.widen_i1_to_i8(&mut lowerer.block(), lowerer.location())?;
+                *input = input.widen_i1_to_i8(&mut lowering_context.block(), lowering_context.location())?;
             }
         }
         if operand_type.data_type() == DataType::I1 {
@@ -77,11 +77,16 @@ impl LowerableOperation for CompareOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             &inputs,
             &[operand_type],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
-        let value = self.direction().lower_comparison(left, right, &mut lowerer.block(), lowerer.location())?;
+        let value = self.direction().lower_comparison(
+            left,
+            right,
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?;
         Ok(vec![value])
     }
 }
@@ -89,14 +94,14 @@ impl LowerableOperation for CompareOperation<ArrayType> {
 impl LowerableOperation for CompareOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         let [left, right] = input_values else {
             return Err(ProgramError::InvalidInputCount { expected: 2, actual: input_values.len() }.into());
         };

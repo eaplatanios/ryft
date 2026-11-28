@@ -3,14 +3,14 @@ use ryft_core::{ArrayType, CONSTRAIN_SHARDING_OPERATION_NAME, ConstrainShardingO
 use ryft_mlir::ValueRef;
 
 use crate::lowering::sharding::validate_declared_pending_reduction;
-use crate::{Error, LowerableOperation, Lowerer, OpenDimensions, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, OpenDimensions, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ConstrainShardingOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -22,7 +22,7 @@ impl LowerableOperation for ConstrainShardingOperation {
         let input_type = &input_types[0];
         let declared = self.lowered_sharding(input_type).map_err(ProgramError::from)?;
         let value = lower_declared_sharding_constraint(
-            lowerer,
+            lowering_context,
             input_values[0],
             input_type,
             &declared,
@@ -40,13 +40,13 @@ impl LowerableOperation for ConstrainShardingOperation {
 /// Returns an error if the declared transition cannot be lowered (refer to [`validate_declared_pending_reduction`])
 /// or the sharding constraint cannot be emitted.
 pub(in crate::operations) fn lower_declared_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowerer: &Lowerer<'b, 'c, 't, O>,
+    lowering_context: &LoweringContext<'b, 'c, 't, O>,
     value: ValueRef<'b, 'c, 't>,
     value_type: &ArrayType,
     declared: &Sharding,
     operation: &str,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let context = lowerer.lowering_context();
+    let context = lowering_context;
     validate_declared_pending_reduction(
         declared,
         value_type.sharding(),
@@ -54,7 +54,13 @@ pub(in crate::operations) fn lower_declared_sharding_constraint<'b, 'c: 'b, 't: 
         context.bound_manual_axes(),
         operation,
     )?;
-    context.lower_sharding_constraint(declared, value, OpenDimensions::None, &mut lowerer.block(), lowerer.location())
+    context.lower_sharding_constraint(
+        declared,
+        value,
+        OpenDimensions::None,
+        &mut lowering_context.block(),
+        lowering_context.location(),
+    )
 }
 
 #[cfg(test)]
@@ -89,9 +95,9 @@ mod tests {
         let tensor_type = input_type.lower(&context, location).unwrap();
         let block = context.block(&[(tensor_type, location)]);
         let input = block.argument(0).unwrap().as_ref();
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
-        let outputs = operation.lower(&mut lowerer, &[input], &[input_type], &output_types).unwrap();
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+        let outputs = operation.lower(&mut lowering_context, &[input], &[input_type], &output_types).unwrap();
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(outputs, vec![operations[0].result(0).unwrap().as_ref()]);
         assert_eq!(
@@ -127,11 +133,13 @@ mod tests {
         let tensor_type = input_type.lower(&context, location).unwrap();
         let block = context.block(&[(tensor_type, location)]);
         let input = block.argument(0).unwrap().as_ref();
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap());
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), lowering_context);
-        operation.lower(&mut lowerer, &[input], &[input_type], &output_types).unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> = lowering_context.enter_manual_region(
+            ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap(),
+            block.as_ref(),
+        );
+        operation.lower(&mut lowering_context, &[input], &[input_type], &output_types).unwrap();
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(
             operations.iter().map(ToString::to_string).collect::<Vec<_>>(),

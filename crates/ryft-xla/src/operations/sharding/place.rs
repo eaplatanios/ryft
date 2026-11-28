@@ -9,7 +9,7 @@ use crate::arrays::placement::place_operation_bindings;
 use crate::lowering::sharding::{OpenDimensions, ShardingExtension};
 use crate::lowering::types::MemoryLoweringExtension;
 use crate::operations::manipulation::conversions::ArrayTypeLayoutConversionLoweringExtension;
-use crate::{Array, Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation};
+use crate::{Array, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
@@ -27,7 +27,7 @@ impl PlaceDispatch<ArrayType, Array> for ValueDomainDispatch {
 impl LowerableOperation for PlaceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -72,7 +72,7 @@ impl LowerableOperation for PlaceOperation {
         // move values, so an in-place target, which leaves the value on the devices of the region and changes only its
         // storage, is lowered there like anywhere else. Batching can release every manual axis of a region. If no
         // enclosing region still binds one, the body operates on global values and may place them over the mesh.
-        if target.moves() && !lowerer.lowering_context().bound_manual_axes().is_empty() {
+        if target.moves() && !lowering_context.bound_manual_axes().is_empty() {
             return Err(LoweringError::UnsupportedOperation {
                 operation: PLACE_OPERATION_NAME.to_string(),
                 reason: "a value inside a manual region cannot be moved to another placement".to_string(),
@@ -96,10 +96,10 @@ impl LowerableOperation for PlaceOperation {
             PlacementRequest::InPlace { .. } => None,
         };
         if let Some(sharding) = sharding {
-            let location = lowerer.location();
-            lowerer.lowering_context().require_mesh(sharding.mesh())?;
+            let location = lowering_context.location();
+            lowering_context.require_mesh(sharding.mesh())?;
             let sharding = sharding.lower(OpenDimensions::None, location)?;
-            value = lowerer
+            value = lowering_context
                 .block()
                 .append_operation(shardy::sharding_constraint(value, sharding, location)?)?
                 .result(0)
@@ -107,14 +107,14 @@ impl LowerableOperation for PlaceOperation {
                 .as_ref();
         }
         if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
-            value = output_type.lower_layout_conversion(value, lowerer)?;
+            value = output_type.lower_layout_conversion(lowering_context, value)?;
         }
         if output_type.memory() != input_type.memory() {
             value = output_type.memory().lower_transfer(
                 &[value],
-                &mut lowerer.block(),
-                lowerer.mlir_context(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
             )?[0];
         }
         Ok(vec![value])

@@ -16,7 +16,7 @@ use crate::operations::assertions::{
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation, Type, ValueRefExtension,
+    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type, ValueRefExtension,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -24,7 +24,7 @@ use crate::{
 impl LowerableOperation for PadOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -34,9 +34,9 @@ impl LowerableOperation for PadOperation<ArrayType> {
             input_types,
             output_types,
             None,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -44,15 +44,15 @@ impl LowerableOperation for PadOperation<ArrayType> {
 impl LowerableOperation for PadOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
-        let effect_tokens = lowerer.effect_tokens_mut();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
+        let effect_tokens = lowering_context.effect_tokens_mut();
         let [output_type] = output_types else {
             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
         };

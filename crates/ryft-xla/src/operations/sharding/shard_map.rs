@@ -14,30 +14,31 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::sharding::UnreducedKindExtension;
 use crate::lowering::{
     ArrayTypeLoweringExtension, EffectTokens, MemoryLoweringExtension, current_or_new_token, token_threaded_effects,
 };
 use crate::operations::control_flow::lowered_effect_classes;
-use crate::{Constant, Error, LowerableOperation, Lowerer, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type};
+use crate::{
+    Constant, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type,
+};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ShardMapOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let [body] = lowerer.regions() else {
+        let [body] = lowering_context.regions() else {
             return Err(Error::from(ProgramError::MalformedProgram(format!(
                 "`{SHARD_MAP_OPERATION_NAME}` expected 1 attached region but got {}",
-                lowerer.regions().len(),
+                lowering_context.regions().len(),
             ))));
         };
         let simplified_body = body.clone().into_simplified()?;
@@ -55,9 +56,11 @@ impl LowerableOperation for ShardMapOperation {
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
-        let (effect_tokens, _, _, lowering_context) = lowerer.split_effect_tokens();
-        lower_manual_computation(
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        let mut effect_tokens = *lowering_context.effect_tokens();
+        let outputs = lower_manual_computation(
+            lowering_context,
             &mut block,
             input_values,
             self.boundary(),
@@ -66,9 +69,10 @@ impl LowerableOperation for ShardMapOperation {
             global_output_types.as_slice(),
             context,
             location,
-            lowering_context,
-            effect_tokens,
-        )
+            &mut effect_tokens,
+        )?;
+        *lowering_context.effect_tokens_mut() = effect_tokens;
+        Ok(outputs)
     }
 }
 
@@ -78,6 +82,7 @@ impl LowerableOperation for ShardMapOperation {
 /// to [`ShardMapError::OrderedIoNotSupported`]).
 #[allow(clippy::too_many_arguments)]
 fn lower_manual_computation<'b, 'c: 'b, 't: 'c, ProgramInput, ProgramOutput, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, 'c, 't, O>,
     block: &mut BlockRef<'b, 'c, 't>,
     outer_inputs: &[ValueRef<'b, 'c, 't>],
     boundary: &ShardMapBoundary,
@@ -86,7 +91,6 @@ fn lower_manual_computation<'b, 'c: 'b, 't: 'c, ProgramInput, ProgramOutput, O: 
     global_output_types: &[ArrayType],
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
-    lowering_context: &ProgramLoweringContext,
     effect_tokens: &mut EffectTokens<'b, 'c, 't>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
 where
@@ -231,22 +235,16 @@ where
     {
         let mut body_block_ref = body_block.as_ref();
         // Callees inside the shard-local body always inline. The fresh-root body has no enclosing capture namespace.
-        let body_lowering_context = lowering_context.enter_manual_region(boundary.clone());
-        let mut body_effect_tokens = EffectTokens::default();
+        let mut body_lowering_context = lowering_context.enter_manual_region(boundary.clone(), body_block_ref);
         for (index, &effect) in threaded_effects.iter().enumerate() {
-            body_effect_tokens.set(effect, body_block.argument(local_input_types.len() + index).unwrap().as_ref());
+            let token = body_block.argument(local_input_types.len() + index).unwrap().as_ref();
+            body_lowering_context.effect_tokens_mut().set(effect, token);
         }
         let body_inputs = (0..local_input_types.len())
             .map(|index| body_block.argument(index).unwrap().as_ref())
             .collect::<Vec<_>>();
-        let mut body_outputs = program.lower_inline(
-            &[],
-            &body_inputs,
-            &body_lowering_context,
-            &mut body_effect_tokens,
-            body_block_ref,
-            location,
-        )?;
+        let mut body_outputs = program.lower_inline(&mut body_lowering_context, &body_inputs)?;
+        let body_effect_tokens = *body_lowering_context.effect_tokens();
         body_outputs.extend(threaded_effects.iter().map(|&effect| body_effect_tokens.get(effect).unwrap()));
         body_block_ref.append_operation(shardy::r#return(body_outputs.as_slice(), location)?)?;
     }

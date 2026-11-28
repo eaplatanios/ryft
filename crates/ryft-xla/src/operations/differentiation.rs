@@ -9,19 +9,19 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for StopGradientOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_types, output_types);
+        let _ = (lowering_context, input_types, output_types);
         // `stop_gradient` only affects differentiation, so by lowering time it is the identity and every input is
         // forwarded without emitting any MLIR operation, which matches JAX's lowering.
         Ok(input_values.to_vec())
@@ -31,12 +31,12 @@ impl LowerableOperation for StopGradientOperation<ArrayType> {
 impl LowerableOperation for RematerializeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: "higher-order operation must be stored directly in the enclosing backend operation family"
                 .to_string(),
@@ -48,12 +48,12 @@ impl LowerableOperation for RematerializeOperation<ArrayType> {
 impl LowerableOperation for LinearCallOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -67,16 +67,16 @@ impl LowerableOperation for LinearCallOperation<ArrayType> {
 impl LowerableOperation for RematerializeOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let mut block = lowerer.block();
-        let location = lowerer.location();
-        let (effect_tokens, regions, captured_values, lowering_context) = lowerer.split_effect_tokens();
-        let [body] = regions else {
+        let mut block = lowering_context.block();
+        let location = lowering_context.location();
+        let regions = lowering_context.replace_regions(Vec::new());
+        let [body] = regions.as_slice() else {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
                 reason: format!(
@@ -97,7 +97,7 @@ impl LowerableOperation for RematerializeOperation<Type> {
                 // (https://openxla.org/stablehlo/spec#optimization_barrier).
                 let first_token = barrier_inputs.len();
                 let live_tokens = [EffectClass::OrderedAssertion, EffectClass::OrderedIo]
-                    .map(|class| effect_tokens.get(class).map(|token| (class, token)))
+                    .map(|class| lowering_context.effect_tokens().get(class).map(|token| (class, token)))
                     .into_iter()
                     .flatten();
                 barrier_inputs.extend(live_tokens.clone().map(|(_, token)| token));
@@ -106,27 +106,24 @@ impl LowerableOperation for RematerializeOperation<Type> {
                     inputs.to_mut()[index] = barrier.result(result)?.as_ref();
                 }
                 for (result, (class, _)) in (first_token..).zip(live_tokens) {
-                    effect_tokens.set(class, barrier.result(result)?.as_ref());
+                    lowering_context.effect_tokens_mut().set(class, barrier.result(result)?.as_ref());
                 }
             }
         }
         // Like composite bodies, rematerialized bodies have fresh tracing roots. They inherit only the session
         // constants visible in the enclosing scope.
-        body.lower_inline(
-            lowering_context.session_constant_values(captured_values),
-            &inputs,
-            lowering_context,
-            effect_tokens,
-            block,
-            location,
-        )
+        let session_constant_values = lowering_context.session_constant_values().into();
+        let captured_values = lowering_context.replace_captured_values(session_constant_values);
+        let outputs = body.lower_inline(lowering_context, &inputs);
+        lowering_context.replace_captured_values(captured_values);
+        outputs
     }
 }
 
 impl LowerableOperation for LinearCallOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -134,16 +131,16 @@ impl LowerableOperation for LinearCallOperation<Type> {
         let _ = (input_types, output_types);
         // The forward region is traced as a nested program, so it shares the enclosing capture scope. The transpose
         // region is dormant under lowering.
-        if lowerer.regions().len() != 2 {
+        if lowering_context.regions().len() != 2 {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
                 reason: format!(
                     "`{LINEAR_CALL_OPERATION_NAME}` expected 2 attached regions but got {}",
-                    lowerer.regions().len(),
+                    lowering_context.regions().len(),
                 ),
             }));
         }
-        lowerer.lower_region_inline(0, input_values)
+        lowering_context.lower_region_inline(0, input_values)
     }
 }
 
@@ -183,11 +180,14 @@ mod tests {
         let tensor_type = scalar_type.lower(&context, location).unwrap();
         let block = context.block(&[(tensor_type, location), (tensor_type, location)]);
         let inputs = [0, 1].map(|index| block.as_ref().argument(index).unwrap().as_ref());
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
         let types = [scalar_type.clone(), scalar_type];
         assert_eq!(
-            StopGradientOperation::<ArrayType>::new().lower(&mut lowerer, &inputs, &types, &types).unwrap(),
+            StopGradientOperation::<ArrayType>::new()
+                .lower(&mut lowering_context, &inputs, &types, &types)
+                .unwrap(),
             inputs.to_vec(),
         );
         assert!(block.as_ref().is_empty());
@@ -261,11 +261,12 @@ mod tests {
         let operation = RematerializeOperation::<Type>::new(ResidualPolicyReference::new(NothingSavable));
 
         // The plain array family cannot carry the body region.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
             RematerializeOperation::<ArrayType>::new(ResidualPolicyReference::new(NothingSavable))
-                .lower(&mut lowerer, &[], &[], &[]),
+                .lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -276,7 +277,7 @@ mod tests {
 
         // An array IR call needs exactly its body region.
         assert!(matches!(
-            operation.lower(&mut lowerer, &[], &[], &[]),
+            operation.lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == "rematerialize" && reason == "`rematerialize` expected 1 attached region but got 0",
         ));
@@ -287,11 +288,11 @@ mod tests {
         let body = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let mut lowerer = lowerer.with_regions(vec![body]);
+        let mut lowering_context = lowering_context.with_regions(vec![body]);
         let input = block.argument(0).unwrap().as_ref();
         let input_types = [Type::Array(scalar_type.clone()), Type::Array(scalar_type)];
         assert!(matches!(
-            operation.with_differentiated(true).lower(&mut lowerer, &[input, input], &input_types, &input_types[..1]),
+            operation.with_differentiated(true).lower(&mut lowering_context, &[input, input], &input_types, &input_types[..1]),
             Err(Error::Core(core_error)) if matches!(core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 2 })),
         ));
@@ -981,12 +982,13 @@ mod tests {
         let block = context.block_with_no_arguments();
 
         // The plain array family cannot carry the forward and transpose regions.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
         let expected_message =
             "higher-order operation `linear_call` must be stored directly in the enclosing backend operation family";
         assert!(matches!(
-            LinearCallOperation::<ArrayType>::new(1).lower(&mut lowerer, &[], &[], &[]),
+            LinearCallOperation::<ArrayType>::new(1).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -996,7 +998,7 @@ mod tests {
 
         // An array IR call needs exactly its forward and transpose regions.
         assert!(matches!(
-            LinearCallOperation::<Type>::new(1).lower(&mut lowerer, &[], &[], &[]),
+            LinearCallOperation::<Type>::new(1).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == "linear_call" && reason == "`linear_call` expected 2 attached regions but got 0",
         ));

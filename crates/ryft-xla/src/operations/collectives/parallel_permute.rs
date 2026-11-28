@@ -3,23 +3,21 @@ use ryft_core::{ArrayType, Operation, ParallelPermuteOperation};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::operations::collectives::CollectiveLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelPermuteOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -34,7 +32,12 @@ impl LowerableOperation for ParallelPermuteOperation {
                 operation.infer_output_types(input_types, &[])
             },
         )?;
-        self.lower_to_mlir(&lowering_context, input_values[0], &mut lowerer.block(), lowerer.location())
+        self.lower_to_mlir(
+            lowering_context,
+            input_values[0],
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )
     }
 }
 
@@ -42,9 +45,9 @@ impl LowerableOperation for ParallelPermuteOperation {
 trait ParallelPermuteOperationLoweringExtension {
     /// Lowers one traced `parallel_permute` to a channeled `stablehlo.collective_permute`, expanding the axis-local
     /// `(source, target)` pairs to global device pairs across the named mesh axis's replica groups.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         block: &mut BlockRef<'b, 'c, 't>,
         location: LocationRef<'c, 't>,
@@ -52,9 +55,9 @@ trait ParallelPermuteOperationLoweringExtension {
 }
 
 impl ParallelPermuteOperationLoweringExtension for ParallelPermuteOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         block: &mut BlockRef<'b, 'c, 't>,
         location: LocationRef<'c, 't>,

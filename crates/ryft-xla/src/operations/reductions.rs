@@ -14,8 +14,8 @@ use ryft_mlir::{
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::extrema::{FloatExtremumForm, lower_extremum_to_mlir};
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation, Lowerer,
-    LoweringError, ProgramLoweringOperation, ValueRefExtension,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
+    LoweringContext, LoweringError, ProgramLoweringOperation, ValueRefExtension,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -300,7 +300,7 @@ pub(crate) fn build_reduction_identity_constant<'b, 'c: 'b, 't: 'c>(
 impl LowerableOperation for ReduceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -325,7 +325,7 @@ impl LowerableOperation for ReduceOperation {
             Some(_) if has_distributable_combiner(self.kind(), element_type, FloatExtremumForm::TotalOrder) => {
                 FloatExtremumForm::TotalOrder
             }
-            _ => FloatExtremumForm::for_combiner(lowerer.lowering_context().target_platform()),
+            _ => FloatExtremumForm::for_combiner(lowering_context.target_platform()),
         };
 
         // A combiner that XLA cannot distribute in any form reduces a copy of the input that is replicated along the
@@ -336,12 +336,12 @@ impl LowerableOperation for ReduceOperation {
         if let Some(sharding) = shardable_sharding
             && !has_distributable_combiner(self.kind(), element_type, form)
         {
-            input_value = lowerer.lowering_context().lower_replication_constraint(
+            input_value = lowering_context.lower_replication_constraint(
                 sharding,
                 input_value,
                 self.axes(),
-                &mut lowerer.block(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.location(),
             )?;
         }
         let value = self.kind().lower(
@@ -349,9 +349,9 @@ impl LowerableOperation for ReduceOperation {
             input_value,
             &output_types[0],
             form,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         Ok(vec![value])
     }
@@ -360,7 +360,7 @@ impl LowerableOperation for ReduceOperation {
 impl LowerableOperation for ArgMaxOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -373,9 +373,9 @@ impl LowerableOperation for ArgMaxOperation {
             input_values[0],
             &input_types[0],
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?])
     }
 }
@@ -383,7 +383,7 @@ impl LowerableOperation for ArgMaxOperation {
 impl LowerableOperation for ArgMinOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -396,9 +396,9 @@ impl LowerableOperation for ArgMinOperation {
             input_values[0],
             &input_types[0],
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?])
     }
 }

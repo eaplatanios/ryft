@@ -11,7 +11,7 @@ use crate::operations::constants::{
     ArrayTypeLayoutConstraintLoweringExtension, dynamic_constructor_types, refine_dynamic_constructor_result,
 };
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, LoweringError,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
     PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector, lower_index_constant,
 };
 
@@ -21,14 +21,13 @@ impl LowerableOperation for BroadcastOperation {
     /// Lowers a [`BroadcastOperation`] and explicitly constrains any placement transition over an explicit mesh axis.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
-        let (context, location) = (lowerer.mlir_context(), lowerer.location());
+        let block = &mut lowering_context.block();
+        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input", input_types, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
@@ -136,7 +135,7 @@ impl LowerableOperation for BroadcastOperation {
 impl LowerableOperation for BroadcastLikeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -144,9 +143,9 @@ impl LowerableOperation for BroadcastLikeOperation {
         check_count!("input", input_values, 2, ProgramError);
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         let output_type = &output_types[0];
         // The exemplar only provides the logical sizes of the dynamic axes. The value is broadcast at the physical
         // allocation, where a stretched unit axis has a static extent even when its output axis is dynamic, and
@@ -170,7 +169,7 @@ impl LowerableOperation for BroadcastLikeOperation {
         let sources = (0..output_type.rank()).map(|axis| (input_values[1], axis)).collect::<Vec<_>>();
         let result = output_type.restore_dynamic_dimensions(result, &sources, block, context, location)?;
         let result = if broadcast_changes_explicit_sharding(&input_types[0], output_type, self.output_axes()) {
-            lowerer.lowering_context().lower_sharding_constraint(
+            lowering_context.lower_sharding_constraint(
                 output_type.sharding().unwrap(),
                 result,
                 OpenDimensions::All,
@@ -187,15 +186,14 @@ impl LowerableOperation for BroadcastLikeOperation {
 impl LowerableOperation for DynamicBroadcastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         let Some((input, output_extents)) = input_values.split_first() else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
         };

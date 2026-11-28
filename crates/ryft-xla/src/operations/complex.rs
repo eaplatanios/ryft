@@ -3,23 +3,23 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ComplexOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer.block().append_operation(stable_hlo::complex(
+        let result = lowering_context.block().append_operation(stable_hlo::complex(
             input_values[0],
             input_values[1],
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -30,21 +30,26 @@ impl LowerableOperation for ComplexOperation<ArrayType> {
 impl LowerableOperation for ConjugateOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let real = lowerer.block().append_operation(stable_hlo::real(input_values[0], lowerer.location())?)?;
-        let imaginary = lowerer.block().append_operation(stable_hlo::imag(input_values[0], lowerer.location())?)?;
-        let negated = lowerer
+        let real = lowering_context
             .block()
-            .append_operation(stable_hlo::negate(imaginary.result(0).unwrap().as_ref(), lowerer.location())?)?;
-        let result = lowerer.block().append_operation(stable_hlo::complex(
+            .append_operation(stable_hlo::real(input_values[0], lowering_context.location())?)?;
+        let imaginary = lowering_context
+            .block()
+            .append_operation(stable_hlo::imag(input_values[0], lowering_context.location())?)?;
+        let negated = lowering_context.block().append_operation(stable_hlo::negate(
+            imaginary.result(0).unwrap().as_ref(),
+            lowering_context.location(),
+        )?)?;
+        let result = lowering_context.block().append_operation(stable_hlo::complex(
             real.result(0).unwrap().as_ref(),
             negated.result(0).unwrap().as_ref(),
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -53,13 +58,15 @@ impl LowerableOperation for ConjugateOperation<ArrayType> {
 impl LowerableOperation for RealOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer.block().append_operation(stable_hlo::real(input_values[0], lowerer.location())?)?;
+        let result = lowering_context
+            .block()
+            .append_operation(stable_hlo::real(input_values[0], lowering_context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -67,13 +74,15 @@ impl LowerableOperation for RealOperation<ArrayType> {
 impl LowerableOperation for ImaginaryOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer.block().append_operation(stable_hlo::imag(input_values[0], lowerer.location())?)?;
+        let result = lowering_context
+            .block()
+            .append_operation(stable_hlo::imag(input_values[0], lowering_context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

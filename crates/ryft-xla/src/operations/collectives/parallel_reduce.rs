@@ -7,9 +7,8 @@ use ryft_mlir::{
 };
 
 use crate::arrays::host::{ReductionChange, compiled_reduction_rejection};
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::operations::collectives::CollectiveLoweringExtension;
-use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
@@ -19,7 +18,7 @@ pub(crate) trait ParallelReduceOperationLoweringExtension {
     /// the device mesh axis the collective names.
     ///
     /// The replica groups are the dense global device-id groups that
-    /// [`ProgramLoweringContext::mesh_axis_replica_groups`] derives from the mesh's row-major device linearization,
+    /// [`LoweringContext::mesh_axis_replica_groups`] derives from the mesh's row-major device linearization,
     /// or, when the collective records explicit logical participant groups, those groups expanded inside every fixed
     /// coordinate of the mesh's other axes without reordering either the groups or their members. The emitted operation
     /// carries a module-unique channel id with a device-to-device channel type and `use_global_device_ids`, the
@@ -47,9 +46,9 @@ pub(crate) trait ParallelReduceOperationLoweringExtension {
     /// the topology of the binding region's mesh and make the same axes manual (i.e., satisfy
     /// [`LogicalMesh::has_same_manual_axes`](ryft_core::LogicalMesh::has_same_manual_axes)), so that `auto_axes` and
     /// `explicit_axes` may retype the region's free axes, and the replica groups come from the region's mesh.
-    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
         block: &mut BlockRef<'b, 'c, 't>,
@@ -59,9 +58,9 @@ pub(crate) trait ParallelReduceOperationLoweringExtension {
 }
 
 impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
-    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
         block: &mut BlockRef<'b, 'c, 't>,
@@ -190,7 +189,7 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
 impl LowerableOperation for ParallelReduceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -198,12 +197,11 @@ impl LowerableOperation for ParallelReduceOperation {
         let _ = input_types;
         // This plain dispatch serves nested programs (i.e., control-flow bodies, inlined composite primals, and
         // rematerialized bodies), which can sit inside a `shard_map` manual region. The threaded
-        // `ProgramLoweringContext` resolves the collective's mesh axis there and returns an error outside manual
+        // `LoweringContext` resolves the collective's mesh axis there and returns an error outside manual
         // regions. A batched axis never reaches this point, because batching consumes it into a `Reduce` when the
         // closure is traced.
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
 
         // A mesh reduction tracks manual variation, so its binding must check it. Inside a checked binding, a meshless
         // (e.g., grouped) reduction must keep its recorded output varying along the axis, because otherwise that
@@ -232,12 +230,12 @@ impl LowerableOperation for ParallelReduceOperation {
         }
 
         let result = self.lower_to_all_reduce(
-            &lowering_context,
+            lowering_context,
             input_values[0],
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         Ok(vec![result])
     }
@@ -256,6 +254,7 @@ pub(crate) mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, Program};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{static_sharded_array_type, test_manual_mesh, test_vector_type};
     use crate::operations::Operation;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
@@ -344,12 +343,14 @@ pub(crate) mod tests {
     fn test_parallel_reduce_operation_lower_to_all_reduce() {
         let mesh = test_manual_mesh("x", 2);
         let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap();
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary);
         let array_type = test_vector_type(2);
         let context = MlirContext::new();
         let location = context.unknown_location();
         let module = context.module(location).unwrap();
         let mut block = module.body().unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location.as_ref());
+        let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, block);
         let input = array_type.lower_f64_splat(1.0, &mut block, location).unwrap();
         ParallelReduceOperation::new(ReductionKind::Sum, "x".to_string())
             .lower_to_all_reduce(&lowering_context, input, &array_type, &mut block, &context, location.as_ref())
@@ -1029,15 +1030,16 @@ pub(crate) mod tests {
         let lower = |operation: &ParallelReduceOperation, boundary: &ShardMapBoundary, sharding: &Sharding| {
             let input_type = test_vector_type(2).with_sharding(sharding.clone()).unwrap();
             let output_types = operation.infer_output_types(std::slice::from_ref(&input_type), &[]).unwrap();
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary.clone());
             let context = MlirContext::new();
             let location = context.unknown_location();
             let tensor_type = input_type.lower(&context, location).unwrap();
             let block = context.block(&[(tensor_type, location)]);
             let input = block.argument(0).unwrap().as_ref();
-            let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-                Lowerer::new(block.as_ref(), &context, location.as_ref(), lowering_context);
-            operation.lower(&mut lowerer, &[input], &[input_type], &output_types).map(|_| ())
+            let lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+            let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                lowering_context.enter_manual_region(boundary.clone(), block.as_ref());
+            operation.lower(&mut lowering_context, &[input], &[input_type], &output_types).map(|_| ())
         };
         let sum = ParallelReduceOperation::new(ReductionKind::Sum, "x".to_string());
         let grouped =

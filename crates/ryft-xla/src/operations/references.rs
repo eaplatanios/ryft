@@ -5,19 +5,19 @@ use ryft_core::{
 };
 use ryft_mlir::ValueRef;
 
-use crate::{Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ReferenceNewOperation<ArrayType, Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -25,12 +25,12 @@ impl LowerableOperation for ReferenceNewOperation<ArrayType, Type> {
 impl LowerableOperation for ReferenceReadOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -38,12 +38,12 @@ impl LowerableOperation for ReferenceReadOperation<ArrayType, Type, ArrayReferen
 impl LowerableOperation for ReferenceWriteOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -51,12 +51,12 @@ impl LowerableOperation for ReferenceWriteOperation<ArrayType, Type, ArrayRefere
 impl LowerableOperation for ReferenceSwapOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -64,12 +64,12 @@ impl LowerableOperation for ReferenceSwapOperation<ArrayType, Type, ArrayReferen
 impl LowerableOperation for ReferenceAddUpdateOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -77,12 +77,12 @@ impl LowerableOperation for ReferenceAddUpdateOperation<ArrayType, Type, ArrayRe
 impl LowerableOperation for ReferenceAtomicAddUpdateOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -90,12 +90,12 @@ impl LowerableOperation for ReferenceAtomicAddUpdateOperation<ArrayType, Type, A
 impl LowerableOperation for ReferenceFreezeOperation<ArrayType, Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
 }
@@ -117,9 +117,10 @@ mod tests {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
-        operation.lower(&mut lowerer, &[], &[], &[]).map(|values| values.len())
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
+        operation.lower(&mut lowering_context, &[], &[], &[]).map(|values| values.len())
     }
 
     #[test]

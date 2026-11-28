@@ -7,25 +7,23 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::operations::collectives::refine_collective_result_dimensions;
-use crate::{Error, LowerableOperation, Lowerer, MemberLowerableOperation, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, MemberLowerableOperation, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelAllGatherOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -41,12 +39,12 @@ impl LowerableOperation for ParallelAllGatherOperation {
             },
         )?;
         self.lower_to_mlir(
-            &lowering_context,
+            lowering_context,
             input_values[0],
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -54,15 +52,14 @@ impl LowerableOperation for ParallelAllGatherOperation {
 impl MemberLowerableOperation<Type> for ParallelAllGatherOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -93,9 +90,9 @@ impl MemberLowerableOperation<Type> for ParallelAllGatherOperation {
 trait ParallelAllGatherOperationLoweringExtension {
     /// Lowers one traced `parallel_all_gather` to a channeled `stablehlo.all_gather` over the named mesh axis's replica
     /// groups.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
         block: &mut BlockRef<'b, 'c, 't>,
@@ -105,9 +102,9 @@ trait ParallelAllGatherOperationLoweringExtension {
 }
 
 impl ParallelAllGatherOperationLoweringExtension for ParallelAllGatherOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         output_array_type: &ArrayType,
         block: &mut BlockRef<'b, 'c, 't>,

@@ -25,8 +25,8 @@ use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
-    Error, ExecutionError, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation, RuntimeExtension,
-    RuntimeProvider, RuntimeRequirement, Type, ValueRefExtension, lower_index_constant,
+    Error, ExecutionError, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, Type, ValueRefExtension, lower_index_constant,
 };
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -587,7 +587,7 @@ pub(crate) unsafe fn copy_cuda_bytes(
 impl LowerableOperation for GuardOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -595,25 +595,32 @@ impl LowerableOperation for GuardOperation<ArrayType> {
         let declared_types = self.declared_types().iter().cloned().map(Type::from).collect::<Vec<_>>();
         let input_types = input_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
         let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-        lower_guard_with_outputs(self.boundary(), &declared_types, input_values, &input_types, &output_types, lowerer)
+        lower_guard_with_outputs(
+            lowering_context,
+            self.boundary(),
+            &declared_types,
+            input_values,
+            &input_types,
+            &output_types,
+        )
     }
 }
 
 impl LowerableOperation for GuardOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         lower_guard_with_outputs(
+            lowering_context,
             self.boundary(),
             self.declared_types(),
             input_values,
             input_types,
             output_types,
-            lowerer,
         )
     }
 }
@@ -621,14 +628,15 @@ impl LowerableOperation for GuardOperation<Type> {
 impl LowerableOperation for AssertOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowerer.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+        lowering_context.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         lower_assert_to_custom_call(
             self.name(),
             self.message(),
@@ -636,7 +644,7 @@ impl LowerableOperation for AssertOperation<ArrayType> {
             self.failure_limit(),
             input_types,
             input_values,
-            lowerer.effect_tokens_mut(),
+            lowering_context.effect_tokens_mut(),
             &mut block,
             context,
             location,
@@ -648,17 +656,17 @@ impl LowerableOperation for AssertOperation<ArrayType> {
 impl LowerableOperation for AssertOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowerer.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
-        let effect_tokens = lowerer.effect_tokens_mut();
+        lowering_context.require_runtime(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
+        let effect_tokens = lowering_context.effect_tokens_mut();
         lower_assert_to_custom_call(
             self.name(),
             self.message(),
@@ -865,30 +873,31 @@ fn output_extent_checks<'o>(
 /// only re-describe values that the check has related, including outputs that narrow some axes and give others a
 /// [retained](GuardOperation::retained_identities) identity. Guards preserve their inputs' layout and sharding.
 fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
     boundary: &str,
     declared_types: &[Type],
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[Type],
     output_types: &[Type],
-    lowerer: &mut Lowerer<'b, 'c, 't, O>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     check_count!("output", output_types, input_values.len(), ProgramError);
-    let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+    let (mut block, context, location) =
+        (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
     lower_guard(
         boundary,
         declared_types,
         input_values,
         input_types,
-        lowerer.effect_tokens_mut(),
+        lowering_context.effect_tokens_mut(),
         &mut block,
         context,
         location,
     )?;
     let values = lower_dependency_barrier(
         input_values,
-        lowerer.effect_tokens().ordered_assertion(),
-        &mut lowerer.block(),
-        lowerer.location(),
+        lowering_context.effect_tokens().ordered_assertion(),
+        &mut lowering_context.block(),
+        lowering_context.location(),
     )?;
     values
         .iter()
@@ -898,9 +907,9 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             input_type.lower_cast_shape(
                 value,
                 output_type,
-                &mut lowerer.block(),
-                lowerer.mlir_context(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
             )
         })
         .collect()

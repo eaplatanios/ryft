@@ -10,7 +10,7 @@ use ryft_mlir::{
 
 use crate::operations::assertions::lower_output_extent_validation;
 use crate::{
-    ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, LoweringError, MemoryLoweringExtension,
+    ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError, MemoryLoweringExtension,
     ProgramLoweringOperation, Type,
 };
 
@@ -19,7 +19,7 @@ use crate::{
 impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -28,9 +28,9 @@ impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
         self.algorithm().lower_bit_generator(
             self.output_type(),
             input_values,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -38,14 +38,14 @@ impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
 impl LowerableOperation for RngBitGeneratorOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         // Type inference refines the declared dynamic output axes whose extents are exact (e.g., those of eager
         // dimension values) to static axes, so only the refined bits type decides whether the generator can be
         // lowered. Their extent inputs can be omitted after validating symbolic inputs against the refined extents.
@@ -78,7 +78,7 @@ impl LowerableOperation for RngBitGeneratorOperation<Type> {
             &input_values[1..],
             &input_types[1..],
             std::slice::from_ref(bits_type),
-            lowerer.effect_tokens_mut(),
+            lowering_context.effect_tokens_mut(),
             block,
             context,
             location,
@@ -90,7 +90,7 @@ impl LowerableOperation for RngBitGeneratorOperation<Type> {
 impl LowerableOperation for DropoutOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -116,9 +116,9 @@ impl LowerableOperation for DropoutOperation {
                 reason: format!("`{DROPOUT_OPERATION_NAME}` with dynamic input extents"),
             }));
         }
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         let (algorithm, state) = match input_values.get(1) {
             Some(state) => (RandomAlgorithm::from_state_type(&input_types[1])?, *state),
             None => {
@@ -263,8 +263,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, Constant, Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Type,
+        Array, ArrayConstant, Constant, Error, LowerableOperation, LoweringContext, LoweringError,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, Type,
     };
 
     // Uploads one generator state to the device and builds the same state on the reference backend.
@@ -498,11 +498,11 @@ mod tests {
             (ArrayType::scalar(DataType::I64).lower(&context, location).unwrap(), location),
         ]);
         let inputs = vec![block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
         let output_types = vec![state_type.into(), ArrayType::new_static(DataType::U32, [3]).into()];
         assert!(matches!(
-            operation.lower(&mut lowerer, &inputs, &[], &output_types),
+            operation.lower(&mut lowering_context, &inputs, &[], &output_types),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),
@@ -525,12 +525,12 @@ mod tests {
             (ArrayType::scalar(DataType::I64).lower(&context, location).unwrap(), location),
         ]);
         let inputs = vec![block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
         let input_types = vec![state_type.clone().into(), ArrayType::scalar(DataType::I64).into()];
         let output_types = vec![state_type.into(), bits_type.into()];
         assert!(matches!(
-            operation.lower(&mut lowerer, &inputs, &input_types, &output_types),
+            operation.lower(&mut lowering_context, &inputs, &input_types, &output_types),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == "rng_bit_generator"
                     && reason

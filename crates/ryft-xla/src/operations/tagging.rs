@@ -1,19 +1,19 @@
 use ryft_core::{ArrayType, ProgramError, TagOperation};
 use ryft_mlir::ValueRef;
 
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for TagOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_types, output_types);
+        let _ = (lowering_context, input_types, output_types);
         // `tag` only affects rematerialization policies, so by lowering time it is the identity and the input is
         // forwarded without emitting any MLIR operation.
         if input_values.len() != 1 {
@@ -44,14 +44,15 @@ mod tests {
         let scalar_type = ArrayType::scalar(DataType::F32);
         let block = context.block(&[(scalar_type.lower(&context, location).unwrap(), location)]);
         let input = block.as_ref().argument(0).unwrap().as_ref();
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
         let tag = TagOperation::<ArrayType>::new("residual");
         let types = [scalar_type];
-        assert_eq!(tag.lower(&mut lowerer, &[input], &types, &types).unwrap(), vec![input]);
+        assert_eq!(tag.lower(&mut lowering_context, &[input], &types, &types).unwrap(), vec![input]);
         assert!(block.as_ref().is_empty());
         assert!(matches!(
-            tag.lower(&mut lowerer, &[], &[], &[]),
+            tag.lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),

@@ -2,14 +2,14 @@ use ryft_core::{ArrayType, TransferToMemoryOperation};
 use ryft_mlir::ValueRef;
 
 use crate::lowering::types::MemoryLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for TransferToMemoryOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -17,9 +17,9 @@ impl LowerableOperation for TransferToMemoryOperation {
         let _ = (input_types, output_types);
         self.destination().lower_transfer(
             input_values,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }

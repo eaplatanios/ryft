@@ -1,12 +1,15 @@
-use ryft_core::{ArrayType, CollectiveAxes, Dimension, LogicalMesh, ProgramError, SHARD_MAP_OPERATION_NAME, TypeError};
+use ryft_core::{
+    ArrayType, CollectiveAxes, Dimension, LogicalMesh, Operation as CoreOperation, ProgramError,
+    SHARD_MAP_OPERATION_NAME, TypeError,
+};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::Error;
-use crate::lowering::contexts::ProgramLoweringContext;
+use crate::lowering::contexts::LoweringContext;
 use crate::lowering::types::ArrayTypeLoweringExtension;
+use crate::{Error, Type};
 
 // TODO(eaplatanios): Review this module.
 
@@ -31,7 +34,7 @@ pub(crate) mod parallel_sum_scatter;
 /// StableHLO lowering of `parallel_vary`.
 pub(crate) mod parallel_vary;
 
-/// Resolves the manual regions that bind the axes of a collective from a [`ProgramLoweringContext`] and derives what the
+/// Resolves the manual regions that bind the axes of a collective from a [`LoweringContext`] and derives what the
 /// lowering of the collective needs from them (i.e., its mesh, the validation of its recorded types against the policy
 /// of its binders, and its replica groups). The context records the enclosing manual regions, and what they mean
 /// for a collective is defined here, next to the lowerings of the collectives that use it.
@@ -100,7 +103,7 @@ pub(crate) trait CollectiveLoweringExtension {
     ) -> Result<(Vec<Vec<usize>>, usize), Error>;
 }
 
-impl CollectiveLoweringExtension for ProgramLoweringContext {
+impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringContext<'_, '_, '_, O> {
     fn checked_collective_mesh<'o, A: Into<CollectiveAxes>>(
         &'o self,
         operation_name: &str,
@@ -335,17 +338,31 @@ mod tests {
     use crate::operations::sharding::shard_map::tests::execute_inputs_on_cpu_devices;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, ExecutionArguments, FromPjrt, LowerableOperation, Lowerer, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, trace, trace_with_context,
+        Array, ArrayTracer, ExecutionArguments, FromPjrt, LowerableOperation, LoweringContext,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, trace, trace_with_context,
     };
 
     use super::*;
+
+    /// Returns a lowering context of a new program that emits into `block` inside the manual regions of `boundaries`,
+    /// ordered from outermost to innermost.
+    fn manual_lowering_context<'b, 'c, 't>(
+        context: &'c MlirContext<'t>,
+        block: BlockRef<'b, 'c, 't>,
+        boundaries: impl IntoIterator<Item = ShardMapBoundary>,
+    ) -> LoweringContext<'b, 'c, 't, Operation> {
+        let lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block, context, context.unknown_location().as_ref());
+        boundaries
+            .into_iter()
+            .fold(lowering_context, |lowering_context, boundary| lowering_context.enter_manual_region(boundary, block))
+    }
 
     /// Lowers a local state cast and verifies that it remains the identity on the input SSA value without allocating
     /// a collective channel or emitting a new instruction.
     fn lower_state_cast(
         operation: &ArrayOperation<CoreArray>,
-        lowering_context: ProgramLoweringContext,
+        boundaries: impl IntoIterator<Item = ShardMapBoundary>,
         input_type: ArrayType,
         output_types: &[ArrayType],
     ) -> Result<(), Error> {
@@ -354,10 +371,10 @@ mod tests {
         let tensor_type = input_type.lower(&context, location)?;
         let block = context.block(&[(tensor_type, location)]);
         let input = block.argument(0).unwrap().as_ref();
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), lowering_context.clone());
-        let result = operation.lower(&mut lowerer, &[input], &[input_type], output_types);
-        assert_eq!(lowering_context.allocate_channel_id(), 1);
+        let mut lowering_context = manual_lowering_context(&context, block.as_ref(), boundaries);
+        let program_context = lowering_context.program().clone();
+        let result = operation.lower(&mut lowering_context, &[input], &[input_type], output_types);
+        assert_eq!(program_context.allocate_channel_id(), 1);
         assert!(block.operations()?.collect::<Result<Vec<_>, _>>()?.is_empty());
         let outputs = result?;
         assert_eq!(outputs, vec![input]);
@@ -370,7 +387,9 @@ mod tests {
         let inner_mesh = test_manual_mesh("x", 3);
         let outer = ShardMapBoundary::new(outer_mesh.clone(), Vec::new(), Vec::new(), Vec::new()).unwrap();
         let inner = ShardMapBoundary::new(inner_mesh.clone(), Vec::new(), Vec::new(), Vec::new()).unwrap();
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(outer).enter_manual_region(inner);
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(&context, block.as_ref(), [outer, inner]);
         assert_eq!(lowering_context.checked_collective_mesh("parallel_permute", "x", 3, None).unwrap(), &inner_mesh);
         assert!(matches!(
             lowering_context.checked_collective_mesh("parallel_permute", "x", 3, Some(&outer_mesh)),
@@ -397,7 +416,9 @@ mod tests {
         ])
         .unwrap();
         let binder = ShardMapBoundary::new(binder_mesh.clone(), Vec::new(), Vec::new(), Vec::new()).unwrap();
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(binder);
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(&context, block.as_ref(), [binder]);
         let free_axis_retyped_mesh = binder_mesh.with_axis_types(["y"], MeshAxisType::Auto).unwrap();
         let manual_axis_retyped_mesh = binder_mesh.with_axis_types(["x"], MeshAxisType::Explicit).unwrap();
         let other_topology_mesh = LogicalMesh::new(vec![
@@ -428,14 +449,17 @@ mod tests {
     fn test_program_lowering_context_validate_manual_collective_uses_owner_policy() {
         let mesh = test_manual_mesh("x", 2);
         let boundary = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), Vec::new()).unwrap();
-        let checked = ProgramLoweringContext::new().enter_manual_region(boundary.clone());
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let checked = manual_lowering_context(&context, block.as_ref(), [boundary.clone()]);
         checked
             .validate_manual_collective("parallel_permute", "x", 2, None, &[1usize], |inference_mesh| {
                 assert_eq!(inference_mesh, Some(&mesh));
                 Ok(vec![1])
             })
             .unwrap();
-        let unchecked = ProgramLoweringContext::new().enter_manual_region(boundary.with_check_manual_variation(false));
+        let unchecked =
+            manual_lowering_context(&context, block.as_ref(), [boundary.with_check_manual_variation(false)]);
         unchecked
             .validate_manual_collective("parallel_permute", "x", 2, None, &[1usize], |inference_mesh| {
                 assert_eq!(inference_mesh, None);
@@ -453,9 +477,13 @@ mod tests {
         .unwrap();
         let outer = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), vec!["x".to_string()]).unwrap();
         let inner = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), vec!["y".to_string()]).unwrap();
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(outer.clone())
-            .enter_manual_region(inner.clone().with_check_manual_variation(false));
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(
+            &context,
+            block.as_ref(),
+            [outer.clone(), inner.clone().with_check_manual_variation(false)],
+        );
         lowering_context
             .validate_manual_collective("parallel_permute", "x", 2, None, &[1usize], |inference_mesh| {
                 assert_eq!(inference_mesh, Some(&mesh));
@@ -469,9 +497,8 @@ mod tests {
             })
             .unwrap();
 
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(outer.with_check_manual_variation(false))
-            .enter_manual_region(inner);
+        let lowering_context =
+            manual_lowering_context(&context, block.as_ref(), [outer.with_check_manual_variation(false), inner]);
         lowering_context
             .validate_manual_collective("parallel_permute", "x", 2, None, &[1usize], |inference_mesh| {
                 assert_eq!(inference_mesh, None);
@@ -492,7 +519,9 @@ mod tests {
         let boundary = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), Vec::new())
             .unwrap()
             .with_check_manual_variation(false);
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary);
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary]);
         let result =
             lowering_context.validate_manual_collective("parallel_permute", "x", 2, Some(&mesh), &[1usize], |_| {
                 panic!("tracked payload must be rejected before ordinary inference");
@@ -513,7 +542,9 @@ mod tests {
         let boundary = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), Vec::new())
             .unwrap()
             .with_check_manual_variation(false);
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary);
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary]);
         let wrong_size =
             lowering_context.validate_manual_collective("parallel_permute", "x", 3, None, &[1usize], |_| {
                 panic!("axis size must be validated before ordinary inference");
@@ -568,8 +599,13 @@ mod tests {
             MeshAxis::new("y", 3, MeshAxisType::Manual).unwrap(),
         ])
         .unwrap();
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(
+            &context,
+            block.as_ref(),
+            [ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap()],
+        );
         assert_eq!(
             lowering_context.mesh_axis_replica_groups("x").unwrap(),
             (vec![vec![0, 3], vec![1, 4], vec![2, 5]], 2)
@@ -593,9 +629,16 @@ mod tests {
             MeshAxis::new("y", 3, MeshAxisType::Manual).unwrap(),
         ])
         .unwrap();
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(ShardMapBoundary::new(outer_mesh, Vec::new(), Vec::new(), Vec::new()).unwrap())
-            .enter_manual_region(ShardMapBoundary::new(inner_mesh, Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(
+            &context,
+            block.as_ref(),
+            [
+                ShardMapBoundary::new(outer_mesh, Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                ShardMapBoundary::new(inner_mesh, Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            ],
+        );
         assert!(matches!(
             lowering_context.mesh_axis_replica_groups(Vec::<String>::new()),
             Err(Error::Core(core_error)) if matches!(
@@ -624,7 +667,7 @@ mod tests {
             ),
         ));
         assert!(matches!(
-            ProgramLoweringContext::new().mesh_axis_replica_groups("x"),
+            manual_lowering_context(&context, block.as_ref(), []).mesh_axis_replica_groups("x"),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -640,8 +683,13 @@ mod tests {
             MeshAxis::new("y", 4, MeshAxisType::Manual).unwrap(),
         ])
         .unwrap();
-        let lowering_context = ProgramLoweringContext::new()
-            .enter_manual_region(ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(
+            &context,
+            block.as_ref(),
+            [ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap()],
+        );
         assert_eq!(
             lowering_context.replica_groups("y", 4, None).unwrap(),
             (vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], 4),
@@ -890,14 +938,13 @@ mod tests {
         ] {
             let input_type = test_vector_type(2).with_sharding(input_sharding).unwrap();
             let output_types = operation.infer_output_types(std::slice::from_ref(&input_type), &[]).unwrap();
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(checked.clone());
-            lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types).unwrap();
+            let boundaries = [checked.clone()];
+            lower_state_cast(&operation, boundaries, input_type.clone(), &output_types).unwrap();
 
             // A raw cast is tracked even though its payload carries no mesh. An unchecked frontend would omit it.
-            let lowering_context =
-                ProgramLoweringContext::new().enter_manual_region(checked.clone().with_check_manual_variation(false));
+            let boundaries = [checked.clone().with_check_manual_variation(false)];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types),
+                lower_state_cast(&operation, boundaries, input_type.clone(), &output_types),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::MalformedProgram(message))
@@ -908,9 +955,9 @@ mod tests {
                 ),
             ));
 
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(checked.clone());
+            let boundaries = [checked.clone()];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type.clone(), std::slice::from_ref(&input_type)),
+                lower_state_cast(&operation, boundaries, input_type.clone(), std::slice::from_ref(&input_type)),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::MalformedProgram(message))
@@ -928,9 +975,9 @@ mod tests {
             ])
             .unwrap();
             let foreign = ShardMapBoundary::new(foreign_mesh, Vec::new(), Vec::new(), vec!["x".to_string()]).unwrap();
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(foreign);
+            let boundaries = [foreign];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types),
+                lower_state_cast(&operation, boundaries, input_type.clone(), &output_types),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::MalformedProgram(message))
@@ -941,9 +988,9 @@ mod tests {
                 ),
             ));
 
-            let lowering_context = ProgramLoweringContext::new();
+            let boundaries: [ShardMapBoundary; 0] = [];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type, &output_types),
+                lower_state_cast(&operation, boundaries, input_type, &output_types),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -969,16 +1016,12 @@ mod tests {
             ArrayOperation::ParallelCast(ParallelCastOperation::new("x".to_string(), ParallelCastTarget::Reduced)),
         ] {
             let output_types = operation.infer_output_types(std::slice::from_ref(&input_type), &[]).unwrap();
-            let lowering_context = ProgramLoweringContext::new()
-                .enter_manual_region(outer.clone())
-                .enter_manual_region(inner.clone().with_check_manual_variation(false));
-            lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types).unwrap();
+            let boundaries = [outer.clone(), inner.clone().with_check_manual_variation(false)];
+            lower_state_cast(&operation, boundaries, input_type.clone(), &output_types).unwrap();
 
-            let lowering_context = ProgramLoweringContext::new()
-                .enter_manual_region(outer.clone().with_check_manual_variation(false))
-                .enter_manual_region(inner.clone());
+            let boundaries = [outer.clone().with_check_manual_variation(false), inner.clone()];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types),
+                lower_state_cast(&operation, boundaries, input_type.clone(), &output_types),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::MalformedProgram(message))
@@ -989,9 +1032,9 @@ mod tests {
                 ),
             ));
 
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(inner.clone());
+            let boundaries = [inner.clone()];
             assert!(matches!(
-                lower_state_cast(&operation, lowering_context, input_type.clone(), &output_types),
+                lower_state_cast(&operation, boundaries, input_type.clone(), &output_types),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -1031,10 +1074,8 @@ mod tests {
                 let tensor_type = input_type.lower(&context, location).unwrap();
                 let block = context.block(&[(tensor_type, location)]);
                 let input = block.argument(0).unwrap().as_ref();
-                let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary.clone());
-                let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-                    Lowerer::new(block.as_ref(), &context, location.as_ref(), lowering_context.clone());
-                let result = operation.lower(&mut lowerer, &[input], &[input_type], &output_types);
+                let mut lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary.clone()]);
+                let result = operation.lower(&mut lowering_context, &[input], &[input_type], &output_types);
                 let matching_mesh = match &operation {
                     ArrayOperation::ParallelAllToAll(operation) => operation.mesh().is_none(),
                     ArrayOperation::ParallelPermute(operation) => operation.mesh().is_none(),

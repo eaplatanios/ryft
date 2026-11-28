@@ -11,7 +11,7 @@ use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::build_reduce_body_region;
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, PhysicalStoragePadding,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
     ProgramLoweringOperation, ValueRefExtension, lower_i64_vector, lower_index_constant,
 };
 
@@ -20,7 +20,7 @@ use crate::{
 impl LowerableOperation for GatherOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -29,20 +29,20 @@ impl LowerableOperation for GatherOperation {
             input_values,
             input_types,
             output_types,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         if self.output_sharding().is_none() {
             return Ok(values);
         }
         check_count!("input", values, 1, ProgramError);
-        let value = lowerer.lowering_context().lower_sharding_constraint(
+        let value = lowering_context.lower_sharding_constraint(
             output_types[0].sharding().unwrap(),
             values[0],
             OpenDimensions::All,
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )?;
         Ok(vec![value])
     }

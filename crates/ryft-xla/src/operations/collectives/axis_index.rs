@@ -7,20 +7,20 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::{
-    ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation, lower_u64_scalar_constant,
+    ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation,
+    lower_u64_scalar_constant,
 };
 
 // TODO(eaplatanios): Review this module.
 
-/// Lowering of an [`AxisIndexOperation`] outside of a [`Lowerer`].
+/// Lowering of an [`AxisIndexOperation`] outside of a [`LoweringContext`].
 pub(super) trait AxisIndexOperationLoweringExtension {
     /// Lowers one [`AxisIndexOperation`] inside a `sdy.manual_computation` region to the executing device's coordinate
     /// along the named device mesh axis, as a scalar `u64`.
     ///
     /// Devices are linearized row-major over the mesh axes, which is the same linearization that
-    /// [`ProgramLoweringContext::mesh_axis_replica_groups`] uses for the replica groups of collectives such as
+    /// [`LoweringContext::mesh_axis_replica_groups`] uses for the replica groups of collectives such as
     /// [`lower_to_all_reduce`](crate::operations::collectives::parallel_reduce::ParallelReduceOperationLoweringExtension::lower_to_all_reduce).
     /// The coordinate along the named axis is therefore `(partition_id / stride) % size`, where `stride` is the product
     /// of the mesh axis sizes after the named axis and `size` is the named axis's size. `partition_id` yields the
@@ -30,9 +30,9 @@ pub(super) trait AxisIndexOperationLoweringExtension {
     /// and make the same axes manual (i.e., satisfy
     /// [`LogicalMesh::has_same_manual_axes`](ryft_core::LogicalMesh::has_same_manual_axes)), so that `auto_axes` and
     /// `explicit_axes` may retype the region's free axes, and the coordinate arithmetic uses the region's mesh.
-    fn lower_to_coordinate<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_coordinate<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
@@ -40,9 +40,9 @@ pub(super) trait AxisIndexOperationLoweringExtension {
 }
 
 impl AxisIndexOperationLoweringExtension for AxisIndexOperation {
-    fn lower_to_coordinate<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_coordinate<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
@@ -105,7 +105,7 @@ impl AxisIndexOperationLoweringExtension for AxisIndexOperation {
 impl LowerableOperation for AxisIndexOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -113,7 +113,6 @@ impl LowerableOperation for AxisIndexOperation {
         let _ = input_types;
         check_count!("input", input_values, 0, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         if let Some(boundary) = lowering_context.manual_axis_region(self.axis_name()) {
             if boundary.checks_manual_variation() && self.mesh().is_none() {
                 return Err(ProgramError::MalformedProgram(
@@ -129,10 +128,10 @@ impl LowerableOperation for AxisIndexOperation {
             }
         }
         let result = self.lower_to_coordinate(
-            &lowering_context,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            lowering_context,
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         Ok(vec![result])
     }
@@ -149,6 +148,7 @@ mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, Program};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{shard_map_module, static_sharded_array_type, test_manual_mesh, test_vector_type};
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
@@ -166,10 +166,13 @@ mod tests {
         ])
         .unwrap();
         let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap();
-        let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary);
         let context = MlirContext::new();
         let location = context.unknown_location();
         let module = context.module(location).unwrap();
+        let body = module.body().unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), body, &context, location.as_ref());
+        let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, body);
         AxisIndexOperation::new("y".to_string())
             .lower_to_coordinate(&lowering_context, &mut module.body().unwrap(), &context, location.as_ref())
             .unwrap();

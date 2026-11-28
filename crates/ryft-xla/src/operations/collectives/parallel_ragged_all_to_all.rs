@@ -10,14 +10,13 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::operations::collectives::axis_index::AxisIndexOperationLoweringExtension;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation, Lowerer,
-    MemberLowerableOperation, ProgramLoweringOperation, Type, lower_u64_scalar_constant,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
+    LoweringContext, MemberLowerableOperation, ProgramLoweringOperation, Type, lower_u64_scalar_constant,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -25,13 +24,12 @@ use crate::{
 impl LowerableOperation for ParallelRaggedAllToAllOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axis_name(),
@@ -47,12 +45,12 @@ impl LowerableOperation for ParallelRaggedAllToAllOperation {
             },
         )?;
         self.lower_to_mlir(
-            &lowering_context,
+            lowering_context,
             input_values,
             input_types,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -60,15 +58,14 @@ impl LowerableOperation for ParallelRaggedAllToAllOperation {
 impl MemberLowerableOperation<Type> for ParallelRaggedAllToAllOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axis_name(),
@@ -102,8 +99,8 @@ impl MemberLowerableOperation<Type> for ParallelRaggedAllToAllOperation {
 }
 
 /// Emits one overwrite-mode `parallel_ragged_all_to_all` typed-FFI custom call.
-fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c>(
-    lowering_context: &ProgramLoweringContext,
+fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
     replica_groups: &[Vec<usize>],
     inputs: &[ValueRef<'b, 'c, 't>],
     block: &mut BlockRef<'b, 'c, 't>,
@@ -169,7 +166,9 @@ fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c>(
 }
 
 /// Rejects target platforms whose runtime does not register the accelerator ragged-collective custom call.
-fn validate_parallel_ragged_all_to_all_target(lowering_context: &ProgramLoweringContext) -> Result<(), Error> {
+fn validate_parallel_ragged_all_to_all_target<O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
+) -> Result<(), Error> {
     if lowering_context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
         return Err(ProgramError::UnsupportedOperation {
             message: "`parallel_ragged_all_to_all` is not supported by the XLA CPU backend".to_string(),
@@ -189,9 +188,9 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
     /// native call has no batch dimensions, so the batch items of an operation with
     /// [`batch_dimension_count`](ParallelRaggedAllToAllOperation::batch_dimension_count) are first flattened into one
     /// exchange (refer to [`ParallelRaggedAllToAllOperationLoweringExtension::lower_batched`] for more information).
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -207,9 +206,9 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
     /// sends to or receives from another stay contiguous, and the flattened `output` is finally reshaped back into its
     /// batch items. This matches how JAX batches `ragged_all_to_all`. The rebased metadata are `u64`, so that they
     /// cannot overflow a narrower metadata type, and the flattening requires static shapes.
-    fn lower_batched<'b, 'c: 'b, 't: 'c>(
+    fn lower_batched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -219,9 +218,9 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
 
     /// Lowers an exchange without batch dimensions, ignoring the
     /// [`batch_dimension_count`](ParallelRaggedAllToAllOperation::batch_dimension_count) of this operation.
-    fn lower_unbatched<'b, 'c: 'b, 't: 'c>(
+    fn lower_unbatched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -231,9 +230,9 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
 }
 
 impl ParallelRaggedAllToAllOperationLoweringExtension for ParallelRaggedAllToAllOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -257,9 +256,9 @@ impl ParallelRaggedAllToAllOperationLoweringExtension for ParallelRaggedAllToAll
         self.lower_unbatched(lowering_context, input_values, input_types, block, mlir_context, location)
     }
 
-    fn lower_batched<'b, 'c: 'b, 't: 'c>(
+    fn lower_batched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -378,9 +377,9 @@ impl ParallelRaggedAllToAllOperationLoweringExtension for ParallelRaggedAllToAll
         Ok(vec![reshape(outputs.remove(0), &input_types[1], block)?])
     }
 
-    fn lower_unbatched<'b, 'c: 'b, 't: 'c>(
+    fn lower_unbatched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         block: &mut BlockRef<'b, 'c, 't>,
@@ -597,6 +596,7 @@ mod tests {
         GpuPlatform, Program as PjrtProgram,
     };
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
     #[cfg(feature = "cuda-13")]
     use crate::lowering::tests::static_sharded_array_type;
@@ -1447,9 +1447,11 @@ mod tests {
         let location = mlir_context.unknown_location();
         let module = mlir_context.module(location).unwrap();
         let mut block = module.body().unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, &mlir_context, location.as_ref());
         assert!(matches!(
             operation.lower_to_mlir(
-                &ProgramLoweringContext::new(),
+                &lowering_context,
                 &[],
                 &[],
                 &mut block,
@@ -1479,9 +1481,11 @@ mod tests {
         let location = mlir_context.unknown_location();
         let module = mlir_context.module(location).unwrap();
         let mut block = module.body().unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, &mlir_context, location.as_ref());
         assert!(matches!(
             operation.lower_batched(
-                &ProgramLoweringContext::new(),
+                &lowering_context,
                 &[],
                 &[
                     operand_type,

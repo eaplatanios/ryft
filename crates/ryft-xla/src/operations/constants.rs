@@ -9,13 +9,12 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::values::ArrayLiteralLoweringExtension;
 use crate::lowering::{ArrayTypeLoweringExtension, MemoryLoweringExtension};
 use crate::operations::assertions::lower_output_extent_validation;
 use crate::{
-    ArrayTypeExtension, DimensionExtension, Error, LowerableOperation, Lowerer, LoweringError,
+    ArrayTypeExtension, DimensionExtension, Error, LowerableOperation, LoweringContext, LoweringError,
     MemberLowerableOperation, ProgramLoweringOperation, Type,
 };
 
@@ -172,7 +171,7 @@ pub(crate) fn refine_dynamic_constructor_result<'b, 'c: 'b, 't: 'c>(
 impl LowerableOperation for IotaOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -180,25 +179,28 @@ impl LowerableOperation for IotaOperation<ArrayType> {
         let _ = input_types;
         check_count!("input", input_values, 0, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let output_tensor_type = lowerer.lower_tensor_type(&output_types[0])?;
-        let result = lowerer.block().append_operation(stable_hlo::iota(
+        let output_tensor_type = lowering_context.lower_tensor_type(&output_types[0])?;
+        let result = lowering_context.block().append_operation(stable_hlo::iota(
             output_tensor_type,
             self.dimension(),
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         let result = result.result(0).unwrap().as_ref();
         let result = match output_types[0].memory() {
             Memory::Device => result,
-            memory => {
-                memory.lower_transfer(&[result], &mut lowerer.block(), lowerer.mlir_context(), lowerer.location())?[0]
-            }
+            memory => memory.lower_transfer(
+                &[result],
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
+            )?[0],
         };
         lower_constructor_sharding_constraint(
+            lowering_context,
             vec![result],
             output_types.first(),
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )
     }
 }
@@ -206,7 +208,7 @@ impl LowerableOperation for IotaOperation<ArrayType> {
 impl LowerableOperation for ConstantOperation<Array> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -214,8 +216,11 @@ impl LowerableOperation for ConstantOperation<Array> {
         let _ = input_types;
         check_count!("input", input_values, 0, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let constant_value =
-            self.value().lower_constant(&mut lowerer.block(), lowerer.mlir_context(), lowerer.location())?;
+        let constant_value = self.value().lower_constant(
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
+        )?;
         Ok(vec![constant_value])
     }
 }
@@ -223,7 +228,7 @@ impl LowerableOperation for ConstantOperation<Array> {
 impl LowerableOperation for FillLikeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -234,23 +239,27 @@ impl LowerableOperation for FillLikeOperation<ArrayType> {
         // The exemplar only provides the logical sizes of the dynamic axes, so the scalar is broadcast to the
         // statically shaped physical allocation, like the static `fill`.
         let physical_type = output_types[0].physical_bound_type()?;
-        let physical_tensor_type = lowerer.lower_tensor_type(&physical_type)?;
-        let value = self.value().lower_constant(&mut lowerer.block(), lowerer.mlir_context(), lowerer.location())?;
-        let result = lowerer.block().append_operation(stable_hlo::broadcast(
+        let physical_tensor_type = lowering_context.lower_tensor_type(&physical_type)?;
+        let value = self.value().lower_constant(
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
+        )?;
+        let result = lowering_context.block().append_operation(stable_hlo::broadcast(
             value,
             physical_tensor_type,
             &[],
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         let result = result.result(0).unwrap().as_ref();
         lower_exemplar_shape(
+            lowering_context,
             result,
             input_values[0],
             &output_types[0],
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -258,7 +267,7 @@ impl LowerableOperation for FillLikeOperation<ArrayType> {
 impl LowerableOperation for IotaLikeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -269,21 +278,21 @@ impl LowerableOperation for IotaLikeOperation<ArrayType> {
         // Coordinates do not depend on the extent of their axis, so the coordinates of the physical allocation are
         // correct inside every logical size that the exemplar provides.
         let physical_type = output_types[0].physical_bound_type()?;
-        let physical_tensor_type = lowerer.lower_tensor_type(&physical_type)?;
-        let result = lowerer.block().append_operation(stable_hlo::iota(
+        let physical_tensor_type = lowering_context.lower_tensor_type(&physical_type)?;
+        let result = lowering_context.block().append_operation(stable_hlo::iota(
             physical_tensor_type,
             self.dimension(),
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         let result = result.result(0).unwrap().as_ref();
         lower_exemplar_shape(
+            lowering_context,
             result,
             input_values[0],
             &output_types[0],
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -291,7 +300,7 @@ impl LowerableOperation for IotaLikeOperation<ArrayType> {
 impl LowerableOperation for ZeroOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -302,13 +311,17 @@ impl LowerableOperation for ZeroOperation<ArrayType> {
         }
         check_count!("output", output_types, 1, ProgramError);
         let output_type = &output_types[0];
-        let result = output_type.lower_i64_splat_in_declared_memory(0, &mut lowerer.block(), lowerer.location())?;
+        let result = output_type.lower_i64_splat_in_declared_memory(
+            0,
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?;
         lower_constructor_sharding_constraint(
+            lowering_context,
             vec![result],
             Some(output_type),
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )
     }
 }
@@ -316,7 +329,7 @@ impl LowerableOperation for ZeroOperation<ArrayType> {
 impl LowerableOperation for OneOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -327,13 +340,17 @@ impl LowerableOperation for OneOperation<ArrayType> {
         }
         check_count!("output", output_types, 1, ProgramError);
         let output_type = &output_types[0];
-        let result = output_type.lower_i64_splat_in_declared_memory(1, &mut lowerer.block(), lowerer.location())?;
+        let result = output_type.lower_i64_splat_in_declared_memory(
+            1,
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?;
         lower_constructor_sharding_constraint(
+            lowering_context,
             vec![result],
             Some(output_type),
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )
     }
 }
@@ -341,20 +358,20 @@ impl LowerableOperation for OneOperation<ArrayType> {
 impl LowerableOperation for ZeroLikeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
         lower_like_constant(
+            lowering_context,
             input_values,
             output_types,
             0,
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -362,20 +379,20 @@ impl LowerableOperation for ZeroLikeOperation<ArrayType> {
 impl LowerableOperation for OneLikeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
         lower_like_constant(
+            lowering_context,
             input_values,
             output_types,
             1,
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -383,26 +400,32 @@ impl LowerableOperation for OneLikeOperation<ArrayType> {
 impl MemberLowerableOperation<Type> for ZeroOperation<ArrayType> {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let input_values =
-            dynamic_constructor_inputs(self.name(), self.r#type(), input_values, input_types, output_types, lowerer)?;
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let input_values = dynamic_constructor_inputs(
+            lowering_context,
+            self.name(),
+            self.r#type(),
+            input_values,
+            input_types,
+            output_types,
+        )?;
+        let block = &mut lowering_context.block();
         let result = lower_dynamic_constructor(self.name(), 0, &input_values, output_types, block, context, location)?;
         let output_type = match output_types {
             [Type::Array(output_type)] => Some(output_type),
             _ => None,
         };
         lower_constructor_sharding_constraint(
+            lowering_context,
             result,
             output_type,
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
+            &mut lowering_context.block(),
             location,
         )
     }
@@ -411,26 +434,32 @@ impl MemberLowerableOperation<Type> for ZeroOperation<ArrayType> {
 impl MemberLowerableOperation<Type> for OneOperation<ArrayType> {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let input_values =
-            dynamic_constructor_inputs(self.name(), self.r#type(), input_values, input_types, output_types, lowerer)?;
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let input_values = dynamic_constructor_inputs(
+            lowering_context,
+            self.name(),
+            self.r#type(),
+            input_values,
+            input_types,
+            output_types,
+        )?;
+        let block = &mut lowering_context.block();
         let result = lower_dynamic_constructor(self.name(), 1, &input_values, output_types, block, context, location)?;
         let output_type = match output_types {
             [Type::Array(output_type)] => Some(output_type),
             _ => None,
         };
         lower_constructor_sharding_constraint(
+            lowering_context,
             result,
             output_type,
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
+            &mut lowering_context.block(),
             location,
         )
     }
@@ -439,16 +468,22 @@ impl MemberLowerableOperation<Type> for OneOperation<ArrayType> {
 impl MemberLowerableOperation<Type> for IotaOperation<ArrayType> {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let input_values =
-            dynamic_constructor_inputs(self.name(), self.r#type(), input_values, input_types, output_types, lowerer)?;
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let input_values = dynamic_constructor_inputs(
+            lowering_context,
+            self.name(),
+            self.r#type(),
+            input_values,
+            input_types,
+            output_types,
+        )?;
+        let block = &mut lowering_context.block();
         let (output_type, physical_type) = dynamic_constructor_types(self.name(), input_values.len(), output_types)?;
         let tensor_type = physical_type.lower(context, location)?;
         let iota = block.append_operation(stable_hlo::iota(tensor_type, self.dimension(), location)?)?;
@@ -468,21 +503,21 @@ impl MemberLowerableOperation<Type> for IotaOperation<ArrayType> {
             location,
         )?;
         lower_constructor_sharding_constraint(
+            lowering_context,
             result,
             Some(&output_type),
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
+            &mut lowering_context.block(),
             location,
         )
     }
 }
 
 /// Lowers a zero or one with its exemplar's runtime shape.
-fn lower_like_constant<'b, 'c: 'b, 't: 'c>(
+fn lower_like_constant<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     output_types: &[ArrayType],
     integer_value: i64,
-    lowering_context: &ProgramLoweringContext,
     block: &mut BlockRef<'b, 'c, 't>,
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
@@ -543,11 +578,11 @@ fn lower_like_constant<'b, 'c: 'b, 't: 'c>(
 /// [`ArrayTypeExtension::physical_bound_type`] of `output_type`, because allocation uses the declared bounds. This
 /// function applies the declared memory placement and layout to that allocation, restores the logical size of each
 /// dynamic axis from `exemplar`, including zero extents, and constrains the result to its declared sharding, if any.
-fn lower_exemplar_shape<'b, 'c: 'b, 't: 'c>(
+fn lower_exemplar_shape<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
     result: ValueRef<'b, 'c, 't>,
     exemplar: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
-    lowering_context: &ProgramLoweringContext,
     block: &mut BlockRef<'b, 'c, 't>,
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
@@ -574,10 +609,10 @@ fn lower_exemplar_shape<'b, 'c: 'b, 't: 'c>(
 /// Staging lowers a `zero_like` or an `iota_like` whose type is static to such a constructor, so without the
 /// constraint an explicitly sharded constant would rely on sharding propagation rather than keep the placement that its
 /// type declares, just as JAX's `full` keeps an explicit sharding.
-fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c>(
+fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
     result: Vec<ValueRef<'b, 'c, 't>>,
     output_type: Option<&ArrayType>,
-    lowering_context: &ProgramLoweringContext,
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
@@ -597,12 +632,12 @@ fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c>(
 /// assertions, through [`lower_output_extent_validation`], that every symbolic input of a refined axis equals the
 /// refined extent.
 fn dynamic_constructor_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
     name: &str,
     declared_type: &ArrayType,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[Type],
     output_types: &[Type],
-    lowerer: &mut Lowerer<'b, 'c, 't, O>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     let [output_type] = output_types else {
         return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
@@ -620,14 +655,15 @@ fn dynamic_constructor_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         ))
         .into());
     }
-    let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+    let (mut block, context, location) =
+        (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
     lower_output_extent_validation(
         name,
         std::slice::from_ref(declared_type),
         input_values,
         input_types,
         std::slice::from_ref(output_type),
-        lowerer.effect_tokens_mut(),
+        lowering_context.effect_tokens_mut(),
         &mut block,
         context,
         location,

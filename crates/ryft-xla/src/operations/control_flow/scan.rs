@@ -30,7 +30,6 @@ use ryft_mlir::{
 };
 
 use crate::lowering::EffectTokens;
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
@@ -40,7 +39,7 @@ use crate::operations::control_flow::{
     threaded_effect_token_values, validate_unthreaded_effect_tokens,
 };
 use crate::{
-    ArrayError, Constant, DimensionExtension, Error, LowerableOperation, Lowerer, LoweringError,
+    ArrayError, Constant, DimensionExtension, Error, LowerableOperation, LoweringContext, LoweringError,
     ProgramLoweringOperation, Type, lower_index_constant,
 };
 
@@ -49,12 +48,12 @@ use crate::{
 impl LowerableOperation for ScanOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -68,7 +67,7 @@ impl LowerableOperation for ScanOperation<ArrayType> {
 impl LowerableOperation for ScanOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -90,11 +89,11 @@ impl LowerableOperation for ScanOperation<Type> {
         //
         // The program that attaches the scan validated its region and input counts, so a mismatch here is an internal
         // error, reported as the operation's own region contract and input count would report it.
-        lowerer.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
-        self.validate_region_count(lowerer.regions().len())?;
-        let (context, location) = (lowerer.mlir_context(), lowerer.location());
-        let block = &mut lowerer.block();
-        let (effect_tokens, regions, captured_values, lowering_context) = lowerer.split_effect_tokens();
+        lowering_context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
+        self.validate_region_count(lowering_context.regions().len())?;
+        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
+        let block = &mut lowering_context.block();
+        let regions = lowering_context.replace_regions(Vec::new());
         let body = &regions[0];
         let (carry_count, length) = (self.carry_count(), self.iteration_count());
         let body_input_types = body.input_types();
@@ -183,8 +182,6 @@ impl LowerableOperation for ScanOperation<Type> {
             threaded_effects: lowered_effect_classes(body)?,
             mlir_context: context,
             location,
-            captured_values,
-            lowering_context,
         };
 
         // Initial carries only need to refine the carry types, so each one is converted to the lowered type of its
@@ -206,7 +203,7 @@ impl LowerableOperation for ScanOperation<Type> {
             &entry_types,
             input_types,
             input_values,
-            effect_tokens,
+            lowering_context.effect_tokens_mut(),
             block,
             context,
             location,
@@ -222,13 +219,12 @@ impl LowerableOperation for ScanOperation<Type> {
             let stacked_output_accumulators = inputs.lower_accumulators(block)?;
             let stacked_inputs = &input_values[carry_count..stack_end];
             inputs.lower_static_iterations(
+                lowering_context,
                 0,
                 length,
                 carries,
                 stacked_inputs,
                 stacked_output_accumulators,
-                block,
-                effect_tokens,
             )?
         } else {
             let mut state_values = vec![lower_index_constant(0, block, location)?];
@@ -247,12 +243,12 @@ impl LowerableOperation for ScanOperation<Type> {
                 )?);
             }
             state_values.extend(inputs.lower_accumulators(block)?);
-            let mut state = inputs.lower_loop(state_values, unroll, block, effect_tokens)?;
+            let mut state = inputs.lower_loop(lowering_context, state_values, unroll, block)?;
 
             // The iterations that do not fill a whole trip of the unrolled loop follow it. They become a second loop
             // with one body copy per trip for a dynamic length, and straight-line body copies for a static length.
             if static_length.is_none() && unroll > 1 {
-                state = inputs.lower_loop(state, 1, block, effect_tokens)?;
+                state = inputs.lower_loop(lowering_context, state, 1, block)?;
             }
             let mut stacked_output_accumulators = state.split_off(1 + stack_end);
             let stacked_inputs = state.split_off(1 + carry_count);
@@ -261,13 +257,12 @@ impl LowerableOperation for ScanOperation<Type> {
                 Some(length) if length % unroll != 0 => {
                     let first_iteration = length - length % unroll;
                     inputs.lower_static_iterations(
+                        lowering_context,
                         first_iteration,
                         length,
                         carries,
                         &stacked_inputs,
                         stacked_output_accumulators,
-                        block,
-                        effect_tokens,
                     )?
                 }
                 _ => {
@@ -281,7 +276,7 @@ impl LowerableOperation for ScanOperation<Type> {
         // length, which the output types of the scan may refine (e.g., to the trip count of an exact runtime length).
         let results =
             lower_refined_region_outputs(results, &region_output_types, output_types, block, context, location)?;
-        lower_explicit_sharding_constraints(results, output_types, lowering_context, block, location)
+        lower_explicit_sharding_constraints(lowering_context, results, output_types, block, location)
     }
 }
 
@@ -331,14 +326,6 @@ struct ScanLoopInputs<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
 
     /// Location of the emitted operations.
     location: LocationRef<'c, 't>,
-
-    /// Lowered values of the enclosing function's captures.
-    captured_values: &'o [ValueRef<'b, 'c, 't>],
-
-    /// Nested functions that `call` operations in the body lower against.
-
-    /// Program lowering context of the enclosing function.
-    lowering_context: &'o ProgramLoweringContext,
 }
 
 impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b, 'c, 't, O> {
@@ -386,30 +373,29 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
 
     /// Emits logical iterations `first_iteration..length` of a scan of the static `length` as straight-line body copies
     /// at static iteration indices, which read and write the same stacked inputs and accumulators that a loop threads
-    /// through its state, and returns the final carries followed by the final accumulators. The body copies advance
-    /// the `effect_tokens` of the enclosing scope directly.
+    /// through its state, and returns the final carries followed by the final accumulators. The body copies are
+    /// emitted into the block of `lowering_context` and advance its effect tokens directly.
     fn lower_static_iterations(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         first_iteration: usize,
         length: usize,
         mut carries: Vec<ValueRef<'b, 'c, 't>>,
         stacked_inputs: &[ValueRef<'b, 'c, 't>],
         mut stacked_output_accumulators: Vec<ValueRef<'b, 'c, 't>>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let block = &mut lowering_context.block();
         let zero_index = lower_index_constant(0, block, self.location)?;
         for iteration in first_iteration..length {
             let index = if self.reverse { length - 1 - iteration } else { iteration };
             let index_value = lower_index_constant(index, block, self.location)?;
             (carries, stacked_output_accumulators) = self.lower_iteration(
+                lowering_context,
                 index_value,
                 zero_index,
                 carries,
                 stacked_inputs,
                 stacked_output_accumulators,
-                block,
-                effect_tokens,
             )?;
         }
         carries.extend(stacked_output_accumulators);
@@ -420,13 +406,13 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
     /// that starts at `state_values` and runs `unroll` consecutive logical iterations (i.e., body copies) per trip
     /// while a whole trip fits, which holds while `counter + unroll - 1 < length`, advancing the counter by `unroll`
     /// per trip. The tokens of the threaded effect classes ride at the end of the loop state. The function returns the
-    /// final loop state without the tokens, which it installs into `effect_tokens` instead.
+    /// final loop state without the tokens, which it installs into the effect tokens of `lowering_context` instead.
     fn lower_loop(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         mut state_values: Vec<ValueRef<'b, 'c, 't>>,
         unroll: usize,
         block: &mut BlockRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let (context, location) = (self.mlir_context, self.location);
         let state_count = self.state_types.len();
@@ -437,7 +423,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             .collect::<Result<Vec<_>, _>>()?;
         append_loop_effect_tokens(
             self.threaded_effects,
-            effect_tokens,
+            lowering_context.effect_tokens_mut(),
             &mut state_values,
             &mut state_types,
             block,
@@ -491,6 +477,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
                 body_block_ref.argument(state_count + offset).unwrap().as_ref()
             });
             let entry_effect_tokens = body_effect_tokens;
+            let mut body_context = lowering_context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
             let counter = arguments[0];
             let zero_index = lower_index_constant(0, &mut body_block_ref, location)?;
             // When the visit order is reversed, logical iteration `i` reads iteration `length - 1 - i`. A reversed scan
@@ -526,15 +513,15 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
                     None => iteration,
                 };
                 (carries, stacked_output_accumulators) = self.lower_iteration(
+                    &mut body_context,
                     index_value,
                     zero_index,
                     carries,
                     stacked_inputs,
                     stacked_output_accumulators,
-                    &mut body_block_ref,
-                    &mut body_effect_tokens,
                 )?;
             }
+            let body_effect_tokens = *body_context.effect_tokens();
             validate_unthreaded_effect_tokens(entry_effect_tokens, body_effect_tokens, self.threaded_effects)?;
 
             // Assemble the next state, which advances the counter by the unroll factor, threads the new carries, passes
@@ -556,27 +543,27 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             body_region,
             location,
         )?)?;
-        set_threaded_effect_tokens(effect_tokens, self.threaded_effects, |offset| {
+        set_threaded_effect_tokens(lowering_context.effect_tokens_mut(), self.threaded_effects, |offset| {
             operation.result(state_count + offset).unwrap().as_ref()
         });
         Ok((0..state_count).map(|index| operation.result(index).unwrap().as_ref()).collect())
     }
 
-    /// Emits one scan iteration at iteration index `index_value` into `block`. The iteration reads slice `index_value`
-    /// of every stacked input, dropping the unit iteration axis, inlines the body program over
-    /// `[index, carries..., stacked_input_slices...]`, writes each stacked output slice into its accumulator at
+    /// Emits one scan iteration at iteration index `index_value` into the block of `lowering_context`. The iteration
+    /// reads slice `index_value` of every stacked input, dropping the unit iteration axis, inlines the body program
+    /// over `[index, carries..., stacked_input_slices...]`, writes each stacked output slice into its accumulator at
     /// `index_value`, and returns the new carries and accumulators.
     fn lower_iteration(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         index_value: ValueRef<'b, 'c, 't>,
         zero_index: ValueRef<'b, 'c, 't>,
         carries: Vec<ValueRef<'b, 'c, 't>>,
         stacked_inputs: &[ValueRef<'b, 'c, 't>],
         stacked_output_accumulators: Vec<ValueRef<'b, 'c, 't>>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     ) -> Result<(Vec<ValueRef<'b, 'c, 't>>, Vec<ValueRef<'b, 'c, 't>>), Error> {
         let location = self.location;
+        let block = &mut lowering_context.block();
         let mut iteration_inputs = Vec::with_capacity(1 + self.carry_count + self.stacked_input_slice_types.len());
         iteration_inputs.push(index_value);
         iteration_inputs.extend(carries);
@@ -602,14 +589,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             iteration_inputs.push(squeezed.result(0).unwrap().as_ref());
         }
 
-        let mut body_outputs = self.body.lower_inline(
-            self.captured_values,
-            iteration_inputs.as_slice(),
-            self.lowering_context,
-            effect_tokens,
-            *block,
-            location,
-        )?;
+        let mut body_outputs = self.body.lower_inline(lowering_context, iteration_inputs.as_slice())?;
         let stacked_outputs = body_outputs.split_off(self.carry_count);
         let mut new_accumulators = Vec::with_capacity(self.stacked_output_slice_types.len());
         for ((stacked_output, stacked_output_slice_type), stacked_output_accumulator) in
@@ -659,6 +639,7 @@ mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Layout, Program as PjrtProgram};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
     use crate::operations::Operation;
     use crate::operations::control_flow::tests::{
@@ -871,12 +852,13 @@ mod tests {
         };
 
         // The plain array family cannot carry a body region, so scans lower only from the array IR family.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(vec![body.clone()]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![body.clone()]);
         let expected_message =
             "higher-order operation `scan` must be stored directly in the enclosing backend operation family";
         assert!(matches!(
-            ScanOperation::<ArrayType>::new(1, 3).lower(&mut lowerer, &[], &[], &[]),
+            ScanOperation::<ArrayType>::new(1, 3).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -885,10 +867,11 @@ mod tests {
         ));
 
         // An array IR scan needs exactly one body region.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(Vec::<FlatProgram<Session>>::new());
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(Vec::<FlatProgram<Session>>::new());
         assert!(matches!(
-            ScanOperation::<Type>::new(1, 3).lower(&mut lowerer, &[], &[], &[]),
+            ScanOperation::<Type>::new(1, 3).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::MalformedProgram(message))
@@ -897,10 +880,11 @@ mod tests {
         ));
 
         // It also needs one input per carry and per stacked input.
-        let mut lowerer = Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new())
-            .with_regions(vec![body.clone()]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![body.clone()]);
         assert!(matches!(
-            ScanOperation::<Type>::new(1, 3).lower(&mut lowerer, &[], &[], &[]),
+            ScanOperation::<Type>::new(1, 3).lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
@@ -921,11 +905,12 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let input_values = (0..2).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect::<Vec<_>>();
-        let mut lowerer =
-            Lowerer::new(block.as_ref(), &context, location, ProgramLoweringContext::new()).with_regions(vec![body]);
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location)
+                .with_regions(vec![body]);
         assert!(matches!(
             ScanOperation::<Type>::new(1, Dimension::Dynamic(length)).lower(
-                &mut lowerer,
+                &mut lowering_context,
                 &input_values,
                 &input_types,
                 &output_types,
@@ -1023,7 +1008,6 @@ mod tests {
             .map(|r#type| (r#type.lower(&context, location).unwrap(), location))
             .collect::<Vec<_>>();
         let block = context.block(&block_arguments);
-        let lowering_context = ProgramLoweringContext::new();
         let lower = |threaded_effects| {
             let inputs = ScanLoopInputs {
                 body: &body,
@@ -1037,11 +1021,11 @@ mod tests {
                 threaded_effects,
                 mlir_context: &context,
                 location,
-                captured_values: &[],
-                lowering_context: &lowering_context,
             };
+            let mut lowering_context: LoweringContext =
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location);
             let state_values = (0..3).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect();
-            inputs.lower_loop(state_values, 1, &mut block.as_ref(), &mut EffectTokens::default())
+            inputs.lower_loop(&mut lowering_context, state_values, 1, &mut block.as_ref())
         };
         assert_eq!(lower(EffectClasses::single(EffectClass::OrderedIo)).unwrap().len(), 3);
         assert_eq!(

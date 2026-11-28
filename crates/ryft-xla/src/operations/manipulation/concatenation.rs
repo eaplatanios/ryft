@@ -14,7 +14,7 @@ use crate::operations::assertions::{
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, PhysicalStoragePadding,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
     ProgramLoweringOperation, Type, dimension_extent_to_i32, dimension_extent_to_i64, lower_index_constant,
 };
 
@@ -23,28 +23,33 @@ use crate::{
 impl LowerableOperation for ConcatenateOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        Ok(vec![lower_concatenate_tree(input_values, self.axis(), &mut lowerer.block(), lowerer.location())?])
+        Ok(vec![lower_concatenate_tree(
+            input_values,
+            self.axis(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?])
     }
 }
 
 impl LowerableOperation for ConcatenateOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
-        let effect_tokens = lowerer.effect_tokens_mut();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
+        let effect_tokens = lowering_context.effect_tokens_mut();
         let Some((output_extent, array_inputs)) = input_values.split_last() else {
             return Err(ProgramError::InvalidInputCount { expected: 2, actual: 0 }.into());
         };

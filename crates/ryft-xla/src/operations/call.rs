@@ -43,7 +43,6 @@ use ryft_mlir::{
 
 use crate::compilation::domains::{commits_public_outputs, relocated_input_type};
 use crate::execution::{validate_committed_input_devices, validate_input_clients, validate_input_reduction};
-use crate::lowering::EffectTokens;
 use crate::lowering::contexts::{PrivateFunctionBody, ProgramLoweringContext};
 use crate::lowering::programs::{
     CallTraversal, ProgramInlineLoweringExtension, ProgramSessionConstants, RegionLoweringExtension,
@@ -55,8 +54,8 @@ use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::operations::{Operation, cached_unread_lifted_captures};
 use crate::{
-    Array, Constant, Error, ExecutionError, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation,
-    Session, Type, Value,
+    Array, Constant, Error, ExecutionError, LowerableOperation, LoweringContext, LoweringError,
+    ProgramLoweringOperation, Session, Type, Value,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -175,29 +174,23 @@ where
 }
 
 /// Lowers a call of `callee`, whose first `capture_count` inputs are its lifted captures, to a `func.call` of the
-/// shared private function that the module of `lowering_context` holds for it, and returns the results of that call.
-/// Returns [`None`] without emitting anything when the module plans no function for the identity of `callee` (refer
-/// to [`plan_call_functions`]), when the scope of `lowering_context` inlines its calls, or when `input_values` are
-/// not the inputs of `callee`.
+/// shared private function that the module holds for it, in the block of `lowering_context`, and returns the results
+/// of that call. Returns [`None`] without emitting anything when the module plans no function for the identity of
+/// `callee` (refer to [`plan_call_functions`]), when the scope of `lowering_context` inlines its calls, or when
+/// `input_values` are not the inputs of `callee`.
 ///
 /// The function takes the inputs of `callee` followed by the session constants that `callee` reads, so the call
-/// passes `input_values` followed by the values that the calling scope, whose captured values are
-/// `caller_captured_values`, binds for those constants.
+/// passes `input_values` followed by the values that the scope of `lowering_context` binds for those constants.
 ///
 /// # Errors
 ///
 /// Returns [`LoweringError::UnboundSessionConstant`] when the calling scope binds no value for a session constant
 /// that `callee` reads.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &LoweringContext<'b, 'c, 't, O>,
     callee: &FlatProgram<EagerContext<Constant, O>>,
     capture_count: usize,
     input_values: &[ValueRef<'b, 'c, 't>],
-    caller_captured_values: &[ValueRef<'b, 'c, 't>],
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-    lowering_context: &ProgramLoweringContext,
 ) -> Result<Option<Vec<ValueRef<'b, 'c, 't>>>, Error> {
     // The `call` operation's type inference already pins its inputs to the callee input types, so a matching arity
     // is the only guard needed before emitting the symbol call. Anything else inlines.
@@ -213,10 +206,13 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
     let session_constants = ProgramSessionConstants::from_regions(regions, target_platform);
     let mut arguments = input_values.to_vec();
     for constant in session_constants.inputs() {
-        arguments.push(lowering_context.lower_session_constant(constant, caller_captured_values)?);
+        arguments.push(lowering_context.lower_session_constant(constant)?);
     }
     let output_types = callee.output_types();
-    lower_shared_function_call(function.symbol(), &output_types, &arguments, block, mlir_context, location).map(Some)
+    let (mut block, mlir_context, location) =
+        (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+    lower_shared_function_call(function.symbol(), &output_types, &arguments, &mut block, mlir_context, location)
+        .map(Some)
 }
 
 /// Calls the shared private `func.func` named `symbol` with the provided operands, which must match its inputs, and
@@ -751,19 +747,19 @@ impl InterpretableOperation<Session> for CallOperation<Type> {
 impl LowerableOperation for CallOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.validate_region_count(lowerer.regions().len())?;
+        self.validate_region_count(lowering_context.regions().len())?;
         // A capture that the callee never reads receives a bufferless value, just like an unread entry argument.
         // Both capture analysis and session constant partitioning use the same decision about those inputs.
         let unread = match self.capture_count() {
             0 => None,
-            capture_count => lowerer.regions()[0].entry_region_ref().unread_lifted_captures(
+            capture_count => lowering_context.regions()[0].entry_region_ref().unread_lifted_captures(
                 capture_count,
-                lowerer.lowering_context().target_platform(),
+                lowering_context.target_platform(),
                 &mut UnreadLiftedCaptures::new(),
             ),
         };
@@ -774,9 +770,9 @@ impl LowerableOperation for CallOperation<Type> {
             .map(|(index, (&value, ty))| {
                 let Type::Array(actual) = ty else { return Ok(value) };
                 if unread.as_deref().is_some_and(|unread| unread.get(index).copied().unwrap_or(false)) {
-                    return actual.lower_i64_splat(0, &mut lowerer.block(), lowerer.location());
+                    return actual.lower_i64_splat(0, &mut lowering_context.block(), lowering_context.location());
                 }
-                let callee = lowerer.regions()[0].entry_region_ref();
+                let callee = lowering_context.regions()[0].entry_region_ref();
                 let declared = &callee.interface().input_types()[index];
                 // The callee receives the input as its entry function holds an argument that arrives at the boundary
                 // sharding, with the reduction state over auto mesh axes that an override may state completed (refer to
@@ -789,13 +785,14 @@ impl LowerableOperation for CallOperation<Type> {
                 else {
                     return Ok(value);
                 };
-                lower_boundary_constraint(lowerer, value, ty, &sharding.without_auto_reduction_axes())
+                lower_boundary_constraint(lowering_context, value, ty, &sharding.without_auto_reduction_axes())
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let output_values = {
-            let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
-            let (effect_tokens, regions, captured_values, lowering_context) = lowerer.split_effect_tokens();
-            let [callee] = regions else { unreachable!("validated call region count") };
+            let (mut block, context, location) =
+                (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+            let regions = lowering_context.replace_regions(Vec::new());
+            let [callee] = regions.as_slice() else { unreachable!("validated call region count") };
 
             // An input whose type refines the callee input type (e.g., with a static extent for a bounded dynamic one)
             // enters the callee at the type of the callee input, and an output leaves it at the refined type of the
@@ -813,16 +810,7 @@ impl LowerableOperation for CallOperation<Type> {
                     false => r#type.lower_cast_shape(value, declared, &mut block, context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let output_values = callee.lower_call(
-                self.capture_count(),
-                &input_values,
-                captured_values,
-                &mut block,
-                context,
-                location,
-                lowering_context,
-                effect_tokens,
-            )?;
+            let output_values = callee.lower_call(lowering_context, self.capture_count(), &input_values)?;
             output_values
                 .into_iter()
                 .zip(callee.output_types().iter().zip(output_types))
@@ -837,7 +825,7 @@ impl LowerableOperation for CallOperation<Type> {
             .zip(output_types)
             .enumerate()
             .map(|(index, (value, r#type))| match self.output_sharding(index) {
-                Some(sharding) => lower_boundary_constraint(lowerer, value, r#type, sharding),
+                Some(sharding) => lower_boundary_constraint(lowering_context, value, r#type, sharding),
                 None => Ok(value),
             })
             .collect()
@@ -1196,62 +1184,46 @@ where
 /// Lowering of the callee program of a `call`.
 trait CallProgramLoweringExtension<O: ProgramLoweringOperation> {
     /// Lowers one `call` to either a `func.call` of a shared private function (when its callee was deduplicated) or
-    /// an inlined copy of the callee body (otherwise).
+    /// an inlined copy of the callee body (otherwise), in the block of `lowering_context`.
     ///
     /// `input_values` are the lowered call inputs in callee-input order. `capture_count` is the operation payload's
     /// exact leading lifted-capture prefix length. Deriving it from capture-constant indices instead would conflate the
-    /// independent capture namespaces of nested calls inside the callee arena. `caller_captured_values` are the
-    /// captured values of the calling scope, whose session-constant suffix the inlined callee inherits (refer to
-    /// [`ProgramLoweringContext::session_constant_values`]).
+    /// independent capture namespaces of nested calls inside the callee arena. An inlined callee binds its own leading
+    /// inputs as its captures and inherits the session constants of the scope of `lowering_context` (refer to
+    /// [`LoweringContext::session_constant_values`]), which gets its own captured values back afterwards.
     fn lower_call<'b, 'c: 'b, 't: 'c>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         capture_count: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
-        caller_captured_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-        lowering_context: &ProgramLoweringContext,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
 
 impl<O: ProgramLoweringOperation> CallProgramLoweringExtension<O> for FlatProgram<EagerContext<Constant, O>> {
-    #[allow(clippy::too_many_arguments)]
     fn lower_call<'b, 'c: 'b, 't: 'c>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         capture_count: usize,
         input_values: &[ValueRef<'b, 'c, 't>],
-        caller_captured_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-        lowering_context: &ProgramLoweringContext,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         // Only pure callees are ever deduplicated (`plan_call_functions` skips effectful programs), so the shared
         // function path below never interacts with the caller's effect tokens. Effectful callees always take the inline
         // path, which threads the caller's per-class tokens through the callee body in program order.
-        if let Some(outputs) = lower_shared_call(
-            self,
-            capture_count,
-            input_values,
-            caller_captured_values,
-            block,
-            mlir_context,
-            location,
-            lowering_context,
-        )? {
+        if let Some(outputs) = lower_shared_call(lowering_context, self, capture_count, input_values)? {
             return Ok(outputs);
         }
         if input_values.len() < capture_count {
             // The provided inputs cover the leading captures, so the first capture without a value is the next one.
             return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_values.len() }));
         }
+
         // The callee binds its own leading inputs as captures and inherits the caller's session constant bindings.
         let mut captured_values = input_values[..capture_count].to_vec();
-        captured_values.extend_from_slice(lowering_context.session_constant_values(caller_captured_values));
-        self.lower_inline(captured_values.as_slice(), input_values, lowering_context, effect_tokens, *block, location)
+        captured_values.extend_from_slice(lowering_context.session_constant_values());
+        let caller_captured_values = lowering_context.replace_captured_values(captured_values.into());
+        let outputs = self.lower_inline(lowering_context, input_values);
+        lowering_context.replace_captured_values(caller_captured_values);
+        outputs
     }
 }
 
@@ -1267,7 +1239,7 @@ impl<O: ProgramLoweringOperation> CallProgramLoweringExtension<O> for FlatProgra
 /// Returns [`LoweringError::UnsupportedOperation`] when the boundary sharding declares a pending maximum or minimum
 /// that `r#type` does not record (refer to [`lower_declared_sharding_constraint`]), which XLA cannot introduce.
 fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowerer: &Lowerer<'b, 'c, 't, O>,
+    lowering_context: &LoweringContext<'b, 'c, 't, O>,
     value: ValueRef<'b, 'c, 't>,
     r#type: &Type,
     sharding: &Sharding,
@@ -1277,7 +1249,7 @@ fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     };
     // The boundary states the whole placement. Its reduction transition starts from the value's original type.
     let declared = sharding.with_unconstrained_dimensions_replicated();
-    lower_declared_sharding_constraint(lowerer, value, array_type, &declared, CALL_OPERATION_NAME)
+    lower_declared_sharding_constraint(lowering_context, value, array_type, &declared, CALL_OPERATION_NAME)
 }
 
 #[cfg(test)]

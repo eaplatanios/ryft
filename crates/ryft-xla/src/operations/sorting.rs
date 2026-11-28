@@ -5,20 +5,26 @@ use ryft_mlir::{
     ValueRef,
 };
 
-use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for SortOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
-        self.lower_to_mlir(input_values, output_types, &mut lowerer.block(), lowerer.mlir_context(), lowerer.location())
+        self.lower_to_mlir(
+            input_values,
+            output_types,
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
+        )
     }
 }
 

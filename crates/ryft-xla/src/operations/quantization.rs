@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
@@ -14,11 +13,12 @@ use ryft_mlir::{
 };
 
 use crate::lowering::NamedCompositionKey;
-use crate::lowering::contexts::PrivateFunctionBody;
 use crate::lowering::types::{ArrayTypeLoweringExtension, DataTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::call::lower_shared_function_call;
 use crate::operations::composites::named_composition_input_types;
-use crate::{ArrayTypeExtension, Error, LowerableOperation, Lowerer, ProgramLoweringOperation, Session, Tracer, Type};
+use crate::{
+    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Session, Tracer, Type,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -106,14 +106,13 @@ impl LowerableOperation for ScaledDotOperation {
     /// the composite.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
-        let (context, location) = (lowerer.mlir_context(), lowerer.location());
+        let block = &mut lowering_context.block();
+        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
         let expected_input_count = 2 + usize::from(self.has_lhs_scale()) + usize::from(self.has_rhs_scale());
         check_count!("input", input_values, expected_input_count, ProgramError);
         check_count!("input", input_types, input_values.len(), ProgramError);
@@ -139,11 +138,9 @@ impl LowerableOperation for ScaledDotOperation {
             scaled_dot_composition_types(self, input_types, output_types, lowering_context.target_platform())?.unwrap();
         // The module emits the decomposition as a private function because this call requests it here.
         let key = scaled_dot_composition_key(self, &composition_input_types, &composition_output_types)?;
-        let function = lowering_context.require_function(key, SCALED_DOT_COMPOSITION_NAME, || {
-            let program = trace_scaled_dot_composition(self, &composition_input_types)?;
-            Ok(PrivateFunctionBody::Program(Rc::new(program)))
+        let symbol = lowering_context.require_function(key, SCALED_DOT_COMPOSITION_NAME, || {
+            trace_scaled_dot_composition(self, &composition_input_types)
         })?;
-        let symbol = function.symbol();
         if lowering_context.target_platform() == Some("cuda") && !uses_physical_boundary {
             let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
             return lower_shared_function_call(symbol.as_ref(), &output_types, input_values, block, context, location);

@@ -3,26 +3,26 @@ use ryft_core::{ArrayType, ReshardOperation};
 use ryft_mlir::ValueRef;
 
 use crate::lowering::sharding::OpenDimensions;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ReshardOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         check_count!("input", input_values, 1, ProgramError);
-        let value = lowerer.lowering_context().lower_sharding_constraint(
+        let value = lowering_context.lower_sharding_constraint(
             self.sharding(),
             input_values[0],
             OpenDimensions::All,
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )?;
         Ok(vec![value])
     }

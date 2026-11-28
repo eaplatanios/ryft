@@ -35,8 +35,8 @@ use crate::kernels::{
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::{
-    Constant, Error, LowerableOperation, Lowerer, LoweringError, Operation, ProgramLoweringOperation, Session, Target,
-    Type,
+    Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation, ProgramLoweringOperation, Session,
+    Target, Type,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -825,12 +825,12 @@ where
 impl LowerableOperation for KernelOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowerer, input_values, input_types, output_types);
+        let _ = (lowering_context, input_values, input_types, output_types);
         Err(LoweringError::UnsupportedOperation {
             operation: self.name().to_string(),
             reason: "unselected kernel operation requires an explicit XLA compiler binding".to_string(),

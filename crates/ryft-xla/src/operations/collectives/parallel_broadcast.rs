@@ -7,17 +7,16 @@ use ryft_core::{
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::operations::collectives::CollectiveLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation, Session, Tracer, Type};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Session, Tracer, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelBroadcastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -25,7 +24,6 @@ impl LowerableOperation for ParallelBroadcastOperation {
         let input_count = if self.source() == ParallelBroadcastSource::Dynamic(()) { 2 } else { 1 };
         check_count!("input", input_values, input_count, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -73,17 +71,23 @@ impl LowerableOperation for ParallelBroadcastOperation {
                 input_types.iter().cloned().map(Type::from).collect::<Vec<_>>(),
                 axes,
             )?;
-            let (block, location) = (lowerer.block(), lowerer.location());
-            return program.lower_inline(
-                &[],
-                input_values,
-                &lowering_context.clone().without_shared_functions(),
-                lowerer.effect_tokens_mut(),
-                block,
-                location,
-            );
+            // The traced program has no captures of its own and inlines its calls. It is lowered into the block of
+            // this instruction, so it continues the effect chains of the enclosing scope.
+            let mut program_context = lowering_context
+                .with_block(lowering_context.block())
+                .without_shared_functions()
+                .with_captured_values(&[])
+                .with_effect_tokens(*lowering_context.effect_tokens());
+            let outputs = program.lower_inline(&mut program_context, input_values)?;
+            *lowering_context.effect_tokens_mut() = *program_context.effect_tokens();
+            return Ok(outputs);
         }
-        self.lower_static_to_mlir(&lowering_context, input_values[0], &mut lowerer.block(), lowerer.location())
+        self.lower_static_to_mlir(
+            lowering_context,
+            input_values[0],
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )
     }
 }
 
@@ -99,9 +103,9 @@ trait ParallelBroadcastOperationLoweringExtension {
     /// compile `collective-broadcast` because its thunk emitter rejects the opcode, so a lowering whose target platform
     /// is known to be the CPU fails here with a precise error, while a lowering without target information emits the
     /// operation and leaves the rejection to XLA's compiler. JAX registers its lowering for GPUs only.
-    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         block: &mut BlockRef<'b, 'c, 't>,
         location: LocationRef<'c, 't>,
@@ -109,9 +113,9 @@ trait ParallelBroadcastOperationLoweringExtension {
 }
 
 impl ParallelBroadcastOperationLoweringExtension for ParallelBroadcastOperation {
-    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         block: &mut BlockRef<'b, 'c, 't>,
         location: LocationRef<'c, 't>,

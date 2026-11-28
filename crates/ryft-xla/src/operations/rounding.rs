@@ -2,20 +2,22 @@ use ryft_core::{ArrayType, CeilOperation, FloorOperation, RoundOperation};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for FloorOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer.block().append_operation(stable_hlo::floor(input_values[0], lowerer.location())?)?;
+        let result = lowering_context
+            .block()
+            .append_operation(stable_hlo::floor(input_values[0], lowering_context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -23,13 +25,15 @@ impl LowerableOperation for FloorOperation<ArrayType> {
 impl LowerableOperation for CeilOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer.block().append_operation(stable_hlo::ceil(input_values[0], lowerer.location())?)?;
+        let result = lowering_context
+            .block()
+            .append_operation(stable_hlo::ceil(input_values[0], lowering_context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -37,15 +41,16 @@ impl LowerableOperation for CeilOperation<ArrayType> {
 impl LowerableOperation for RoundOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowerer
-            .block()
-            .append_operation(stable_hlo::round_with_nearest_even_tie_break(input_values[0], lowerer.location())?)?;
+        let result = lowering_context.block().append_operation(stable_hlo::round_with_nearest_even_tie_break(
+            input_values[0],
+            lowering_context.location(),
+        )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

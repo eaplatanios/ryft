@@ -3,7 +3,7 @@ use ryft_mlir::dialects::{chlo, stable_hlo};
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
 
@@ -12,14 +12,14 @@ use crate::{Error, LowerableOperation, Lowerer, ProgramLoweringOperation};
 impl LowerableOperation for ErfOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
         let input = input_values[0];
-        let result = lowerer.block().append_operation(chlo::erf(input, lowerer.location())?)?;
+        let result = lowering_context.block().append_operation(chlo::erf(input, lowering_context.location())?)?;
         let result = result.result(0).unwrap().as_ref();
         let output_type = &output_types[0];
         if output_type.data_type() != DataType::F8E8M0FNU {
@@ -31,35 +31,40 @@ impl LowerableOperation for ErfOperation<ArrayType> {
         // rounds to 0x00. XLA's CPU FloatNormalization pass widens a direct F8E8M0FNU select to f32 and converts
         // its result back to F8E8M0FNU. Selecting the integer encodings keeps the correction independent of f32
         // subnormal handling.
-        let byte_type =
-            output_type.clone().with_data_type(DataType::U8).lower(lowerer.mlir_context(), lowerer.location())?;
-        let input_bits =
-            lowerer
-                .block()
-                .append_operation(stable_hlo::bitcast_convert(input, byte_type, lowerer.location())?)?;
+        let byte_type = output_type
+            .clone()
+            .with_data_type(DataType::U8)
+            .lower(lowering_context.mlir_context(), lowering_context.location())?;
+        let input_bits = lowering_context.block().append_operation(stable_hlo::bitcast_convert(
+            input,
+            byte_type,
+            lowering_context.location(),
+        )?)?;
         let input_bits = input_bits.result(0).unwrap().as_ref();
         let predicate_type = output_type
             .clone()
             .with_data_type(DataType::Boolean)
-            .lower(lowerer.mlir_context(), lowerer.location())?;
-        let is_nonzero_encoding =
-            lowerer
-                .block()
-                .append_operation(stable_hlo::convert(input_bits, predicate_type, lowerer.location())?)?;
-        let result_bits =
-            lowerer
-                .block()
-                .append_operation(stable_hlo::bitcast_convert(result, byte_type, lowerer.location())?)?;
-        let selected_bits = lowerer.block().append_operation(stable_hlo::select(
+            .lower(lowering_context.mlir_context(), lowering_context.location())?;
+        let is_nonzero_encoding = lowering_context.block().append_operation(stable_hlo::convert(
+            input_bits,
+            predicate_type,
+            lowering_context.location(),
+        )?)?;
+        let result_bits = lowering_context.block().append_operation(stable_hlo::bitcast_convert(
+            result,
+            byte_type,
+            lowering_context.location(),
+        )?)?;
+        let selected_bits = lowering_context.block().append_operation(stable_hlo::select(
             is_nonzero_encoding.result(0).unwrap().as_ref(),
             result_bits.result(0).unwrap().as_ref(),
             input_bits,
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
-        let result = lowerer.block().append_operation(stable_hlo::bitcast_convert(
+        let result = lowering_context.block().append_operation(stable_hlo::bitcast_convert(
             selected_bits.result(0).unwrap().as_ref(),
-            output_type.lower(lowerer.mlir_context(), lowerer.location())?,
-            lowerer.location(),
+            output_type.lower(lowering_context.mlir_context(), lowering_context.location())?,
+            lowering_context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }

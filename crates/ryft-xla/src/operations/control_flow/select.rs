@@ -19,7 +19,8 @@ use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding}
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::normalize_elementwise_input;
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation, ValueRefExtension,
+    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
+    ValueRefExtension,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -27,7 +28,7 @@ use crate::{
 impl LowerableOperation for SelectOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -36,14 +37,16 @@ impl LowerableOperation for SelectOperation<ArrayType> {
             input_values,
             input_types,
             output_types,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
-        let result =
-            lowerer
-                .block()
-                .append_operation(stable_hlo::select(condition, on_true, on_false, lowerer.location())?)?;
+        let result = lowering_context.block().append_operation(stable_hlo::select(
+            condition,
+            on_true,
+            on_false,
+            lowering_context.location(),
+        )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

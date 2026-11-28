@@ -7,25 +7,23 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::operations::collectives::{collapse_singleton_axis, refine_collective_result_dimensions};
-use crate::{Error, LowerableOperation, Lowerer, MemberLowerableOperation, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, MemberLowerableOperation, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelAllToAllOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let lowering_context = lowerer.lowering_context().clone();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -41,13 +39,13 @@ impl LowerableOperation for ParallelAllToAllOperation {
             },
         )?;
         self.lower_to_mlir(
-            &lowering_context,
+            lowering_context,
             input_values[0],
             &input_types[0],
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -55,15 +53,14 @@ impl LowerableOperation for ParallelAllToAllOperation {
 impl MemberLowerableOperation<Type> for ParallelAllToAllOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let lowering_context = lowerer.lowering_context();
-        let block = &mut lowerer.block();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         lowering_context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -100,9 +97,9 @@ impl MemberLowerableOperation<Type> for ParallelAllToAllOperation {
 trait ParallelAllToAllOperationLoweringExtension {
     /// Lowers one traced `parallel_all_to_all` to a channeled `stablehlo.all_to_all` over the named mesh axis's replica
     /// groups.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         input_array_type: &ArrayType,
         output_array_type: &ArrayType,
@@ -113,9 +110,9 @@ trait ParallelAllToAllOperationLoweringExtension {
 }
 
 impl ParallelAllToAllOperationLoweringExtension for ParallelAllToAllOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &ProgramLoweringContext,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_value: ValueRef<'b, 'c, 't>,
         input_array_type: &ArrayType,
         output_array_type: &ArrayType,
@@ -185,6 +182,7 @@ mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, Program};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{static_sharded_array_type, test_manual_mesh};
     use crate::lowering::types::TypeLoweringExtension;
     use crate::operations::Operation;
@@ -472,10 +470,12 @@ mod tests {
             let block = context.block(&mlir_types);
             let inputs =
                 (0..input_types.len()).map(|index| block.argument(index).unwrap().as_ref()).collect::<Vec<_>>();
-            let lowering_context = ProgramLoweringContext::new().enter_manual_region(boundary.clone());
-            let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-                Lowerer::new(block.as_ref(), &context, location.as_ref(), lowering_context.clone());
-            let result = operation.lower_in_parent(&mut lowerer, &inputs, &input_types, &output_types);
+            let lowering_context = ProgramLoweringContext::new();
+            let lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                LoweringContext::new(lowering_context.clone(), block.as_ref(), &context, location.as_ref());
+            let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                lowering_context.enter_manual_region(boundary.clone(), block.as_ref());
+            let result = operation.lower_in_parent(&mut lowering_context, &inputs, &input_types, &output_types);
             let expected = if sharding == &unreduced {
                 Some(ProgramError::Type(TypeError::invalid("`parallel_all_to_all` does not support unreduced inputs")))
             } else if sharding == &replicated {

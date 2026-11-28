@@ -14,14 +14,16 @@ use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::{
     build_reduce_body_region, build_reduction_identity_constant, lower_product_combiner_to_mlir,
 };
-use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation};
+use crate::{
+    ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
+};
 
 // TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for CumulativeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -33,10 +35,10 @@ impl LowerableOperation for CumulativeOperation {
             self.reverse(),
             input_values[0],
             &output_types[0],
-            lowerer.lowering_context().target_platform(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            lowering_context.target_platform(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         Ok(vec![value])
     }

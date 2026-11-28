@@ -16,7 +16,7 @@ use ryft_mlir::{
 use crate::lowering::{ArrayTypeLoweringExtension, EffectTokens, MemoryLoweringExtension, current_or_new_token};
 use crate::operations::assertions::lower_output_extent_validation;
 use crate::{
-    CustomCallOperationExtension, Error, LowerableOperation, Lowerer, LoweringError, MemberLowerableOperation,
+    CustomCallOperationExtension, Error, LowerableOperation, LoweringContext, LoweringError, MemberLowerableOperation,
     ProgramLoweringOperation, RUNTIME_REQUIREMENTS_ATTRIBUTE, Type,
 };
 
@@ -25,20 +25,21 @@ use crate::{
 impl LowerableOperation for CustomCallOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowerer.require_runtime(requirement)?;
+            lowering_context.require_runtime(requirement)?;
         }
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         let results = self.lower_to_mlir(
             input_values,
             input_types,
             output_types,
-            lowerer.effect_tokens_mut(),
+            lowering_context.effect_tokens_mut(),
             &mut block,
             context,
             location,
@@ -50,18 +51,18 @@ impl LowerableOperation for CustomCallOperation {
 impl MemberLowerableOperation<Type> for CustomCallOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowerer.require_runtime(requirement)?;
+            lowering_context.require_runtime(requirement)?;
         }
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
-        let effect_tokens = lowerer.effect_tokens_mut();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
+        let effect_tokens = lowering_context.effect_tokens_mut();
         let dynamic_output_dimension_count = self
             .output_types()
             .iter()

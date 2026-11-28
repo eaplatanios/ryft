@@ -14,7 +14,7 @@ use ryft_mlir::{
 use crate::lowering::types::{ArrayTypeLoweringExtension, DataTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, Lowerer, LoweringError, ProgramLoweringOperation,
+    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
     RaggedDotLoweringStrategy, lower_u64_scalar_constant,
 };
 
@@ -26,7 +26,7 @@ impl LowerableOperation for DotOperation {
     // before the contraction and its result is converted after it, exactly like JAX's `_dot_general_lower`.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -39,10 +39,8 @@ impl LowerableOperation for DotOperation {
         // XLA's CPU compiler silently ignores the algorithm of a dot, so a CPU target accepts only the presets whose
         // results it reproduces and rejects every other algorithm instead of computing something else. This is the
         // allowlist of JAX's `_handle_dot_precision`, without its `DEFAULT` preset, which is the default precision.
-        let targets_cpu = lowerer
-            .lowering_context()
-            .target_platform()
-            .is_some_and(|platform| platform.eq_ignore_ascii_case("cpu"));
+        let targets_cpu =
+            lowering_context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu"));
         let supported_on_cpu = matches!(
             precision,
             DotPrecision::Inputs { .. }
@@ -73,18 +71,19 @@ impl LowerableOperation for DotOperation {
         let mut inputs = [input_values[0], input_values[1]];
         for ((input, input_type), computation_type) in inputs.iter_mut().zip(input_types).zip([left_type, right_type]) {
             if input_type.data_type() != computation_type {
-                let converted_type = lowerer.lower_tensor_type(&input_type.clone().with_data_type(computation_type))?;
-                let converted = lowerer.block().append_operation(stable_hlo::convert(
+                let converted_type =
+                    lowering_context.lower_tensor_type(&input_type.clone().with_data_type(computation_type))?;
+                let converted = lowering_context.block().append_operation(stable_hlo::convert(
                     *input,
                     converted_type,
-                    lowerer.location(),
+                    lowering_context.location(),
                 )?)?;
                 *input = converted.result(0).unwrap().as_ref();
             }
         }
 
         let dimension_numbers = self.dimensions();
-        let dimensions = lowerer.mlir_context().stable_hlo_dot_dimensions(
+        let dimensions = lowering_context.mlir_context().stable_hlo_dot_dimensions(
             dimension_numbers.lhs_batching_dimensions(),
             dimension_numbers.rhs_batching_dimensions(),
             dimension_numbers.lhs_contracting_dimensions(),
@@ -96,26 +95,28 @@ impl LowerableOperation for DotOperation {
             DotInputPrecision::Highest => Precision::Highest,
         };
         let (left_precision, right_precision) = precision.input_precisions();
-        let algorithm = precision.lower(left_type, right_type, lowerer.mlir_context())?;
-        let result_tensor_type = lowerer.lower_tensor_type(&output_type.clone().with_data_type(result_type))?;
-        let result = lowerer.block().append_operation(stable_hlo::dot_general(
+        let algorithm = precision.lower(left_type, right_type, lowering_context.mlir_context())?;
+        let result_tensor_type =
+            lowering_context.lower_tensor_type(&output_type.clone().with_data_type(result_type))?;
+        let result = lowering_context.block().append_operation(stable_hlo::dot_general(
             inputs[0],
             inputs[1],
             dimensions,
             Some((lower_input_precision(left_precision), lower_input_precision(right_precision))),
             algorithm,
             result_tensor_type,
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         let result = result.result(0).unwrap().as_ref();
         if result_type == output_type.data_type() {
             return Ok(vec![result]);
         }
-        let output_tensor_type = lowerer.lower_tensor_type(output_type)?;
-        let converted =
-            lowerer
-                .block()
-                .append_operation(stable_hlo::convert(result, output_tensor_type, lowerer.location())?)?;
+        let output_tensor_type = lowering_context.lower_tensor_type(output_type)?;
+        let converted = lowering_context.block().append_operation(stable_hlo::convert(
+            result,
+            output_tensor_type,
+            lowering_context.location(),
+        )?)?;
         Ok(vec![converted.result(0).unwrap().as_ref()])
     }
 }
@@ -124,7 +125,7 @@ impl LowerableOperation for RaggedDotOperation {
     // Lower a ragged dot either to its portable masked dense decomposition or to the opt-in CHLO instruction.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -133,12 +134,12 @@ impl LowerableOperation for RaggedDotOperation {
         check_count!("input", input_types, 3, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
         let dimensions = self.dimensions();
-        if lowerer.lowering_context().ragged_dot_lowering_strategy() == RaggedDotLoweringStrategy::Instruction {
+        if lowering_context.ragged_dot_lowering_strategy() == RaggedDotLoweringStrategy::Instruction {
             // JAX applies an explicit transpose of the right-hand side input only for its TPU instruction path as a
             // backend layout workaround. Ryft emits the canonical CHLO contract and leaves target specific layout
             // selection to legalization.
             let dot = dimensions.dot_dimensions();
-            let attribute = lowerer.mlir_context().chlo_ragged_dot_dimensions(
+            let attribute = lowering_context.mlir_context().chlo_ragged_dot_dimensions(
                 dot.lhs_batching_dimensions(),
                 dot.rhs_batching_dimensions(),
                 dot.lhs_contracting_dimensions(),
@@ -146,14 +147,14 @@ impl LowerableOperation for RaggedDotOperation {
                 &[dimensions.lhs_ragged_dimension()],
                 dimensions.rhs_group_dimension().as_slice(),
             )?;
-            let result = lowerer.block().append_operation(chlo::ragged_dot(
+            let result = lowering_context.block().append_operation(chlo::ragged_dot(
                 input_values[0],
                 input_values[1],
                 input_values[2],
                 attribute,
                 Some((chlo::Precision::Default, chlo::Precision::Default)),
-                output_types[0].lower(lowerer.mlir_context(), lowerer.location())?,
-                lowerer.location(),
+                output_types[0].lower(lowering_context.mlir_context(), lowering_context.location())?,
+                lowering_context.location(),
             )?)?;
             return Ok(vec![result.result(0).unwrap().as_ref()]);
         }
@@ -168,9 +169,9 @@ impl LowerableOperation for RaggedDotOperation {
                 input_values[1],
                 dimensions.dot_dimensions(),
                 &output_types[0],
-                &mut lowerer.block(),
-                lowerer.mlir_context(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
             )?]);
         }
         let left_ragged_axis = dimensions.lhs_ragged_dimension();
@@ -180,9 +181,9 @@ impl LowerableOperation for RaggedDotOperation {
             input_values[2],
             group_sizes_type,
             physical_ragged_extent,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         let left = lower_ragged_dot_expansion(
             input_values[0],
@@ -192,9 +193,9 @@ impl LowerableOperation for RaggedDotOperation {
             group_sizes_type,
             left_ragged_axis,
             left_prefix.as_slice(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?;
         let shift = |axes: &[usize]| axes.iter().map(|axis| axis + 1).collect::<Vec<_>>();
         let dot = dimensions.dot_dimensions();
@@ -229,9 +230,9 @@ impl LowerableOperation for RaggedDotOperation {
                     group_sizes_type,
                     right_ragged_axis,
                     right_prefix.as_slice(),
-                    &mut lowerer.block(),
-                    lowerer.mlir_context(),
-                    lowerer.location(),
+                    &mut lowering_context.block(),
+                    lowering_context.mlir_context(),
+                    lowering_context.location(),
                 )?;
                 let mut left_batching = vec![0];
                 left_batching.extend(shift(dot.lhs_batching_dimensions()));
@@ -247,9 +248,9 @@ impl LowerableOperation for RaggedDotOperation {
                         right_batching,
                     ),
                     &output_types[0],
-                    &mut lowerer.block(),
-                    lowerer.mlir_context(),
-                    lowerer.location(),
+                    &mut lowering_context.block(),
+                    lowering_context.mlir_context(),
+                    lowering_context.location(),
                 )?]);
             }
             RaggedDotMode::Batch => unreachable!(),
@@ -259,9 +260,9 @@ impl LowerableOperation for RaggedDotOperation {
             input_values[1],
             &dense_dimensions,
             &output_types[0],
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )?])
     }
 }

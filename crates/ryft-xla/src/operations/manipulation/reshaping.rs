@@ -9,14 +9,13 @@ use ryft_mlir::{
 };
 
 use crate::lowering::EffectTokens;
-use crate::lowering::contexts::ProgramLoweringContext;
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_RESHAPE_KIND,
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, DimensionExtension, Error, LowerableOperation, Lowerer,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, DimensionExtension, Error, LowerableOperation, LoweringContext,
     LoweringError, ProgramLoweringOperation, Type, ValueRefExtension, dimension_extent_to_i32, dimension_extent_to_i64,
     lower_i64_vector, lower_index_constant,
 };
@@ -26,20 +25,20 @@ use crate::{
 impl LowerableOperation for ReshapeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, 1, ProgramError);
         self.lower_to_mlir(
+            lowering_context,
             &input_types[0],
             input_values,
             output_types,
-            lowerer.lowering_context(),
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -47,15 +46,14 @@ impl LowerableOperation for ReshapeOperation {
 impl LowerableOperation for DynamicReshapeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowerer.mlir_context();
-        let location = lowerer.location();
-        let block = &mut lowerer.block();
-        let (effect_tokens, _, _, lowering_context) = lowerer.split_effect_tokens();
+        let context = lowering_context.mlir_context();
+        let location = lowering_context.location();
+        let block = &mut lowering_context.block();
         let Some((input, output_extents)) = input_values.split_first() else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
         };
@@ -115,7 +113,7 @@ impl LowerableOperation for DynamicReshapeOperation {
             lower_reshape_element_count_assertion(
                 &input_extents,
                 output_extents,
-                effect_tokens,
+                lowering_context.effect_tokens_mut(),
                 block,
                 context,
                 location,
@@ -169,12 +167,12 @@ trait ReshapeOperationLoweringExtension {
     /// lowers to `stablehlo.reshape`. A dynamic output is either the input's own shape, which needs no operation, or a
     /// shape that keeps the input's dynamic dimensions in order and regroups the static dimensions between them, which
     /// lowers to `stablehlo.dynamic_reshape` with a runtime shape that reads each dynamic extent back from the input.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_type: &ArrayType,
         input_values: &[ValueRef<'b, 'c, 't>],
         output_types: &[ArrayType],
-        lowering_context: &ProgramLoweringContext,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
@@ -183,12 +181,12 @@ trait ReshapeOperationLoweringExtension {
 
 impl ReshapeOperationLoweringExtension for ReshapeOperation {
     #[allow(clippy::too_many_arguments)]
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &LoweringContext<'_, '_, '_, O>,
         input_type: &ArrayType,
         input_values: &[ValueRef<'b, 'c, 't>],
         output_types: &[ArrayType],
-        lowering_context: &ProgramLoweringContext,
         block: &mut BlockRef<'b, 'c, 't>,
         mlir_context: &'c MlirContext<'t>,
         location: LocationRef<'c, 't>,
@@ -344,6 +342,7 @@ mod tests {
     use ryft_mlir::Location;
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
         MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, shard_map_module, test_matrix_type,
         test_vector_type, unproject_plain_program,
@@ -1438,12 +1437,14 @@ mod tests {
         let location = context.unknown_location();
         let module = context.module(location).unwrap();
         let mut block = module.body().unwrap();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, &context, location.as_ref());
         let error = ReshapeOperation::new(vec![4], vec![4])
             .lower_to_mlir(
+                &lowering_context,
                 &test_vector_type(4),
                 &[],
                 &[test_vector_type(4)],
-                &ProgramLoweringContext::new(),
                 &mut block,
                 &context,
                 location.as_ref(),
@@ -1469,12 +1470,14 @@ mod tests {
         let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
         let input = block.argument(0).unwrap().as_ref();
         let operation = ReshapeOperation::new(input_type.shape().clone(), output_type.shape().clone());
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
         assert!(matches!(
             operation.lower_to_mlir(
+                &lowering_context,
                 &input_type,
                 &[input],
                 &[output_type],
-                &ProgramLoweringContext::new(),
                 &mut block.as_ref(),
                 &context,
                 location.as_ref(),

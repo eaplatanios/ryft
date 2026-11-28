@@ -16,7 +16,7 @@ use crate::operations::control_flow::{lower_refined_region_input, lower_refined_
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
-    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, Lowerer, LoweringError,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
     PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension,
 };
 
@@ -25,7 +25,7 @@ use crate::{
 impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -36,45 +36,48 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
         let input_type = &input_types[0];
         let mut input_data_type = input_type.data_type();
         let output_data_type = output_types[0].data_type();
-        let output_type = output_types[0].lower(lowerer.mlir_context(), lowerer.location())?;
+        let output_type = output_types[0].lower(lowering_context.mlir_context(), lowering_context.location())?;
         let mut input = input_values[0];
         if self.bitcast() {
             return Ok(vec![lower_bitcast_to_mlir(
                 input,
                 input_type,
                 &output_types[0],
-                &mut lowerer.block(),
-                lowerer.mlir_context(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
             )?]);
         }
 
         // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests
         // the entire value for nonzero, including purely imaginary values and NaNs in either component.
         if input_data_type.is_complex() && output_data_type == DataType::Boolean {
-            let real = lowerer.block().append_operation(stable_hlo::real(input, lowerer.location())?)?;
-            let imaginary = lowerer.block().append_operation(stable_hlo::imag(input, lowerer.location())?)?;
-            let real = lowerer.block().append_operation(stable_hlo::convert(
+            let real =
+                lowering_context.block().append_operation(stable_hlo::real(input, lowering_context.location())?)?;
+            let imaginary =
+                lowering_context.block().append_operation(stable_hlo::imag(input, lowering_context.location())?)?;
+            let real = lowering_context.block().append_operation(stable_hlo::convert(
                 real.result(0).unwrap().as_ref(),
                 output_type,
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
-            let imaginary = lowerer.block().append_operation(stable_hlo::convert(
+            let imaginary = lowering_context.block().append_operation(stable_hlo::convert(
                 imaginary.result(0).unwrap().as_ref(),
                 output_type,
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
-            let result = lowerer.block().append_operation(stable_hlo::or(
+            let result = lowering_context.block().append_operation(stable_hlo::or(
                 real.result(0).unwrap().as_ref(),
                 imaginary.result(0).unwrap().as_ref(),
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
             return Ok(vec![result.result(0).unwrap().as_ref()]);
         }
 
         // Floating destinations use the real component, retaining its precision for the rounding adjustment below.
         if input_data_type.is_complex() && output_data_type.is_floating_point() {
-            let real = lowerer.block().append_operation(stable_hlo::real(input, lowerer.location())?)?;
+            let real =
+                lowering_context.block().append_operation(stable_hlo::real(input, lowering_context.location())?)?;
             input = real.result(0).unwrap().as_ref();
             input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
         }
@@ -87,7 +90,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             return Ok(vec![input]);
         }
         if input_data_type == DataType::I1 {
-            input = input.widen_i1_to_i8(&mut lowerer.block(), lowerer.location())?;
+            input = input.widen_i1_to_i8(&mut lowering_context.block(), lowering_context.location())?;
         }
         if matches!(
             output_data_type,
@@ -102,11 +105,12 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 DataType::U8
             };
             let carrier_type = ArrayType::new(carrier_data_type, input_type.shape().clone());
-            let carrier_tensor_type = carrier_type.lower(lowerer.mlir_context(), lowerer.location())?;
-            let converted = lowerer.block().append_operation(stable_hlo::convert(
+            let carrier_tensor_type =
+                carrier_type.lower(lowering_context.mlir_context(), lowering_context.location())?;
+            let converted = lowering_context.block().append_operation(stable_hlo::convert(
                 input,
                 carrier_tensor_type,
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
             let mut converted = converted.result(0).unwrap().as_ref();
             if input_data_type.is_floating_point() || input_data_type.is_complex() {
@@ -118,13 +122,21 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     DataType::U2 => (0, 3),
                     _ => (0, 15),
                 };
-                let minimum = carrier_type.lower_i64_splat(minimum, &mut lowerer.block(), lowerer.location())?;
-                let maximum = carrier_type.lower_i64_splat(maximum, &mut lowerer.block(), lowerer.location())?;
-                let clamped = lowerer.block().append_operation(stable_hlo::clamp(
+                let minimum = carrier_type.lower_i64_splat(
+                    minimum,
+                    &mut lowering_context.block(),
+                    lowering_context.location(),
+                )?;
+                let maximum = carrier_type.lower_i64_splat(
+                    maximum,
+                    &mut lowering_context.block(),
+                    lowering_context.location(),
+                )?;
+                let clamped = lowering_context.block().append_operation(stable_hlo::clamp(
                     minimum,
                     converted,
                     maximum,
-                    lowerer.location(),
+                    lowering_context.location(),
                 )?)?;
                 converted = clamped.result(0).unwrap().as_ref();
             }
@@ -134,10 +146,14 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     DataType::I2 | DataType::U2 => 3,
                     _ => 15,
                 },
-                &mut lowerer.block(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.location(),
             )?;
-            let masked = lowerer.block().append_operation(stable_hlo::and(converted, mask, lowerer.location())?)?;
+            let masked = lowering_context.block().append_operation(stable_hlo::and(
+                converted,
+                mask,
+                lowering_context.location(),
+            )?)?;
             input = masked.result(0).unwrap().as_ref();
         }
         if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
@@ -149,46 +165,57 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             input = lower_conversion_round_to_odd(
                 input,
                 &input_type.clone().with_data_type(input_data_type),
-                &mut lowerer.block(),
-                lowerer.mlir_context(),
-                lowerer.location(),
+                &mut lowering_context.block(),
+                lowering_context.mlir_context(),
+                lowering_context.location(),
             )?;
         }
         if matches!(output_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
             // These formats have no NaN or infinity encodings. Normalize exceptional values and clamp finite
             // overflow before native conversion, whose handling otherwise differs across CPU and GPU backends.
             let float_type = input_type.clone().with_data_type(DataType::F32);
-            let float_tensor_type = float_type.lower(lowerer.mlir_context(), lowerer.location())?;
-            let converted =
-                lowerer
-                    .block()
-                    .append_operation(stable_hlo::convert(input, float_tensor_type, lowerer.location())?)?;
+            let float_tensor_type = float_type.lower(lowering_context.mlir_context(), lowering_context.location())?;
+            let converted = lowering_context.block().append_operation(stable_hlo::convert(
+                input,
+                float_tensor_type,
+                lowering_context.location(),
+            )?)?;
             input = converted.result(0).unwrap().as_ref();
             let maximum = match output_data_type {
                 DataType::F4E2M1FN => 6.0,
                 DataType::F6E2M3FN => 7.5,
                 _ => 28.0,
             };
-            let minimum = float_type.lower_f64_splat(-maximum, &mut lowerer.block(), lowerer.location())?;
-            let maximum = float_type.lower_f64_splat(maximum, &mut lowerer.block(), lowerer.location())?;
-            let is_nan = lowerer.block().append_operation(stable_hlo::compare(
+            let minimum =
+                float_type.lower_f64_splat(-maximum, &mut lowering_context.block(), lowering_context.location())?;
+            let maximum =
+                float_type.lower_f64_splat(maximum, &mut lowering_context.block(), lowering_context.location())?;
+            let is_nan = lowering_context.block().append_operation(stable_hlo::compare(
                 input,
                 input,
                 stable_hlo::ComparisonDirection::NotEqual,
                 stable_hlo::ComparisonType::Float,
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
-            let clamped =
-                lowerer.block().append_operation(stable_hlo::clamp(minimum, input, maximum, lowerer.location())?)?;
-            let normalized = lowerer.block().append_operation(stable_hlo::select(
+            let clamped = lowering_context.block().append_operation(stable_hlo::clamp(
+                minimum,
+                input,
+                maximum,
+                lowering_context.location(),
+            )?)?;
+            let normalized = lowering_context.block().append_operation(stable_hlo::select(
                 is_nan.result(0).unwrap().as_ref(),
                 maximum,
                 clamped.result(0).unwrap().as_ref(),
-                lowerer.location(),
+                lowering_context.location(),
             )?)?;
             input = normalized.result(0).unwrap().as_ref();
         }
-        let result = lowerer.block().append_operation(stable_hlo::convert(input, output_type, lowerer.location())?)?;
+        let result = lowering_context.block().append_operation(stable_hlo::convert(
+            input,
+            output_type,
+            lowering_context.location(),
+        )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -196,18 +223,18 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
 impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         check_count!("input", input_values, 1, ProgramError);
-        let result = lowerer.block().append_operation(stable_hlo::reduce_precision(
+        let result = lowering_context.block().append_operation(stable_hlo::reduce_precision(
             input_values[0],
             self.exponent_bits(),
             self.mantissa_bits(),
-            lowerer.location(),
+            lowering_context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -216,24 +243,24 @@ impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
 impl LowerableOperation for CastOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(lowerer, input_values, input_types, output_types)
+        self.lower_operation(lowering_context, input_values, input_types, output_types)
     }
 }
 
 impl LowerableOperation for CastOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(lowerer, input_values, input_types, output_types)
+        self.lower_operation(lowering_context, input_values, input_types, output_types)
     }
 }
 
@@ -345,28 +372,36 @@ pub(crate) trait ArrayTypeLayoutConversionLoweringExtension {
     /// buffer is exposed and are restored after its allocation is constrained. No padding becomes logical data.
     fn lower_layout_conversion<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         value: ValueRef<'b, 'c, 't>,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error>;
 }
 
 impl ArrayTypeLayoutConversionLoweringExtension for ArrayType {
     fn lower_layout_conversion<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         value: ValueRef<'b, 'c, 't>,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let physical_type = self.physical_bound_type()?;
-        let physical =
-            self.lower_physical_storage(value, &mut lowerer.block(), lowerer.mlir_context(), lowerer.location())?;
-        let result = physical_type.lower_layout_constraint(physical, &mut lowerer.block(), lowerer.location())?;
+        let physical = self.lower_physical_storage(
+            value,
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
+        )?;
+        let result = physical_type.lower_layout_constraint(
+            physical,
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?;
         let sources = (0..self.rank()).map(|axis| (value, axis)).collect::<Vec<_>>();
         self.restore_dynamic_dimensions(
             result,
             &sources,
-            &mut lowerer.block(),
-            lowerer.mlir_context(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
         )
     }
 }
@@ -380,7 +415,7 @@ trait CastOperationLoweringExtension<T> {
     /// input types prove its relationship. An unchecked cast never consumes the assertion token.
     fn lower_operation<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
         output_types: &[T],
@@ -393,16 +428,16 @@ trait CastOperationLoweringExtension<T> {
     /// emit nothing.
     fn lower_check<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
     ) -> Result<(), Error>;
 }
 
 impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperation<T> {
     fn lower_operation<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
         output_types: &[T],
@@ -419,21 +454,26 @@ impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperati
         // check is emitted, so the dependency barrier follows the mode rather than the emitted check. Binding
         // normalizes proven casts to unchecked ones, so this only affects casts staged directly through a program
         // builder.
-        self.lower_check(input_values, input_types, lowerer)?;
+        self.lower_check(lowering_context, input_values, input_types)?;
         let values = lower_dependency_barrier(
             input_values,
-            if self.is_checked() { lowerer.effect_tokens().ordered_assertion() } else { None },
-            &mut lowerer.block(),
-            lowerer.location(),
+            if self.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None },
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )?;
-        Ok(vec![lower_cast(values[0], &input_types[0].clone().into(), &output_types[0].clone().into(), lowerer)?])
+        Ok(vec![lower_cast(
+            lowering_context,
+            values[0],
+            &input_types[0].clone().into(),
+            &output_types[0].clone().into(),
+        )?])
     }
 
     fn lower_check<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
+        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
-        lowerer: &mut Lowerer<'b, 'c, 't, O>,
     ) -> Result<(), Error> {
         if !self.is_checked() || T::infer_cast_output_type(self, input_types).map_err(ProgramError::from)?.1.is_some() {
             return Ok(());
@@ -448,14 +488,15 @@ impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperati
             .chain(input_types.iter().cloned())
             .map(Into::into)
             .collect::<Vec<_>>();
-        let (mut block, context, location) = (lowerer.block(), lowerer.mlir_context(), lowerer.location());
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
         lower_type_relationship_checks(
             CAST_OPERATION_NAME,
             &format!("in `{CAST_OPERATION_NAME}`"),
             &declared_types,
             &values,
             &actual_types,
-            lowerer.effect_tokens_mut(),
+            lowering_context.effect_tokens_mut(),
             &mut block,
             context,
             location,
@@ -466,17 +507,17 @@ impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperati
 
 /// Converts a cast's shape and enforces its requested physical layout and explicit sharding.
 fn lower_cast<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
     value: ValueRef<'b, 'c, 't>,
     input_type: &Type,
     output_type: &Type,
-    lowerer: &mut Lowerer<'b, 'c, 't, O>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let value = input_type.lower_cast_shape(
         value,
         output_type,
-        &mut lowerer.block(),
-        lowerer.mlir_context(),
-        lowerer.location(),
+        &mut lowering_context.block(),
+        lowering_context.mlir_context(),
+        lowering_context.location(),
     )?;
     let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
         return Ok(value);
@@ -484,17 +525,17 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     let mut result = value;
     if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
         // An input that already declares the requested layout was constrained by its producer.
-        result = output_type.lower_layout_conversion(value, lowerer)?;
+        result = output_type.lower_layout_conversion(lowering_context, value)?;
     }
     if let Some(sharding) = output_type.sharding()
         && cast_changes_explicit_placement(input_type, output_type)
     {
-        result = lowerer.lowering_context().lower_sharding_constraint(
+        result = lowering_context.lower_sharding_constraint(
             sharding,
             result,
             OpenDimensions::All,
-            &mut lowerer.block(),
-            lowerer.location(),
+            &mut lowering_context.block(),
+            lowering_context.location(),
         )?;
     }
     Ok(result)
@@ -1725,16 +1766,16 @@ mod tests {
         ]);
         let source = block.argument(0).unwrap().as_ref();
         let unrelated = block.argument(1).unwrap().as_ref();
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
         let guarded = CastOperation::checked(exact.clone(), vec![symbolic.clone()])
             .unwrap()
-            .lower(&mut lowerer, &[source], &[symbolic], std::slice::from_ref(&exact))
+            .lower(&mut lowering_context, &[source], &[symbolic], std::slice::from_ref(&exact))
             .unwrap()[0];
-        assert!(lowerer.effect_tokens().ordered_assertion().is_some());
+        assert!(lowering_context.effect_tokens().ordered_assertion().is_some());
         let unchanged = CastOperation::unchecked(exact.clone(), vec![exact.clone()])
             .unwrap()
-            .lower(&mut lowerer, &[unrelated], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
+            .lower(&mut lowering_context, &[unrelated], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
             .unwrap();
         assert_eq!(unchanged, vec![unrelated]);
         // Inspect actual operand edges, because the narrowing must consume the barrier, not merely follow it in the
@@ -1748,7 +1789,7 @@ mod tests {
                     assert_eq!(operation.operand(0).unwrap().value().unwrap(), source);
                     assert_eq!(
                         operation.operand(1).unwrap().value().unwrap(),
-                        lowerer.effect_tokens().ordered_assertion().unwrap()
+                        lowering_context.effect_tokens().ordered_assertion().unwrap()
                     );
                     found = true;
                     break;
@@ -1762,10 +1803,10 @@ mod tests {
         // A later print of the converted value consumes the barrier-dependent result. An unrelated print keeps
         // its independent I/O token chain, as tested in the assertion module.
         let printed = PrintOperation::<ArrayType>::new("cast result")
-            .lower(&mut lowerer, &[guarded], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
+            .lower(&mut lowering_context, &[guarded], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
             .unwrap();
         assert_eq!(printed, vec![guarded]);
-        let print = lowerer
+        let print = lowering_context
             .effect_tokens()
             .get(EffectClass::OrderedIo)
             .unwrap()
@@ -4385,10 +4426,10 @@ mod tests {
             let location = context.unknown_location();
             let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
             let source = block.argument(0).unwrap().as_ref();
-            let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-                Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
+            let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
             let result = CastOperation::unchecked(output_type.clone(), vec![input_type.clone()]).unwrap().lower(
-                &mut lowerer,
+                &mut lowering_context,
                 &[source],
                 &[input_type],
                 &[output_type],
@@ -4520,9 +4561,9 @@ mod tests {
         let location = context.unknown_location();
         let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
         let input = block.argument(0).unwrap().as_ref();
-        let mut lowerer: Lowerer<'_, '_, '_, Operation> =
-            Lowerer::new(block.as_ref(), &context, location.as_ref(), ProgramLoweringContext::new());
-        let output = output_type.lower_layout_conversion(input, &mut lowerer).unwrap();
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), &context, location.as_ref());
+        let output = output_type.lower_layout_conversion(&mut lowering_context, input).unwrap();
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(output, operations.last().unwrap().result(0).unwrap().as_ref());
         assert_eq!(
