@@ -50,6 +50,7 @@ use ryft_mlir::{
 };
 
 use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
 use crate::{
@@ -1174,6 +1175,23 @@ impl Transform<CoreRegion<Constant, Operation>> for UnreadLiftedCapturesAnalysis
     const DEFAULT_CACHE_CAPACITY: usize = 1;
 }
 
+/// Returns `rules` with the built-in [`LoweringRule`](crate::LoweringRule)s of this backend, which each module
+/// that owns some of them registers.
+pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringRules {
+    let rules = attention::register_lowering_rules(rules);
+    #[cfg(test)]
+    let rules = rules
+        .with_builtin_named_composite_rule(
+            "ryft.tests.xla_named_square",
+            Arc::new(composites::tests::SquareLoweringRule { platform: "cuda" }),
+        )
+        .with_builtin_named_composite_rule(
+            "ryft.tests.xla_cpu_named_square",
+            Arc::new(composites::tests::SquareLoweringRule { platform: "cpu" }),
+        );
+    rules
+}
+
 /// Returns, for each input of `callee`, the callee of a call whose first `capture_count` inputs are its lifted
 /// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of a
 /// static shape that no region which lowering emits for `target_platform` reads, refer to
@@ -1186,13 +1204,15 @@ pub(crate) fn cached_unread_lifted_captures(
     callee: RegionRef<'_, Constant, Operation>,
     capture_count: usize,
     target_platform: Option<&str>,
+    rules: &LoweringRules,
 ) -> Option<Arc<[bool]>> {
     // The table of the analysis is local to this derivation, because the flags are retained with the callee itself.
     let derive = |callee: RegionRef<'_, Constant, Operation>| -> Result<_, Infallible> {
-        let unread = callee.unread_lifted_captures(capture_count, &mut RegionReadAnalysis::new(target_platform));
+        let unread = callee.unread_lifted_captures(capture_count, &mut RegionReadAnalysis::new(target_platform, rules));
         Ok(TransformArtifact::new(Vec::new(), unread))
     };
-    let arguments = (capture_count, target_platform.map(str::to_owned));
+    // The flags are retained by the target key, which also names the rules that decide what lowering reads.
+    let arguments = (capture_count, target_platform.map(|platform| rules.target_key(platform).into_owned()));
     let Ok(artifact) =
         callee.transform::<UnreadLiftedCapturesAnalysis, _, Infallible>(arguments, |callee, _| derive(callee));
     artifact.metadata().clone()

@@ -3023,14 +3023,17 @@ impl RegionPlacementRequests {
 
     /// Returns the [`RegionPlacementRequests`] of the program of `region` that a backend runs for `target_platform`,
     /// whose lowering omits the regions of each instruction for which `omits_regions` returns `true` (e.g., the body
-    /// of a named composite call that the backend implements for that platform). `omits_regions` must depend on the
-    /// instruction and `target_platform` alone, because the summary depends on `region` and `target_platform` alone,
-    /// so it is derived once for each region and platform and retained with the region, and every later analysis of the
-    /// same region and platform (e.g., of the callee of each eager application of a call, or of a call that partial
-    /// evaluation forwards) only looks it up. Its derivation prunes the closure of `region` once and walks the regions
-    /// of the pruned program once, deriving what each call of that program reads of its callee in the same pass, so it
-    /// never analyzes a nested region on its own, and the cost of a region is linear in the size of its closure however
-    /// deeply its calls nest. A region without a placement request pays one scan of its computation regions.
+    /// of a named composite call that the backend implements for that platform). `target_platform` is an opaque key
+    /// of everything that `omits_regions` depends on besides the instruction, so a backend whose decision also depends
+    /// on something else (e.g., on the lowering rules of a session) must name that in the key as well. `omits_regions`
+    /// must depend on the instruction and `target_platform` alone, because the summary depends on `region` and
+    /// `target_platform` alone, so it is derived once for each region and key and retained with the region, and every
+    /// later analysis of the same region and key (e.g., of the callee of each eager application of a call, or of a call
+    /// that partial evaluation forwards) only looks it up. Its derivation prunes the closure of `region` once and walks
+    /// the regions of the pruned program once, deriving what each call of that program reads of its callee in the same
+    /// pass, so it never analyzes a nested region on its own, and the cost of a region is linear in the size of its
+    /// closure however deeply its calls nest. A region without a placement request pays one scan of its computation
+    /// regions.
     #[inline]
     pub fn for_target<V, O>(
         region: RegionRef<'_, V, O>,

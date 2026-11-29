@@ -29,6 +29,7 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
@@ -1554,7 +1555,7 @@ mod tests {
         let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder; 4], vec![Placeholder; 2]).unwrap();
 
         assert_eq!(
-            program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(None)),
+            program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(None, LoweringRules::builtin())),
             [true, true, false, true],
         );
         // Treat the three arrays as lifted captures. Only the second stack loses its executable slot, and the

@@ -11,6 +11,7 @@ use ryft_mlir::{
     Type as MlirType, TypeRef, Value as MlirValue, ValueRef,
 };
 
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, RegionLoweringExtension};
 use crate::lowering::sharding::OpenDimensions;
@@ -140,7 +141,7 @@ where
     if classes.contains(EffectClass::OrderedAssertion) {
         return Ok(classes);
     }
-    for region in program.entry_region_ref().emitted_regions(None, CallTraversal::Enter) {
+    for region in program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter) {
         for instruction in region.instructions() {
             let input_types = instruction
                 .inputs()
