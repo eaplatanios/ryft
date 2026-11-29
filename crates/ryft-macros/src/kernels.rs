@@ -1582,6 +1582,24 @@ impl KernelCodeGenerator {
                 let [right] = values(&[0])?.try_into().unwrap();
                 Ok(quote!(#kernels::dot(&(#receiver), &(#right))?))
             }
+            "round_with_method" => {
+                let argument = ungroup(&call.args[0]);
+                let syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) = argument else {
+                    return Err(syn::Error::new_spanned(
+                        argument,
+                        "kernel rounding methods require a path to a `RoundingMethod` value",
+                    ));
+                };
+                Ok(quote! {
+                    __kernel_context.bind(
+                        #core::arrays::ArrayIrOperation::from(#core::arrays::ArrayOperation::Round(
+                            #core::operations::RoundOperation::new().with_rounding_method(#path),
+                        )),
+                        ::std::vec![],
+                        &[#receiver],
+                    )?.remove(0)
+                })
+            }
             method => {
                 if let Some((_, kind)) = REDUCTION_FUNCTIONS.iter().find(|(name, _)| *name == method) {
                     let syn::Expr::Array(axes) = ungroup(&call.args[0]) else {
@@ -2222,7 +2240,8 @@ struct SliceView {
 fn method_arity(method: &str) -> Option<usize> {
     match method {
         "load" | "window_mask" | "wait" => Some(0),
-        "load_or" | "store" | "accumulate" | "atomic_accumulate" | "copy_to" | "dot" | "slice" => Some(1),
+        "load_or" | "store" | "accumulate" | "atomic_accumulate" | "copy_to" | "dot" | "slice"
+        | "round_with_method" => Some(1),
         "load_where" | "store_where" => Some(2),
         "swap_where" => Some(3),
         method if UNARY_FUNCTIONS.iter().any(|(name, _)| *name == method) => Some(0),
@@ -4009,6 +4028,10 @@ mod tests {
             "kernel capability calls do not accept explicit generic arguments",
         );
         assert_eq!(error(parse_quote!(left.softplus())), "unsupported kernel capability call");
+        assert_eq!(
+            error(parse_quote!(left.round_with_method(choose_method()))),
+            "kernel rounding methods require a path to a `RoundingMethod` value",
+        );
         assert_eq!(error(parse_quote!(left.load(0))), "kernel capability `load` takes 0 arguments but received 1");
         assert_eq!(error(parse_quote!(left.max())), "kernel capability `max` takes 1 argument but received 0");
         assert_eq!(

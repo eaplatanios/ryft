@@ -41,7 +41,7 @@ use crate::macros::{
 };
 use crate::operations::Capability;
 use crate::parameters::{Parameter, Parameterized, Parameterwise};
-use crate::programs::{OperationProvider, ProgramError, Type, Value, ValueDomainDispatch, ValueProjection};
+use crate::programs::{Operation, ProgramError, Type, Value, ValueDomainDispatch, ValueProjection};
 
 /// Canonical operation name for [`CeilOperation`].
 pub const CEIL_OPERATION_NAME: &str = "ceil";
@@ -222,24 +222,20 @@ pub trait Round<T = <Self as Capability>::Universe>: Capability + Sized {
 
 impl<T: Type, V: Value<Type = T, Dispatch = ValueDomainDispatch>> Round<T> for V
 where
-    RoundOperation<T>: OperationProvider<T>,
-    V::Domain: Context<Type = T, Value = V, Operation: From<<RoundOperation<T> as OperationProvider<T>>::Operation>>,
+    RoundOperation<T>: Operation<Type = T>,
+    V::Domain: Context<Type = T, Value = V, Operation: From<RoundOperation<T>>>,
 {
+    // Like the accuracy of other elementwise operations, the rounding method belongs to the operation payload,
+    // so context-carrying values bind the operation with the requested method directly.
+
     #[inline]
     fn round(&self) -> Result<Self, ProgramError> {
         self.round_with_method(RoundingMethod::ToNearestEven)
     }
 
+    #[inline]
     fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
-        let input_type = self.r#type();
-        let input_types = [input_type.as_ref()];
-        let operation = match method {
-            RoundingMethod::ToNearestEven => RoundOperation::<T>::provide((), &input_types)?,
-            RoundingMethod::AwayFromZero => <RoundOperation<T> as OperationProvider<T>>::provide_configured(
-                RoundOperation::new().with_rounding_method(method),
-                &input_types,
-            )?,
-        };
+        let operation = RoundOperation::<T>::new().with_rounding_method(method);
         Ok(self.domain().bind(operation, Vec::new(), std::slice::from_ref(self))?.remove(0))
     }
 }
@@ -321,17 +317,20 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::arrays::{Array, ArrayIrValue, ArrayOperation, ArrayType, DataType, f8e8m0fnu};
+    use crate::arrays::{
+        Array, ArrayIrValue, ArrayOperation, ArrayType, DataType, Dimension, DimensionBounds, DimensionVariable, Shape,
+        f8e8m0fnu,
+    };
     use crate::contexts::EagerContext;
     use crate::differentiation::{DifferentiationError, differentiate_at};
     use crate::interpretation::InterpretableOperation;
     use crate::macros::{
-        check_count, check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
+        check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
         check_operation_transposition, check_operation_type_inference,
     };
     use crate::operations::Sqrt;
     use crate::programs::{EmptyRegionDriver, OperationProvider};
-    use crate::tests::{ProjectedMemberOperation, ProjectedMemberType, ProjectedMemberValue};
+    use crate::tests::ProjectedMemberValue;
     use crate::tracing::TracingContext;
 
     use super::*;
@@ -339,15 +338,6 @@ mod tests {
     impl Round for ProjectedMemberValue<0> {
         fn round(&self) -> Result<Self, ProgramError> {
             Ok(self.clone())
-        }
-    }
-
-    impl OperationProvider<ProjectedMemberType<0>> for RoundOperation<ProjectedMemberType<0>> {
-        type Operation = ProjectedMemberOperation<0>;
-
-        fn provide(_request: (), input_types: &[&ProjectedMemberType<0>]) -> Result<Self::Operation, ProgramError> {
-            check_count!("input", input_types, 1, ProgramError);
-            Ok(ProjectedMemberOperation::Identity)
         }
     }
 
@@ -673,36 +663,6 @@ mod tests {
     }
 
     #[test]
-    fn test_round_custom_provider() -> Result<(), ProgramError> {
-        // A family with only a unit provider retains its selected operation for both spellings of ties to even.
-        let (_, program) = TracingContext::<ProjectedMemberValue<0>, ProjectedMemberOperation<0>>::trace(
-            |input| {
-                assert!(matches!(
-                    input.round_with_method(RoundingMethod::AwayFromZero),
-                    Err(ProgramError::UnsupportedOperation { message })
-                        if message == format!(
-                            "operation provider `{}` does not support explicit configuration",
-                            std::any::type_name::<RoundOperation<ProjectedMemberType<0>>>(),
-                        )
-                ));
-                input.round()?.round_with_method(RoundingMethod::ToNearestEven)
-            },
-            ProjectedMemberType::<0>,
-        )?;
-        assert_eq!(
-            program.to_string(),
-            indoc! {"
-                lambda %0:member_0 .
-                let %1:member_0 = projected_member %0
-                    %2:member_0 = projected_member %1
-                in (%2)
-            "}
-            .trim_end(),
-        );
-        Ok(())
-    }
-
-    #[test]
     fn test_round_type_inference() {
         check_operation_type_inference!(
             @elementwise @unary,
@@ -798,7 +758,9 @@ mod tests {
     #[test]
     fn test_round_differentiation_zero_before_singular_derivative() -> Result<(), Box<dyn std::error::Error>> {
         // sqrt'(0) is singular. Keeping round's derivative structural avoids evaluating 0 / sqrt(0).
-        let input_type = ArrayType::new_static(DataType::F32, [2]);
+        // The symbolic extent also checks that the structural zero takes its runtime shape from the primal output.
+        let extent = DimensionVariable::new("n", DimensionBounds::non_negative(Some(5))?);
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(|x| x.round()?.sqrt(), input_type)?;
         let zero = Array::vector(vec![0.0f32; 2])?;
         assert_eq!(

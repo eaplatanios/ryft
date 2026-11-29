@@ -220,6 +220,12 @@ pub struct Options {
     /// output over auto mesh axes, which only its runtime placement records.
     output_shardings: Option<Vec<Sharding>>,
 
+    /// Whether the compiler chooses the layout of each flat public input, or empty for no requests.
+    automatic_input_layouts: Vec<bool>,
+
+    /// Whether the compiler chooses the layout of each flat public output, or empty for no requests.
+    automatic_output_layouts: Vec<bool>,
+
     /// Runtime placements of the flat public inputs of one executable specialization, which retained dispatch derives
     /// from the concrete input arrays (refer to
     /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature)).
@@ -272,6 +278,8 @@ impl Options {
             mesh,
             input_shardings: None,
             output_shardings: None,
+            automatic_input_layouts: Vec::new(),
+            automatic_output_layouts: Vec::new(),
             input_placements: None,
             capture_placements: None,
             unread_inputs: None,
@@ -311,6 +319,29 @@ impl Options {
     #[inline]
     pub fn with_output_shardings(mut self, output_shardings: Vec<Sharding>) -> Self {
         self.output_shardings = Some(output_shardings);
+        self
+    }
+
+    /// Requests compiler-chosen layouts for the flat public inputs marked `true`. Supply one flag per public input
+    /// or an empty vector to clear every request. The input type passed to lowering must have no explicit layout.
+    /// A JIT dispatcher checks any declared staged types against the incoming arrays before leaving the executable
+    /// layout open. Execution places each marked input in the layout the executable selected. Mutated references
+    /// must retain the layout of their state. These requests apply at the entry to the executable that these options
+    /// compile. Calling its staged function inside another program uses the enclosing executable's boundary.
+    #[inline]
+    pub fn with_automatic_input_layouts(mut self, automatic_input_layouts: Vec<bool>) -> Self {
+        self.automatic_input_layouts = automatic_input_layouts;
+        self
+    }
+
+    /// Requests compiler-chosen layouts for the flat public outputs marked `true`. Supply one flag per public output
+    /// or an empty vector to clear every request. A marked output must have no explicit layout on its array type.
+    /// Each marked output with an executable buffer reports its selected layout on the returned array. A call in
+    /// another program uses that program's output layout requests. Bounded-dynamic outputs support automatic layout
+    /// only at rank one.
+    #[inline]
+    pub fn with_automatic_output_layouts(mut self, automatic_output_layouts: Vec<bool>) -> Self {
+        self.automatic_output_layouts = automatic_output_layouts;
         self
     }
 
@@ -459,6 +490,18 @@ impl Options {
         self.output_shardings.as_deref()
     }
 
+    /// Returns the automatic layout requests in flat public input order, or an empty slice for no requests.
+    #[inline]
+    pub fn automatic_input_layouts(&self) -> &[bool] {
+        &self.automatic_input_layouts
+    }
+
+    /// Returns the automatic layout requests in flat public output order, or an empty slice for no requests.
+    #[inline]
+    pub fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
+    }
+
     /// Returns the runtime placements of the flat public inputs of one executable specialization, which retained
     /// dispatch derives from the concrete input arrays (refer to
     /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature)). They place the
@@ -541,6 +584,8 @@ impl Hash for Options {
         self.mesh.devices().hash(state);
         self.input_shardings.hash(state);
         self.output_shardings.hash(state);
+        self.automatic_input_layouts.hash(state);
+        self.automatic_output_layouts.hash(state);
         self.input_placements.hash(state);
         self.capture_placements.hash(state);
         self.donation_flags.hash(state);
@@ -1075,6 +1120,8 @@ mod tests {
         assert_eq!(options.mesh(), &mesh);
         assert_eq!(options.input_shardings(), None);
         assert_eq!(options.output_shardings(), None);
+        assert!(options.automatic_input_layouts().is_empty());
+        assert!(options.automatic_output_layouts().is_empty());
         assert_eq!(options.input_placements(), None);
         assert_eq!(options.capture_placements(), None);
         assert_eq!(options.donation_flags(), None);
@@ -1200,6 +1247,14 @@ mod tests {
         assert_eq!(hash_of(&donated), hash_of(&options.clone().with_donate(true)));
         assert_ne!(donated, options);
         assert_ne!(hash_of(&donated), hash_of(&options));
+
+        let input_layouts = options.clone().with_automatic_input_layouts(vec![true, false]);
+        let output_layouts = options.clone().with_automatic_output_layouts(vec![true, false]);
+        assert_eq!(input_layouts.automatic_input_layouts(), &[true, false]);
+        assert_eq!(output_layouts.automatic_output_layouts(), &[true, false]);
+        assert_ne!(hash_of(&input_layouts), hash_of(&output_layouts));
+        assert_ne!(hash_of(&input_layouts), hash_of(&options));
+        assert_ne!(hash_of(&output_layouts), hash_of(&options));
 
         // Keeping unused inputs changes the executable, so it is part of the identity of the options.
         let kept = options.clone().with_keep_unused(true);

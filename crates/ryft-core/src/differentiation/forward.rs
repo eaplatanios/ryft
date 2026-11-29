@@ -2684,6 +2684,17 @@ where
                         let tangent = match tangent {
                             MaybeZero::Value(tangent) => tangent,
                             MaybeZero::Zero(_) if zero_producer_outputs[output_atom.index()] => primal.clone(),
+                            MaybeZero::Zero(tangent_type)
+                                if let Some(operation) = O::zero_operation_with_exemplar(&tangent_type) =>
+                            {
+                                // A family that sizes a symbolic zero from an exemplar of its own type, and so declares
+                                // no residuals for it, takes the primal of the output as that exemplar.
+                                validate_zero_exemplar(&tangent_type, primal)?;
+                                let mut outputs =
+                                    context.stage_operation(operation, Vec::new(), std::slice::from_ref(primal))?;
+                                check_count!("output", outputs, 1, ProgramError);
+                                outputs.remove(0)
+                            }
                             MaybeZero::Zero(tangent_type) => {
                                 let residuals = capture_and_validate_zero_residual_values(
                                     &context,
@@ -3483,6 +3494,16 @@ pub trait ForwardModeDifferentiate: Context<Type: DifferentiableType> {
                         }
                         .into());
                     }
+                    MaybeZero::Zero(r#type)
+                        if let Some(operation) = C::Operation::zero_operation_with_exemplar(&r#type) =>
+                    {
+                        // A family that sizes a symbolic zero from an exemplar of its own type, and so declares no
+                        // residuals for it, takes the primal of the output as that exemplar.
+                        validate_zero_exemplar(&r#type, &primal)?;
+                        let mut outputs = primal_context.bind(operation, Vec::new(), std::slice::from_ref(&primal))?;
+                        check_count!("output", outputs, 1, ProgramError);
+                        outputs.remove(0)
+                    }
                     MaybeZero::Zero(r#type) => {
                         let residuals = capture_and_validate_zero_residual_values(
                             primal_context,
@@ -4011,6 +4032,21 @@ impl<C: Context<Type: DifferentiableType>> TangentActivity<C> {
             .filter_map(|(slot, (_, live))| live.then_some(slot))
             .collect()
     }
+}
+
+/// Validates that `exemplar` can size a structural zero of `r#type`, which requires it to have exactly that type.
+/// Refer to [`ResidualZeroProvider::zero_operation_with_exemplar`] for more information.
+fn validate_zero_exemplar<V: Value>(r#type: &V::Type, exemplar: &V) -> Result<(), ProgramError> {
+    let exemplar_type = exemplar.r#type();
+    if exemplar_type.as_ref() != r#type {
+        return Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "cannot materialize a zero of type {type} from the primal output of type {exemplar_type}, which is \
+                 not exactly that type",
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Captures the program atoms needed to materialize a zero of `r#type` and verifies the provider's declaration.

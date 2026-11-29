@@ -3,9 +3,11 @@
 //! `Session::lower_staged_program` validates the boundary of a staged program against the sharding overrides of its
 //! [`Options`]. `Session::lower_program_invocation` then selects kernels and discharges references, and
 //! `Session::lower_reference_free_program` resolves the input and output boundaries of the executable and emits the
-//! StableHLO module with its invocation contract, one phase per function. `Session::compile_program` compiles that
-//! module through the PJRT client of the session and derives the reusable execution plan. The rules by which the
-//! boundaries are placed are in [`placements`](crate::compilation::placements).
+//! StableHLO module with its invocation contract as a [`LoweredProgram`], one phase per function. That program has no
+//! target identity, because remote eager dispatch lowers for devices of other processes, so the functions that compile
+//! it add the identity of the target of the session. `Session::compile_program` compiles that module through the PJRT
+//! client of the session and derives the reusable execution plan. The rules by which the boundaries are placed are in
+//! [`placements`](crate::compilation::placements).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -29,11 +31,10 @@ use crate::compilation::placements::{
     validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
-    CompiledProgram, EagerDispatchProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, ProgramLowering,
+    CompiledProgram, EagerDispatchProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment,
     RemoteEagerProgram, SessionConstantBinding,
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
-use crate::execution::ExecutionPlan;
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramLoweringExtension,
     ProgramLoweringOptions, ProgramSessionConstants, RegionLoweringExtension, UnreadLiftedCaptures,
@@ -205,8 +206,9 @@ impl Session {
         } else {
             options
         };
-        let lowering = self.lower_program_invocation(program, capture_count, options, target_platforms, true)?;
-        let lowered_program = LoweredProgram::new(lowering, self.target()?)?;
+        let lowered_program = self
+            .lower_program_invocation(program, capture_count, options, target_platforms, true)?
+            .with_target_identity(self.target()?)?;
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
         // types of its executable are those types, which lowering never changes.
         let lowered_input_types = lowered_program.invocation().input_types();
@@ -246,8 +248,8 @@ impl Session {
         capture_count: usize,
         options: &Options,
     ) -> Result<LoweredProgram, Error> {
-        let lowering = self.lower_program_invocation(program, capture_count, options, None, false)?;
-        LoweredProgram::new(lowering, self.target()?)
+        self.lower_program_invocation(program, capture_count, options, None, false)?
+            .with_target_identity(self.target()?)
     }
 
     /// Prepares the executable or remote output metadata for an eager application, deriving both from the same
@@ -258,7 +260,7 @@ impl Session {
         options: &Options,
         session_constants: &[RetainedArray],
     ) -> Result<(EagerDispatchProgram, Vec<usize>), ProgramError> {
-        let lowering = self.lower_program_invocation(program, 0, options, None, false)?;
+        let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
         let target = self.target()?;
 
         // Record the first application slot of each hidden input's source constant.
@@ -266,7 +268,7 @@ impl Session {
         for (slot, constant) in session_constants.iter().enumerate() {
             slots.entry(constant.identity()).or_insert(slot);
         }
-        let constants = lowering
+        let constants = lowered
             .session_constants()
             .iter()
             .map(|binding| {
@@ -283,16 +285,17 @@ impl Session {
             options.mesh().devices(),
             [device] if device.process_index() != target.process_index()
         ) {
-            RemoteEagerProgram::new(&lowering).map(|program| EagerDispatchProgram::Remote(Arc::new(program)))
+            RemoteEagerProgram::new(&lowered).map(|program| EagerDispatchProgram::Remote(Arc::new(program)))
         } else {
-            let lowered = LoweredProgram::new(lowering, target)?;
+            let lowered = lowered.with_target_identity(target)?;
             self.compilation_cache().compile(self, &lowered).map(EagerDispatchProgram::Local)
         }?;
         Ok((program, constants))
     }
 
-    /// Emits the module and the invocation contract of `program`, which native compilation and remote eager dispatch
-    /// share, including for a declared remote singleton whose device kind is unavailable to the local client. A mesh
+    /// Emits the module and the invocation contract of `program` as a [`LoweredProgram`] without a target identity,
+    /// which native compilation and remote eager dispatch share, including for a declared remote singleton whose device
+    /// kind is unavailable to the local client. Callers that compile it add the identity of the target. A mesh
     /// that assigns a device to another process than the one that owns it, or that assigns to this process a device
     /// that it cannot address, is rejected first, as a direct placement and a placement of a capture reject it (refer
     /// to `validate_mesh_devices`), before anything is lowered, compiled, or looked up in a compilation cache, so that
@@ -318,7 +321,7 @@ impl Session {
         options: &Options,
         target_platforms: Option<&[String]>,
         function_mesh: bool,
-    ) -> Result<ProgramLowering, Error> {
+    ) -> Result<LoweredProgram, Error> {
         validate_mesh_devices(self, options.mesh())?;
         let session_platform = [self.target()?.platform_name().to_string()];
         let target_platforms = target_platforms.unwrap_or(&session_platform);
@@ -403,7 +406,7 @@ impl Session {
         options: &Options,
         target_platforms: Option<&[String]>,
         function_mesh: bool,
-    ) -> Result<ProgramLowering, Error> {
+    ) -> Result<LoweredProgram, Error> {
         if program.contains_unresolved_state() {
             return Err(ProgramError::UnsupportedOperation {
                 message: "discharged program still contains ordered state, which XLA lowering cannot represent"
@@ -503,6 +506,8 @@ impl Session {
             .with_capture_types(inputs.types[..lowered_capture_count].to_vec())
             .with_input_types(&inputs.types[lowered_capture_count..].to_vec())
             .with_output_types(&outputs.types)
+            .with_automatic_input_layouts(options.automatic_input_layouts().to_vec())
+            .with_automatic_output_layouts(options.automatic_output_layouts().to_vec())
             .with_open_outputs(outputs.open.clone())
             .with_target_platforms(target_platforms.iter().cloned())
             .with_shardy_support(supports_shardy)
@@ -529,10 +534,7 @@ impl Session {
             }
             .into());
         }
-        let unusable_donations = lowered_module.unusable_donations().into();
-        let location_free_digest = *lowered_module.digest();
-        let (stable_hlo, boundary_mapping, runtime_requirements) = lowered_module.into_parts();
-        let stable_hlo: Arc<str> = stable_hlo.into();
+        let boundary_mapping = lowered_module.boundary_mapping().clone();
         for (mapping, donation) in
             boundary_mapping.input_mapping()[lowered_capture_count..].iter().zip(donation_flags.iter_mut())
         {
@@ -549,7 +551,7 @@ impl Session {
             lowered_capture_count,
             reference_states.into(),
             boundary_mapping,
-            runtime_requirements,
+            lowered_module.runtime_requirements().into(),
             donation_flags.into(),
             expected_input_shardings.into(),
             outputs.shardings.into(),
@@ -558,14 +560,9 @@ impl Session {
             outputs.device_assignment,
             options.mesh().clone(),
             self.kernel_execution_facts(program, options.mesh(), target_platform)?,
-        );
-        Ok(ProgramLowering::new(
-            stable_hlo,
-            location_free_digest,
-            invocation,
-            inputs.session_constants.into(),
-            unusable_donations,
-        ))
+        )
+        .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
+        Ok(LoweredProgram::new(lowered_module, invocation, inputs.session_constants.into()))
     }
 
     /// Validates the data-derived dimensions of `program`. Data-derived dimensions need finite bounds, and their
@@ -1048,25 +1045,17 @@ impl Session {
     }
 
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
-    /// reusable execution plan.
+    /// reusable execution plan. A lowering without a target identity (refer to [`LoweredProgram::required_identity`])
+    /// is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
+        program.required_identity()?;
         self.ensure_runtime_requirements(program.runtime_requirements())?;
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
         let executable = self.client().compile(&pjrt_program, program.compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
         let output_shardings = resolve_output_shardings(&executable, program)?;
-        let plan = ExecutionPlan::new(
-            &executable,
-            program.invocation().input_types(),
-            program.invocation().all_output_types(),
-            &output_shardings,
-            program.invocation().boundary_mapping(),
-            program.donation_flags(),
-            program.invocation().capture_count(),
-            program.mesh(),
-        )?;
-        Ok(CompiledProgram::new(program, executable, output_shardings, plan, compilation_duration))
+        CompiledProgram::new(program, executable, output_shardings, compilation_duration)
     }
 
     /// Validates ownership and the complete invocation contract before replacing a compiled executable.
@@ -1077,7 +1066,19 @@ impl Session {
     ) -> Result<(), Error> {
         self.validate_program_owner(current)?;
         self.validate_program_owner(replacement)?;
-        current.invocation().validate_replacement(replacement.invocation())
+        current.invocation().validate_replacement(replacement.invocation())?;
+        if current
+            .output_types()
+            .iter()
+            .zip(replacement.output_types())
+            .any(|(current, new)| current.layout() != new.layout())
+        {
+            return Err(CompilationError::IncompatibleExecutable {
+                reason: "replacement executable has incompatible output layouts".to_string(),
+            }
+            .into());
+        }
+        Ok(())
     }
 }
 

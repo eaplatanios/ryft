@@ -1396,8 +1396,8 @@ where
         self.function.compiled_program().output_shardings()
     }
 
-    /// Returns, for each flat public input, whether it is donated but the executable cannot reuse its buffers, or an
-    /// empty slice when no input is donated. Delegates to
+    /// Returns, for each flat public input, whether lowering ignored its requested donation, or an empty slice when no
+    /// input was donated. Delegates to
     /// [`LoweredProgram::unusable_donations`](crate::compilation::LoweredProgram::unusable_donations).
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
@@ -2271,12 +2271,12 @@ mod tests {
     use ryft_core::{
         Add, AddOperation, Array as CoreArray, ArrayReference, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         ArraySliceAxis, ArrayType, Atan2, AttachedRegions, AxisIndex, BatchAxis, BatchAxisSpecification, Broadcast,
-        CallOperation, CaptureReference, Compare, ComparisonDirection, CompilationDomain, CompositeKey, Condition,
-        Context, ConvertElementType, Cos, CotangentAccumulator, CotangentDestinationKind, DataType, Device,
-        DifferentiableType, Differentiate, DifferentiationError, Dimension, DimensionBounds, DimensionSize,
-        DimensionSizeOperation, DimensionVariable, DomainTracer, Dot, DotDimensionNumbers, DotsSavable,
+        CallOperation, CaptureReference, Compare, ComparisonDirection, CompilationCacheDomain, CompilationDomain,
+        CompositeKey, Condition, Context, ConvertElementType, Cos, CotangentAccumulator, CotangentDestinationKind,
+        DataType, Device, DifferentiableType, Differentiate, DifferentiationError, Dimension, DimensionBounds,
+        DimensionSize, DimensionSizeOperation, DimensionVariable, DomainTracer, Dot, DotDimensionNumbers, DotsSavable,
         EagerInterpretationDriver, ErasedOperation, Error as CoreError, EverythingSavable, ForwardModeDifferentiate,
-        Hessian, ImportingContext, InterpretableOperation, Jacobian, LogicalMesh, MaybeZero, Memory, MeshAxis,
+        Hessian, ImportingContext, InterpretableOperation, Jacobian, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis,
         MeshAxisType, Mul, Neg, NothingSavable, Parameter, PartialEvaluationOutput, PartitionedProgram, Place,
         Placeholder, Placement, Program, ProgramBuilder, ProgramError, ProjectedContext, Reduce, ReductionKind,
         ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew,
@@ -2284,10 +2284,10 @@ mod tests {
         ResidualCandidate, ResidualDecision, ResidualInputSource, ResidualPolicy, ResidualPolicyError,
         ResidualPolicyReference, ResidualRejection, ResidualStorage, SaveAndOffloadOnlyTheseNames, ScanOperation,
         ScanOptions, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, Slice, Softmax,
-        StagedFunction as CoreStagedFunction, StopGradient, Tag, TagOperation, Trace, Tracer, TracingContext,
-        TranspositionContext, Typed, TypedProgram, UnreducedKind, Value as CoreValue, ValueProjection, WhileOptions,
-        batch, batch_in_parent, composite, differentiate_at, differentiate_in_parent_at, rematerialize, scan,
-        shard_map, softmax_cross_entropy_with_target_logits, r#while,
+        StagedFunction as CoreStagedFunction, StopGradient, Tag, TagOperation, TiledLayout, Trace, Tracer,
+        TracingContext, TranspositionContext, Typed, TypedProgram, UnreducedKind, Value as CoreValue, ValueProjection,
+        WhileOptions, batch, batch_in_parent, composite, differentiate_at, differentiate_in_parent_at, rematerialize,
+        scan, shard_map, softmax_cross_entropy_with_target_logits, r#while,
     };
     use ryft_macros::Parameterized;
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
@@ -2625,6 +2625,32 @@ mod tests {
             assert_eq!(shapes(&output), vec!["[4]", "[4]"]);
             assert_eq!(values(&output), vec![values_to_bytes(&[1i32, 2, 3, 4]), values_to_bytes(&[1i32, 2, 3, 4])]);
         }
+    }
+
+    #[test]
+    fn test_stateful_dispatcher_automatic_layout_for_read_only_reference() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = Options::new(mesh.clone())
+            .with_automatic_input_layouts(vec![true])
+            .with_automatic_output_layouts(vec![true]);
+        let function = jit_statefully::<_, (), Type, Type>(|(), reference| Ok(reference.read()?), &session, options);
+        let values = [1f32, 2., 3., 4., 5., 6.];
+        for order in [[0, 1], [1, 0]] {
+            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), vec![]));
+            let r#type = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(layout.clone());
+            let array =
+                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&values)).unwrap();
+            let holder = ArrayReference::new(array);
+            let input = Value::Reference(Reference::new(holder.clone(), session.clone()));
+            let output = function.execute_statefully_and_wait((), input).unwrap();
+            let Value::Array(output) = output else { panic!("expected a public array output") };
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+            assert!(output.layout().is_some());
+            assert_eq!(holder.read().unwrap().layout(), Some(&layout));
+        }
+        assert_eq!(function.statistics().dispatch_hits, 1);
     }
 
     #[test]
@@ -11378,6 +11404,133 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_compile_resolves_automatic_layouts_per_leaf() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let plain = ArrayType::new_static(DataType::F32, [2, 3])
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
+            .unwrap();
+        let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
+        let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        let fixed = plain.clone().with_layout(column_major.clone());
+        let inputs = vec![fixed.clone(), plain.clone(), plain.clone()];
+        let outputs = vec![plain.clone(), plain.clone(), fixed.clone()];
+        let options = Options::new(mesh.clone())
+            .with_automatic_input_layouts(vec![false, true, false])
+            .with_automatic_output_layouts(vec![true, false, false]);
+        let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
+            |mut values| {
+                values.rotate_left(1);
+                values
+            },
+            inputs.clone(),
+            &session,
+            options,
+        )
+        .unwrap();
+        let executable = compiled.executable();
+        let program = executable.function.compiled_program();
+        let selected = compiled.output_types()[0].layout().unwrap().clone();
+        let expected = vec![plain.clone().with_layout(selected), plain.clone(), fixed.clone()];
+        assert_eq!(compiled.output_types(), expected.as_slice());
+
+        // A call in another program uses the enclosing executable's output boundary.
+        let caller: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> =
+            compile(|x| compiled.call(x).unwrap(), inputs.clone(), &session, Options::new(mesh.clone())).unwrap();
+        assert_eq!(caller.output_types(), outputs.as_slice());
+
+        // Supply the automatic input in the opposite order to the executable so every invocation must relayout it.
+        let native = program.executable().executable().unwrap();
+        let selected_input = native.input_layouts().unwrap()[1].proto().unwrap();
+        let selected_input = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(selected_input).unwrap()).unwrap();
+        let other = if selected_input == row_major { column_major } else { row_major };
+        let elements = [[1f32, 2., 3., 4., 5., 6.], [7., 8., 9., 10., 11., 12.], [13., 14., 15., 16., 17., 18.]];
+        let arrays = [fixed, plain.clone().with_layout(other), plain]
+            .into_iter()
+            .zip(&elements)
+            .map(|(r#type, values)| {
+                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(values)).unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        let lowered = compiled.function.lowered().lowered_program();
+        let before = session.compilation_cache().statistics();
+        let cached = session.compilation_cache().compile(&session, lowered).unwrap();
+        let after = session.compilation_cache().statistics();
+        assert_eq!(after.compilations, before.compilations);
+        assert_eq!(after.memory_hits, before.memory_hits + 1);
+        let bytes = session.serialize_program(program).unwrap().unwrap();
+        let restored = session.deserialize_program(lowered, &bytes).unwrap().unwrap();
+        let standalone = session.load_compiled_program(&bytes).unwrap().unwrap();
+        assert!(standalone.matches_stateless_signature(&inputs, &outputs));
+
+        let rebind = |program| session.replace_executable_program(&executable, program).unwrap();
+        for handle in [executable.clone(), rebind(cached), rebind(Arc::new(restored)), rebind(Arc::new(standalone))] {
+            assert_eq!(handle.output_types(), expected.as_slice());
+            let results = handle.execute(&session, arrays.clone()).unwrap();
+            assert_eq!(results.len(), 3);
+            for ((result, expected_type), values) in
+                results.iter().zip(&expected).zip([elements[1], elements[2], elements[0]])
+            {
+                assert_eq!(result.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+                assert_eq!(result.r#type().as_ref(), expected_type);
+                if let Some(layout) = expected_type.layout() {
+                    let buffer = result.addressable_shards().next().unwrap().buffer().unwrap();
+                    assert_eq!(Layout::from_pjrt(buffer.specification().unwrap().layout).as_ref(), Ok(layout));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compiled_function_compile_resolves_automatic_layout_for_bounded_output() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let compile_for = |extent| {
+            let declared = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+                .with_sharding(sharding.clone())
+                .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x| x.clone() + x,
+                declared.clone(),
+                &session,
+                Options::new(mesh.clone()).with_automatic_output_layouts(vec![true]),
+            )
+            .unwrap();
+            (declared, function)
+        };
+        let bounds = DimensionBounds::new(1, Some(5)).unwrap();
+        let first = compile_for(DimensionVariable::new("length", bounds));
+        let before = session.compilation_cache().statistics();
+        let rebound = compile_for(DimensionVariable::new("length", bounds));
+        let after = session.compilation_cache().statistics();
+        assert_ne!(first.0, rebound.0);
+        assert_eq!(after.compilations, before.compilations);
+        assert_eq!(after.memory_hits, before.memory_hits + 1);
+
+        for ((declared, function), values, expected) in
+            [(first, &[3.0f32][..], &[6.0][..]), (rebound, &[1.0, -2.0, 3.0][..], &[2.0, -4.0, 6.0][..])]
+        {
+            let native = function.function.compiled_program().executable().executable().unwrap();
+            let selected = native.output_layouts().unwrap()[0].proto().unwrap();
+            let layout = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(selected).unwrap()).unwrap();
+            assert_eq!(function.output_types(), &[declared.with_layout(layout.clone())]);
+
+            let actual = ArrayType::new_static(DataType::F32, [values.len()]).with_sharding(sharding.clone()).unwrap();
+            let input = Array::from_host_buffer(&session, actual, mesh.clone(), None, values_to_bytes(values)).unwrap();
+            let output = function.executable().execute(&session, input).unwrap();
+            assert_eq!(output.shape().as_slice(), &[values.len()]);
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), expected);
+            assert_eq!(output.layout(), Some(&layout));
+            let buffer = output.addressable_shards().next().unwrap().buffer().unwrap();
+            assert_eq!(Layout::from_pjrt(buffer.specification().unwrap().layout), Ok(layout));
+        }
+    }
+
+    #[test]
     fn test_compiled_function_compile_erases_zero_space_capture_input() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -11489,27 +11642,32 @@ mod tests {
         assert_eq!(compiled.unusable_donations(), &[false, true, true]);
         assert_eq!(compiled.function.lowered().lowered_program().donation_flags(), &[true, true, false]);
 
-        // The compiler places an output that is left open on a mesh of several devices, so it cannot reuse the buffers
-        // of a donated input unless an output override closes that output.
+        // On two devices, the open output lets XLA choose reuse and a closed output gives it a known alias.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [4]);
-        let unusable_donations = |options: Options| {
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        for options in [
+            Options::new(mesh.clone()),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![replicated.clone()])
+                .with_output_shardings(vec![replicated]),
+        ] {
             let compiled: CompiledFunction<ArrayType, ArrayType> =
                 compile(|x| x.clone() + x, input_type.clone(), &engine, options.with_donate(true)).unwrap();
-            compiled.unusable_donations().to_vec()
-        };
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        assert_eq!(unusable_donations(Options::new(mesh.clone())), vec![true]);
-        assert_eq!(
-            unusable_donations(
-                Options::new(mesh.clone())
-                    .with_input_shardings(vec![replicated.clone()])
-                    .with_output_shardings(vec![replicated]),
-            ),
-            vec![false],
-        );
+            assert_eq!(compiled.unusable_donations(), &[false]);
+            let input = Array::from_host_buffer(
+                &engine,
+                input_type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes(&[0f32, 1.0, 2.0, 3.0]),
+            )
+            .unwrap();
+            let output = compiled.executable().execute(&engine, input).unwrap();
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![0.0, 2.0, 4.0, 6.0]);
+        }
     }
 
     #[test]

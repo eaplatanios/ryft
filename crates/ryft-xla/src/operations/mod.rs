@@ -18,10 +18,10 @@ use ryft_core::{
     ClampOperation, CompareOperation, ComplexOperation, CompositeConversion, CompositeOperation,
     CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConjugateOperation, ConstantOperation,
     ConstrainShardingOperation, ConvertElementTypeOperation, CosOperation, CumulativeOperation, CustomCallOperation,
-    Dimension, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation,
-    DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRemOperation,
-    DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
-    DivOperation, DotOperation, DropoutOperation, DynamicBroadcastOperation, DynamicReshapeOperation,
+    DataType, Dimension, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
+    DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation,
+    DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType,
+    DimensionValue, DivOperation, DotOperation, DropoutOperation, DynamicBroadcastOperation, DynamicReshapeOperation,
     DynamicSliceOperation, DynamicUpdateSliceOperation, ErfOperation, ExpM1Operation, ExpOperation, FillLikeOperation,
     FloorOperation, GatherOperation, GuardOperation, ImaginaryOperation, IotaLikeOperation, IotaOperation,
     LiftedCustomRules, LinearCallOperation, Ln1pOperation, LogAddExpOperation, LogOperation, LogisticOperation,
@@ -52,6 +52,7 @@ use ryft_mlir::{
 use crate::lowering::programs::{RegionLoweringExtension, UnreadLiftedCaptures};
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
+use crate::operations::manipulation::conversions::lower_bf16_to_f64;
 use crate::{
     ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,
     MemberLowerableOperation, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector,
@@ -1198,6 +1199,28 @@ pub(crate) fn cached_unread_lifted_captures(
     artifact.metadata().clone()
 }
 
+/// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
+/// subnormal input. Setting its exponent bits to those of one yields ±(1 + fraction). Applying the sign after the
+/// subtraction also preserves a negative zero.
+fn lower_subnormal_fraction<'b, 'c: 'b, 't: 'c>(
+    bits: ValueRef<'b, 'c, 't>,
+    one_bits: ValueRef<'b, 'c, 't>,
+    one: ValueRef<'b, 'c, 't>,
+    part_tensor: TensorTypeRef<'c, 't>,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let shifted = block.append_operation(stable_hlo::or(bits, one_bits, location)?)?.result(0)?.as_ref();
+    let shifted = block
+        .append_operation(stable_hlo::bitcast_convert(shifted, part_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let sign = block.append_operation(stable_hlo::sign(shifted, location)?)?.result(0)?.as_ref();
+    let magnitude = block.append_operation(stable_hlo::abs(shifted, location)?)?.result(0)?.as_ref();
+    let fraction = block.append_operation(stable_hlo::subtract(magnitude, one, location)?)?.result(0)?.as_ref();
+    Ok(block.append_operation(stable_hlo::multiply(fraction, sign, location)?)?.result(0)?.as_ref())
+}
+
 /// Broadcasts a scalar to the shape of an exemplar of the same element type, preserving its runtime extents.
 fn broadcast_scalar_like<'b, 'c: 'b, 't: 'c>(
     scalar: ValueRef<'b, 'c, 't>,
@@ -1315,7 +1338,7 @@ where
 }
 
 /// Converts and broadcasts each input to its target type. All target types share the inferred output shape.
-/// For multiple bounded dynamic dimensions, each expanded input broadcasts at physical capacity before recovering the
+/// For bounded dynamic dimensions, each expanded input broadcasts at physical capacity before recovering the
 /// logical extents. For unbounded dimensions, StableHLO takes an explicit shape built from the inputs' runtime extents.
 fn normalize_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L, const N: usize>(
     operation: &str,
@@ -1332,18 +1355,12 @@ where
 {
     check_count!("input", input_types, N, ProgramError);
     let output_shape = target_types[0].shape();
-    let multiple_dynamic_axes = output_shape
-        .dimensions()
-        .iter()
-        .filter(|dimension| matches!(dimension, Dimension::Dynamic(_)))
-        .count()
-        > 1;
     let has_unbounded_axis = output_shape
         .dimensions()
         .iter()
         .any(|dimension| matches!(dimension, Dimension::Dynamic(variable) if variable.bounds().upper().is_none()));
     let mut sources = Vec::new();
-    if (multiple_dynamic_axes || has_unbounded_axis) && input_types.iter().any(|input| input.shape() != output_shape) {
+    if target_types[0].static_shape().is_none() && input_types.iter().any(|input| input.shape() != output_shape) {
         // In a cross broadcast of [rows, 1] and [1, columns], different operands supply the two extents.
         for (output_axis, dimension) in output_shape.dimensions().iter().enumerate() {
             if matches!(dimension, Dimension::Static(_)) {
@@ -1382,6 +1399,11 @@ where
     };
 
     for ((input, input_type), target_type) in inputs.iter_mut().zip(input_types).zip(target_types) {
+        if input_type.data_type() == DataType::BF16 && matches!(target_type.data_type(), DataType::F64 | DataType::C128)
+        {
+            // Native widening can flush the smallest BF16 values before they reach a real or complex F64 component.
+            *input = lower_bf16_to_f64(*input, input_type, &mut block.as_ref(), mlir_context, location.as_ref())?;
+        }
         if sources.is_empty() || input_type.shape() == output_shape {
             *input = normalize_elementwise_input(*input, target_type, block, mlir_context, location)?;
             continue;
@@ -1414,9 +1436,9 @@ where
             continue;
         }
 
-        // StableHLO broadcast_in_dim allows at most one dynamic result dimension. Broadcast the physical storage,
-        // then restore the logical extents. Right-aligned broadcasting reads padding only outside the logical
-        // output, so the operation can expose the input capacity without filling its padding.
+        // A scalar broadcast to a bounded axis produces the allocation size. Broadcast the physical storage,
+        // then restore the logical extents from the operands that supplied them. Right-aligned broadcasting reads
+        // padding only outside the logical output, so the operation can expose the input capacity without filling it.
         let physical_input =
             converted_type.lower_physical_storage(converted, &mut block.as_ref(), mlir_context, location.as_ref())?;
         let physical_type = target_type.physical_bound_type()?;
@@ -1472,7 +1494,9 @@ mod tests {
         TypedProgram, UnreducedKind, ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
         differentiable_dot_product_attention, rematerialize,
     };
-    use ryft_pjrt::Client;
+    use ryft_mlir::Region as MlirRegion;
+    use ryft_mlir::dialects::func;
+    use ryft_pjrt::{Client, ExecutionDeviceInputs, Program as PjrtProgram};
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
@@ -1485,7 +1509,9 @@ mod tests {
         test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
-    use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes, vector_type};
+    use crate::tests::{
+        cpu_client, execution_client, replicated_array, test_compilation_options, values_to_bytes, vector_type,
+    };
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompiledProgram, Constant, Options, ProgramLoweringExtension,
         ProgramLoweringOptions, Session, Tracer, Type,
@@ -2610,6 +2636,50 @@ mod tests {
     }
 
     #[test]
+    fn test_broadcast_scalar_like_bounded_extent() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let module = context.module(location)?;
+        let block = context.block_with_no_arguments();
+        let mut body = block.as_ref();
+        let exemplar_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(6))]));
+        let storage = exemplar_type.physical_bound_type()?.lower_f64_splat(0.0, &mut body, location)?;
+        let size_type = ArrayType::scalar(DataType::I32);
+        let size = size_type.lower_i64_splat(3, &mut body, location)?;
+        let exemplar = body
+            .append_operation(stable_hlo::set_dimension_size(
+                storage,
+                size,
+                exemplar_type.lower(&context, location)?,
+                0,
+                location,
+            )?)?
+            .result(0)?
+            .as_ref();
+        let scalar = ArrayType::scalar(DataType::F64).lower_f64_splat(1.0, &mut body, location)?;
+        let splat = broadcast_scalar_like(scalar, exemplar, &exemplar_type, &mut body, location.as_ref())?;
+
+        // Read the splat's own extent. An elementwise consumer could recover the exemplar's size independently.
+        let size = body.append_operation(stable_hlo::get_dimension_size(splat, 0, location)?)?.result(0)?.as_ref();
+        body.append_operation(func::r#return(&[size], location)?)?;
+        let mut region = context.region();
+        region.append_block(block)?;
+        let attributes =
+            func::FuncAttributes { results: vec![size_type.lower(&context, location)?.into()], ..Default::default() };
+        module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
+        let client = execution_client();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.to_string().into_bytes() },
+            &test_compilation_options(client, None),
+        )?;
+        let outputs = executable
+            .execute(vec![ExecutionDeviceInputs::default()], Vec::new(), 0, None, None, None, None, &[])?
+            .block_until_ready()?;
+        assert_eq!(outputs[0].outputs[0].copy_to_host(None)?.r#await()?.as_slice(), 3i32.to_ne_bytes());
+        Ok(())
+    }
+
+    #[test]
     fn test_normalize_elementwise_input() {
         let mut builder = PlainProgramBuilder::new();
         let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
@@ -2831,15 +2901,15 @@ mod tests {
         assert_eq!(
             lowered_unary_module(
                 ArrayOperation::Exp(ExpOperation::new().with_accuracy(Accuracy::Tolerance(tolerance))),
-                DataType::F32,
+                DataType::F16,
                 vec![2],
             )
             .unwrap(),
             indoc! {r#"
                 module {
-                  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
-                    %0 = stablehlo.exponential %arg0 {result_accuracy = #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf32>
-                    return %0 : tensor<2xf32>
+                  func.func @main(%arg0: tensor<2xf16>) -> tensor<2xf16> {
+                    %0 = stablehlo.exponential %arg0 {result_accuracy = #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf16>
+                    return %0 : tensor<2xf16>
                   }
                 }
             "#},

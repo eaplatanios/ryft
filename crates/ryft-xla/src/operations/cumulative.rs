@@ -8,11 +8,11 @@ use ryft_mlir::{
     ValueRef,
 };
 
-use crate::operations::complex::lower_principal_phase_to_mlir;
-use crate::operations::exponential::lower_log_add_exp_to_mlir;
+use crate::operations::complex::lower_principal_phase;
+use crate::operations::exponential::lower_log_add_exp;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::{
-    build_reduce_body_region, build_reduction_identity_constant, lower_product_combiner_to_mlir,
+    build_reduce_body_region, build_reduction_identity_constant, lower_product_combiner,
 };
 use crate::{
     ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
@@ -224,7 +224,7 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
             return Ok(result.result(0).unwrap().as_ref());
         }
         match self == CumulativeKind::LogSumExp && element_type.is_complex() {
-            true => lower_principal_phase_to_mlir(result, output_array_type, block, location),
+            true => lower_principal_phase(result, output_array_type, block, location),
             false => Ok(result),
         }
     }
@@ -309,7 +309,7 @@ fn build_cumulative_body_region<'c, 't>(
     let (left, right) = if carrier_type.is_some() {
         let left = block_ref.append_operation(stable_hlo::bitcast_convert(left, scalar_tensor_type, location)?)?;
         let right = block_ref.append_operation(stable_hlo::bitcast_convert(right, scalar_tensor_type, location)?)?;
-        (left.result(0).unwrap().as_ref(), right.result(0).unwrap().as_ref())
+        (left.result(0)?.as_ref(), right.result(0)?.as_ref())
     } else {
         (left, right)
     };
@@ -317,7 +317,7 @@ fn build_cumulative_body_region<'c, 't>(
     // the Boolean order because the set bit represents -1 rather than +1.
     let body_value = match kind {
         CumulativeKind::Sum if matches!(element_type, DataType::I1 | DataType::U1) => {
-            block_ref.append_operation(stable_hlo::xor(left, right, location)?)?.result(0).unwrap().as_ref()
+            block_ref.append_operation(stable_hlo::xor(left, right, location)?)?.result(0)?.as_ref()
         }
         CumulativeKind::Max | CumulativeKind::Min if matches!(element_type, DataType::I1 | DataType::U1) => {
             let use_or = (kind == CumulativeKind::Min) == (element_type == DataType::I1);
@@ -326,7 +326,7 @@ fn build_cumulative_body_region<'c, 't>(
             } else {
                 block_ref.append_operation(stable_hlo::and(left, right, location)?)?
             };
-            combined.result(0).unwrap().as_ref()
+            combined.result(0)?.as_ref()
         }
         CumulativeKind::LogSumExp if element_type.is_complex() => {
             // An operand whose real component is negative infinity has a zero exponential, so it leaves the other
@@ -334,22 +334,13 @@ fn build_cumulative_body_region<'c, 't>(
             // `-∞ + 0i` initial values that pad every window), because its lexicographic difference is then NaN, so
             // the body selects around it, just like the eager kernel does.
             let scalar_type = ArrayType::scalar(element_type);
-            let combined = lower_log_add_exp_to_mlir(
-                left,
-                right,
-                &scalar_type,
-                FloatExtremumForm::TotalOrder,
-                &mut block_ref,
-                mlir_context,
-                location,
-            )?;
+            let combined = lower_log_add_exp(left, right, &scalar_type, &mut block_ref, mlir_context, location)?;
             let part_type =
                 ArrayType::scalar(if element_type == DataType::C64 { DataType::F32 } else { DataType::F64 });
             let negative_infinity = part_type.lower_f64_splat(f64::NEG_INFINITY, &mut block_ref, location)?;
             let mut negative_infinity_masks = Vec::with_capacity(2);
             for operand in [left, right] {
-                let real =
-                    block_ref.append_operation(stable_hlo::real(operand, location)?)?.result(0).unwrap().as_ref();
+                let real = block_ref.append_operation(stable_hlo::real(operand, location)?)?.result(0)?.as_ref();
                 let mask = block_ref.append_operation(stable_hlo::compare(
                     real,
                     negative_infinity,
@@ -357,35 +348,27 @@ fn build_cumulative_body_region<'c, 't>(
                     stable_hlo::ComparisonType::Float,
                     location,
                 )?)?;
-                negative_infinity_masks.push(mask.result(0).unwrap().as_ref());
+                negative_infinity_masks.push(mask.result(0)?.as_ref());
             }
             let (left_is_negative_infinity, right_is_negative_infinity) =
                 (negative_infinity_masks[0], negative_infinity_masks[1]);
             let guarded = block_ref
                 .append_operation(stable_hlo::select(left_is_negative_infinity, right, combined, location)?)?
-                .result(0)
-                .unwrap()
+                .result(0)?
                 .as_ref();
             block_ref
                 .append_operation(stable_hlo::select(right_is_negative_infinity, left, guarded, location)?)?
-                .result(0)
-                .unwrap()
+                .result(0)?
                 .as_ref()
         }
-        CumulativeKind::LogSumExp => lower_log_add_exp_to_mlir(
-            left,
-            right,
-            &ArrayType::scalar(element_type),
-            FloatExtremumForm::TotalOrder,
-            &mut block_ref,
-            mlir_context,
-            location,
-        )?,
-        _ => lower_product_combiner_to_mlir(left, right, element_type, &mut block_ref, location)?,
+        CumulativeKind::LogSumExp => {
+            lower_log_add_exp(left, right, &ArrayType::scalar(element_type), &mut block_ref, mlir_context, location)?
+        }
+        _ => lower_product_combiner(left, right, element_type, &mut block_ref, location)?,
     };
     let body_value = if carrier_type.is_some() {
         let bits = block_ref.append_operation(stable_hlo::bitcast_convert(body_value, argument_type, location)?)?;
-        bits.result(0).unwrap().as_ref()
+        bits.result(0)?.as_ref()
     } else {
         body_value
     };
@@ -563,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cumulative_operation_lower_other_kinds() {
+    fn test_cumulative_operation_lower_other_kinds() -> Result<(), Error> {
         // A prefix product keeps the scan's window and padding shape and differs from the summation only in its
         // reducer body and in the multiplicative identity seeding every window.
         assert_eq!(
@@ -571,8 +554,7 @@ mod tests {
                 ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Product)),
                 DataType::F32,
                 vec![4],
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -598,8 +580,7 @@ mod tests {
                 ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Max)),
                 DataType::F32,
                 vec![4],
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -630,8 +611,7 @@ mod tests {
                 ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::Min).with_reverse(true)),
                 DataType::F32,
                 vec![4],
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -660,36 +640,39 @@ mod tests {
         assert_eq!(
             lowered_unary_module(
                 ArrayOperation::Cumulative(CumulativeOperation::new(0, CumulativeKind::LogSumExp)),
-                DataType::F32,
+                DataType::F16,
                 vec![4],
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %cst = stablehlo.constant dense<0xFF800000> : tensor<f32>
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
+                    %cst = stablehlo.constant dense<0xFC00> : tensor<f16>
                     %0 = \"stablehlo.reduce_window\"(%arg0, %cst) <{\
                       padding = dense<[[3, 0]]> : tensor<1x2xi64>, \
                       window_dimensions = array<i64: 4>\
                     }> ({
-                    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
-                      %1 = stablehlo.subtract %arg1, %arg2 : tensor<f32>
-                      %2 = stablehlo.compare NE, %1, %1, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-                      %3 = stablehlo.add %arg1, %arg2 : tensor<f32>
-                      %4 = stablehlo.abs %1 : tensor<f32>
-                      %5 = stablehlo.negate %4 : tensor<f32>
-                      %6 = stablehlo.exponential %5 : tensor<f32>
-                      %7 = stablehlo.log_plus_one %6 : tensor<f32>
-                      %8 = stablehlo.maximum %arg1, %arg2 : tensor<f32>
-                      %9 = stablehlo.add %8, %7 : tensor<f32>
-                      %10 = stablehlo.select %2, %3, %9 : tensor<i1>, tensor<f32>
-                      stablehlo.return %10 : tensor<f32>
-                    }) : (tensor<4xf32>, tensor<f32>) -> tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    ^bb0(%arg1: tensor<f16>, %arg2: tensor<f16>):
+                      %1 = stablehlo.convert %arg1 : (tensor<f16>) -> tensor<f32>
+                      %2 = stablehlo.convert %arg2 : (tensor<f16>) -> tensor<f32>
+                      %3 = stablehlo.subtract %1, %2 : tensor<f32>
+                      %4 = stablehlo.compare NE, %3, %3, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                      %5 = stablehlo.add %1, %2 : tensor<f32>
+                      %6 = stablehlo.abs %3 : tensor<f32>
+                      %7 = stablehlo.negate %6 : tensor<f32>
+                      %8 = stablehlo.exponential %7 : tensor<f32>
+                      %9 = stablehlo.log_plus_one %8 : tensor<f32>
+                      %10 = stablehlo.maximum %1, %2 : tensor<f32>
+                      %11 = stablehlo.add %10, %9 : tensor<f32>
+                      %12 = stablehlo.select %4, %5, %11 : tensor<i1>, tensor<f32>
+                      %13 = stablehlo.convert %12 : (tensor<f32>) -> tensor<f16>
+                      stablehlo.return %13 : tensor<f16>
+                    }) : (tensor<4xf16>, tensor<f16>) -> tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]

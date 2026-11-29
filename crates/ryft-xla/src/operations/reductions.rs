@@ -12,7 +12,7 @@ use ryft_mlir::{
 };
 
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::extrema::{FloatExtremumForm, lower_extremum_to_mlir};
+use crate::operations::extrema::{FloatExtremumForm, lower_extremum};
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
     LoweringContext, LoweringError, ProgramLoweringOperation, ValueRefExtension,
@@ -26,7 +26,7 @@ use crate::{
 /// other operand's infinite components as `0 · ∞ = NaN`. This is the same rule that `ryft-core`'s reference kernels
 /// apply to every product, including inputs whose elements are themselves exactly `1 + 0i`, so the two backends agree.
 /// Real products multiply directly.
-pub(crate) fn lower_product_combiner_to_mlir<'b, 'c: 'b, 't: 'c>(
+pub(crate) fn lower_product_combiner<'b, 'c: 'b, 't: 'c>(
     left: ValueRef<'b, 'c, 't>,
     right: ValueRef<'b, 'c, 't>,
     element_type: DataType,
@@ -93,16 +93,10 @@ pub(crate) fn build_reduce_body_region<'c, 't>(
         ReductionKind::Sum | ReductionKind::Mean => {
             block_ref.append_operation(stable_hlo::add(left, right, location)?)?.result(0).unwrap().as_ref()
         }
-        ReductionKind::Product => lower_product_combiner_to_mlir(left, right, element_type, &mut block_ref, location)?,
-        ReductionKind::Max | ReductionKind::Min => lower_extremum_to_mlir(
-            kind == ReductionKind::Max,
-            element_type,
-            left,
-            right,
-            form,
-            &mut block_ref,
-            location,
-        )?,
+        ReductionKind::Product => lower_product_combiner(left, right, element_type, &mut block_ref, location)?,
+        ReductionKind::Max | ReductionKind::Min => {
+            lower_extremum(kind == ReductionKind::Max, element_type, left, right, form, &mut block_ref, location)?
+        }
         ReductionKind::Any => {
             block_ref.append_operation(stable_hlo::or(left, right, location)?)?.result(0).unwrap().as_ref()
         }
@@ -118,11 +112,11 @@ pub(crate) fn build_reduce_body_region<'c, 't>(
 pub(crate) trait ReductionKindLoweringExtension {
     /// Lowers an [`ArrayOperation::Reduce`](ryft_core::ArrayOperation::Reduce) dispatch using the reduction kind's
     /// scalar combiner and identity. [`ReductionKind::Mean`] divides a sum by the reduced element count, while
-    /// [`ReductionKind::LogSumExp`] uses the guarded expansion shifted by the maximum in [`lower_log_sum_exp_to_mlir`].
+    /// [`ReductionKind::LogSumExp`] uses the guarded expansion shifted by the maximum in [`lower_log_sum_exp`].
     /// Floating-point extrema, including the maximum of that expansion, use the provided [`FloatExtremumForm`]. Callers
     /// that lower for a target obtain it from [`FloatExtremumForm::for_combiner`], and it has no effect on the other
     /// kinds. The [`FloatExtremumForm::TotalOrder`] extrema of the floating-point types that have [`TotalOrderKeys`]
-    /// reduce those keys instead of comparing in the combiner, as [`lower_total_order_extremum_reduce_to_mlir`]
+    /// reduce those keys instead of comparing in the combiner, as [`lower_total_order_extremum_reduce`]
     /// describes.
     fn lower<'b, 'c: 'b, 't: 'c>(
         self,
@@ -192,21 +186,13 @@ impl ReductionKindLoweringExtension for ReductionKind {
                 .as_ref());
         }
         if self == ReductionKind::LogSumExp {
-            return lower_log_sum_exp_to_mlir(
-                axes,
-                input_value,
-                output_array_type,
-                form,
-                block,
-                mlir_context,
-                location,
-            );
+            return lower_log_sum_exp(axes, input_value, output_array_type, form, block, mlir_context, location);
         }
         if matches!(self, ReductionKind::Max | ReductionKind::Min)
             && form == FloatExtremumForm::TotalOrder
             && let Some(keys) = TotalOrderKeys::of(element_type)
         {
-            return lower_total_order_extremum_reduce_to_mlir(
+            return lower_total_order_extremum_reduce(
                 self == ReductionKind::Max,
                 axes,
                 input_value,
@@ -367,7 +353,7 @@ impl LowerableOperation for ArgMaxOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        Ok(vec![lower_index_reduction_to_mlir(
+        Ok(vec![lower_index_reduction(
             true,
             self.axis(),
             input_values[0],
@@ -390,7 +376,7 @@ impl LowerableOperation for ArgMinOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        Ok(vec![lower_index_reduction_to_mlir(
+        Ok(vec![lower_index_reduction(
             false,
             self.axis(),
             input_values[0],
@@ -455,7 +441,7 @@ impl TotalOrderKeys {
 /// exponentials, and shift by it as a complex value with a zero imaginary component. The shift is broadcast back over
 /// the reduced axes with the identity map from the output's axes to the input's kept axes, so both reductions see the
 /// input's own shape. The maximum uses the provided [`FloatExtremumForm`].
-fn lower_log_sum_exp_to_mlir<'b, 'c: 'b, 't: 'c>(
+fn lower_log_sum_exp<'b, 'c: 'b, 't: 'c>(
     axes: &[usize],
     input_value: ValueRef<'b, 'c, 't>,
     output_array_type: &ArrayType,
@@ -551,7 +537,7 @@ fn lower_log_sum_exp_to_mlir<'b, 'c: 'b, 't: 'c>(
 /// ```
 ///
 /// The result is the one of a reduction that compares in the total order and propagates NaNs in its combiner (i.e., the
-/// [`FloatExtremumForm::TotalOrder`] form of [`lower_extremum_to_mlir`]), but that combiner is not one that XLA can
+/// [`FloatExtremumForm::TotalOrder`] form of [`lower_extremum`]), but that combiner is not one that XLA can
 /// distribute. XLA partitions a reduction over a sharded dimension into a reduction of every shard that is followed by
 /// an all-reduce with the same combiner, and its backends implement all-reduce only for the combiners that consist of
 /// one operation that they recognize, as
@@ -565,7 +551,7 @@ fn lower_log_sum_exp_to_mlir<'b, 'c: 'b, 't: 'c>(
 /// dimensions relies on. The result of a reduction over a NaN is the positive quiet NaN without a payload. The
 /// constants take the shape of the keys from a `stablehlo.clamp` between two equal scalar bounds, which supports the
 /// dynamic shapes that a broadcast to the type of the keys does not.
-fn lower_total_order_extremum_reduce_to_mlir<'b, 'c: 'b, 't: 'c>(
+fn lower_total_order_extremum_reduce<'b, 'c: 'b, 't: 'c>(
     maximum: bool,
     axes: &[usize],
     input_value: ValueRef<'b, 'c, 't>,
@@ -789,7 +775,7 @@ fn integer_reduction_identity_bounds(data_type: DataType) -> Option<(i64, i64)> 
 /// a reduction over a sharded dimension into a reduction of every shard that is followed by an all-reduce with the same
 /// combiner, and its backends implement all-reduce only for the combiners that consist of one operation that they
 /// recognize. The combiners that do not are the lexicographic comparison of complex extrema, the complex product of
-/// [`lower_product_combiner_to_mlir`], and the comparisons and NaN selections of floating-point extrema that do not
+/// [`lower_product_combiner`], and the comparisons and NaN selections of floating-point extrema that do not
 /// reduce [`TotalOrderKeys`], which are also the extrema inside of a [`ReductionKind::LogSumExp`].
 fn has_distributable_combiner(kind: ReductionKind, element_type: DataType, form: FloatExtremumForm) -> bool {
     match kind {
@@ -819,7 +805,7 @@ fn has_distributable_combiner(kind: ReductionKind, element_type: DataType, form:
 /// extremum identity paired with index zero. Such a pair never strictly beats a live element, and it ties with live
 /// elements only when every live element equals the identity, in which case index zero is the correct result. Dynamic
 /// axes that are not reduced pass through the reduction unchanged.
-fn lower_index_reduction_to_mlir<'b, 'c: 'b, 't: 'c>(
+fn lower_index_reduction<'b, 'c: 'b, 't: 'c>(
     maximize: bool,
     axis: usize,
     input_value: ValueRef<'b, 'c, 't>,
@@ -875,7 +861,7 @@ fn lower_index_reduction_to_mlir<'b, 'c: 'b, 't: 'c>(
     Ok(converted.result(0).unwrap().as_ref())
 }
 
-/// Builds the comparator region of [`lower_index_reduction_to_mlir`], which combines two `(value, index)` pairs by
+/// Builds the comparator region of [`lower_index_reduction`], which combines two `(value, index)` pairs by
 /// picking the left pair when its value is strictly better than the right one, or equivalent to it with a lower index.
 /// For `argmax`, which `maximize` selects, a value is strictly better when it is greater, and for `argmin` when it is
 /// smaller. Floating-point values compare with `FLOAT` semantics, so that `-0.0` and `+0.0` are equivalent.
@@ -983,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_product_combiner_to_mlir_complex_identity() {
+    fn test_lower_product_combiner_complex_identity() {
         // Complex products treat an exact `1 + 0i` operand as the identity, whether it is the identity that seeds a
         // reduction or pads a scan window, or an input element. Infinite components therefore never meet its zero
         // imaginary component as `0 · ∞ = NaN`, and a lone signed zero is returned exactly. Reductions and scans share
@@ -2644,7 +2630,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_log_sum_exp_to_mlir_complex() {
+    fn test_lower_log_sum_exp_complex() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
@@ -2688,7 +2674,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_index_reduction_to_mlir() {
+    fn test_lower_index_reduction() {
         // Narrow floating-point inputs compare in `f32`, signed one-bit inputs compare in a signed byte carrier, and
         // the expected indices are the ones that JAX's `lax.argmax` and `lax.argmin` return.
         let client = execution_client();
@@ -2760,7 +2746,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_index_reduction_to_mlir_nans_and_signed_zeros() {
+    fn test_lower_index_reduction_nans_and_signed_zeros() {
         // An axis that contains a NaN of either sign reports its first NaN, and ties between signed zeros select the
         // lowest index, as `jnp.argmax` and `jnp.argmin` do.
         let client = execution_client();

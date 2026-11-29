@@ -19,8 +19,8 @@ use ryft_core::{
 use ryft_mlir::dialects::func::FuncOperationRef;
 use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
 use ryft_mlir::{
-    Block, Context as MlirContext, DialectHandle, Function, HasCallableArgumentAndResultAttributes, Module, OpRef,
-    Operation as MlirOperation,
+    Attribute, Block, Context as MlirContext, DialectHandle, Function, HasCallableArgumentAndResultAttributes, Module,
+    OpRef, Operation as MlirOperation, StringRef, SymbolTable,
 };
 use ryft_pjrt::BufferType;
 use serde::{Deserialize, Serialize};
@@ -28,12 +28,12 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
-use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment, ProgramLowering};
+use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment};
 use crate::{
     Array, ArrayTypeLoweringExtension, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME, Error,
-    ExecutableFunction, ExportedCallOperation, LogicalMeshExtension, LoweredProgram, MlirProgramBoundaryMapping,
-    OpenDimensions, Operation, Options, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension,
-    StagedFunction, Type, Value,
+    ExecutableFunction, ExportedCallOperation, LogicalMeshExtension, LoweredProgram, MlirProgram,
+    MlirProgramBoundaryMapping, OpenDimensions, Operation, Options, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME,
+    Session, ShardingExtension, StagedFunction, Type, Value,
 };
 
 use super::ExportError;
@@ -148,6 +148,12 @@ pub struct ExportedFunction {
     /// Placement of each logical output over all mesh axes.
     output_shardings: Vec<Sharding>,
 
+    /// Public inputs whose physical layout the compiler chooses, or empty when none is requested.
+    automatic_input_layouts: Vec<bool>,
+
+    /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
+    automatic_output_layouts: Vec<bool>,
+
     /// Whether the compiler chooses the placement of each logical output over auto mesh axes.
     open_outputs: Vec<bool>,
 
@@ -195,6 +201,8 @@ impl ExportedFunction {
         device_count: usize,
         expected_input_shardings: Vec<Sharding>,
         output_shardings: Vec<Sharding>,
+        automatic_input_layouts: Vec<bool>,
+        automatic_output_layouts: Vec<bool>,
         open_outputs: Vec<bool>,
         committed_outputs: Vec<bool>,
         output_device_assignment: OutputDeviceAssignment,
@@ -219,6 +227,8 @@ impl ExportedFunction {
             device_count,
             expected_input_shardings,
             output_shardings,
+            automatic_input_layouts,
+            automatic_output_layouts,
             open_outputs,
             committed_outputs,
             output_device_assignment,
@@ -316,6 +326,20 @@ impl ExportedFunction {
     #[inline]
     pub fn output_shardings(&self) -> &[Sharding] {
         &self.output_shardings
+    }
+
+    /// Returns which public inputs request a compiler-chosen physical layout, in logical order, or an empty slice
+    /// when none do. Loading resolves the layout of each such input that the executable reads.
+    #[inline]
+    pub fn automatic_input_layouts(&self) -> &[bool] {
+        &self.automatic_input_layouts
+    }
+
+    /// Returns which public outputs request a compiler-chosen physical layout, in logical order, or an empty slice
+    /// when none do. Loading resolves the layout of each such output with an executable buffer.
+    #[inline]
+    pub fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
     }
 
     /// Returns the default donation flag of each public input.
@@ -507,7 +531,8 @@ impl ExportedFunction {
     /// outputs, then their `i64` extents, and then the ordered I/O token. The array arguments and results of a module
     /// that Shardy partitions are annotated as their shardings with unconstrained dimensions replicated, with open
     /// dimensions for the outputs whose placement over auto mesh axes the compiler chooses, and the mesh of these
-    /// annotations must be the logical mesh of this function. Other modules have no boundary shardings.
+    /// annotations must be the logical mesh of this function. Other modules have no boundary shardings. The entry
+    /// function requests an automatic layout only on array slots whose public values request one.
     pub(crate) fn validate_module(&self, module: &Module<'_, '_>) -> Result<(), Error> {
         let invalid = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
         if !module.verify()? {
@@ -576,25 +601,41 @@ impl ExportedFunction {
             )));
         }
 
+        let argument_attributes = entry.callable_argument_attributes()?;
+        let result_attributes = entry.callable_result_attributes()?;
+        let layout_mode = StringRef::from("mhlo.layout_mode");
+        let automatic = mlir_context.string_attribute("auto").as_ref();
+        for (side, attributes, mapping, flags) in [
+            (
+                "argument",
+                &argument_attributes,
+                &boundary_mapping.input_mapping()[self.hidden_input_count()..],
+                self.automatic_input_layouts(),
+            ),
+            ("result", &result_attributes, boundary_mapping.output_mapping(), self.automatic_output_layouts()),
+        ] {
+            let expected = mapping.iter().zip(flags).filter_map(|(slot, &flag)| if flag { *slot } else { None });
+            let actual = attributes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, attributes)| (attributes.get(&layout_mode) == Some(&automatic)).then_some(index));
+            if !actual.eq(expected) {
+                return Err(invalid(format!(
+                    "the automatic {side} layouts of the entry function `main` do not match the contract",
+                )));
+            }
+        }
+
         // The boundary shardings of a module that Shardy partitions are those that its lowering emits for the
         // shardings of the contract, and other modules have none.
-        let argument_shardings = entry
-            .callable_argument_attributes()?
+        let sharding = StringRef::from("sdy.sharding");
+        let argument_shardings = argument_attributes
             .iter()
-            .map(|attributes| {
-                attributes
-                    .iter()
-                    .find_map(|(name, value)| (name.as_str() == Ok("sdy.sharding")).then(|| value.to_string()))
-            })
+            .map(|attributes| attributes.get(&sharding).map(ToString::to_string))
             .collect::<Vec<_>>();
-        let result_shardings = entry
-            .callable_result_attributes()?
+        let result_shardings = result_attributes
             .iter()
-            .map(|attributes| {
-                attributes
-                    .iter()
-                    .find_map(|(name, value)| (name.as_str() == Ok("sdy.sharding")).then(|| value.to_string()))
-            })
+            .map(|attributes| attributes.get(&sharding).map(ToString::to_string))
             .collect::<Vec<_>>();
         let executable_output_shardings = boundary_mapping.select_output_entries(&self.output_shardings)?;
         let executable_open_outputs = boundary_mapping.select_output_entries(&self.open_outputs)?;
@@ -716,7 +757,7 @@ impl ExportedFunction {
     /// `staged`, so the captures of `staged` become captures of the result. Its options are those of `staged`, with
     /// the input sharding overrides of `staged` followed by its output sharding overrides as the input sharding
     /// overrides, when `staged` has both, and with the input sharding overrides of `staged` as the output sharding
-    /// overrides.
+    /// overrides. Its derivative has its own executable boundary and uses the default physical layout requests.
     fn stage_vjp<In, Out>(
         staged: &StagedFunction<In, Out>,
     ) -> Result<StagedFunction<Vec<ArrayType>, Vec<ArrayType>>, Error>
@@ -943,6 +984,8 @@ impl Session {
             device_count,
             invocation.expected_input_shardings().to_vec(),
             invocation.output_shardings().to_vec(),
+            invocation.automatic_input_layouts().to_vec(),
+            invocation.automatic_output_layouts().to_vec(),
             lowered.open_outputs().to_vec(),
             invocation.committed_outputs().to_vec(),
             invocation.output_device_assignment(),
@@ -1029,8 +1072,15 @@ impl Session {
         let mlir_context = ExportedFunction::mlir_context()?;
         let module = exported.deserialize_module(&mlir_context)?;
         exported.validate_module(&module)?;
+        // The validated module declares the mesh of the contract, if it declares one.
+        let module_mesh = module
+            .as_operation()?
+            .new_symbol_table()?
+            .lookup(SHARDY_MESH_SYMBOL_NAME)?
+            .map(|_| exported.mesh().clone());
         let stable_hlo = module.to_string();
         let location_free_digest = Sha256::digest(stable_hlo.as_bytes()).into();
+        let runtime_requirements: Arc<[RuntimeRequirement]> = exported.runtime_requirements().into();
 
         let mut compilation_options =
             jit_compilation_options(self.compilation_options(), mesh.devices(), exported.shardy_partitioner(), None);
@@ -1043,7 +1093,7 @@ impl Session {
             exported.hidden_input_count(),
             Arc::new([]),
             exported.boundary_mapping().clone(),
-            exported.runtime_requirements().into(),
+            Arc::clone(&runtime_requirements),
             exported.donation_flags().into(),
             exported.expected_input_shardings().into(),
             exported.output_shardings().into(),
@@ -1052,15 +1102,18 @@ impl Session {
             exported.output_device_assignment(),
             mesh.clone(),
             None,
-        );
-        let lowering = ProgramLowering::new(
-            stable_hlo.into(),
-            location_free_digest,
-            invocation,
-            Arc::new([]),
+        )
+        .with_automatic_layouts(exported.automatic_input_layouts().into(), exported.automatic_output_layouts().into());
+        let lowered_module = MlirProgram::new(
+            stable_hlo,
+            exported.boundary_mapping().clone(),
+            runtime_requirements,
+            module_mesh,
+            exported.platforms().into(),
             exported.unusable_donations().into(),
+            location_free_digest,
         );
-        let lowered = LoweredProgram::new(lowering, target)?;
+        let lowered = LoweredProgram::new(lowered_module, invocation, Arc::new([])).with_target_identity(target)?;
         let compiled = self.compile_program(&lowered)?;
 
         // The output types of the entry function were validated above, which the outputs of the executable confirm.

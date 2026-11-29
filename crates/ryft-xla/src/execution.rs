@@ -26,13 +26,14 @@ use ryft_core::{
     Sharding, ShardingDimension, ShardingError, StatefulCompilationDomain, StatefulExecution, Type as CoreType,
     TypeRefinements, Typed, UnreducedKind, ValueProjection, validate_reference_boundary,
 };
+use ryft_pjrt::extensions::layouts::Layout as PjrtExecutableLayout;
 use ryft_pjrt::{
     Buffer, BufferSpecification, BufferType, Client, Error as PjrtError, Execution, ExecutionDeviceInputs,
     ExecutionFence, ExecutionInput, LoadedExecutable,
 };
 
 use crate::arrays::metadata::ArrayOutputPlan;
-use crate::compilation::programs::OutputDeviceAssignment;
+use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment};
 use crate::devices::MemoryExtension;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
@@ -201,39 +202,60 @@ pub(super) struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
-    /// Computes the execution plan of a program with the provided metadata, loaded as `executable`.
-    #[allow(clippy::too_many_arguments)]
+    /// Computes the execution plan of a program loaded as `executable`. Returns its logical output types with the
+    /// layouts selected by the compiler when at least one public output requests an automatic layout and has a
+    /// physical output.
     pub(super) fn new(
         executable: &LoadedExecutable<'_>,
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        output_shardings: &[Sharding],
-        boundary_mapping: &MlirProgramBoundaryMapping,
-        donation_flags: &[bool],
-        capture_count: usize,
-        mesh: &DeviceMesh,
-    ) -> Result<Self, Error> {
+        invocation: &InvocationMetadata,
+    ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
+        let input_types = invocation.input_types();
+        let output_types = invocation.all_output_types();
+        let boundary_mapping = invocation.boundary_mapping();
+        let output_shardings = invocation.output_shardings();
+        let mesh = invocation.mesh();
         let physical_input_logical_indices =
             boundary_mapping.select_input_entries(&(0..input_types.len()).collect::<Vec<_>>())?;
         let mut physical_input_types = boundary_mapping.executable_input_types(input_types)?;
         let compiled_executable = executable.executable()?;
-        // A plugin without the layouts extension (e.g., the MPS plugin) does not report the layouts of its executables.
-        // The validation below then rejects an input type that declares a layout, which it cannot confirm, and an
-        // execution passes the inputs without a declared layout as they are.
+        let needs_input_layouts = invocation
+            .automatic_input_layouts()
+            .iter()
+            .zip(boundary_mapping.input_mapping().iter().skip(invocation.capture_count()))
+            .any(|(&automatic, physical_index)| automatic && physical_index.is_some());
+        // A plugin without the layouts extension (e.g., MPS) can pass inputs with no layout request as they are.
+        // An automatic input needs the layout for relayout, and a concrete input layout needs it for validation.
         let input_layouts = if physical_input_types.is_empty() {
             Some(Vec::new())
         } else {
             match compiled_executable.input_layouts() {
                 Ok(layouts) => Some(layouts),
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) if !needs_input_layouts => {
+                    None
+                }
                 Err(error) => return Err(error.into()),
             }
         };
         let physical_output_types = boundary_mapping.executable_output_types(output_types)?;
-        let output_layouts = if physical_output_types.iter().any(|array_type| array_type.layout().is_some()) {
-            compiled_executable.output_layouts()?
-        } else {
-            Vec::new()
+        let mut automatic_outputs = invocation
+            .automatic_output_layouts()
+            .iter()
+            .zip(boundary_mapping.output_mapping())
+            .enumerate()
+            .filter_map(|(logical_index, (&automatic, &physical_index))| {
+                physical_index.filter(|_| automatic).map(|physical_index| (logical_index, physical_index))
+            })
+            .peekable();
+        let needs_output_layouts = automatic_outputs.peek().is_some()
+            || physical_output_types.iter().any(|array_type| array_type.layout().is_some());
+        let output_layouts = if needs_output_layouts { compiled_executable.output_layouts()? } else { Vec::new() };
+        let read_layout = |layouts: &[PjrtExecutableLayout<'_>], side, index: usize| -> Result<Layout, Error> {
+            let layout = layouts.get(index).ok_or_else(|| {
+                Error::Compilation(CompilationError::IncompatibleExecutable {
+                    reason: format!("executable {side} {index} has no physical layout"),
+                })
+            })?;
+            Ok(Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.proto()?)?)?)
         };
         // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
         // declared layouts, including when rebuilding a plan for a persistent executable. Unspecified layouts impose
@@ -244,12 +266,7 @@ impl ExecutionPlan {
         ] {
             for (index, array_type) in types.iter().enumerate() {
                 if let Some(expected) = array_type.layout() {
-                    let layout = layouts.get(index).ok_or_else(|| {
-                        Error::Compilation(CompilationError::IncompatibleExecutable {
-                            reason: format!("executable {side} {index} has no physical layout"),
-                        })
-                    })?;
-                    let actual = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.serialize()?.proto()?)?)?;
+                    let actual = read_layout(layouts, side, index)?;
                     if &actual != expected {
                         return Err(Error::Compilation(CompilationError::IncompatibleExecutable {
                             reason: format!(
@@ -260,6 +277,26 @@ impl ExecutionPlan {
                 }
             }
         }
+        let mut resolved_output_types = None;
+        for (logical_index, physical_index) in automatic_outputs {
+            let output_type = &output_types[logical_index];
+            let layout = read_layout(&output_layouts, ProgramBoundarySide::Output, physical_index)?;
+            // The bounded dynamic output ABI uses SliceToDynamic and requires row-major dimension order.
+            if output_type.static_shape().is_none()
+                && !matches!(&layout, Layout::Tiled(tiled)
+                    if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
+            {
+                return Err(CompilationError::IncompatibleExecutable {
+                    reason: format!(
+                        "executable bounded-dynamic output {logical_index} uses non-row-major layout `{layout}`"
+                    ),
+                }
+                .into());
+            }
+            resolved_output_types.get_or_insert_with(|| output_types.to_vec())[logical_index] =
+                output_type.clone().with_layout(layout);
+        }
+        let output_types = resolved_output_types.as_deref().unwrap_or(output_types);
         // The same compile options can override the MLIR memory attributes, so the memories of the compiled ABI are
         // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself and
         // the outputs to the validation of their returned buffers, which the output plans below skip. Device
@@ -319,17 +356,13 @@ impl ExecutionPlan {
         // logical inputs. Keep the logical declarations unchanged so they still admit other representations.
         if let Some(input_layouts) = &input_layouts {
             for (index, array_type) in physical_input_types.iter_mut().enumerate() {
-                let layout = input_layouts.get(index).ok_or_else(|| {
-                    Error::Compilation(CompilationError::IncompatibleExecutable {
-                        reason: format!("executable input {index} has no physical layout"),
-                    })
-                })?;
-                let layout = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.serialize()?.proto()?)?)?;
+                let layout = read_layout(input_layouts, ProgramBoundarySide::Input, index)?;
                 *array_type = array_type.clone().with_layout(layout);
             }
         }
-        let logical_donation_flags =
-            std::iter::repeat_n(false, capture_count).chain(donation_flags.iter().copied()).collect::<Vec<_>>();
+        let logical_donation_flags = std::iter::repeat_n(false, invocation.capture_count())
+            .chain(invocation.donation_flags().iter().copied())
+            .collect::<Vec<_>>();
         let mut default_donation_flags = boundary_mapping.select_input_entries(logical_donation_flags.as_slice())?;
         default_donation_flags.extend(std::iter::repeat_n(false, boundary_mapping.input_dimensions().len()));
         for (donation, input_type) in default_donation_flags.iter_mut().zip(physical_input_types.iter()) {
@@ -368,7 +401,7 @@ impl ExecutionPlan {
         } else {
             None
         };
-        Ok(Self {
+        let plan = Self {
             physical_input_logical_indices,
             physical_input_types,
             default_donation_flags,
@@ -377,7 +410,8 @@ impl ExecutionPlan {
             zero_space_inputs,
             output_plans,
             platform_index_buffers: None,
-        })
+        };
+        Ok((plan, resolved_output_types.map(Arc::from)))
     }
 
     /// Returns this plan with `platform_index` as the index of the target platform that executes the executable, which
@@ -586,18 +620,13 @@ impl Session {
             program,
             &mut physical_outputs,
             fence.clone(),
-            0..program.invocation().all_output_types().len(),
+            0..program.all_output_types().len(),
             output_assignment,
         )?;
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
         if program.plan().output_plans.is_none() || cfg!(debug_assertions) {
-            validate_compiled_output_refinements(
-                program,
-                &input_refinements,
-                program.invocation().all_output_types(),
-                &outputs,
-            )?;
+            validate_compiled_output_refinements(program, &input_refinements, program.all_output_types(), &outputs)?;
         }
         if physical_outputs.iter().any(Option::is_some) {
             return Err(
@@ -1260,11 +1289,10 @@ impl Session {
                     program,
                     &mut physical_outputs,
                     fence.clone(),
-                    program.invocation().output_count()..program.invocation().all_output_types().len(),
+                    program.invocation().output_count()..program.all_output_types().len(),
                     output_assignment,
                 )?;
-                let mut hidden_outputs = (program.invocation().output_count()
-                    ..program.invocation().all_output_types().len())
+                let mut hidden_outputs = (program.invocation().output_count()..program.all_output_types().len())
                     .zip(hidden_outputs)
                     .collect::<BTreeMap<_, _>>();
                 if replacement_transactions.len() != mutated_outputs.len() {
@@ -1903,7 +1931,7 @@ impl Session {
         logical_indices
             .into_iter()
             .map(|logical_index| {
-                let output_type = &program.invocation().all_output_types()[logical_index];
+                let output_type = &program.all_output_types()[logical_index];
                 match program.invocation().boundary_mapping().output_mapping()[logical_index] {
                     Some(physical_index) => {
                         let dimensions = output_type
@@ -2209,7 +2237,7 @@ fn validate_compiled_output_refinements(
         .invocation()
         .input_types()
         .iter()
-        .chain(program.invocation().all_output_types().iter())
+        .chain(program.all_output_types().iter())
         .flat_map(CoreType::identities)
     {
         if !closed_identities.contains(identity) {

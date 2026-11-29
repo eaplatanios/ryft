@@ -31,7 +31,7 @@ impl LowerableOperation for MaxOperation<ArrayType> {
         // or order the signed zeros on every backend (e.g., XLA's CPU backend returns its left-hand side input when
         // the right-hand side one is a NaN and for a tie between the signed zeros).
         let form = FloatExtremumForm::for_elementwise(context.target_platform());
-        Ok(vec![lower_extremum_to_mlir(
+        Ok(vec![lower_extremum(
             true,
             output_types[0].data_type(),
             left,
@@ -63,7 +63,7 @@ impl LowerableOperation for MinOperation<ArrayType> {
         // or order the signed zeros on every backend (e.g., XLA's CPU backend returns its left-hand side input when
         // the right-hand side one is a NaN and for a tie between the signed zeros).
         let form = FloatExtremumForm::for_elementwise(context.target_platform());
-        Ok(vec![lower_extremum_to_mlir(
+        Ok(vec![lower_extremum(
             false,
             output_types[0].data_type(),
             left,
@@ -113,8 +113,8 @@ impl LowerableOperation for ClampOperation<ArrayType> {
             let (lower, upper) = (lower?, upper?);
             let form = FloatExtremumForm::for_elementwise(context.target_platform());
             let clamped_below =
-                lower_extremum_to_mlir(true, data_type, input, lower, form, &mut context.block(), context.location())?;
-            return Ok(vec![lower_extremum_to_mlir(
+                lower_extremum(true, data_type, input, lower, form, &mut context.block(), context.location())?;
+            return Ok(vec![lower_extremum(
                 false,
                 data_type,
                 clamped_below,
@@ -148,7 +148,7 @@ impl LowerableOperation for ClampOperation<ArrayType> {
     }
 }
 
-/// Form in which [`lower_extremum_to_mlir`] lowers a floating-point minimum or maximum. Every form propagates NaNs and
+/// Form in which [`lower_extremum`] lowers a floating-point minimum or maximum. Every form propagates NaNs and
 /// orders negative zero below positive zero. They differ in which XLA backends evaluate them with those semantics and
 /// in which programs each backend can compile them.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -203,7 +203,7 @@ impl FloatExtremumForm {
 /// Floating-point values use the provided [`FloatExtremumForm`] and explicit NaN propagation, so that every XLA backend
 /// preserves the IEEE semantics of signed zeros and NaNs. Complex values use JAX's lexicographic `(real, imaginary)`
 /// compare/select sequence.
-pub(crate) fn lower_extremum_to_mlir<'b, 'c: 'b, 't: 'c>(
+pub(crate) fn lower_extremum<'b, 'c: 'b, 't: 'c>(
     maximum: bool,
     element_type: DataType,
     left: ValueRef<'b, 'c, 't>,

@@ -2430,10 +2430,22 @@ pub(crate) mod tests {
                     %0 = sdy.sharding_constraint %cst <@mesh, [], replicated={\"x\"}> : tensor<f32>
                     %1 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [], replicated={\"x\"}>] \
                         out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg1: tensor<f32>) {
-                      %3 = stablehlo.exponential %arg1 : tensor<f32>
-                      %4 = stablehlo.reshape %3 : (tensor<f32>) -> tensor<1xf32>
-                      %5 = sdy.sharding_constraint %4 <@mesh, [{}]> : tensor<1xf32>
-                      sdy.return %5 : tensor<1xf32>
+                      %cst_0 = stablehlo.constant dense<-87.3365478> : tensor<f32>
+                      %cst_1 = stablehlo.constant dense<0x4AFFFFCC> : tensor<f32>
+                      %cst_2 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                      %3 = stablehlo.compare LE, %arg1, %cst_0, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                      %4 = stablehlo.subtract %arg1, %cst_0 : tensor<f32>
+                      %5 = stablehlo.select %3, %4, %arg1 : tensor<i1>, tensor<f32>
+                      %6 = stablehlo.exponential %5 : tensor<f32>
+                      %7 = stablehlo.select %3, %6, %cst_2 : tensor<i1>, tensor<f32>
+                      %8 = stablehlo.multiply %7, %cst_1 : tensor<f32>
+                      %9 = stablehlo.round_nearest_even %8 : tensor<f32>
+                      %10 = stablehlo.convert %9 : (tensor<f32>) -> tensor<ui32>
+                      %11 = stablehlo.bitcast_convert %10 : (tensor<ui32>) -> tensor<f32>
+                      %12 = stablehlo.select %3, %11, %6 : tensor<i1>, tensor<f32>
+                      %13 = stablehlo.reshape %12 : (tensor<f32>) -> tensor<1xf32>
+                      %14 = sdy.sharding_constraint %13 <@mesh, [{}]> : tensor<1xf32>
+                      sdy.return %14 : tensor<1xf32>
                     } : (tensor<f32>) -> tensor<2xf32>
                     %2 = sdy.manual_computation(%0, %1) in_shardings=[<@mesh, [], replicated={\"x\"}>, <@mesh, [{\"x\"}]>] \
                         out_shardings=[<@mesh, [], replicated={\"x\"}>] manual_axes={\"x\"} \

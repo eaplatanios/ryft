@@ -3,6 +3,7 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
+use crate::operations::broadcast_scalar_like;
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 // TODO(eaplatanios): Review this module.
@@ -83,7 +84,7 @@ impl LowerableOperation for ImaginaryOperation<ArrayType> {
 /// Phases that already lie on the branch are kept exactly as they are, and others are reduced through `atan2` of
 /// their sine and cosine rather than through a floating-point remainder by `2π`, which cannot reduce huge arguments
 /// accurately.
-pub(crate) fn lower_principal_phase_to_mlir<'b, 'c: 'b, 't: 'c>(
+pub(crate) fn lower_principal_phase<'b, 'c: 'b, 't: 'c>(
     value: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
     block: &mut BlockRef<'b, 'c, 't>,
@@ -107,21 +108,22 @@ pub(crate) fn lower_principal_phase_to_mlir<'b, 'c: 'b, 't: 'c>(
         .unwrap()
         .as_ref();
     let reduced = block.append_operation(stable_hlo::atan2(sine, cosine, location)?)?.result(0).unwrap().as_ref();
-    let imaginary = lower_select_principal_phase_to_mlir(imaginary, reduced, &part_type, block, location)?;
+    let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
     Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0).unwrap().as_ref())
 }
 
 /// Selects the real `phase` where it already lies on the principal branch `[-pi, pi]`, and the `reduced` phase
 /// elsewhere.
-pub(crate) fn lower_select_principal_phase_to_mlir<'b, 'c: 'b, 't: 'c>(
+pub(crate) fn lower_select_principal_phase<'b, 'c: 'b, 't: 'c>(
     phase: ValueRef<'b, 'c, 't>,
     reduced: ValueRef<'b, 'c, 't>,
     part_type: &ArrayType,
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let pi = part_type.lower_f64_splat(std::f64::consts::PI, block, location)?;
-    let negative_pi = block.append_operation(stable_hlo::negate(pi, location)?)?.result(0).unwrap().as_ref();
+    let pi = ArrayType::scalar(part_type.data_type()).lower_f64_splat(std::f64::consts::PI, block, location)?;
+    let pi = broadcast_scalar_like(pi, phase, part_type, block, location)?;
+    let negative_pi = block.append_operation(stable_hlo::negate(pi, location)?)?.result(0)?.as_ref();
     let above_lower = block
         .append_operation(stable_hlo::compare(
             phase,
@@ -130,8 +132,7 @@ pub(crate) fn lower_select_principal_phase_to_mlir<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Float,
             location,
         )?)?
-        .result(0)
-        .unwrap()
+        .result(0)?
         .as_ref();
     let below_upper = block
         .append_operation(stable_hlo::compare(
@@ -141,18 +142,12 @@ pub(crate) fn lower_select_principal_phase_to_mlir<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Float,
             location,
         )?)?
-        .result(0)
-        .unwrap()
+        .result(0)?
         .as_ref();
-    let principal = block
-        .append_operation(stable_hlo::and(above_lower, below_upper, location)?)?
-        .result(0)
-        .unwrap()
-        .as_ref();
+    let principal = block.append_operation(stable_hlo::and(above_lower, below_upper, location)?)?.result(0)?.as_ref();
     Ok(block
         .append_operation(stable_hlo::select(principal, phase, reduced, location)?)?
-        .result(0)
-        .unwrap()
+        .result(0)?
         .as_ref())
 }
 

@@ -10,9 +10,9 @@ use pretty_assertions::assert_eq;
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
     ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p, Log,
-    LogAddExp, LogicalMesh, Logistic, Max, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow, ProjectedValue,
-    Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt, Sharding, Sign,
-    Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError,
+    LogAddExp, LogicalMesh, Logistic, Max, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow, ProgramError,
+    ProjectedValue, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt,
+    Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridDimension, GridExecution, KernelDefinition, KernelError, KernelOperation,
@@ -541,6 +541,8 @@ fn coordinate_comparisons(
 
 /// Kernels that apply one capability function of kernel body values to vectors, each named after that function.
 mod capabilities {
+    use core_alias::RoundingMethod;
+
     /// Defines one kernel per unary elementwise capability function.
     macro_rules! unary {
         ($($function:ident),* $(,)?) => {
@@ -591,6 +593,19 @@ mod capabilities {
     }
 
     unary!(abs, ceil, cos, erf, exp, exp_m1, floor, ln_1p, log, logistic, round, rsqrt, sign, sin, sqrt, tan, tanh);
+
+    /// Rounds the same input with both halfway tie policies.
+    #[kernels_alias::kernel(crate = "kernels_alias")]
+    pub(super) fn round_with_method(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] even: &mut Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] away: &mut Array,
+    ) {
+        let value = input.load();
+        even.store(value.round_with_method(core_alias::RoundingMethod::ToNearestEven));
+        away.store(value.round_with_method(RoundingMethod::AwayFromZero));
+    }
+
     binary!(atan2, log_add_exp, max, min, pow);
     reduction!(F32: reduce_sum, reduce_product, reduce_mean, reduce_log_sum_exp, reduce_max, reduce_min);
     reduction!(Boolean: reduce_any, reduce_all);
@@ -1482,6 +1497,15 @@ fn test_kernel_capabilities() {
     let flags = Array::vector(vec![true, false, true]).unwrap();
     assert_eq!(capabilities::reduce_any(&flags), Ok(Array::scalar(true).unwrap()));
     assert_eq!(capabilities::reduce_all(&flags), Ok(Array::scalar(false).unwrap()));
+}
+
+#[test]
+fn test_kernel_round_with_method() -> Result<(), ProgramError> {
+    let input = Array::vector(vec![-2.5f32, -1.5, 1.5, 2.5])?;
+    let (even, away) = capabilities::round_with_method(&input)?;
+    assert_eq!(even, Array::vector(vec![-2.0f32, -2.0, 2.0, 2.0])?);
+    assert_eq!(away, Array::vector(vec![-3.0f32, -2.0, 2.0, 3.0])?);
+    Ok(())
 }
 
 #[test]

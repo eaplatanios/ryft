@@ -1,11 +1,3 @@
-//! Lowered and compiled program artifacts of the XLA [`Session`].
-//!
-//! Lowering a staged program produces a [`LoweredProgram`], which holds the StableHLO module, the effective PJRT
-//! compilation options, and the invocation contract that maps logical values to executable slots. Compiling
-//! it produces a [`CompiledProgram`], which retains the loaded PJRT executable together with the same invocation
-//! contract and a reusable execution plan. Both artifacts expose the public program input and output types through
-//! [`TypedProgram`]. Replacement executables must preserve the complete invocation contract of the program they replace.
-
 use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -19,37 +11,64 @@ use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 use crate::arrays::metadata::ArrayOutputPlan;
 use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
-use crate::compilation::keys::{COMPILER_IDENTITY, canonical_boundary_types};
-use crate::compilation::options::{FeedbackDirectedProfile, PERSISTENT_KEY_EXCLUDED_XLA_FLAGS};
+use crate::compilation::keys::canonical_boundary_types;
+use crate::compilation::options::FeedbackDirectedProfile;
 use crate::execution::{ExecutionPlan, validate_input_reduction};
-use crate::lowering::programs::MlirProgramBoundaryMapping;
+use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
+use crate::sessions::targets::TargetIdentity;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
 /// StableHLO lowering and metadata of the call boundary produced before PJRT compilation.
 ///
 /// A [`Session`] lowers a staged program into this artifact with its effective compilation
 /// options and the mapping between logical values and executable slots. PJRT compilation produces a
-/// [`CompiledProgram`] retaining the same invocation contract.
+/// [`CompiledProgram`] retaining the same invocation contract. Native compilation and remote eager dispatch share this
+/// artifact. A program that is lowered for a device of another process, whose kind the local target does not know,
+/// has no target identity, so this process can only describe its outputs and cannot compile it.
 ///
 /// This flat artifact exposes the public program input and output types through [`TypedProgram`]. Typed function
 /// handles in [`functions`](crate::compilation::functions) also retain the Rust input and output container structures.
 /// Hidden final reference states remain in the internal metadata but are excluded from the public output types.
 #[derive(Clone, Debug)]
 pub struct LoweredProgram {
-    /// Lowered module and invocation contract.
-    lowering: ProgramLowering,
+    /// MLIR program that lowering produced, shared by cloned handles of this program.
+    program: Arc<MlirProgram>,
 
-    /// Identity of the target and of the compiler that this program was lowered for.
-    identity: Arc<TargetIdentity>,
+    /// Invocation contract prior to native compilation.
+    invocation: InvocationMetadata,
+
+    /// Binding for each session constant of the program in hidden input order, following the staged capture table.
+    session_constants: Arc<[SessionConstantBinding]>,
+
+    /// Identity of the target and of the compiler that this program was lowered for, or [`None`] for a program that
+    /// is lowered for a device of another process.
+    identity: Option<Arc<TargetIdentity>>,
 }
 
 impl LoweredProgram {
-    /// Adds the concrete target identity needed to compile this lowering and reuse its executable.
-    pub(crate) fn new(lowering: ProgramLowering, target: &Target) -> Result<Self, Error> {
-        let identity = TargetIdentity::new(target, lowering.invocation.mesh())?;
-        Ok(Self { lowering, identity: Arc::new(identity) })
+    /// Combines the MLIR `program` that lowering produced with its invocation contract and with the bindings of its
+    /// session constants to the arrays that execution passes as captures. The result has no target identity until
+    /// [`Self::with_target_identity`] adds one.
+    pub(crate) fn new(
+        program: MlirProgram,
+        invocation: InvocationMetadata,
+        session_constants: Arc<[SessionConstantBinding]>,
+    ) -> Self {
+        Self { program: Arc::new(program), invocation, session_constants, identity: None }
+    }
+
+    /// Returns this program with the identity of `target` and of this build and process, which compiling this program
+    /// and reusing its executable need.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError::UnknownTargetDevice`] when `target` does not know a device of the mesh of this
+    /// program.
+    pub(crate) fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
+        self.identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
+        Ok(self)
     }
 
     /// Returns this lowering with an opaque feedback-directed profile installed in its exact PJRT compilation
@@ -59,23 +78,20 @@ impl LoweredProgram {
     /// complete PJRT options, the returned lowering receives a distinct in-memory, persistent, and distributed cache
     /// key from the baseline executable.
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
-        self.lowering
-            .invocation
+        self.invocation
             .compilation_options
             .executable_build_options
             .get_or_insert_with(ExecutableCompilationOptions::default)
             .fdo_profile = profile.bytes().to_vec();
-        self.lowering.invocation.compilation_options.profile_version = profile.version();
+        self.invocation.compilation_options.profile_version = profile.version();
         self
     }
 
     /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module which
     /// lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
     #[cfg(test)]
-    pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<Arc<str>>) -> Self {
-        self.lowering.stable_hlo = stable_hlo.into();
-        self.lowering.location_free_digest =
-            <sha2::Sha256 as sha2::Digest>::digest(self.lowering.stable_hlo.as_bytes()).into();
+    pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
+        self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
         self
     }
 
@@ -83,14 +99,14 @@ impl LoweredProgram {
     /// that force a compilation mode which lowering would not select.
     #[cfg(test)]
     pub(crate) fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.lowering.invocation.compilation_options = compilation_options;
+        self.invocation.compilation_options = compilation_options;
         self
     }
 
     /// Returns the textual StableHLO and Shardy module.
     #[inline]
     pub fn stable_hlo(&self) -> &str {
-        &self.lowering.stable_hlo
+        self.program.stable_hlo()
     }
 
     /// Returns the SHA-256 digest of the textual module without debug information, which is the digest of
@@ -99,52 +115,47 @@ impl LoweredProgram {
     /// locations of the lowering that first wrote it.
     #[inline]
     pub(super) fn location_free_digest(&self) -> &[u8; 32] {
-        &self.lowering.location_free_digest
+        self.program.digest()
     }
 
     /// Returns the effective types of the flattened public outputs, including leaves of zero size erased from the
     /// executable ABI but excluding the hidden final state output suffix appended by reference discharge.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
-        self.lowering.invocation.output_types()
+        self.invocation.output_types()
     }
 
     /// Returns the runtime contracts that the invoking session must provide before compilation or execution.
     #[inline]
     pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
-        self.lowering.invocation.runtime_requirements()
+        self.invocation.runtime_requirements()
     }
 
     /// Returns the device mesh this lowering targets.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
-        self.lowering.invocation.mesh()
+        self.invocation.mesh()
     }
 
     /// Returns the effective PJRT compilation options that this program is compiled with.
     #[inline]
     pub fn compilation_options(&self) -> &CompilationOptions {
-        self.lowering.invocation.compilation_options()
+        self.invocation.compilation_options()
     }
 
     /// Returns the default donation flag of each public input.
     #[inline]
     pub fn donation_flags(&self) -> &[bool] {
-        self.lowering.invocation.donation_flags()
+        self.invocation.donation_flags()
     }
 
-    /// Returns, for each public input, whether it is donated but the executable cannot reuse its buffers, or an empty
-    /// slice when no public input is donated. Such a donation is ignored rather than rejected, which is what JAX warns
-    /// about for a donated argument without a matching output. A donation cannot be used when its input has no
-    /// executable input (e.g., because the function never reads it, refer to
-    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused), or because it is a static array of the zero
-    /// data type), when the input is an external reference state, and when no output can share its buffers (i.e., when
-    /// the input has a dynamic shape or is not in device memory, when no output that no other input is paired with
-    /// matches its type and sharding or the types of its shards, or when every such output is open on a mesh of more
-    /// than one device).
+    /// Returns, for each public input, whether lowering ignored its requested donation, or an empty slice when no
+    /// public input was donated. Both an explicit alias and a buffer offered to XLA for compiler-chosen sharding or
+    /// layout count as usable. Refer to [`MlirProgram::unusable_donations`] for eligibility and to
+    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused) for how unused inputs retain an executable slot.
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
-        &self.lowering.unusable_donations
+        self.program.unusable_donations()
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -152,7 +163,7 @@ impl LoweredProgram {
     /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
     /// data type) has the sharding of its declared type, or replication when its type records none.
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
-        let invocation = &self.lowering.invocation;
+        let invocation = &self.invocation;
         invocation.input_shardings().split_off(invocation.capture_count())
     }
 
@@ -161,7 +172,7 @@ impl LoweredProgram {
     /// program reports the placement that the compiler chose for such an output (refer to
     /// [`CompiledProgram::output_shardings`]).
     pub fn output_shardings(&self) -> Vec<Option<Sharding>> {
-        let invocation = &self.lowering.invocation;
+        let invocation = &self.invocation;
         invocation.output_shardings()[..invocation.output_count()]
             .iter()
             .zip(self.open_outputs())
@@ -169,47 +180,48 @@ impl LoweredProgram {
             .collect()
     }
 
-    /// Returns the name of the PJRT platform that this program was lowered for.
-    #[inline]
-    pub fn platform_name(&self) -> &str {
-        self.identity.platform_name()
-    }
-
-    /// Returns the version of the PJRT platform that this program was lowered for.
-    #[inline]
-    pub fn platform_version(&self) -> &str {
-        self.identity.platform_version()
-    }
-
-    /// Returns the PJRT device kinds of the mesh devices in mesh order.
-    #[inline]
-    pub fn device_kinds(&self) -> &[String] {
-        self.identity.device_kinds()
-    }
-
     /// Returns the bindings of the session constants after the staged capture table, in hidden input order.
     #[inline]
     pub(crate) fn session_constants(&self) -> &[SessionConstantBinding] {
-        self.lowering.session_constants()
+        &self.session_constants
     }
 
     /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
     /// placement over them, as JAX does for outputs without `out_shardings`.
     #[inline]
     pub(crate) fn open_outputs(&self) -> &[bool] {
-        self.lowering.invocation.open_outputs().unwrap()
+        self.invocation.open_outputs().unwrap()
     }
 
     /// Returns the invocation contract of this lowering, which its compiled program retains.
     #[inline]
     pub(crate) fn invocation(&self) -> &InvocationMetadata {
-        &self.lowering.invocation
+        &self.invocation
     }
 
-    /// Returns the identity of the target and of the compiler that this program was lowered for.
+    /// Returns the identity of the target and of the compiler that this program was lowered for, or [`None`] for a
+    /// program that is lowered for a device of another process.
     #[inline]
-    pub(crate) fn identity(&self) -> &TargetIdentity {
-        &self.identity
+    pub(crate) fn identity(&self) -> Option<&TargetIdentity> {
+        self.identity.as_deref()
+    }
+
+    /// Returns the identity of the target and of the compiler that this program was lowered for, which compiling it
+    /// and reusing or restoring its executable need.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] for a program that is lowered for a device of another process,
+    /// which has no target identity, so this process cannot compile it.
+    pub(super) fn required_identity(&self) -> Result<&TargetIdentity, Error> {
+        self.identity().ok_or_else(|| {
+            ProgramError::UnsupportedOperation {
+                message: "a program lowered for a device of another process has no target identity, so this process \
+                          cannot compile it"
+                    .to_string(),
+            }
+            .into()
+        })
     }
 }
 
@@ -219,15 +231,15 @@ impl TypedProgram for LoweredProgram {
     // Core reads the public logical signature in the type universe of the domain, which excludes the hidden
     // final state output suffix appended by reference discharge, like the inherent `output_types` function.
     fn input_count(&self) -> usize {
-        self.lowering.invocation.input_types.len()
+        self.invocation.input_types.len()
     }
 
     fn input_types(&self) -> Cow<'_, [Type]> {
-        Cow::Owned(self.lowering.invocation.input_types.iter().cloned().map(Into::into).collect())
+        Cow::Owned(self.invocation.input_types.iter().cloned().map(Into::into).collect())
     }
 
     fn output_count(&self) -> usize {
-        self.lowering.invocation.output_count
+        self.invocation.output_count
     }
 
     fn output_types(&self) -> Cow<'_, [Type]> {
@@ -255,6 +267,10 @@ pub struct CompiledProgram {
     /// Invocation contract with output shardings resolved by the executable.
     invocation: InvocationMetadata,
 
+    /// Logical output types with the layouts chosen by this executable, including hidden outputs. Present only
+    /// when an executable output requested an automatic layout.
+    resolved_output_types: Option<Arc<[ArrayType]>>,
+
     /// Identity of the target and of the compiler that this program was compiled for.
     identity: Arc<TargetIdentity>,
 
@@ -278,68 +294,69 @@ impl CompiledProgram {
     ///   - `program`: Lowered program that `executable` was compiled from.
     ///   - `executable`: Loaded PJRT executable.
     ///   - `output_shardings`: Resolved sharding of each output, including the placements that the compiler chose.
-    ///   - `plan`: Execution plan derived from `executable` and the invocation contract.
     ///   - `compilation_duration`: Time that the backend compilation took.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] when `program` has no target identity. Errors from reading or
+    /// validating the executable's physical boundary are propagated.
     pub(super) fn new(
         program: &LoweredProgram,
         executable: LoadedExecutable<'static>,
         output_shardings: Arc<[Sharding]>,
-        plan: ExecutionPlan,
         compilation_duration: Duration,
-    ) -> Self {
-        Self {
-            executable: Arc::new(executable),
-            invocation: InvocationMetadata {
-                output_shardings,
-                open_outputs: None,
-                ..program.lowering.invocation.clone()
-            },
-            identity: Arc::clone(&program.identity),
-            compilation_duration: Some(compilation_duration),
-            analysis: Arc::new(OnceLock::new()),
-            plan: Arc::new(plan),
-        }
+    ) -> Result<Self, Error> {
+        program.required_identity()?;
+        Self::from_loaded_executable(
+            executable,
+            InvocationMetadata { output_shardings, open_outputs: None, ..program.invocation.clone() },
+            Arc::clone(program.identity.as_ref().unwrap()),
+            Some(compilation_duration),
+        )
     }
 
-    /// Creates a compiled program from an `executable` that was loaded from its serialized form and from the
-    /// invocation contract that was persisted with it.
-    ///
-    /// # Parameters
-    ///
-    ///   - `executable`: Loaded PJRT executable.
-    ///   - `invocation`: Invocation contract that was persisted with the executable.
-    ///   - `identity`: Identity of the target and of the compiler that produced the executable.
-    ///   - `compilation_duration`: Time that the original backend compilation took, if it was recorded.
-    ///   - `plan`: Execution plan derived from `executable` and the invocation contract.
-    pub(super) fn from_persisted_parts(
+    /// Builds the execution plan for a freshly compiled or restored executable and resolves the requested output
+    /// layouts from its physical ABI. The invocation retains the declared types for serialization and cache matching.
+    pub(super) fn from_loaded_executable(
         executable: LoadedExecutable<'static>,
         invocation: InvocationMetadata,
-        identity: TargetIdentity,
+        identity: Arc<TargetIdentity>,
         compilation_duration: Option<Duration>,
-        plan: ExecutionPlan,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, Error> {
+        let (plan, resolved_output_types) = ExecutionPlan::new(&executable, &invocation)?;
+        Ok(Self {
             executable: Arc::new(executable),
             invocation,
-            identity: Arc::new(identity),
+            resolved_output_types,
+            identity,
             compilation_duration,
             analysis: Arc::new(OnceLock::new()),
             plan: Arc::new(plan),
-        }
+        })
     }
 
     /// Reuses the native executable with the requesting lowering's boundary and output assignment. Dimension
     /// identities can differ across lowerings of the same executable, and output assignment belongs to each request.
     /// When both already agree, returns the same shared program.
     pub(super) fn rebound_to(mut program: Arc<Self>, lowered: &LoweredProgram) -> Arc<Self> {
-        let lowered = &lowered.lowering.invocation;
+        let lowered = &lowered.invocation;
         let compiled = &program.invocation;
         let same_inputs =
             Arc::ptr_eq(&compiled.input_types, &lowered.input_types) || compiled.input_types == lowered.input_types;
         let same_outputs =
             Arc::ptr_eq(&compiled.output_types, &lowered.output_types) || compiled.output_types == lowered.output_types;
         if !same_inputs || !same_outputs || compiled.output_device_assignment != lowered.output_device_assignment {
-            let compiled = &mut Arc::make_mut(&mut program).invocation;
+            let program = Arc::make_mut(&mut program);
+            if !same_outputs && let Some(resolved) = &mut program.resolved_output_types {
+                // Keep the executable's layouts, but return dimensions belonging to this lowering.
+                *resolved = lowered
+                    .output_types
+                    .iter()
+                    .zip(resolved.iter())
+                    .map(|(declared, actual)| declared.clone().with_layout(actual.layout().cloned()))
+                    .collect();
+            }
+            let compiled = &mut program.invocation;
             compiled.input_types = Arc::clone(&lowered.input_types);
             compiled.output_types = Arc::clone(&lowered.output_types);
             compiled.reference_states = Arc::clone(&lowered.reference_states);
@@ -394,11 +411,17 @@ impl CompiledProgram {
         &self.executable
     }
 
-    /// Returns the types of the flattened public outputs in the order that users see, including reconstructed leaves of
-    /// zero size but excluding the hidden final state output suffix appended by reference discharge.
+    /// Returns the types of the flattened public outputs, including erased zero-space leaves. Each output that
+    /// requested an automatic layout and has an executable buffer records the layout selected for that buffer.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
-        self.invocation.output_types()
+        &self.all_output_types()[..self.invocation.output_count()]
+    }
+
+    /// Returns the resolved logical output types, including hidden final reference states.
+    #[inline]
+    pub(crate) fn all_output_types(&self) -> &[ArrayType] {
+        self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation.all_output_types())
     }
 
     /// Returns the runtime contracts resolved against the invoking session on every call.
@@ -488,11 +511,11 @@ impl CompiledProgram {
         // An independently loaded executable recreates its dimension variables, and `ArrayType` equality compares
         // their identities, so boundaries that are not equal are compared through their canonical encoding.
         let input_types = self.invocation.input_types.as_ref();
+        let output_types = self.invocation.output_types();
         self.invocation.capture_count == 0
             && !self.requires_stateful_call()
-            && ((input_types == inputs && self.output_types() == outputs)
-                || canonical_boundary_types(input_types, self.output_types())
-                    == canonical_boundary_types(inputs, outputs))
+            && ((input_types == inputs && output_types == outputs)
+                || canonical_boundary_types(input_types, output_types) == canonical_boundary_types(inputs, outputs))
     }
 }
 
@@ -556,48 +579,6 @@ pub(crate) enum OutputDeviceAssignment {
     FromCaller,
 }
 
-/// The StableHLO module and invocation contract shared by native compilation and remote eager dispatch.
-#[derive(Clone, Debug)]
-pub(crate) struct ProgramLowering {
-    /// Textual StableHLO and Shardy module accepted by PJRT.
-    stable_hlo: Arc<str>,
-
-    /// SHA-256 digest of the textual module without debug information, which persistent compilation keys use (refer
-    /// to [`LoweredProgram::location_free_digest`]).
-    location_free_digest: [u8; 32],
-
-    /// Invocation contract prior to native compilation.
-    invocation: InvocationMetadata,
-
-    /// Binding for each session constant of the program in hidden input order, following the staged capture table.
-    session_constants: Arc<[SessionConstantBinding]>,
-
-    /// Whether the donation of each public input cannot be used, or empty when no public input is donated (refer to
-    /// [`LoweredProgram::unusable_donations`]). The other contents of the lowering determine these flags, so they are
-    /// not part of the invocation contract.
-    unusable_donations: Arc<[bool]>,
-}
-
-impl ProgramLowering {
-    /// Combines the StableHLO text of a lowered module and the digest of its rendering without debug information
-    /// with its invocation contract, with the bindings of its session constants to the arrays that execution passes as
-    /// captures, and with the flags of the public inputs whose donations it cannot use.
-    pub(crate) fn new(
-        stable_hlo: Arc<str>,
-        location_free_digest: [u8; 32],
-        invocation: InvocationMetadata,
-        session_constants: Arc<[SessionConstantBinding]>,
-        unusable_donations: Arc<[bool]>,
-    ) -> Self {
-        Self { stable_hlo, location_free_digest, invocation, session_constants, unusable_donations }
-    }
-
-    /// Returns the session constant bindings after the staged capture table, in hidden input order.
-    pub(super) fn session_constants(&self) -> &[SessionConstantBinding] {
-        &self.session_constants
-    }
-}
-
 /// Plans a pure, statically shaped eager output on a process that owns no device of its singleton mesh.
 pub(crate) struct RemoteEagerProgram {
     /// Expected runtime sharding for each program input, with `None` for unread inputs.
@@ -615,8 +596,8 @@ pub(crate) struct RemoteEagerProgram {
 
 impl RemoteEagerProgram {
     /// Builds a description using the same invocation contract that the owner compiles.
-    pub(super) fn new(lowering: &ProgramLowering) -> Result<Self, Error> {
-        let program = &lowering.invocation;
+    pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
+        let program = &lowered.invocation;
         let boundary_mapping = &program.boundary_mapping;
         let output_types = &program.output_types[..program.output_count];
         if boundary_mapping.has_effects() || output_types.iter().any(|r#type| r#type.static_shape().is_none()) {
@@ -684,100 +665,6 @@ impl EagerDispatchProgram {
     }
 }
 
-/// Identity of the target and of the compiler that a program is lowered and compiled for. An executable is reused
-/// only for a lowering with the same identity, and a persisted executable is loaded only by a session with it.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(crate) struct TargetIdentity {
-    /// PJRT platform name of the client.
-    platform_name: String,
-
-    /// PJRT platform version of the client.
-    platform_version: String,
-
-    /// PJRT device kinds of the mesh devices, in mesh order.
-    device_kinds: Vec<String>,
-
-    /// Exact Ryft, OpenXLA, and JAX build identity.
-    compiler_identity: String,
-
-    /// Canonical XLA flags of the process (refer to [`Self::canonical_xla_flags`]).
-    xla_flags: String,
-}
-
-impl TargetIdentity {
-    /// Captures the identity of `target`, of this build, and of this process for a program on `mesh`.
-    pub(super) fn new(target: &Target, mesh: &DeviceMesh) -> Result<Self, Error> {
-        Ok(Self {
-            platform_name: target.platform_name().to_string(),
-            platform_version: target.platform_version().to_string(),
-            device_kinds: target.mesh_device_kinds(mesh)?,
-            compiler_identity: COMPILER_IDENTITY.as_str().to_string(),
-            xla_flags: Self::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
-        })
-    }
-
-    /// Returns the canonical form of the raw `XLA_FLAGS` value `xla_flags`, which compilation keys and the loading of
-    /// persisted executables compare. The flags are split on whitespace and sorted, and the flags in
-    /// [`PERSISTENT_KEY_EXCLUDED_XLA_FLAGS`] are dropped, which only write diagnostics, name local paths, or set the
-    /// device count of the host platform, which the device mesh already covers, so they do not change generated code.
-    /// A flag is matched by its name before any `=`, without its leading `--`, as JAX matches the flags that it
-    /// excludes from its persistent cache keys in
-    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py). The remaining flags
-    /// are joined with single spaces.
-    pub(crate) fn canonical_xla_flags(xla_flags: &str) -> String {
-        let mut flags = xla_flags
-            .split_whitespace()
-            .filter(|flag| {
-                let name = flag.split_once('=').map_or(*flag, |(name, _)| name);
-                !name.strip_prefix("--").is_some_and(|name| PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name))
-            })
-            .collect::<Vec<_>>();
-        flags.sort_unstable();
-        flags.join(" ")
-    }
-
-    /// Returns the PJRT platform name of the client.
-    #[inline]
-    pub(crate) fn platform_name(&self) -> &str {
-        &self.platform_name
-    }
-
-    /// Returns the PJRT platform version of the client.
-    #[inline]
-    pub(crate) fn platform_version(&self) -> &str {
-        &self.platform_version
-    }
-
-    /// Returns the PJRT device kinds of the mesh devices, in mesh order.
-    #[inline]
-    pub(crate) fn device_kinds(&self) -> &[String] {
-        &self.device_kinds
-    }
-
-    /// Returns the exact Ryft, OpenXLA, and JAX build identity.
-    #[inline]
-    pub(crate) fn compiler_identity(&self) -> &str {
-        &self.compiler_identity
-    }
-
-    /// Returns the canonical XLA flags of the process (refer to [`Self::canonical_xla_flags`]).
-    #[inline]
-    pub(crate) fn xla_flags(&self) -> &str {
-        &self.xla_flags
-    }
-
-    /// Returns whether an executable for this platform depends on the positions of its devices in the mesh rather than
-    /// on which devices of the same kinds they are, which is the case for the `cpu`, `cuda`, and `rocm` platforms.
-    /// Their PJRT clients apply the device assignment of the compilation options passed to deserialization, so an
-    /// executable that was compiled for some devices loads for others. Persistent compilation keys then identify
-    /// devices by position, as JAX strips the device assignment from its GPU keys in
-    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py), and loading binds
-    /// a persisted executable to the devices of the requesting program. Other platforms keep device identifiers.
-    pub(crate) fn identifies_devices_by_position(&self) -> bool {
-        ["cpu", "cuda", "rocm"].iter().any(|platform| self.platform_name.eq_ignore_ascii_case(platform))
-    }
-}
-
 /// Owned invocation contract shared by lowered and compiled artifacts.
 ///
 /// A compiled artifact can also be loaded independently of its source, so StableHLO text and live constant bindings
@@ -792,6 +679,12 @@ pub(crate) struct InvocationMetadata {
 
     /// Effective program output types after applying output sharding overrides.
     output_types: Arc<[ArrayType]>,
+
+    /// Public inputs for which the executable chooses the layout, or empty for no requests.
+    automatic_input_layouts: Arc<[bool]>,
+
+    /// Public outputs whose runtime types expose the layout chosen by the executable, or empty for no requests.
+    automatic_output_layouts: Arc<[bool]>,
 
     /// Number of leading program outputs exposed through the structured public function output.
     output_count: usize,
@@ -886,6 +779,8 @@ impl InvocationMetadata {
             compilation_options,
             input_types,
             output_types,
+            automatic_input_layouts: Arc::default(),
+            automatic_output_layouts: Arc::default(),
             output_count,
             capture_count,
             reference_states,
@@ -900,6 +795,23 @@ impl InvocationMetadata {
             mesh,
             kernel_execution_facts,
         }
+    }
+
+    /// Records validated automatic layout requests in flat public boundary order.
+    pub(crate) fn with_automatic_layouts(mut self, inputs: Arc<[bool]>, outputs: Arc<[bool]>) -> Self {
+        self.automatic_input_layouts = if inputs.contains(&true) { inputs } else { Arc::default() };
+        self.automatic_output_layouts = if outputs.contains(&true) { outputs } else { Arc::default() };
+        self
+    }
+
+    /// Returns the public input flags requesting a compiler-selected layout, or an empty slice for no requests.
+    pub(crate) fn automatic_input_layouts(&self) -> &[bool] {
+        &self.automatic_input_layouts
+    }
+
+    /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
+    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
     }
 
     /// Returns the effective PJRT compilation options of the program.
@@ -1156,6 +1068,10 @@ impl InvocationMetadata {
             Some("runtime requirements")
         } else if self.donation_flags != other.donation_flags {
             Some("donation flags")
+        } else if self.automatic_input_layouts != other.automatic_input_layouts {
+            Some("automatic input layouts")
+        } else if self.automatic_output_layouts != other.automatic_output_layouts {
+            Some("automatic output layouts")
         } else if self.capture_count != other.capture_count {
             Some("capture count")
         } else if self.expected_input_shardings != other.expected_input_shardings {
@@ -1354,66 +1270,6 @@ mod tests {
     }
 
     #[test]
-    fn test_target_identity_new() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let target = session.target().unwrap();
-        let identity = TargetIdentity::new(target, &mesh).unwrap();
-        assert_eq!(identity.platform_name(), target.platform_name());
-        assert_eq!(identity.platform_version(), target.platform_version());
-        assert_eq!(identity.device_kinds(), target.mesh_device_kinds(&mesh).unwrap());
-        assert_eq!(identity.compiler_identity(), COMPILER_IDENTITY.as_str());
-        assert_eq!(
-            identity.xla_flags(),
-            TargetIdentity::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
-        );
-        assert_eq!(identity, TargetIdentity::new(target, &mesh).unwrap());
-    }
-
-    #[test]
-    fn test_target_identity_canonical_xla_flags() {
-        // Flags are sorted, whitespace is normalized, and the flags that do not change generated code are dropped
-        // whatever their values, including those given without a value.
-        assert_eq!(TargetIdentity::canonical_xla_flags(""), "");
-        assert_eq!(
-            TargetIdentity::canonical_xla_flags(
-                "  --xla_gpu_autotune_level=0 --xla_dump_to=/tmp/dumps\n\t--xla_cpu_enable_fast_math=true \
-                 --xla_dump_hlo_as_text --xla_force_host_platform_device_count=8 --xla_gpu_cuda_data_dir=/opt/cuda",
-            ),
-            "--xla_cpu_enable_fast_math=true --xla_gpu_autotune_level=0",
-        );
-
-        // Only exact names are dropped, so a flag whose name merely starts with an excluded name is kept, and so is an
-        // excluded name that is not given as a `--` flag.
-        assert_eq!(
-            TargetIdentity::canonical_xla_flags("--xla_dump_to_other=1 xla_dump_to=/tmp"),
-            "--xla_dump_to_other=1 xla_dump_to=/tmp",
-        );
-    }
-
-    #[test]
-    fn test_target_identity_identifies_devices_by_position() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let identity = TargetIdentity::new(session.target().unwrap(), &mesh).unwrap();
-        let on_platform = |platform_name: &str| {
-            let mut identity = serde_json::to_value(&identity).unwrap();
-            identity["platform_name"] = serde_json::json!(platform_name);
-            serde_json::from_value::<TargetIdentity>(identity).unwrap()
-        };
-
-        // Executables on CPUs and GPUs depend only on the positions of their devices, while those of other platforms
-        // stay tied to their devices. Platform names are compared without regard to case.
-        assert!(identity.identifies_devices_by_position());
-        assert!(on_platform("cuda").identifies_devices_by_position());
-        assert!(on_platform("ROCM").identifies_devices_by_position());
-        assert!(!on_platform("tpu").identifies_devices_by_position());
-        assert!(!on_platform("metal").identifies_devices_by_position());
-    }
-
-    #[test]
     fn test_invocation_metadata_reference_state_input_indices() {
         let scalar = ArrayType::scalar(DataType::F32);
         let dynamic = |upper: Option<usize>| {
@@ -1501,6 +1357,8 @@ mod tests {
             boundary_mapping,
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
+            automatic_input_layouts: [].into(),
+            automatic_output_layouts: [].into(),
             capture_count: 0,
             expected_input_shardings: [].into(),
             output_shardings: [].into(),
@@ -1538,6 +1396,15 @@ mod tests {
             Some("device mesh")
         );
 
+        assert_eq!(
+            current.incompatible_field(&current.clone().with_automatic_layouts([true].into(), [].into())),
+            Some("automatic input layouts"),
+        );
+        assert_eq!(
+            current.incompatible_field(&current.clone().with_automatic_layouts([].into(), [true].into())),
+            Some("automatic output layouts"),
+        );
+
         // Output placements are compared for the outputs that a lowering leaves closed, because a compiled program
         // records the placement that the compiler chose for an open output and does not record which outputs were open.
         let other_sharding = Sharding::replicated(current.mesh.logical_mesh().clone(), 1);
@@ -1572,6 +1439,8 @@ mod tests {
             boundary_mapping,
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
+            automatic_input_layouts: [].into(),
+            automatic_output_layouts: [].into(),
             capture_count: 0,
             expected_input_shardings: [].into(),
             output_shardings: [].into(),

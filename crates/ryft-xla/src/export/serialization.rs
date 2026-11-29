@@ -17,12 +17,12 @@ use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_min
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::compilation::CompilationError;
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentBoundaryDimension, PersistentEnvelope, PersistentEnvelopeError,
-    PersistentLogicalMesh, PersistentSharding, persistent_mapping,
+    PersistentLogicalMesh, PersistentSharding, decode_automatic_layouts, persistent_mapping,
 };
 use crate::compilation::programs::OutputDeviceAssignment;
+use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::{
     ArrayTypeExtension, Error, MlirProgramBoundaryMapping, RuntimeRequirement, normalize_runtime_requirements,
 };
@@ -228,6 +228,14 @@ struct ExportedFunctionRecord {
     /// Placement of each logical output over all mesh axes.
     output_shardings: Vec<PersistentSharding>,
 
+    /// Public inputs whose physical layout the compiler chooses, or empty when none is requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic_input_layouts: Vec<bool>,
+
+    /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic_output_layouts: Vec<bool>,
+
     /// Whether the compiler chooses the placement of each logical output over auto mesh axes.
     open_outputs: Vec<bool>,
 
@@ -309,6 +317,8 @@ impl ExportedFunctionRecord {
                 .map(PersistentSharding::from)
                 .collect(),
             output_shardings: function.output_shardings().iter().map(PersistentSharding::from).collect(),
+            automatic_input_layouts: function.automatic_input_layouts().to_vec(),
+            automatic_output_layouts: function.automatic_output_layouts().to_vec(),
             open_outputs: function.open_outputs().to_vec(),
             committed_outputs: function.committed_outputs().to_vec(),
             output_device_assignment: function.output_device_assignment(),
@@ -486,6 +496,15 @@ impl ExportedFunctionRecord {
         let public_input_count = input_types.len() - hidden_input_count;
         self.input_structure.validate("input", public_input_count)?;
         self.output_structure.validate("output", output_types.len())?;
+        let automatic_input_layouts = decode_automatic_layouts(
+            self.automatic_input_layouts,
+            &input_types[hidden_input_count..],
+            ProgramBoundarySide::Input,
+        )
+        .map_err(malformed)?;
+        let automatic_output_layouts =
+            decode_automatic_layouts(self.automatic_output_layouts, &output_types, ProgramBoundarySide::Output)
+                .map_err(malformed)?;
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
             && (unread_inputs.len() != input_types.len()
@@ -622,6 +641,8 @@ impl ExportedFunctionRecord {
             device_count,
             expected_input_shardings,
             output_shardings,
+            automatic_input_layouts,
+            automatic_output_layouts,
             self.open_outputs,
             self.committed_outputs,
             self.output_device_assignment,
@@ -717,6 +738,8 @@ mod tests {
         assert_eq!(record["calling_convention_version"], JsonValue::from(1));
         assert_eq!(record["platforms"], JsonValue::from(vec!["cpu"]));
         assert_eq!(record["module_size"], JsonValue::from(envelope.payload().len()));
+        assert!(record.get("automatic_input_layouts").is_none());
+        assert!(record.get("automatic_output_layouts").is_none());
         assert_eq!(&envelope.payload()[..4], b"ML\xefR");
     }
 
@@ -738,6 +761,45 @@ mod tests {
         assert_eq!(deserialized.stable_hlo_version(), exported.stable_hlo_version());
         assert_eq!(deserialized.to_stable_hlo().unwrap(), exported.to_stable_hlo().unwrap());
         assert_eq!(deserialized.serialize().unwrap(), bytes);
+    }
+
+    #[test]
+    fn test_exported_function_serialize_round_trips_automatic_layouts() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let staged = crate::stage::<_, ArrayType, ArrayType>(
+            |input| input.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [2, 3]),
+            Options::new(mesh.clone())
+                .with_automatic_input_layouts(vec![true])
+                .with_automatic_output_layouts(vec![true]),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap();
+        let bytes = exported.serialize().unwrap();
+        let restored = ExportedFunction::deserialize(&bytes).unwrap();
+        assert_eq!(restored.automatic_input_layouts(), &[true]);
+        assert_eq!(restored.automatic_output_layouts(), &[true]);
+        assert!(restored.output_types()[0].layout().is_none());
+        assert!(restored.vjp().unwrap().automatic_input_layouts().is_empty());
+        assert!(restored.vjp().unwrap().automatic_output_layouts().is_empty());
+        let load = |exported: &ExportedFunction| {
+            session.load_exported_function::<ArrayType, ArrayType>(exported, &mesh, &Placeholder, Placeholder)
+        };
+        assert!(load(&restored).unwrap().output_types()[0].layout().is_some());
+
+        // The original module still requests these layouts if the record drops either flag.
+        for (field, side) in [("automatic_input_layouts", "argument"), ("automatic_output_layouts", "result")] {
+            let bytes = with_record(&bytes, |record| {
+                record.as_object_mut().unwrap().remove(field);
+            });
+            assert!(matches!(
+                load(&ExportedFunction::deserialize(&bytes).unwrap()),
+                Err(Error::Export(ExportError::MalformedArtifact { reason }))
+                    if reason == format!("the automatic {side} layouts of the entry function `main` do not match the contract"),
+            ));
+        }
     }
 
     #[test]
@@ -828,6 +890,18 @@ mod tests {
             Err(Error::Export(ExportError::MalformedArtifact { reason })) => reason,
             result => panic!("unexpected deserialization result `{result:?}`"),
         };
+        assert_eq!(
+            reason(|record| record["automatic_output_layouts"] = JsonValue::from(vec![true, false])),
+            "the automatic output layout flags do not match the public output count",
+        );
+        assert_eq!(
+            reason(|record| {
+                record["automatic_input_layouts"] = JsonValue::from(vec![true]);
+                record["signature"]["input_types"][0]["layout"] =
+                    serde_json::json!({ "kind": "tiled", "minor_to_major": [0], "tiles": [] });
+            }),
+            "public input 0 requests both an automatic layout and an explicit layout",
+        );
         assert_eq!(
             reason(|record| record["platforms"] = JsonValue::from(vec!["cpu", "cpu"])),
             "the platform `cpu` is empty or listed more than once",

@@ -91,6 +91,17 @@ pub trait ResidualZeroProvider<T: Type>: OperationProvider<T, ZeroOperation<T>> 
         !Self::zero_residual_types(r#type).is_empty()
     }
 
+    /// Returns the unary zero operation that sizes a zero of `r#type` from an exemplar of exactly that type, for a
+    /// family that cannot construct the zero from its type alone and has no residual values to read its runtime extents
+    /// from (e.g., a homogeneous array family, which has no first-class dimension values). A fused Jacobian-Vector
+    /// Product (JVP) uses the primal of an output as the exemplar of its structural zero tangent. The default is for
+    /// families with type-only zeros or declared residuals, which need none.
+    #[inline]
+    fn zero_operation_with_exemplar(r#type: &T) -> Option<Self::Operation> {
+        let _ = r#type;
+        None
+    }
+
     /// Stages instructions into `builder` that read the residual values declared by [`Self::zero_residual_types`] from
     /// the primal value `source` (e.g., one `dimension_size` read per declared residual), returning the new atoms in
     /// declaration order. Linearization calls this while `source` is still in scope of the program being built. The

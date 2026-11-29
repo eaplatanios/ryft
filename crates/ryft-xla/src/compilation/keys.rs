@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 
 use ryft_core::{
     ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs,
-    DispatchKeyDifference, ProgramError, RegionKey, Shape, Sharding, Typed,
+    DispatchKeyDifference, ProgramError, ReferenceType, RegionKey, Shape, Sharding, Typed,
 };
 use serde::Serialize;
 
@@ -24,7 +24,8 @@ use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
 use crate::compilation::placements::apply_input_shardings;
-use crate::compilation::programs::{LoweredProgram, TargetIdentity};
+use crate::compilation::programs::LoweredProgram;
+use crate::sessions::targets::TargetIdentity;
 use crate::{Constant, Error, Operation, Type, Value};
 
 // TODO(eaplatanios): Review this module.
@@ -33,7 +34,7 @@ use crate::{Constant, Error, Operation, Type, Value};
 const PERSISTENT_KEY_SCHEMA_VERSION: u32 = 1;
 
 /// Build identity shared by lowering, cache keys, and executable compatibility validation.
-pub(super) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
     format!(
         "ryft-xla/{}/openxla/{}/jax/{}",
         env!("CARGO_PKG_VERSION"),
@@ -269,8 +270,14 @@ impl Hash for CompilationKey {
 
 impl LoweredProgram {
     /// Encodes the complete compilation contract as a deterministic cache key, with its persistent encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] for a program without a target identity (refer to
+    /// [`LoweredProgram::required_identity`]), and [`CompilationError::EncodingFailed`] when the key cannot be encoded.
     pub(super) fn compilation_key(&self) -> Result<CompilationKey, Error> {
         let invocation = self.invocation();
+        let identity = self.required_identity()?;
         let encode = |module: &str, compilation_options: &[u8], positional_devices: bool| -> Result<Arc<[u8]>, Error> {
             let key = PersistentKey {
                 schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
@@ -279,7 +286,7 @@ impl LoweredProgram {
                 signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types())
                     .into_canonical(),
                 invocation: PersistentInvocation::encode(invocation, positional_devices)?,
-                identity: self.identity(),
+                identity,
             };
             let bytes = serde_json::to_vec(&key).map_err(|error| {
                 Error::Compilation(CompilationError::EncodingFailed {
@@ -290,7 +297,7 @@ impl LoweredProgram {
         };
         let compilation_options = canonical_compilation_options_bytes(invocation.compilation_options());
         let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
-        let positional_devices = self.identity().identifies_devices_by_position();
+        let positional_devices = identity.identifies_devices_by_position();
         let persistent_compilation_options =
             persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices);
         let location_free_digest = hex::encode(self.location_free_digest());
@@ -660,13 +667,26 @@ struct PersistentKey<'o> {
     identity: &'o TargetIdentity,
 }
 
-/// Applies input sharding declarations and optional executable bucketing, without inspecting runtime values.
+/// Applies input sharding declarations, automatic layout requests, and optional executable bucketing.
 fn normalize_dispatch_signature<T>(
     mut inputs: Vec<(Type, T)>,
     options: &Options,
     bucketing: Option<InputBoundBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
     apply_input_shardings(&mut inputs, options, |(r#type, _)| r#type)?;
+    // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the
+    // executable chooses its own input layout and converts each call's buffers to match.
+    for ((r#type, _), automatic) in inputs.iter_mut().zip(options.automatic_input_layouts()) {
+        if *automatic {
+            match r#type {
+                Type::Array(array) => *array = array.clone().with_layout(None),
+                Type::Reference(reference) => {
+                    *reference = ReferenceType::new(reference.referent().clone().with_layout(None))
+                }
+                Type::Dimension(_) => {}
+            }
+        }
+    }
     let bucketed = bucketing
         .map(|bucketing| bucket_dispatch_signature(inputs.iter_mut().map(|(r#type, _)| r#type), options, bucketing))
         .transpose()?;
@@ -764,10 +784,10 @@ mod tests {
         AddOperation, ArrayType, BatchAxis, BatchAxisSpecification, CompilationCacheDomain, CompilationDomain,
         CompilationTracer, Compile, CompiledFunction, CompiledFunctionDispatcher, Context, CustomCallOperation,
         DataType, Device, Dimension as CoreDimension, DimensionBounds, DimensionFromScalar, DimensionType,
-        DimensionValue, DimensionVariable, DynamicBroadcastOperation, LogicalMesh, Memory, MeshAxis, MeshAxisType,
-        PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder, ProgramBuilder,
-        Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding, ShardingDimension,
-        Sin, StaticShape, ValueProjection, batch_in_parent, differentiate_in_parent_at,
+        DimensionValue, DimensionVariable, DynamicBroadcastOperation, Layout, LogicalMesh, Memory, MeshAxis,
+        MeshAxisType, PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder,
+        ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding,
+        ShardingDimension, Sin, StaticShape, TiledLayout, ValueProjection, batch_in_parent, differentiate_in_parent_at,
     };
     use sha2::{Digest, Sha256};
 
@@ -1201,6 +1221,41 @@ mod tests {
             let (_, input_types, _) = Session::dispatch_signature(inputs, &options).unwrap();
             assert_eq!(input_types.as_ref(), std::slice::from_ref(&expected));
         }
+    }
+
+    #[test]
+    fn test_dispatch_signature_reuses_automatic_layout_across_input_storage_orders() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = Options::new(mesh.clone())
+            .with_automatic_input_layouts(vec![true])
+            .with_automatic_output_layouts(vec![true]);
+        let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, options.clone());
+        let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
+        let declared = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(row_major.clone());
+        let restricted: CompiledFunctionDispatcher<Session, (), Type, Type, _> =
+            session.jit_with_options(|(), x| Ok(x), options);
+        let restricted = restricted.with_staged_input_types(Some(Type::Array(declared))).unwrap();
+        let elements = [1f32, 2., 3., 4., 5., 6.];
+        for order in [[1, 0], [0, 1]] {
+            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), vec![]));
+            let r#type = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(layout);
+            let input =
+                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&elements)).unwrap();
+            // A separately declared staged type still checks the incoming array before layout normalization.
+            let admitted = restricted.execute((), Value::Array(input.clone()));
+            if input.layout() == Some(&row_major) {
+                assert!(program_array(&admitted.unwrap()).layout().is_some());
+            } else {
+                assert!(admitted.unwrap_err().to_string().contains("does not refine its declared staged type"));
+            }
+            let output = dispatcher.execute((), input).unwrap();
+            assert!(output.layout().is_some());
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), elements);
+        }
+        assert_eq!(dispatcher.statistics().dispatch_misses, 1);
+        assert_eq!(dispatcher.statistics().dispatch_hits, 1);
     }
 
     #[test]

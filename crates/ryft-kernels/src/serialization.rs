@@ -102,9 +102,9 @@
 //!
 //! Every document records its schema version, which is independent of the encoding version of
 //! [`KernelDefinition::semantic_key`], although every key contains the schema version of the records it was derived
-//! from. Deserializing a [`KernelSource`] decodes only the structure of the document,
-//! and [`KernelDefinition::from_source`] rejects any version other than the current one with
-//! [`KernelSerializationError::Schema`]. Any change to the produced records requires a new schema version.
+//! from. Deserializing a [`KernelSource`] decodes only the structure of the document. [`KernelDefinition::from_source`]
+//! rejects any version other than the current one with [`KernelSerializationError::Schema`]. After the first release,
+//! incompatible changes to existing records require a new schema version.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -136,12 +136,12 @@ use ryft_core::{
     ReductionKind, ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
     ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType,
     ReferenceWriteOperation, Region, RegionId, RemOperation, ReshapeOperation, ReverseOperation, RoundOperation,
-    RsqrtOperation, SaturatingSubOperation, ScatterMode, ScatterOperation, ScatterReductionKind, SelectOperation,
-    Shape, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation, SortDirection, SortOperation,
-    SortOrdering, SqrtOperation, StopGradientOperation, StridedLayout, SubOperation, TagOperation, TanOperation,
-    TanhOperation, Tile, TileDimension, TiledLayout, Tolerance, TransferToMemoryOperation, TransposeOperation, Type,
-    TypeError, TypeIdentityRenaming, Typed, UnreducedKind, UpdateSliceOperation, WhileOperation, XorOperation,
-    ZeroLikeOperation, ZeroOperation, validated_reference_access_descriptors,
+    RoundingMethod, RsqrtOperation, SaturatingSubOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
+    SelectOperation, Shape, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation, SortDirection,
+    SortOperation, SortOrdering, SqrtOperation, StopGradientOperation, StridedLayout, SubOperation, TagOperation,
+    TanOperation, TanhOperation, Tile, TileDimension, TiledLayout, Tolerance, TransferToMemoryOperation,
+    TransposeOperation, Type, TypeError, TypeIdentityRenaming, Typed, UnreducedKind, UpdateSliceOperation,
+    WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation, validated_reference_access_descriptors,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -1388,7 +1388,7 @@ enum WireOperation {
     /// Array [`CeilOperation`].
     Ceil,
 
-    /// Array [`RoundOperation`].
+    /// Array [`RoundOperation`] with ties rounded to even.
     Round,
 
     /// Array [`ComplexOperation`].
@@ -1731,6 +1731,9 @@ enum WireOperation {
         /// Selected axis.
         axis: usize,
     },
+
+    /// Array [`RoundOperation`] with ties rounded away from zero.
+    RoundAwayFromZero,
 
     /// Key-only record, which only key mode emits and deserialization never accepts.
     #[serde(skip_deserializing)]
@@ -3466,7 +3469,10 @@ impl Encoder {
             ArrayOperation::Erf(_) => WireOperation::Erf,
             ArrayOperation::Floor(_) => WireOperation::Floor,
             ArrayOperation::Ceil(_) => WireOperation::Ceil,
-            ArrayOperation::Round(_) => WireOperation::Round,
+            ArrayOperation::Round(operation) => match operation.rounding_method() {
+                RoundingMethod::ToNearestEven => WireOperation::Round,
+                RoundingMethod::AwayFromZero => WireOperation::RoundAwayFromZero,
+            },
             ArrayOperation::Not(_) => WireOperation::Not,
             ArrayOperation::And(_) => WireOperation::And,
             ArrayOperation::Or(_) => WireOperation::Or,
@@ -4232,6 +4238,9 @@ impl Decoder {
             WireOperation::Floor => ArrayOperation::Floor(FloorOperation::new()).into(),
             WireOperation::Ceil => ArrayOperation::Ceil(CeilOperation::new()).into(),
             WireOperation::Round => ArrayOperation::Round(RoundOperation::new()).into(),
+            WireOperation::RoundAwayFromZero => {
+                ArrayOperation::Round(RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero)).into()
+            }
             WireOperation::Complex => ArrayOperation::Complex(ComplexOperation::new()).into(),
             WireOperation::Real => ArrayOperation::Real(RealOperation::new()).into(),
             WireOperation::Imaginary => ArrayOperation::Imaginary(ImaginaryOperation::new()).into(),
@@ -5874,7 +5883,6 @@ mod tests {
             unary(ArrayOperation::Erf(ErfOperation::new())),
             unary(ArrayOperation::Floor(FloorOperation::new())),
             unary(ArrayOperation::Ceil(CeilOperation::new())),
-            unary(ArrayOperation::Round(RoundOperation::new())),
             (ArrayOperation::Complex(ComplexOperation::new()), vec![real.clone(), real.clone()], complex.clone()),
             (ArrayOperation::Real(RealOperation::new()), vec![complex.clone()], real.clone()),
             (ArrayOperation::Imaginary(ImaginaryOperation::new()), vec![complex.clone()], real.clone()),
@@ -5884,6 +5892,30 @@ mod tests {
         ] {
             assert_operations_roundtrip(&operation_definition(operation, input_types, vec![], output_type));
         }
+    }
+
+    #[test]
+    fn test_kernel_definition_serialize_rounding_methods() -> Result<(), Box<dyn std::error::Error>> {
+        let array_type = ArrayType::new_static(DataType::F32, [2]);
+        for (operation, tag) in [
+            (RoundOperation::new(), "Round"),
+            (RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero), "RoundAwayFromZero"),
+        ] {
+            let definition = operation_definition(
+                ArrayOperation::Round(operation),
+                vec![array_type.clone()],
+                vec![],
+                array_type.clone(),
+            );
+            // Existing sources and cache keys encode ties-to-even rounding with the unit variant `Round`.
+            for mode in [EncodingMode::Transport, EncodingMode::Key] {
+                let document = Encoder::new(mode).definition(&definition)?;
+                let instruction = &document.body.regions[document.body.entry].instructions[1];
+                assert_eq!(serde_json::to_value(&instruction.operation)?, serde_json::json!(tag));
+            }
+            assert_operations_roundtrip(&definition);
+        }
+        Ok(())
     }
 
     #[test]

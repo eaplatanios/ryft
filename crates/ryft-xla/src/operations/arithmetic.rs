@@ -26,10 +26,19 @@ impl LowerableOperation for SignOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
-        if output_types[0].data_type() == DataType::I1 {
+        let output_type = &output_types[0];
+        if matches!(output_type.data_type(), DataType::I1 | DataType::U1) {
             return Ok(vec![input]);
         }
-        lower_unary_arithmetic(context, input, &output_types[0], fp6_arithmetic_carrier, stable_hlo::sign)
+
+        if output_type.data_type().is_unsigned() {
+            // Unsigned sign is zero at zero and one for every positive value.
+            let one = lower_integer_splat_like(1, input, output_type, &mut context.block(), context.location())?;
+            let sign = context.block().append_operation(stable_hlo::minimum(input, one, context.location())?)?;
+            return Ok(vec![sign.result(0)?.as_ref()]);
+        }
+
+        lower_unary_arithmetic(context, input, output_type, fp6_arithmetic_carrier, stable_hlo::sign)
     }
 }
 
@@ -388,7 +397,7 @@ impl IntegerDivisionResult {
 }
 
 /// Returns the operand of a unary arithmetic operation after checking its signature.
-fn validate_unary_arithmetic_input<'b, 'c: 'b, 't: 'c>(
+pub(super) fn validate_unary_arithmetic_input<'b, 'c: 'b, 't: 'c>(
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[ArrayType],
     output_types: &[ArrayType],
@@ -400,7 +409,7 @@ fn validate_unary_arithmetic_input<'b, 'c: 'b, 't: 'c>(
 }
 
 /// Emits a unary operation at its arithmetic precision and rounds its result back to the declared data type.
-fn lower_unary_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: DetachedOp<'b, 'c, 't>>(
+pub(super) fn lower_unary_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: DetachedOp<'b, 'c, 't>>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     input: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
@@ -414,10 +423,20 @@ fn lower_unary_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: De
         let result = context.block().append_operation(operation(input, location)?)?;
         return Ok(vec![result.result(0)?.as_ref()]);
     }
-    let carrier_type = output_type.clone().with_data_type(carrier).lower(context.mlir_context(), location)?;
-    let converted = context.block().append_operation(stable_hlo::convert(input, carrier_type, location)?)?;
-    let result = context.block().append_operation(operation(converted.result(0)?.as_ref(), location)?)?;
-    Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), output_type)?])
+    let carrier_type = output_type.clone().with_data_type(carrier);
+    let converted = ConvertElementTypeOperation::new(carrier, false).lower(
+        context,
+        &[input],
+        std::slice::from_ref(output_type),
+        std::slice::from_ref(&carrier_type),
+    )?;
+    let result = context.block().append_operation(operation(converted[0], location)?)?;
+    ConvertElementTypeOperation::new(data_type, false).lower(
+        context,
+        &[result.result(0)?.as_ref()],
+        &[carrier_type],
+        std::slice::from_ref(output_type),
+    )
 }
 
 /// Returns the carrier for sign and negation. XLA's CPU backend needs an F32 input for these operations on FP6.
@@ -429,7 +448,7 @@ fn fp6_arithmetic_carrier(data_type: DataType) -> DataType {
 }
 
 /// Returns the StableHLO element type used for arithmetic on a logical Ryft data type.
-fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
+pub(super) fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
     match data_type {
         DataType::I1 => DataType::I8,
         DataType::U1 => DataType::U8,
@@ -446,7 +465,7 @@ fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
 }
 
 /// Splats an integer to the logical shape of an already normalized input.
-fn lower_integer_splat_like<'b, 'c: 'b, 't: 'c>(
+pub(super) fn lower_integer_splat_like<'b, 'c: 'b, 't: 'c>(
     value: i64,
     input: ValueRef<'b, 'c, 't>,
     carrier_type: &ArrayType,
@@ -543,33 +562,24 @@ mod tests {
     use indoc::indoc;
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
-        Abs, Accuracy, Add, ArrayOperation, ConvertElementType, Div, Instruction, Mul, Neg, Placeholder, Pow,
-        ProgramError, Rem, Rsqrt, SATURATING_SUB_OPERATION_NAME, SaturatingSub, Shape, Sqrt, Sub, Tolerance, Typed,
-        ZeroOperation, differentiate_at,
+        Abs, Accuracy, Add, ArrayOperation, ConvertElementType, DIV_OPERATION_NAME, Div, Instruction, MeshAxisType,
+        Mul, Neg, Placeholder, Placement, Pow, ProgramError, Rem, Rsqrt, SATURATING_SUB_OPERATION_NAME, SaturatingSub,
+        Shape, Sharding, Sign, Sqrt, Sub, Tolerance, TypeError, Typed, ZeroOperation, differentiate_at,
     };
 
     use crate::lowering::tests::{
-        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, lowered_unary_module,
-        unproject_plain_program,
+        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, lowered_binary_module,
+        lowered_unary_module, unproject_plain_program,
     };
-    use crate::sessions::tests::domain_mesh;
-    use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::sessions::tests::{domain_mesh, two_device_mesh};
+    use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
+    use crate::{
+        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+    };
 
     use super::*;
-
-    /// Lowers a binary operation over the given input data types and shapes to a rendered StableHLO module.
-    fn lowered_binary_module(
-        operation: impl Into<ArrayOperation<ArrayConstant>>,
-        inputs: [(DataType, &[usize]); 2],
-    ) -> Result<String, Error> {
-        let mut builder = ProgramBuilder::new();
-        let inputs = inputs.map(|(data_type, shape)| builder.add_input(ArrayType::new_static(data_type, shape)));
-        let output = builder.add_instruction(operation, Vec::new(), inputs.to_vec(), None)?[0];
-        let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-    }
 
     /// Executes saturating subtraction in the requested data types, broadcasting a single right-hand side value as a
     /// scalar. The executable accepts and returns I64 values so sub-byte arrays stay on device. For U64, negative I64
@@ -616,16 +626,45 @@ mod tests {
 
     #[test]
     fn test_sign_operation_lower_one_bit() -> Result<(), Error> {
-        assert_eq!(
-            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::I1, vec![4])?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<4xi1>) -> tensor<4xi1> {
-                    return %arg0 : tensor<4xi1>
-                  }
-                }
-            "},
-        );
+        for data_type in [DataType::I1, DataType::U1] {
+            assert_eq!(
+                lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), data_type, vec![4])?,
+                indoc! {"
+                    module {
+                      func.func @main(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+                        return %arg0 : tensor<4xi1>
+                      }
+                    }
+                "},
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sign_operation_lower_unsigned() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let narrow = replicated_array(&session, &mesh, DataType::U2, &[3], &[0, 1, 3]);
+        assert_eq!(narrow.sign()?.copy_to_host_bytes()?, [0, 1, 1]);
+        let input = replicated_array(&session, &mesh, DataType::U64, &[3], &values_to_bytes(&[0u64, 1, u64::MAX]));
+        assert_eq!(input.sign()?.copy_to_host()?.elements::<u64>()?, [0, 1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sign_operation_lower_complex_differentiation() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let point = Complex::new(0.0f32, 2.0);
+        let zero = Complex::new(0.0, 0.0);
+        let input = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&[point, zero]));
+        let directions = [Complex::new(1.0f32, 2.0); 2];
+        let tangent = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&directions));
+        let (_, result) = differentiate_at(input).jvp(tangent, |z| z.sign())?;
+        assert_eq!(result.copy_to_host()?.elements::<Complex<f32>>()?, [Complex::new(0.5, 0.0), zero]);
         Ok(())
     }
 
@@ -895,6 +934,34 @@ mod tests {
     }
 
     #[test]
+    fn test_div_operation_lower_integer_partial_sums() -> Result<(), Error> {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let pending = replicated.clone().with_unreduced_axes(["x"])?;
+        let reduced = replicated.with_reduced_axes(["x"])?;
+        let r#type = ArrayType::new_static(DataType::I8, [2]);
+        let contributions = [1u8, 64];
+        let shards = mesh.devices().iter().map(|device| (device.id(), &contributions));
+        let numerator = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(pending), shards)?;
+        let denominator = Array::from_host_buffer(&session, r#type, mesh.clone(), Some(reduced.clone()), &[2u8, 2])?;
+        let float_denominator = denominator.convert_element_type(DataType::F32)?;
+        let error = ProgramError::Type(TypeError::invalid(format!(
+            "`{DIV_OPERATION_NAME}` requires the sum of an integer numerator to be completed before division",
+        )));
+        assert_eq!(numerator.div(&denominator).err(), Some(error.clone()));
+        assert_eq!(numerator.div(&float_denominator).err(), Some(error));
+
+        // 1 + 1 survives integer division by two only after the sum. 64 + 64 must wrap to -128 in I8 even when
+        // division then promotes it to F32.
+        let numerator = numerator.to_placement(&session, Placement::new(mesh, reduced)?)?;
+        assert_eq!(numerator.div(&denominator)?.copy_to_host()?.elements::<i8>()?, [1, -64]);
+        assert_eq!(numerator.div(&float_denominator)?.copy_to_host()?.elements::<f32>()?, [1.0, -64.0]);
+        Ok(())
+    }
+
+    #[test]
     fn test_rem_operation_lower() -> Result<(), Error> {
         assert_eq!(
             lowered_binary_module(RemOperation::new(), [(DataType::F32, &[4]); 2])?,
@@ -924,6 +991,64 @@ mod tests {
                   }
                 }
             "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pow_operation_lower_integer_exponent() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let bases = replicated_array(&session, &mesh, DataType::F32, &[2, 1], &values_to_bytes(&[-1.0f32, -2.0]));
+        let exponents =
+            replicated_array(&session, &mesh, DataType::I64, &[1, 2], &values_to_bytes(&[-3i64, (1 << 24) + 1]));
+
+        // Convert the I64 exponent to F32 before power and broadcast the two axes independently.
+        let result = bases.pow(&exponents)?.copy_to_host()?;
+        assert_eq!(result.r#type().static_dimensions(), Some(vec![2, 2]));
+        assert_eq!(result.elements::<f32>()?, [-1.0, 1.0, -0.125, f32::INFINITY]);
+
+        // The pole at complex zero gives two NaNs. Positive real infinity retains its zero imaginary component.
+        let bases = [Complex::new(0f32, 0.0), Complex::new(f32::INFINITY, -0.0)];
+        let bases = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&bases));
+        let exponents = replicated_array(&session, &mesh, DataType::I32, &[2], &values_to_bytes(&[-1i32, 2]));
+        let values = bases.pow(&exponents)?.copy_to_host()?.elements::<Complex<f32>>()?;
+        assert!(values[0].re.is_nan() && values[0].im.is_nan());
+        assert_eq!(values[1].re, f32::INFINITY);
+        assert_eq!(values[1].im.to_bits(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_pow_operation_lower_integer_exponent_dynamic_derivative() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let base = builder.add_input(ArrayType::scalar(DataType::F64));
+        let shape = Shape::new(vec![dynamic_dimension("n", Some(4))]);
+        let exponents = builder.add_input(ArrayType::new(DataType::I32, shape));
+        let power = builder.add_instruction(PowOperation::new(), Vec::new(), vec![base, exponents], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![power],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
+        let derivative = unproject_plain_program(program.jvp()?);
+
+        // A scalar coefficient must retain its negative zero as it replicates to the exponent's runtime extent.
+        // At -0 the derivatives of x^-2 and x^-1 have opposite infinity signs.
+        let inputs = [
+            MixedValue::Array(vec![-0.0], Vec::new()),
+            MixedValue::Integers(vec![-2, -1, 42], vec![3]),
+            MixedValue::Array(vec![1.0], Vec::new()),
+        ];
+        assert_eq!(
+            execute_mixed_program(execution_client(), &derivative, &inputs, &[2])?,
+            [
+                MixedValue::Array(vec![f64::INFINITY, f64::NEG_INFINITY], vec![2]),
+                MixedValue::Array(vec![f64::INFINITY, f64::NEG_INFINITY], vec![2]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(2),
+            ],
         );
         Ok(())
     }

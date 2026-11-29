@@ -29,14 +29,13 @@ use ryft_pjrt::protos::{CompilationOptions, DeviceAssignment};
 use ryft_pjrt::{BufferType, LoadOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::compilation::CompilationError;
 use crate::compilation::keys::COMPILER_IDENTITY;
 use crate::compilation::options::persistent_compilation_options_bytes;
-use crate::compilation::programs::{
-    CompiledProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, TargetIdentity,
-};
-use crate::execution::{ExecutionPlan, flatten_device_assignment};
+use crate::compilation::programs::{CompiledProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment};
+use crate::compilation::{CompilationError, ProgramBoundarySide};
+use crate::execution::flatten_device_assignment;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
+use crate::sessions::targets::TargetIdentity;
 use crate::{Error, RuntimeRequirement, Session, Target, normalize_runtime_requirements};
 
 // TODO(eaplatanios): Review this module.
@@ -493,6 +492,14 @@ pub(super) struct PersistentInvocation {
     /// Donation flags for public inputs.
     donation_flags: Vec<bool>,
 
+    /// Public inputs whose physical layout the compiler chooses, or empty when none is requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic_input_layouts: Vec<bool>,
+
+    /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    automatic_output_layouts: Vec<bool>,
+
     /// Array input shardings in executable order.
     expected_input_shardings: Vec<PersistentSharding>,
 
@@ -533,6 +540,8 @@ impl PersistentInvocation {
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
             platform_index: boundary_mapping.platform_index_input_index().is_some(),
             donation_flags: invocation.donation_flags().to_vec(),
+            automatic_input_layouts: invocation.automatic_input_layouts().to_vec(),
+            automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
             expected_input_shardings: invocation
                 .expected_input_shardings()
                 .iter()
@@ -627,6 +636,18 @@ impl PersistentInvocation {
         if capture_count > input_types.len() || self.donation_flags.len() != input_types.len() - capture_count {
             return Err(invalid("capture or donation metadata has an invalid arity".into()));
         }
+        let automatic_input_layouts = decode_automatic_layouts(
+            self.automatic_input_layouts,
+            &input_types[capture_count..],
+            ProgramBoundarySide::Input,
+        )
+        .map_err(invalid)?;
+        let automatic_output_layouts = decode_automatic_layouts(
+            self.automatic_output_layouts,
+            &output_types[..output_count],
+            ProgramBoundarySide::Output,
+        )
+        .map_err(invalid)?;
         for &input_index in &reference_state_input_indices {
             let input_type = &input_types[input_index];
             if input_type.static_shape().is_some() {
@@ -739,6 +760,13 @@ impl PersistentInvocation {
                 )));
             }
             if let Some(output_index) = state.output_index() {
+                if let ReferenceSource::Input { index } = state.source()
+                    && automatic_input_layouts.get(index) == Some(&true)
+                {
+                    return Err(invalid(format!(
+                        "mutated reference-state input {input_index} requests an automatic layout"
+                    )));
+                }
                 boundary_mapping.output_mapping()[output_index]
                     .ok_or_else(|| invalid("reference-state output is erased from the executable boundary".into()))?;
                 let output_type = &output_types[output_index];
@@ -754,25 +782,53 @@ impl PersistentInvocation {
             }
         }
 
-        Ok(Some(InvocationMetadata::new(
-            compilation_options,
-            input_types.into(),
-            output_types.into(),
-            output_count,
-            capture_count,
-            reference_states.into(),
-            boundary_mapping,
-            runtime_requirements.into(),
-            self.donation_flags.into(),
-            expected_input_shardings.into(),
-            output_shardings.into(),
-            None,
-            self.committed_outputs.into(),
-            output_device_assignment,
-            mesh,
-            self.kernel_execution_facts,
-        )))
+        Ok(Some(
+            InvocationMetadata::new(
+                compilation_options,
+                input_types.into(),
+                output_types.into(),
+                output_count,
+                capture_count,
+                reference_states.into(),
+                boundary_mapping,
+                runtime_requirements.into(),
+                self.donation_flags.into(),
+                expected_input_shardings.into(),
+                output_shardings.into(),
+                None,
+                self.committed_outputs.into(),
+                output_device_assignment,
+                mesh,
+                self.kernel_execution_facts,
+            )
+            .with_automatic_layouts(automatic_input_layouts.into(), automatic_output_layouts.into()),
+        ))
     }
+}
+
+/// Decodes the layout requests of the public inputs or outputs of a persisted executable or exported function.
+pub(crate) fn decode_automatic_layouts(
+    flags: Vec<bool>,
+    types: &[ArrayType],
+    side: ProgramBoundarySide,
+) -> Result<Vec<bool>, String> {
+    if !flags.is_empty() && flags.len() != types.len() {
+        return Err(format!("the automatic {side} layout flags do not match the public {side} count"));
+    }
+    for (index, (&automatic, r#type)) in flags.iter().zip(types).enumerate() {
+        if !automatic {
+            continue;
+        }
+        if r#type.layout().is_some() {
+            return Err(format!("public {side} {index} requests both an automatic layout and an explicit layout"));
+        }
+        if side == ProgramBoundarySide::Output && r#type.rank() > 1 && r#type.static_shape().is_none() {
+            return Err(format!(
+                "public output {index} requests an automatic layout for a dynamic shape of rank greater than one"
+            ));
+        }
+    }
+    Ok(if flags.contains(&true) { flags } else { Vec::new() })
 }
 
 /// Converts executable slot indices from an in-memory boundary mapping to their stable persistent representation.
@@ -862,15 +918,21 @@ impl Session {
     /// Taking the options is safe, because they differ from the stored ones only in which devices they assign and in
     /// options that do not change generated code, so a restored executable also stops writing the diagnostics that its
     /// writer requested. On the other platforms the compared meshes are equal, so nothing changes but the options.
+    ///
+    /// A `program` without a target identity (refer to [`LoweredProgram::required_identity`]) cannot be compiled by
+    /// this process, so restoring an executable for it fails with
+    /// [`ProgramError::UnsupportedOperation`](ryft_core::ProgramError::UnsupportedOperation) before the envelope is
+    /// read.
     pub(crate) fn restore_compiled_program(
         &self,
         program: &LoweredProgram,
         bytes: &[u8],
     ) -> Result<Option<CompiledProgram>, Error> {
+        let identity = program.required_identity()?;
         let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
             return Ok(None);
         };
-        if *program.identity() != metadata.identity {
+        if *identity != metadata.identity {
             return Ok(None);
         }
         let positional_devices = metadata.identity.identifies_devices_by_position();
@@ -1000,18 +1062,13 @@ impl Session {
         {
             return Ok(None);
         }
-        let plan = ExecutionPlan::new(
-            &executable,
-            invocation.input_types(),
-            invocation.all_output_types(),
-            invocation.output_shardings(),
-            boundary_mapping,
-            invocation.donation_flags(),
-            invocation.capture_count(),
-            invocation.mesh(),
-        )?;
         let compilation_duration = metadata.compilation_duration_nanoseconds.map(Duration::from_nanos);
-        Ok(Some(CompiledProgram::from_persisted_parts(executable, invocation, identity, compilation_duration, plan)))
+        Ok(Some(CompiledProgram::from_loaded_executable(
+            executable,
+            invocation,
+            identity.into(),
+            compilation_duration,
+        )?))
     }
 }
 
@@ -1607,7 +1664,7 @@ mod tests {
         replicated_vector_type,
     };
     use crate::tests::{cpu_client, values_to_bytes};
-    use crate::{Array, Constant, Error, FromPjrt, Operation, Session, Type, Value, with_captured_prints};
+    use crate::{Array, Constant, Error, FromPjrt, Operation, Session, ToPjrt, Type, Value, with_captured_prints};
 
     use super::*;
 
@@ -2007,6 +2064,61 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_program_serialize_round_trips_automatic_layouts() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let staged = StagedFunction::<Session, Type, Type>::stage(
+            |_, _, input| Ok(input),
+            vec![],
+            Type::Array(ArrayType::new_static(DataType::F32, [2, 3])),
+            Options::new(mesh.clone())
+                .with_automatic_input_layouts(vec![true])
+                .with_automatic_output_layouts(vec![true]),
+        )
+        .unwrap();
+        let lowered = staged.lower(&session).unwrap();
+        // Select column-major through PJRT options so the test detects substituting the CPU default on restore.
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        let shape = ryft_pjrt::BufferSpecification::with_layout(BufferType::F32, [2, 3], layout.to_pjrt().unwrap())
+            .proto()
+            .unwrap();
+        let lowered = lowered.lowered_program().clone();
+        let mut options = lowered.compilation_options().clone();
+        options.argument_layouts = vec![shape.clone()];
+        options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
+        let compiled = session.compile_program(&lowered.with_compilation_options(options)).unwrap();
+        let bytes = compiled.serialize().unwrap().unwrap();
+        let restored = session.load_compiled_program(&bytes).unwrap().unwrap();
+        assert_eq!(restored.invocation().automatic_input_layouts(), &[true]);
+        assert_eq!(restored.invocation().automatic_output_layouts(), &[true]);
+        assert!(restored.invocation().output_types()[0].layout().is_none());
+        assert_eq!(restored.output_types()[0].layout(), Some(&layout));
+        assert_eq!(restored.output_types(), compiled.output_types());
+        let values = [1f32, 2., 3., 4., 5., 6.];
+        let input = Array::from_host_buffer(
+            &session,
+            ArrayType::new_static(DataType::F32, [2, 3]),
+            mesh,
+            None,
+            values_to_bytes(&values),
+        )
+        .unwrap();
+        let outputs = session.execute(&restored, vec![Value::Array(input)]).unwrap();
+        let result = program_array(&outputs[0]);
+        assert_eq!(result.layout(), Some(&layout));
+        assert_eq!(result.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+
+        let (mut record, executable) = decode_envelope(&bytes);
+        record.invocation.automatic_input_layouts.push(false);
+        assert!(matches!(
+            session.load_compiled_program(&encode_envelope(&record, executable)),
+            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
+                if reason == "the automatic input layout flags do not match the public input count",
+        ));
+    }
+
+    #[test]
     fn test_compiled_program_serialize_round_trips_committed_outputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
@@ -2328,6 +2440,15 @@ mod tests {
         };
         let (_, executable) = decode_envelope(&bytes);
         let corrupt = |metadata: PersistentExecutableMetadata| encode_envelope(&metadata, executable);
+        let mut mutated_public_input = decode_envelope(&bytes).0;
+        mutated_public_input.invocation.reference_states[0].logical_output_index = None;
+        mutated_public_input.invocation.reference_states[1].logical_output_index = Some(1);
+        mutated_public_input.invocation.automatic_input_layouts = vec![true];
+        assert!(matches!(
+            session.load_compiled_program(&corrupt(mutated_public_input)),
+            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
+                if reason == "mutated reference-state input 1 requests an automatic layout",
+        ));
         let mut metadata = decode_envelope(&bytes).0;
         assert_eq!(metadata.invocation.reference_states[0].source, PersistentReferenceSource::Capture { index: 0 });
         assert_eq!(metadata.invocation.reference_states[1].source, PersistentReferenceSource::PublicInput { index: 0 });

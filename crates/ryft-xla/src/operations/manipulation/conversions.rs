@@ -1,6 +1,6 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, CAST_OPERATION_NAME, CONVERT_ELEMENT_TYPE_OPERATION_NAME, CastOperation, CastType,
+    ArrayType, CAST_OPERATION_NAME, CONVERT_ELEMENT_TYPE_OPERATION_NAME, CastOperation, CastType, ComparisonDirection,
     ConvertElementTypeOperation, DataType, Dimension, MeshAxisType, ProgramError, ReducePrecisionOperation,
     ReductionKind, Shape, Sharding,
 };
@@ -12,6 +12,7 @@ use ryft_mlir::{
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{lower_dependency_barrier, lower_type_relationship_checks};
 use crate::operations::broadcast_scalar_like;
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
 use crate::operations::extrema::FloatExtremumForm;
@@ -48,6 +49,15 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 context.mlir_context(),
                 context.location(),
             )?]);
+        }
+
+        if input_data_type == DataType::BF16 && matches!(output_data_type, DataType::F64 | DataType::C128) {
+            input =
+                lower_bf16_to_f64(input, input_type, &mut context.block(), context.mlir_context(), context.location())?;
+            if output_data_type == DataType::F64 {
+                return Ok(vec![input]);
+            }
+            input_data_type = DataType::F64;
         }
 
         // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests
@@ -538,10 +548,57 @@ fn cast_changes_explicit_placement(input_type: &ArrayType, output_type: &ArrayTy
     }
 }
 
+/// Widens BF16 to F64 exactly, including subnormals that a native conversion through F32 can flush to zero.
+pub(in crate::operations) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
+    input: ValueRef<'b, 'c, 't>,
+    input_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let bits_type = input_type.clone().with_data_type(DataType::U16);
+    let bits_tensor = bits_type.lower(mlir_context, location)?;
+    let output_type = input_type.clone().with_data_type(DataType::F64);
+    let output_tensor = output_type.lower(mlir_context, location)?;
+    let native = block.append_operation(stable_hlo::convert(input, output_tensor, location)?)?.result(0)?.as_ref();
+
+    // A BF16 subnormal has magnitude equal to its seven fraction bits times 2^-133. Read the bits as integers
+    // before any floating-point arithmetic, and reapply the sign to preserve negative subnormals and negative zero.
+    let bits = block
+        .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let absolute = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
+    let magnitude = block
+        .append_operation(stable_hlo::bitcast_convert(absolute, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let smallest_normal = ArrayType::scalar(DataType::U16).lower_i64_splat(128, block, location)?;
+    let smallest_normal = broadcast_scalar_like(smallest_normal, magnitude, &bits_type, block, location)?;
+    let subnormal = ComparisonDirection::LessThan.lower_comparison(magnitude, smallest_normal, block, location)?;
+    let negative = ComparisonDirection::NotEqual.lower_comparison(bits, magnitude, block, location)?;
+    let fraction = block
+        .append_operation(stable_hlo::convert(magnitude, output_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let unit = ArrayType::scalar(DataType::F64).lower_f64_splat(2f64.powi(-133), block, location)?;
+    let unit = broadcast_scalar_like(unit, fraction, &output_type, block, location)?;
+    let scaled = block.append_operation(stable_hlo::multiply(fraction, unit, location)?)?.result(0)?.as_ref();
+    let negated = block.append_operation(stable_hlo::negate(scaled, location)?)?.result(0)?.as_ref();
+    let signed = block
+        .append_operation(stable_hlo::select(negative, negated, scaled, location)?)?
+        .result(0)?
+        .as_ref();
+    Ok(block
+        .append_operation(stable_hlo::select(subnormal, signed, native, location)?)?
+        .result(0)?
+        .as_ref())
+}
+
 /// Preserves rounding information in an intermediate `f32` before conversion to a lower precision float.
 /// An inexact intermediate is truncated toward zero and its low significand bit is set, preventing a second
 /// nearest-even rounding from mistaking a value adjacent to a destination midpoint for the midpoint itself.
-fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
+pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
     input_type: &ArrayType,
     block: &mut BlockRef<'b, 'c, 't>,
@@ -1252,6 +1309,34 @@ mod tests {
             let output = input.convert_element_type(data_type).unwrap();
             assert_eq!(output.copy_to_host_bytes().unwrap(), values_to_bytes(&expected), "{data_type}");
         }
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_lower_bf16_to_f64_components() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let unit = 2f64.powi(-133);
+        let inputs = [0u16, 0x0001, 0x007f, 0x0080, 0x8000, 0x8001, 0x807f, 0x8080, 0x7f80, 0xff80];
+        let expected = [
+            0.0,
+            unit,
+            127.0 * unit,
+            128.0 * unit,
+            -0.0,
+            -unit,
+            -127.0 * unit,
+            -128.0 * unit,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[inputs.len()], &values_to_bytes(&inputs));
+        assert_eq!(input.convert_element_type(DataType::F64)?.copy_to_host_bytes()?, values_to_bytes(&expected));
+        assert_eq!(
+            input.convert_element_type(DataType::C128)?.copy_to_host_bytes()?,
+            values_to_bytes(&expected.map(|real| [real, 0.0])),
+        );
+        Ok(())
     }
 
     #[test]
