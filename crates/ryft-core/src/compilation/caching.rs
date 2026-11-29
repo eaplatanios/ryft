@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -176,6 +176,13 @@ pub enum CompilationStep {
         outcome: CompilationStepOutcome,
     },
 
+    /// Evicted the least recently used entries of persistent storage after a successful write brought its size above
+    /// the configured cap. Writes that leave the storage within its cap emit no such events.
+    PersistentEviction {
+        /// Completion result of the eviction. A failure leaves the written artifact in place.
+        outcome: CompilationStepOutcome,
+    },
+
     /// Invoked the backend producer to compile a program after reuse attempts were exhausted.
     BackendCompilation {
         /// Completion result of the producer invocation.
@@ -217,7 +224,8 @@ pub struct CompilationCacheStatistics {
     /// Lookups restored from a validated persistent cache entry.
     pub persistent_hits: u64,
 
-    /// Persistent read, write, serialization, and deserialization failures, none of which fails a compilation.
+    /// Persistent read, write, eviction, serialization, and deserialization failures, none of which fails a
+    /// compilation.
     pub persistent_errors: u64,
 
     /// Lookups restored from a distributed artifact exchange.
@@ -1026,7 +1034,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     ) -> Option<(Arc<C::CompiledProgram>, Vec<u8>)> {
         let lookup_start = Instant::now();
         let (outcome, restored) = match disk_cache.get(digest) {
-            Ok(Some(bytes)) => match domain.deserialize_program(bytes.as_slice()) {
+            Ok(Some(bytes)) => match domain.deserialize_program(program, bytes.as_slice()) {
                 Ok(Some(restored)) => match domain.reuse_cached_program(program, Arc::new(restored)) {
                     Ok(restored) => (CompilationLookupOutcome::Hit, Some((restored, bytes))),
                     Err(_) => (CompilationLookupOutcome::Miss(CompilationMissReason::Incompatible), None),
@@ -1113,7 +1121,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                 return Ok(None);
             }
         };
-        match domain.deserialize_program(bytes.as_slice()) {
+        match domain.deserialize_program(program, bytes.as_slice()) {
             Ok(Some(received)) => {
                 let received = match domain.reuse_cached_program(program, Arc::new(received)) {
                     Ok(received) => received,
@@ -1222,8 +1230,9 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
 
     /// Compiles `program` through `domain` and publishes it to configured caches and the artifact exchange. The
     /// persistent tier is written only by the exchange leader (or by every process when no exchange is active), and
-    /// only when the compilation meets the write thresholds of the [`DiskCache`]. The exchange leader publishes the
-    /// serialized program, or a terminal failure whenever it cannot, so that followers stop waiting.
+    /// only when the compilation meets the write thresholds of the [`DiskCache`]. A successful write is followed by the
+    /// eviction of the least recently used entries when the [`DiskCache`] has a size cap. The exchange leader publishes
+    /// the serialized program, or a terminal failure whenever it cannot, so that followers stop waiting.
     fn compile_and_publish(
         &self,
         domain: &C,
@@ -1293,11 +1302,36 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                             }
                         }
                     };
+
+                    let stored = outcome == CompilationStepOutcome::Succeeded;
                     self.record_event(CompilationEvent {
                         step: CompilationStep::PersistentStore { outcome },
                         duration: serialization_start.elapsed(),
                     });
+
+                    // Eviction runs only after the entry is published, and its failure leaves that entry in place.
+                    if stored {
+                        let eviction_start = Instant::now();
+                        let outcome = match disk_cache.evict_to_capacity(&disk_cache.entry_path(digest)) {
+                            Ok(false) => None,
+                            Ok(true) => Some(CompilationStepOutcome::Succeeded),
+                            Err(error) => {
+                                self.statistics.persistent_errors.fetch_add(1, Ordering::Relaxed);
+                                Some(CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                                    message: error.to_string(),
+                                }))
+                            }
+                        };
+
+                        if let Some(outcome) = outcome {
+                            self.record_event(CompilationEvent {
+                                step: CompilationStep::PersistentEviction { outcome },
+                                duration: eviction_start.elapsed(),
+                            });
+                        }
+                    }
                 }
+
                 if let Some(exchange) = leader_exchange {
                     self.publish_to_exchange(exchange, bytes.as_slice())?;
                 }
@@ -1312,6 +1346,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         duration,
                     });
                 }
+
                 if let Some(exchange) = leader_exchange {
                     let message = "domain does not support compiled program serialization";
                     self.record_event(CompilationEvent {
@@ -1337,6 +1372,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         duration,
                     });
                 }
+
                 if let Some(exchange) = leader_exchange {
                     self.statistics.exchange_errors.fetch_add(1, Ordering::Relaxed);
                     self.record_event(CompilationEvent {
@@ -1345,10 +1381,13 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         },
                         duration,
                     });
+
                     self.publish_failure_to_exchange(exchange, cause, message.as_str());
+
                     if !self.artifact_exchange_policy.permits_local_fallback() {
                         return Err(error);
                     }
+
                     self.statistics.exchange_fallbacks.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -1474,8 +1513,9 @@ const DEFAULT_MINIMUM_ENTRY_SIZE: usize = 0;
 /// miss.
 ///
 /// When constructed via [`DiskCache::with_max_bytes`] or with the [`DiskCache::MAX_BYTES_ENV_VAR`] environment variable
-/// set, the cache evicts the least recently written entries after each write to keep its footprint on disk under the
-/// configured cap. Caches opened via [`DiskCache::open`] have no cap.
+/// set, the cache evicts the least recently used entries after each write to keep its footprint on disk under the
+/// configured cap. Every successful read refreshes the modification time of its entry, best effort, so that entries are
+/// evicted by their most recent read or write. Caches opened via [`DiskCache::open`] have no cap.
 ///
 /// Wire one into a [`CompilationCache`] via [`CompilationCache::with_disk_cache`] or
 /// [`CompilationCache::with_disk_cache_from_env`].
@@ -1489,8 +1529,8 @@ pub struct DiskCache {
     write_counter: AtomicU64,
 
     /// Optional cap on the size of the cached entries on disk, in bytes. [`None`] disables eviction entirely. When set,
-    /// the cache evicts the least recently written entries after each successful write to keep the total under the
-    /// cap, always preserving the entry that was just written.
+    /// the cache evicts the least recently used entries after each successful write to keep the total under the cap,
+    /// always preserving the entry that was just written.
     max_bytes: Option<u64>,
 
     /// Minimum compilation duration required before a newly compiled program is persisted.
@@ -1519,8 +1559,8 @@ impl DiskCache {
         Self::open_with_max_bytes(directory, None)
     }
 
-    /// Opens a [`DiskCache`] rooted at `directory` whose entries are evicted, least recently written first, after each
-    /// write that brings the size of the cache on disk above `max_bytes`.
+    /// Opens a [`DiskCache`] rooted at `directory` whose entries are evicted, least recently used first, after each
+    /// write that brings the size of the cache on disk above `max_bytes`. Reads and writes both count as uses.
     ///
     /// The most recently written entry is always preserved, even if it alone exceeds `max_bytes`, so that callers
     /// always observe their own writes on the immediately following read.
@@ -1538,7 +1578,7 @@ impl DiskCache {
     /// [`RYFT_COMPILATION_CACHE_MAX_BYTES`](Self::MAX_BYTES_ENV_VAR) is also set, the resulting cache is
     /// capped as if it were opened via [`Self::with_max_bytes`].
     ///
-    /// # Errors
+    /// # Error
     ///
     /// Returns an [`std::io::ErrorKind::InvalidInput`] error when the size cap variable does not hold an unsigned
     /// 64-bit integer, and the errors of [`Self::open`] when the directory cannot be opened.
@@ -1618,7 +1658,9 @@ impl DiskCache {
 
     /// Atomically writes a checksummed auxiliary payload that a backend associates with `key` in `namespace`. Payloads
     /// larger than 64 MiB are rejected. Readers observe either the prior complete entry or the new complete entry
-    /// across crashes and concurrent processes.
+    /// across crashes and concurrent processes. When a size cap is configured, the least recently used entries are then
+    /// evicted. The write succeeds once the new entry is published, so eviction failures are ignored and leave the
+    /// remaining entries for a later eviction.
     pub fn put_auxiliary(&self, namespace: &str, key: &[u8], data: &[u8]) -> std::io::Result<()> {
         if data.len() > MAXIMUM_AUXILIARY_ENTRY_SIZE {
             return Err(std::io::Error::new(
@@ -1626,8 +1668,14 @@ impl DiskCache {
                 "persistent auxiliary payload exceeds the 64 MiB limit",
             ));
         }
+
         let digest = Self::auxiliary_digest(namespace, key);
-        self.write_entry(&self.auxiliary_entry_path(&digest), &digest, AUXILIARY_EXTENSION, data)
+        let path = self.auxiliary_entry_path(&digest);
+        self.write_entry(&path, &digest, AUXILIARY_EXTENSION, data)?;
+
+        // Eviction is best effort because the published entry is already visible to readers.
+        self.evict_to_capacity(&path).ok();
+        Ok(())
     }
 
     /// Opens a [`DiskCache`] rooted at `directory` with an optional size cap and the default write thresholds.
@@ -1650,9 +1698,9 @@ impl DiskCache {
     }
 
     /// Atomically writes `data` to the cache under `digest`, so that a partial write or process crash can never leave
-    /// a half-written entry visible to other readers. After a successful write, evicts the least recently written
-    /// entries when a size cap is configured. Returns any write, synchronization, rename, cleanup, or eviction failure
-    /// explicitly. The compilation cache records such failures before degrading to an in-memory result.
+    /// a half-written entry visible to other readers. Returns any write, synchronization, rename, or cleanup failure
+    /// explicitly. The compilation cache records such failures before degrading to an in-memory result, and evicts
+    /// entries via [`Self::evict_to_capacity`] after a successful write.
     fn put(&self, digest: &DiskCacheDigest, data: &[u8]) -> std::io::Result<()> {
         self.write_entry(&self.entry_path(digest), digest, EXECUTABLE_EXTENSION, data)
     }
@@ -1698,7 +1746,9 @@ impl DiskCache {
         DiskCacheDigest { bytes: hasher.finalize().into() }
     }
 
-    /// Reads and validates the entry at `path` for `digest`, returning `Ok(None)` when it does not exist.
+    /// Reads and validates the entry at `path` for `digest`, returning `Ok(None)` when it does not exist. A valid entry
+    /// then has its modification time refreshed, which marks it as recently used for eviction. That refresh is best
+    /// effort, so reads still succeed on read-only filesystems and for entries owned by other users.
     ///
     /// # Parameters
     ///
@@ -1719,11 +1769,11 @@ impl DiskCache {
         let mut envelope = Vec::new();
         match maximum_payload_size {
             None => {
-                GzDecoder::new(file).read_to_end(&mut envelope)?;
+                GzDecoder::new(&file).read_to_end(&mut envelope)?;
             }
             Some(maximum_payload_size) => {
                 let maximum_envelope_size = ENTRY_HEADER_LENGTH + maximum_payload_size;
-                GzDecoder::new(file).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
+                GzDecoder::new(&file).take(maximum_envelope_size as u64 + 1).read_to_end(&mut envelope)?;
                 if envelope.len() > maximum_envelope_size {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -1799,13 +1849,16 @@ impl DiskCache {
             ));
         }
 
+        // A failed refresh only makes this entry an earlier eviction candidate, so it never fails the read.
+        file.set_modified(SystemTime::now()).ok();
+
         Ok(Some(payload.to_vec()))
     }
 
-    /// Atomically writes `data` as the entry at `path` for `digest` and then evicts older entries when a size cap is
-    /// configured. The entry is first written gzip-compressed to an exclusively created temporary file, synchronized,
-    /// and then renamed over `path`, so that readers observe either the prior complete entry or the new complete entry.
-    /// The temporary file is removed when any step before the rename fails.
+    /// Atomically writes `data` as the entry at `path` for `digest`. The entry is first written gzip-compressed to an
+    /// exclusively created temporary file, synchronized, and then renamed over `path`, so that readers observe either
+    /// the prior complete entry or the new complete entry. The temporary file is removed when any step before the
+    /// rename fails.
     fn write_entry(&self, path: &Path, digest: &DiskCacheDigest, extension: &str, data: &[u8]) -> std::io::Result<()> {
         let (temporary_path, temporary_file) = self.temporary_entry(digest, extension)?;
         let write_result = (|| -> std::io::Result<()> {
@@ -1834,52 +1887,88 @@ impl DiskCache {
         if let Err(error) = write_result.and_then(|()| fs::rename(&temporary_path, path)) {
             return Self::remove_temporary_entry(&temporary_path, error);
         }
+        Ok(())
+    }
 
-        // Evict only after the atomic rename succeeds. Count completed executable and auxiliary entries,
-        // leaving temporary files alone because another process may still be writing them.
-        if let Some(max_bytes) = self.max_bytes {
-            let mut total_bytes = 0u64;
-            let mut candidates = Vec::new();
-            for entry in fs::read_dir(&self.directory)? {
-                let entry = entry?;
-                let entry_path = entry.path();
-                if !Self::is_entry_path(&entry_path) {
+    /// Evicts the least recently used entries until the size of the cache on disk is within its cap, always preserving
+    /// the entry at `preserved`, even when it alone exceeds the cap. Recency is the modification time of each entry,
+    /// which writes set and successful reads refresh, and ties are broken by path so that eviction stays deterministic
+    /// on filesystems with coarse timestamps. Only completed executable and auxiliary entries count, and temporary
+    /// files are left alone because another process may still be writing them.
+    ///
+    /// Returns `Ok(false)` when no cap is configured or the cache is within its cap, and `Ok(true)` when the cache
+    /// exceeded its cap and eviction completed. Candidates that disappear concurrently (e.g., because another cache
+    /// instance evicted them) are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading the directory, or else the first error of inspecting or removing a candidate.
+    /// Eviction continues past failed candidates, so one entry that cannot be removed does not keep the others.
+    fn evict_to_capacity(&self, preserved: &Path) -> std::io::Result<bool> {
+        let Some(max_bytes) = self.max_bytes else {
+            return Ok(false);
+        };
+
+        let mut first_error = None;
+        let mut total_bytes = 0u64;
+        let mut candidates = Vec::new();
+        for entry in fs::read_dir(&self.directory)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    first_error.get_or_insert(error);
                     continue;
                 }
-                let metadata = entry.metadata()?;
-                total_bytes = total_bytes.saturating_add(metadata.len());
-                if entry_path != path {
-                    candidates.push((entry_path, metadata.modified()?, metadata.len()));
+            };
+
+            let entry_path = entry.path();
+            if !Self::is_entry_path(&entry_path) {
+                continue;
+            }
+
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            };
+
+            total_bytes = total_bytes.saturating_add(metadata.len());
+            if entry_path != preserved {
+                match metadata.modified() {
+                    Ok(modified) => candidates.push((modified, entry_path, metadata.len())),
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
+        }
 
-            if total_bytes <= max_bytes {
-                return Ok(());
-            }
-
-            // Evict by write time rather than read activity. This eviction pass keeps the just-published entry even
-            // when it alone exceeds the cap.
-            candidates.sort_by_key(|(_, modified, _)| *modified);
+        let exceeded = total_bytes > max_bytes;
+        if exceeded {
+            candidates.sort();
             let mut bytes_to_evict = total_bytes - max_bytes;
-            for (entry_path, _, size) in candidates {
+            for (_, entry_path, size) in candidates {
                 if bytes_to_evict == 0 {
                     break;
                 }
 
                 match fs::remove_file(&entry_path) {
-                    Ok(()) => {
-                        bytes_to_evict = bytes_to_evict.saturating_sub(size);
+                    Ok(()) => bytes_to_evict = bytes_to_evict.saturating_sub(size),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        first_error.get_or_insert(error);
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        // Another cache instance may already have removed this candidate.
-                        continue;
-                    }
-                    Err(error) => return Err(error),
                 }
             }
         }
 
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(exceeded),
+        }
     }
 
     /// Exclusively creates a temporary file for an entry without truncating the active write of another cache instance.
@@ -2143,7 +2232,11 @@ mod tests {
             Ok(self.persistent.then(|| program.0.to_le_bytes().to_vec()))
         }
 
-        fn deserialize_program(&self, bytes: &[u8]) -> Result<Option<Self::CompiledProgram>, Self::Error> {
+        fn deserialize_program(
+            &self,
+            _program: &TestLoweredProgram,
+            bytes: &[u8],
+        ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
             if !self.persistent || self.deserialization_incompatible {
                 return Ok(None);
             }
@@ -2666,6 +2759,52 @@ mod tests {
                 CompilationStep::PersistentStore {
                     outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
                         message: write_message
+                    }),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_compilation_cache_with_disk_cache_eviction_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap().with_write_thresholds(Duration::ZERO, 0);
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let eviction_message = fs::remove_file(&obstruction).unwrap_err().to_string();
+        let context = CompilationCache::<TestDomain>::new().with_disk_cache(cache).with_event_capacity(8);
+
+        // The store succeeds and its entry stays readable, while the eviction failure counts as a persistent error.
+        let program = compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
+        assert_eq!(context.statistics().persistent_errors, 1);
+        assert_eq!(
+            context.disk_cache().unwrap().get(&DiskCacheDigest::from_key(&[1])).unwrap(),
+            Some(3usize.to_le_bytes().to_vec()),
+        );
+        assert!(obstruction.is_dir());
+        assert_eq!(
+            event_steps(&context),
+            vec![
+                CompilationStep::CacheLookup {
+                    tier: CompilationCacheTier::Memory,
+                    outcome: CompilationLookupOutcome::Miss(CompilationMissReason::NotFound),
+                },
+                CompilationStep::CacheLookup {
+                    tier: CompilationCacheTier::Persistent,
+                    outcome: CompilationLookupOutcome::Miss(CompilationMissReason::NotFound),
+                },
+                CompilationStep::BackendCompilation { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentStore { outcome: CompilationStepOutcome::Succeeded },
+                CompilationStep::PersistentEviction {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                        message: eviction_message
                     }),
                 },
             ],
@@ -4306,6 +4445,7 @@ mod tests {
         let digest = DiskCacheDigest::from_key(b"oversized");
         let payload = vec![0u8; 16 * 1024];
         cache.put(&digest, &payload).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digest)).unwrap());
         assert_eq!(cache.get(&digest).unwrap(), Some(payload));
     }
 
@@ -4377,6 +4517,32 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_get_auxiliary_refreshes_recency() {
+        let directory = tempfile::tempdir().unwrap();
+        let uncapped = DiskCache::open(directory.path()).unwrap();
+        let keys: [&[u8]; 3] = [b"first", b"second", b"third"];
+        let paths = keys
+            .iter()
+            .map(|key| uncapped.auxiliary_entry_path(&DiskCache::auxiliary_digest("adaptive-profile", key)))
+            .collect::<Vec<_>>();
+        for index in 0..3 {
+            uncapped.put_auxiliary("adaptive-profile", keys[index], &[index as u8; 256]).unwrap();
+            let file = File::options().write(true).open(&paths[index]).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+        let sizes = paths.iter().map(|path| fs::metadata(path).unwrap().len()).collect::<Vec<_>>();
+
+        // Reading the oldest entry makes it the most recently used one, so the next oldest entry is evicted instead.
+        assert_eq!(uncapped.get_auxiliary("adaptive-profile", keys[0]).unwrap(), Some(vec![0; 256]));
+        let cache = DiskCache::with_max_bytes(directory.path(), sizes[0] + sizes[2]).unwrap();
+        cache.put_auxiliary("adaptive-profile", keys[2], &[2; 256]).unwrap();
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[0]).unwrap(), Some(vec![0; 256]));
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[1]).unwrap(), None);
+        assert_eq!(cache.get_auxiliary("adaptive-profile", keys[2]).unwrap(), Some(vec![2; 256]));
+    }
+
+    #[test]
     fn test_disk_cache_put_auxiliary() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4422,6 +4588,27 @@ mod tests {
     }
 
     #[test]
+    fn test_disk_cache_put_auxiliary_succeeds_when_eviction_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap();
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+
+        // The write still succeeds, because its entry was published before the eviction failed.
+        cache.put_auxiliary("adaptive-profile", b"key", b"profile").unwrap();
+        assert_eq!(cache.get_auxiliary("adaptive-profile", b"key").unwrap(), Some(b"profile".to_vec()));
+        assert!(obstruction.is_dir());
+        let path = cache.auxiliary_entry_path(&DiskCache::auxiliary_digest("adaptive-profile", b"key"));
+        assert!(cache.evict_to_capacity(&path).is_err());
+    }
+
+    #[test]
     fn test_disk_cache_get() {
         let directory = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(directory.path()).unwrap();
@@ -4432,6 +4619,34 @@ mod tests {
         cache.put(&digest, &data).unwrap();
         assert_eq!(cache.get(&digest).unwrap(), Some(data));
         assert_eq!(cache.get(&DiskCacheDigest::from_key(b"missing")).unwrap(), None);
+    }
+
+    #[test]
+    fn test_disk_cache_get_refreshes_recency() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(directory.path()).unwrap();
+        let payloads: Vec<Vec<u8>> =
+            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
+        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
+        for index in 0..3 {
+            cache.put(&digests[index], &payloads[index]).unwrap();
+            let file = File::options().write(true).open(cache.entry_path(&digests[index])).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+        let sizes = digests
+            .iter()
+            .map(|digest| fs::metadata(cache.entry_path(digest)).unwrap().len())
+            .collect::<Vec<_>>();
+
+        // Reading the oldest entry makes it the most recently used one, so the next oldest entry is evicted instead.
+        assert_eq!(cache.get(&digests[0]).unwrap(), Some(payloads[0].clone()));
+        let cache = DiskCache::with_max_bytes(directory.path(), sizes[0] + sizes[2]).unwrap();
+        cache.put(&digests[2], &payloads[2]).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+        assert_eq!(cache.get(&digests[0]).unwrap(), Some(payloads[0].clone()));
+        assert_eq!(cache.get(&digests[1]).unwrap(), None);
+        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
     }
 
     #[test]
@@ -4509,35 +4724,6 @@ mod tests {
 
         // Atomic publication leaves only the two complete envelope files, with no temporary write debris.
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn test_disk_cache_put_evicts_to_capacity() {
-        let directory = tempfile::tempdir().unwrap();
-        let uncapped = DiskCache::open(directory.path()).unwrap();
-        let payloads: Vec<Vec<u8>> =
-            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
-        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
-        for index in 0..3 {
-            uncapped.put(&digests[index], &payloads[index]).unwrap();
-            let file = File::options().write(true).open(uncapped.entry_path(&digests[index])).unwrap();
-            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
-            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
-        }
-
-        let sizes = digests
-            .iter()
-            .map(|digest| fs::metadata(uncapped.entry_path(digest)).unwrap().len())
-            .collect::<Vec<_>>();
-        let capacity = sizes[1] + sizes[2];
-        let cache = DiskCache::with_max_bytes(directory.path(), capacity).unwrap();
-
-        // Rewriting the newest entry triggers eviction through the production write path and protects that entry.
-        cache.put(&digests[2], &payloads[2]).unwrap();
-        assert_eq!(cache.get(&digests[0]).unwrap(), None);
-        assert_eq!(cache.get(&digests[1]).unwrap(), Some(payloads[1].clone()));
-        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
-        assert_eq!(cache.cache_size_bytes().unwrap(), capacity);
     }
 
     #[test]
@@ -4628,6 +4814,69 @@ mod tests {
         let error = DiskCache::read_entry(&cache.entry_path(&digest), &digest, Some(maximum_payload_size)).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "persistent cache payload exceeds the 1 MiB limit");
+    }
+
+    #[test]
+    fn test_disk_cache_evict_to_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let uncapped = DiskCache::open(directory.path()).unwrap();
+        let payloads: Vec<Vec<u8>> =
+            (0..3).map(|entry| (0..256).map(|byte| (entry * 31 + byte) as u8).collect()).collect();
+        let digests: Vec<DiskCacheDigest> = (0..3).map(|index| DiskCacheDigest::from_key(&[index])).collect();
+        for index in 0..3 {
+            uncapped.put(&digests[index], &payloads[index]).unwrap();
+            let file = File::options().write(true).open(uncapped.entry_path(&digests[index])).unwrap();
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+            file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+        }
+
+        // A cache without a cap never evicts.
+        assert!(!uncapped.evict_to_capacity(&uncapped.entry_path(&digests[2])).unwrap());
+
+        let sizes = digests
+            .iter()
+            .map(|digest| fs::metadata(uncapped.entry_path(digest)).unwrap().len())
+            .collect::<Vec<_>>();
+        let capacity = sizes[1] + sizes[2];
+        let cache = DiskCache::with_max_bytes(directory.path(), capacity).unwrap();
+
+        // Rewriting the newest entry and evicting protects that entry and removes the least recently used one.
+        cache.put(&digests[2], &payloads[2]).unwrap();
+        assert!(cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+        assert_eq!(cache.get(&digests[0]).unwrap(), None);
+        assert_eq!(cache.get(&digests[1]).unwrap(), Some(payloads[1].clone()));
+        assert_eq!(cache.get(&digests[2]).unwrap(), Some(payloads[2].clone()));
+        assert_eq!(cache.cache_size_bytes().unwrap(), capacity);
+
+        // A cache within its cap reports that it evicted nothing.
+        assert!(!cache.evict_to_capacity(&cache.entry_path(&digests[2])).unwrap());
+    }
+
+    #[test]
+    fn test_disk_cache_evict_to_capacity_continues_after_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DiskCache::with_max_bytes(directory.path(), 1).unwrap();
+
+        // A directory named like an entry is the oldest eviction candidate, but it cannot be removed as a file.
+        let obstruction = cache.entry_path(&DiskCacheDigest { bytes: [0; SHA256_LENGTH] });
+        fs::create_dir(&obstruction).unwrap();
+        File::open(&obstruction)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let older = DiskCacheDigest::from_key(b"older");
+        cache.put(&older, b"older").unwrap();
+        let file = File::options().write(true).open(cache.entry_path(&older)).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2)).unwrap();
+        let newest = DiskCacheDigest::from_key(b"newest");
+        cache.put(&newest, b"newest").unwrap();
+
+        // The failure is reported only after the remaining candidates were evicted.
+        let message = fs::remove_file(&obstruction).unwrap_err().to_string();
+        assert_eq!(cache.evict_to_capacity(&cache.entry_path(&newest)).unwrap_err().to_string(), message);
+        assert!(obstruction.is_dir());
+        assert_eq!(cache.get(&older).unwrap(), None);
+        assert_eq!(cache.get(&newest).unwrap(), Some(b"newest".to_vec()));
     }
 
     #[test]
