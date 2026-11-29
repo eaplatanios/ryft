@@ -7,60 +7,6 @@ use ryft_mlir::ValueRef;
 
 use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
-// TODO(eaplatanios): Review this module.
-
-impl LowerableOperation for ReferenceNewOperation<ArrayType, Type> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
-    }
-}
-
-impl LowerableOperation for ReferenceReadOperation<ArrayType, Type, ArrayReferenceTransform> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
-    }
-}
-
-impl LowerableOperation for ReferenceWriteOperation<ArrayType, Type, ArrayReferenceTransform> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
-    }
-}
-
-impl LowerableOperation for ReferenceSwapOperation<ArrayType, Type, ArrayReferenceTransform> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
-    }
-}
-
 impl LowerableOperation for ReferenceAddUpdateOperation<ArrayType, Type, ArrayReferenceTransform> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -69,6 +15,7 @@ impl LowerableOperation for ReferenceAddUpdateOperation<ArrayType, Type, ArrayRe
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
         let _ = (context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
@@ -82,6 +29,7 @@ impl LowerableOperation for ReferenceAtomicAddUpdateOperation<ArrayType, Type, A
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
         let _ = (context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
@@ -95,6 +43,63 @@ impl LowerableOperation for ReferenceFreezeOperation<ArrayType, Type> {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
+        let _ = (context, input_values, input_types, output_types);
+        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
+    }
+}
+
+impl LowerableOperation for ReferenceNewOperation<ArrayType, Type> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
+        let _ = (context, input_values, input_types, output_types);
+        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
+    }
+}
+
+impl LowerableOperation for ReferenceReadOperation<ArrayType, Type, ArrayReferenceTransform> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
+        let _ = (context, input_values, input_types, output_types);
+        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
+    }
+}
+
+impl LowerableOperation for ReferenceSwapOperation<ArrayType, Type, ArrayReferenceTransform> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
+        let _ = (context, input_values, input_types, output_types);
+        Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
+    }
+}
+
+impl LowerableOperation for ReferenceWriteOperation<ArrayType, Type, ArrayReferenceTransform> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if reference discharge leaves the operation in the program.
         let _ = (context, input_values, input_types, output_types);
         Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.name().to_string() }))
     }
@@ -123,42 +128,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_new_operation_lower() {
-        let operation = ReferenceNewOperation::<ArrayType, Type>::new();
-        assert!(matches!(
-            lower_without_values(&operation),
-            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_new",
-        ));
-    }
-
-    #[test]
-    fn test_reference_read_operation_lower() {
-        let operation = ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
-        assert!(matches!(
-            lower_without_values(&operation),
-            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_read",
-        ));
-    }
-
-    #[test]
-    fn test_reference_write_operation_lower() {
-        let operation = ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
-        assert!(matches!(
-            lower_without_values(&operation),
-            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_write",
-        ));
-    }
-
-    #[test]
-    fn test_reference_swap_operation_lower() {
-        let operation = ReferenceSwapOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
-        assert!(matches!(
-            lower_without_values(&operation),
-            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_swap",
-        ));
-    }
-
-    #[test]
     fn test_reference_add_update_operation_lower() {
         let operation = ReferenceAddUpdateOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
         assert!(matches!(
@@ -184,6 +153,42 @@ mod tests {
         assert!(matches!(
             lower_without_values(&operation),
             Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_freeze",
+        ));
+    }
+
+    #[test]
+    fn test_reference_new_operation_lower() {
+        let operation = ReferenceNewOperation::<ArrayType, Type>::new();
+        assert!(matches!(
+            lower_without_values(&operation),
+            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_new",
+        ));
+    }
+
+    #[test]
+    fn test_reference_read_operation_lower() {
+        let operation = ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
+        assert!(matches!(
+            lower_without_values(&operation),
+            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_read",
+        ));
+    }
+
+    #[test]
+    fn test_reference_swap_operation_lower() {
+        let operation = ReferenceSwapOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
+        assert!(matches!(
+            lower_without_values(&operation),
+            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_swap",
+        ));
+    }
+
+    #[test]
+    fn test_reference_write_operation_lower() {
+        let operation = ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
+        assert!(matches!(
+            lower_without_values(&operation),
+            Err(Error::Lowering(LoweringError::UnresolvedReference { construct })) if construct == "reference_write",
         ));
     }
 }
