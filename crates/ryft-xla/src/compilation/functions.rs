@@ -1085,7 +1085,7 @@ where
     /// Returns the device mesh this executable runs against.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
-        self.function.compiled_program().mesh()
+        self.function.compiled_program().invocation().mesh()
     }
 
     /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
@@ -1375,11 +1375,10 @@ where
         self.function.source_program()
     }
 
-    /// Returns the device mesh the compiled program runs against. Delegates to the cached
-    /// [`CompiledProgram::mesh`](crate::compilation::CompiledProgram::mesh).
+    /// Returns the device mesh recorded in the compiled program's [invocation metadata](CompiledProgram::invocation).
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
-        self.function.compiled_program().mesh()
+        self.function.compiled_program().invocation().mesh()
     }
 
     /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
@@ -9383,6 +9382,7 @@ mod tests {
                 .function
                 .lowered()
                 .lowered_program()
+                .invocation()
                 .compilation_options()
                 .environment_option_overrides
                 .get("xla_cpu_enable_fast_math"),
@@ -11219,7 +11219,7 @@ mod tests {
         .unwrap();
 
         // A donation of an input that the executable does not take is ignored, so the donated array stays readable.
-        assert_eq!(compiled.function.lowered().lowered_program().donation_flags(), &[false, false]);
+        assert_eq!(compiled.function.lowered().lowered_program().invocation().donation_flags(), &[false, false]);
         let x =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1f32, 2., 3.]))
                 .unwrap();
@@ -11695,7 +11695,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(compiled.unusable_donations(), &[false, true, true]);
-        assert_eq!(compiled.function.lowered().lowered_program().donation_flags(), &[true, true, false]);
+        assert_eq!(compiled.function.lowered().lowered_program().invocation().donation_flags(), &[true, true, false]);
 
         // On two devices, the open output lets XLA choose reuse and a closed output gives it a known alias.
         let client = cpu_client(2);

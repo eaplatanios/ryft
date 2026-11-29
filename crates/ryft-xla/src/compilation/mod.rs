@@ -36,7 +36,7 @@ pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,
 };
-pub use programs::{CompiledProgram, LoweredProgram};
+pub use programs::{CompiledProgram, LoweredProgram, ProgramInvocationMetadata};
 
 /// Errors from validating compilation [`Options`] and program boundaries, checking executable compatibility,
 /// encoding or restoring compilation artifacts, and interpreting [`CompilationAnalysis`].

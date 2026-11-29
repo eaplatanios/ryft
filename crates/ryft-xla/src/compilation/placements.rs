@@ -460,9 +460,10 @@ pub(super) fn validate_even_sharding(
 /// mesh, so combining it with a value committed to other devices is an error, as under `set_mesh`. On an anonymous
 /// mesh, outputs are committed only by the other rules or by a committed public input.
 ///
-/// This is the one owner of the rule. Compiled functions record it (refer to
-/// [`InvocationMetadata::committed_outputs`]), so that `.executable().execute` commits by it, and the placement
-/// decision of an eager application of a call reads it for the mesh on which the application runs (refer to
+/// This is the one owner of the rule. Compiled functions record it in
+/// [`committed_outputs`](crate::compilation::programs::ProgramInvocationMetadata::committed_outputs) so that
+/// `.executable().execute` commits by it. The placement decision of an eager call reads it for the mesh on
+/// which the application runs (refer to
 /// `CallEagerExtension::eager_decision`), so that `.call`, the interpretation of a call, and the calls that eager JVP,
 /// eager VJP, and `vmap` derive from a call commit as an execution does. A call nested in a compiled caller does not
 /// read it, because the executable of its caller decides.
@@ -653,18 +654,20 @@ pub(super) fn validate_placements(
     Ok(())
 }
 
-/// Returns the runtime placement of every output of `program` compiled as `executable`. The placement of an output
-/// that lowering left open over auto mesh axes, as recorded by [`LoweredProgram::open_outputs`], is the placement that
-/// the compiler chose for it, which must agree with the placement that the output type records over the other mesh
-/// axes. Mesh axes of size one leave storage unchanged and are omitted from the compiler's `OpSharding` metadata.
-/// Output placement recovery keeps those declared axes ahead of any auto axes the compiler added to a dimension
-/// (refer to `with_declared_singleton_axes`).
+/// Returns the runtime placement of every output of `program` compiled as `executable`. For outputs that
+/// [`LoweredProgram::invocation`] marks open over auto mesh axes, the compiler chooses the placement. It must
+/// agree with the placement that the output type records over the other mesh axes. Mesh axes of size one leave
+/// storage unchanged and are omitted from the compiler's `OpSharding` metadata. Output placement recovery keeps
+/// those declared axes ahead of any auto axes the compiler added to a dimension (refer to
+/// `with_declared_singleton_axes`).
 pub(super) fn resolve_output_shardings(
     executable: &LoadedExecutable<'_>,
     program: &LoweredProgram,
 ) -> Result<Arc<[Sharding]>, Error> {
-    if !program.open_outputs().iter().any(|open| *open) {
-        return Ok(program.invocation().output_shardings().into());
+    let invocation = program.invocation();
+    let open_outputs = invocation.open_outputs().unwrap();
+    if !open_outputs.contains(&true) {
+        return Ok(invocation.output_shardings().into());
     }
     let incompatible = |reason: String| Error::Compilation(CompilationError::IncompatibleExecutable { reason });
     let op_shardings = executable.executable()?.output_shardings()?.ok_or_else(|| {
@@ -674,16 +677,13 @@ pub(super) fn resolve_output_shardings(
         [sharding] if sharding.r#type == OpShardingType::Tuple as i32 => sharding.tuple_shardings.clone(),
         _ => op_shardings,
     };
-    program
-        .invocation()
+    invocation
         .output_shardings()
         .iter()
-        .zip(program.open_outputs().iter())
+        .zip(open_outputs)
         .enumerate()
         .map(|(index, (declared, &open))| {
-            let Some(executable_index) =
-                program.invocation().boundary_mapping().output_mapping()[index].filter(|_| open)
-            else {
+            let Some(executable_index) = invocation.boundary_mapping().output_mapping()[index].filter(|_| open) else {
                 return Ok(declared.clone());
             };
             let op_sharding = op_shardings.get(executable_index).ok_or_else(|| {

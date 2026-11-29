@@ -33,14 +33,14 @@ use ryft_pjrt::{
 };
 
 use crate::arrays::metadata::ArrayOutputPlan;
-use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment};
+use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
-    ProgramBoundarySide, RuntimeRequirement, Session, ToPjrt, Type, Value,
+    ProgramBoundarySide, ProgramInvocationMetadata, RuntimeRequirement, Session, ToPjrt, Type, Value,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -207,7 +207,7 @@ impl ExecutionPlan {
     /// physical output.
     pub(super) fn new(
         executable: &LoadedExecutable<'_>,
-        invocation: &InvocationMetadata,
+        invocation: &ProgramInvocationMetadata,
     ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
         let input_types = invocation.input_types();
         let output_types = invocation.all_output_types();
@@ -695,10 +695,11 @@ impl Session {
     fn prepare_execution_resources(&self, program: &CompiledProgram) -> Result<ExecutionResources, Error> {
         ensure_effect_dispatch_is_allowed()?;
         self.validate_program_owner(program)?;
-        if program.invocation().kernel_execution_facts().is_some() {
-            crate::kernels::distributed::validate_kernel_participants(self.client(), program.mesh())?;
+        let invocation = program.invocation();
+        if invocation.kernel_execution_facts().is_some() {
+            crate::kernels::distributed::validate_kernel_participants(self.client(), invocation.mesh())?;
         }
-        self.runtimes().prepare(program.runtime_requirements(), program.mesh())
+        self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())
     }
 
     /// Materializes and validates physical execution arguments without submitting the executable.
@@ -708,6 +709,7 @@ impl Session {
         inputs: Vec<Array>,
         donation_overrides: &[(usize, bool)],
     ) -> Result<PreparedExecution, Error> {
+        let mesh = program.invocation().mesh();
         if inputs.len() != program.invocation().input_types().len() {
             return Err(Error::from(ProgramError::InvalidInputCount {
                 expected: program.invocation().input_types().len(),
@@ -739,10 +741,10 @@ impl Session {
             OutputDeviceAssignment::FromCaller if committed => {
                 // The committed inputs select the same devices as the executable, by admission below. Where an
                 // uncommitted input must move, it contributes nothing to the assignment of those devices.
-                let moved = public_inputs().any(|input| input.mesh().devices() != program.mesh().devices());
+                let moved = public_inputs().any(|input| input.mesh().devices() != mesh.devices());
                 self.assigns_placement_locally(public_inputs(), &[], false, moved)
             }
-            OutputDeviceAssignment::FromCaller => self.uses_local_default_device(program.mesh()),
+            OutputDeviceAssignment::FromCaller => self.uses_local_default_device(mesh),
             OutputDeviceAssignment::Fixed => false,
         };
         let plan = program.plan();
@@ -785,7 +787,7 @@ impl Session {
         // Captures, including hidden session constants, are placed on the executable's mesh.
         for (index, input) in inputs.iter().skip(program.invocation().capture_count()).enumerate() {
             if !is_unread(program.invocation().capture_count() + index) {
-                validate_committed_input_devices(input, index, program.mesh())?;
+                validate_committed_input_devices(input, index, mesh)?;
             }
         }
 
@@ -879,7 +881,7 @@ impl Session {
                 .zip(program.invocation().boundary_mapping().input_mapping())
                 .map(|(input, physical_index)| match physical_index {
                     Some(physical_index) if !input.data_type().is_zero() => self.reshard_input_if_needed(
-                        program.mesh(),
+                        mesh,
                         &program.invocation().expected_input_shardings()[*physical_index],
                         input,
                     ),
@@ -887,7 +889,7 @@ impl Session {
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             self.materialize_bounded_dynamic_inputs(
-                program.mesh(),
+                mesh,
                 program.invocation().boundary_mapping(),
                 program.invocation().input_types(),
                 actual_input_types.as_slice(),
@@ -895,12 +897,12 @@ impl Session {
             )?
         };
         let inputs = if plan.zero_space_inputs {
-            self.materialize_zero_space_carriers(program.mesh(), plan.physical_input_types.as_slice(), inputs)?
+            self.materialize_zero_space_carriers(mesh, plan.physical_input_types.as_slice(), inputs)?
         } else {
             inputs
         };
         let mut inputs =
-            self.reshard_inputs_if_needed(program.mesh(), program.invocation().expected_input_shardings(), inputs)?;
+            self.reshard_inputs_if_needed(mesh, program.invocation().expected_input_shardings(), inputs)?;
         // A logical input without a layout constraint admits any physical representation. Match the compiled
         // signature before handing buffers to PJRT, which otherwise reads their storage in its expected order. A
         // declared layout that differs from the expected one always needs a conversion, and an input without a
@@ -1145,7 +1147,7 @@ impl Session {
                         unreachable!("reference bindings were validated before holder acquisition")
                     };
                     let snapshot = observations[guard_indices[&reference.handle().id()]].snapshot().clone();
-                    if snapshot.mesh() != program.mesh() {
+                    if snapshot.mesh() != program.invocation().mesh() {
                         return Err(Error::from(ProgramError::InvalidArgument {
                             message: format!(
                                 "external state input {logical_input_index} reference mesh does not match the compiled \
@@ -1439,7 +1441,7 @@ impl Session {
         };
         let ordered = program.invocation().boundary_mapping().has_ordered_io();
         if ordered {
-            if !self.target()?.is_fully_addressable_single_process_mesh(program.mesh()) {
+            if !self.target()?.is_fully_addressable_single_process_mesh(program.invocation().mesh()) {
                 return Err(ExecutionError::UnsupportedEffectDeviceAssignment.into());
             }
             if addressable_device_count > 1 && !program.invocation().boundary_mapping().has_device_ordered_io() {
@@ -1842,9 +1844,9 @@ impl Session {
 
     /// Reconstructs selected logical outputs from one submitted execution's physical buffers. The outputs are
     /// [committed](Array::is_committed) when the assignment records a committed public input. The arrays that the
-    /// program captures never commit them. The outputs that `InvocationMetadata::committed_outputs` flags (e.g., the
-    /// public outputs of a program that requests a
-    /// placement explicitly or of a function compiled for a named mesh, or all of them when the program runs on more
+    /// program captures never commit them. The outputs that `ProgramInvocationMetadata::committed_outputs` flags
+    /// (e.g., the public outputs of a program that requests a placement explicitly or of a function compiled for a
+    /// named mesh, or all of them when the program runs on more
     /// than one device, refer to `commits_public_outputs`) are committed in either case, which both the plain and the
     /// stateful execution paths rely on. Public outputs also retain whether the executable's devices were chosen by
     /// this process. Eager operations and compiled reshards set these properties for their own outputs.
@@ -1856,8 +1858,8 @@ impl Session {
         logical_indices: impl IntoIterator<Item = usize>,
         assignment: OutputAssignment,
     ) -> Result<Vec<Array>, Error> {
-        let committed =
-            |logical_index: usize| assignment.committed || program.invocation().committed_outputs()[logical_index];
+        let invocation = program.invocation();
+        let committed = |logical_index: usize| assignment.committed || invocation.committed_outputs()[logical_index];
         let locally_assigned =
             |logical_index| assignment.locally_assigned && logical_index < program.output_types().len();
         // Programs with only static outputs build each output directly from its plan, without querying the returned
@@ -1866,7 +1868,7 @@ impl Session {
             return logical_indices
                 .into_iter()
                 .map(|logical_index| {
-                    let buffers = match program.invocation().boundary_mapping().output_mapping()[logical_index] {
+                    let buffers = match invocation.boundary_mapping().output_mapping()[logical_index] {
                         Some(physical_index) => {
                             physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
@@ -1886,7 +1888,7 @@ impl Session {
                 .collect();
         }
         let logical_indices = logical_indices.into_iter().collect::<Vec<_>>();
-        let scalar_type = ArrayType::scalar(DataType::I64).replicated(program.mesh())?;
+        let scalar_type = ArrayType::scalar(DataType::I64).replicated(invocation.mesh())?;
         let mut output_extents = BTreeMap::new();
         for output_dimension in program
             .invocation()
@@ -1909,7 +1911,7 @@ impl Session {
                 self,
                 scalar_type.clone(),
                 None,
-                program.mesh().clone(),
+                invocation.mesh().clone(),
                 physical_output,
             )?
             .with_execution_fence(fence.clone());
@@ -1932,7 +1934,7 @@ impl Session {
             .into_iter()
             .map(|logical_index| {
                 let output_type = &program.all_output_types()[logical_index];
-                match program.invocation().boundary_mapping().output_mapping()[logical_index] {
+                match invocation.boundary_mapping().output_mapping()[logical_index] {
                     Some(physical_index) => {
                         let dimensions = output_type
                             .shape()
@@ -1958,8 +1960,8 @@ impl Session {
                         Ok(Array::from_canonical_addressable_buffers(
                             self,
                             output_type,
-                            Some(program.invocation().output_shardings()[logical_index].clone()),
-                            program.mesh().clone(),
+                            Some(invocation.output_shardings()[logical_index].clone()),
+                            invocation.mesh().clone(),
                             physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
                                     "physical output {physical_index} for logical output {logical_index} is \
@@ -1974,8 +1976,8 @@ impl Session {
                     None => Ok(Array::zero(
                         self,
                         output_type.clone(),
-                        Some(program.invocation().output_shardings()[logical_index].clone()),
-                        program.mesh().clone(),
+                        Some(invocation.output_shardings()[logical_index].clone()),
+                        invocation.mesh().clone(),
                     )?
                     .with_execution_fence(fence.clone())
                     .with_committed(committed(logical_index))
@@ -2457,7 +2459,7 @@ mod tests {
         let row_major = BufferSpecification::new(BufferType::F64, [2, 3]).proto().unwrap();
         // Explicit argument layouts bypass the MLIR layout attributes in PJRT. A conflicting result override must
         // fail before its buffers can be wrapped in types that claim another layout.
-        let mut compilation_options = lowered.compilation_options().clone();
+        let mut compilation_options = lowered.invocation().compilation_options().clone();
         compilation_options.argument_layouts = vec![row_major.clone()];
         compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(row_major);
         let lowered = lowered.with_compilation_options(compilation_options.clone());
@@ -2494,7 +2496,7 @@ mod tests {
             &session,
             ArrayType::new_static(DataType::F64, [2, 3])
                 .with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]))),
-            compiled.mesh().clone(),
+            compiled.invocation().mesh().clone(),
             None,
             values_to_bytes(&values),
         )
@@ -2528,7 +2530,7 @@ mod tests {
         // fail before its buffers can be wrapped in types that claim another memory, in either direction.
         let compile = |r#type: &ArrayType, argument_shape: &ShapeProto, result_shape: &ShapeProto| {
             let lowered = lower(r#type);
-            let mut compilation_options = lowered.compilation_options().clone();
+            let mut compilation_options = lowered.invocation().compilation_options().clone();
             compilation_options.argument_layouts = vec![argument_shape.clone()];
             compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(result_shape.clone());
             session.compile_program(&lowered.with_compilation_options(compilation_options))
@@ -3470,7 +3472,7 @@ mod tests {
         .unwrap()
         .into_inner();
         let donated_lowered = donated_staged.lower(&session).unwrap();
-        assert_eq!(donated_lowered.lowered_program().donation_flags(), &[false]);
+        assert_eq!(donated_lowered.lowered_program().invocation().donation_flags(), &[false]);
         assert_eq!(
             session.compilation_key(compiled.lowered().lowered_program()).unwrap(),
             session.compilation_key(donated_lowered.lowered_program()).unwrap(),
@@ -3585,8 +3587,13 @@ mod tests {
         .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
-        let executable_options =
-            compiled.compiled_program().compilation_options().executable_build_options.as_ref().unwrap();
+        let executable_options = compiled
+            .compiled_program()
+            .invocation()
+            .compilation_options()
+            .executable_build_options
+            .as_ref()
+            .unwrap();
         assert_eq!(executable_options.replica_count, 4);
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);

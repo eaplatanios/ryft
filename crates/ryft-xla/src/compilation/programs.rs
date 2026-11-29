@@ -34,7 +34,7 @@ pub struct LoweredProgram {
     program: Arc<MlirProgram>,
 
     /// Invocation contract prior to native compilation.
-    invocation: InvocationMetadata,
+    invocation: ProgramInvocationMetadata,
 
     /// Binding for each session constant of the program in hidden input order, following the staged capture table.
     session_constants: Arc<[SessionConstantBinding]>,
@@ -51,7 +51,7 @@ impl LoweredProgram {
     #[inline]
     pub(crate) fn new(
         program: MlirProgram,
-        invocation: InvocationMetadata,
+        invocation: ProgramInvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
     ) -> Self {
         Self { program: Arc::new(program), invocation, session_constants, target_identity: None }
@@ -127,10 +127,10 @@ impl LoweredProgram {
         self.program.unusable_donations()
     }
 
-    /// Returns the [`InvocationMetadata`] of this [`LoweredProgram`], including the public output types, runtime
+    /// Returns the [`ProgramInvocationMetadata`] of this [`LoweredProgram`], including the public output types, runtime
     /// requirements, target mesh, compilation options, and public input donation flags.
     #[inline]
-    pub fn invocation(&self) -> &InvocationMetadata {
+    pub fn invocation(&self) -> &ProgramInvocationMetadata {
         &self.invocation
     }
 
@@ -214,15 +214,12 @@ impl TypedProgram for LoweredProgram {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Loaded PJRT executable plus the metadata required to invoke it safely.
-///
-/// Compilation retains the [`LoweredProgram`]'s input and output types, captures, reference bindings, and
-/// executable boundary mapping alongside a reusable execution plan. This flat artifact exposes the public program
-/// input and output types through [`TypedProgram`], excluding hidden final reference states. Typed function handles in
-/// [`functions`](crate::compilation::functions) retain the Rust container structures separately. Reused and
-/// replacement executables must preserve the complete invocation contract before execution.
-///
-/// The invoking [`Session`] validates inputs, resolves placement and runtime resources,
+/// Loaded PJRT executable plus the metadata required to invoke it safely. Compilation retains the [`LoweredProgram`]'s
+/// input and output types, captures, reference bindings, and executable boundary mapping alongside a reusable execution
+/// plan. This flat artifact exposes the public program input and output types through [`TypedProgram`], excluding
+/// hidden final reference states. Typed function handles in [`functions`](crate::compilation::functions) retain the
+/// Rust container structures separately. Reused and replacement executables must preserve the complete invocation
+/// contract before execution. The invoking [`Session`] validates inputs, resolves placement and runtime resources,
 /// materializes bounded dynamic inputs, and reconstructs logical outputs. Ordinary calls carry completion through
 /// their outputs. Stateful calls coordinate external references through [`ryft_core::StatefulExecution`], publishing
 /// mutations only after submission and tracking completion of the whole invocation.
@@ -232,7 +229,7 @@ pub struct CompiledProgram {
     executable: Arc<LoadedExecutable<'static>>,
 
     /// Invocation contract with output shardings resolved by the executable.
-    invocation: InvocationMetadata,
+    invocation: ProgramInvocationMetadata,
 
     /// Logical output types with the layouts chosen by this executable, including hidden outputs. Present only
     /// when an executable output requested an automatic layout.
@@ -276,7 +273,7 @@ impl CompiledProgram {
         program.required_identity()?;
         Self::from_loaded_executable(
             executable,
-            InvocationMetadata { output_shardings, open_outputs: None, ..program.invocation().clone() },
+            ProgramInvocationMetadata { output_shardings, open_outputs: None, ..program.invocation().clone() },
             Arc::clone(program.target_identity.as_ref().unwrap()),
             Some(compilation_duration),
         )
@@ -286,7 +283,7 @@ impl CompiledProgram {
     /// layouts from its physical ABI. The invocation retains the declared types for serialization and cache matching.
     pub(super) fn from_loaded_executable(
         executable: LoadedExecutable<'static>,
-        invocation: InvocationMetadata,
+        invocation: ProgramInvocationMetadata,
         identity: Arc<TargetIdentity>,
         compilation_duration: Option<Duration>,
     ) -> Result<Self, Error> {
@@ -378,10 +375,10 @@ impl CompiledProgram {
         &self.executable
     }
 
-    /// Returns the [`InvocationMetadata`] of this [`CompiledProgram`], including its declared output types and the
-    /// shardings chosen by the executable. Use [`Self::output_types`] for output types with resolved layouts.
+    /// Returns the [`ProgramInvocationMetadata`] of this [`CompiledProgram`], including its declared output types
+    /// and the shardings chosen by the executable. Use [`Self::output_types`] for output types with resolved layouts.
     #[inline]
-    pub fn invocation(&self) -> &InvocationMetadata {
+    pub fn invocation(&self) -> &ProgramInvocationMetadata {
         &self.invocation
     }
 
@@ -490,7 +487,7 @@ impl TypedProgram for CompiledProgram {
 /// A compiled artifact can also be loaded independently of its source, so StableHLO text and live constant bindings
 /// belong only to the lowering.
 #[derive(Clone, Debug)]
-pub struct InvocationMetadata {
+pub struct ProgramInvocationMetadata {
     /// Effective PJRT compilation options, including SPMD partition count.
     compilation_options: CompilationOptions,
 
@@ -554,7 +551,7 @@ pub struct InvocationMetadata {
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
-impl InvocationMetadata {
+impl ProgramInvocationMetadata {
     /// Creates the invocation contract of a program.
     ///
     /// # Parameters
@@ -1218,7 +1215,7 @@ mod tests {
     }
 
     #[test]
-    fn test_invocation_metadata_reference_state_input_indices() {
+    fn test_program_invocation_metadata_reference_state_input_indices() {
         let scalar = ArrayType::scalar(DataType::F32);
         let dynamic = |upper: Option<usize>| {
             let extent = DimensionVariable::new("n", DimensionBounds::new(0, upper).unwrap());
@@ -1227,7 +1224,7 @@ mod tests {
         let capture = |output_index| ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, output_index);
         let input = |output_index| ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, output_index);
         let indices = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], all_output_count: usize| {
-            InvocationMetadata::reference_state_input_indices(states, input_types, 1, 1, all_output_count)
+            ProgramInvocationMetadata::reference_state_input_indices(states, input_types, 1, 1, all_output_count)
         };
         let types = [scalar.clone(), scalar.clone()];
 
@@ -1239,7 +1236,7 @@ mod tests {
         // The states of a malformed discharge are rejected before any of them is read.
         let malformed = |message: &str| Err(Error::from(ProgramError::MalformedProgram(message.to_string())));
         assert_eq!(
-            InvocationMetadata::reference_state_input_indices(&[], &types, 1, 2, 1),
+            ProgramInvocationMetadata::reference_state_input_indices(&[], &types, 1, 2, 1),
             malformed("output count 2 exceeds the complete discharged output count 1"),
         );
         assert_eq!(
@@ -1289,14 +1286,14 @@ mod tests {
     }
 
     #[test]
-    fn test_invocation_metadata_incompatible_field() {
+    fn test_program_invocation_metadata_incompatible_field() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let other_mesh = device_mesh_2x2();
         let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
         let other_boundary_mapping = MlirProgramBoundaryMapping::new(&[ArrayType::scalar(DataType::F32)], &[]);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let current = InvocationMetadata {
+        let current = ProgramInvocationMetadata {
             compilation_options: CompilationOptions::default(),
             input_types: [].into(),
             output_types: [].into(),
@@ -1318,29 +1315,30 @@ mod tests {
         };
         assert_eq!(current.incompatible_field(&current), None);
         assert_eq!(
-            current.incompatible_field(&InvocationMetadata {
+            current.incompatible_field(&ProgramInvocationMetadata {
                 boundary_mapping: other_boundary_mapping,
                 ..current.clone()
             }),
             Some("executable signature"),
         );
         assert_eq!(
-            current.incompatible_field(&InvocationMetadata { committed_outputs: [true].into(), ..current.clone() }),
+            current
+                .incompatible_field(&ProgramInvocationMetadata { committed_outputs: [true].into(), ..current.clone() }),
             Some("committed outputs"),
         );
         assert_eq!(
-            current.incompatible_field(&InvocationMetadata { capture_count: 1, ..current.clone() }),
+            current.incompatible_field(&ProgramInvocationMetadata { capture_count: 1, ..current.clone() }),
             Some("capture count")
         );
         assert_eq!(
-            current.incompatible_field(&InvocationMetadata {
+            current.incompatible_field(&ProgramInvocationMetadata {
                 expected_input_shardings: [sharding.clone()].into(),
                 ..current.clone()
             }),
             Some("input shardings"),
         );
         assert_eq!(
-            current.incompatible_field(&InvocationMetadata { mesh: other_mesh, ..current.clone() }),
+            current.incompatible_field(&ProgramInvocationMetadata { mesh: other_mesh, ..current.clone() }),
             Some("device mesh")
         );
 
@@ -1356,29 +1354,36 @@ mod tests {
         // Output placements are compared for the outputs that a lowering leaves closed, because a compiled program
         // records the placement that the compiler chose for an open output and does not record which outputs were open.
         let other_sharding = Sharding::replicated(current.mesh.logical_mesh().clone(), 1);
-        let lowered = InvocationMetadata {
+        let lowered = ProgramInvocationMetadata {
             output_shardings: [sharding].into(),
             open_outputs: Some([false].into()),
             ..current.clone()
         };
-        let compiled =
-            InvocationMetadata { output_shardings: [other_sharding].into(), open_outputs: None, ..current.clone() };
+        let compiled = ProgramInvocationMetadata {
+            output_shardings: [other_sharding].into(),
+            open_outputs: None,
+            ..current.clone()
+        };
         assert_eq!(lowered.incompatible_field(&lowered), None);
         assert_eq!(lowered.incompatible_field(&compiled), Some("output shardings"));
         assert_eq!(compiled.incompatible_field(&lowered), Some("output shardings"));
         assert_eq!(
-            InvocationMetadata { open_outputs: Some([true].into()), ..lowered.clone() }.incompatible_field(&compiled),
+            ProgramInvocationMetadata { open_outputs: Some([true].into()), ..lowered.clone() }
+                .incompatible_field(&compiled),
             None
         );
-        assert_eq!(compiled.incompatible_field(&InvocationMetadata { open_outputs: None, ..lowered.clone() }), None);
+        assert_eq!(
+            compiled.incompatible_field(&ProgramInvocationMetadata { open_outputs: None, ..lowered.clone() }),
+            None
+        );
     }
 
     #[test]
-    fn test_invocation_metadata_validate_replacement() {
+    fn test_program_invocation_metadata_validate_replacement() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
-        let current = InvocationMetadata {
+        let current = ProgramInvocationMetadata {
             compilation_options: CompilationOptions::default(),
             input_types: [].into(),
             output_types: [].into(),
@@ -1398,34 +1403,35 @@ mod tests {
             mesh,
             kernel_execution_facts: None,
         };
-        let replacement = InvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
+        let replacement =
+            ProgramInvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible kernel execution facts",
         ));
         let requirements = [RuntimeRequirement::builtin("test.runtime")];
-        let replacement = InvocationMetadata { runtime_requirements: requirements.into(), ..current.clone() };
+        let replacement = ProgramInvocationMetadata { runtime_requirements: requirements.into(), ..current.clone() };
         assert_eq!(current.incompatible_field(&replacement), Some("runtime requirements"));
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible runtime requirements",
         ));
-        let replacement = InvocationMetadata { donation_flags: [true].into(), ..current.clone() };
+        let replacement = ProgramInvocationMetadata { donation_flags: [true].into(), ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible donation flags",
         ));
-        let replacement = InvocationMetadata { output_count: 1, ..current.clone() };
+        let replacement = ProgramInvocationMetadata { output_count: 1, ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible output count",
         ));
         let state = ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None);
-        let replacement = InvocationMetadata { reference_states: [state].into(), ..current.clone() };
+        let replacement = ProgramInvocationMetadata { reference_states: [state].into(), ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
@@ -1433,7 +1439,7 @@ mod tests {
         ));
         // Whether an executable requires the runtime assertion handler is part of its boundary mapping.
         let asserting = current.boundary_mapping.clone().with_effects(false, false, true, false);
-        let replacement = InvocationMetadata { boundary_mapping: asserting, ..current.clone() };
+        let replacement = ProgramInvocationMetadata { boundary_mapping: asserting, ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
@@ -1456,11 +1462,11 @@ mod tests {
         let left_types = dynamic_boundary();
         let right_types = dynamic_boundary();
         assert_ne!(left_types, right_types);
-        let left = InvocationMetadata { input_types: left_types.into(), ..current.clone() };
-        let right = InvocationMetadata { input_types: right_types.into(), ..current.clone() };
+        let left = ProgramInvocationMetadata { input_types: left_types.into(), ..current.clone() };
+        let right = ProgramInvocationMetadata { input_types: right_types.into(), ..current.clone() };
         assert!(matches!(left.validate_replacement(&right), Ok(())));
         let static_types = vec![ArrayType::scalar(DataType::F32)];
-        let different = InvocationMetadata { input_types: static_types.into(), ..current.clone() };
+        let different = ProgramInvocationMetadata { input_types: static_types.into(), ..current.clone() };
         assert!(matches!(
             left.validate_replacement(&different),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))

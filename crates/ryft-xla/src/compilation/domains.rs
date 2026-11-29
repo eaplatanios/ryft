@@ -31,7 +31,7 @@ use crate::compilation::placements::{
     validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
-    CompiledProgram, EagerDispatchProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment,
+    CompiledProgram, EagerDispatchProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
     RemoteEagerProgram, SessionConstantBinding,
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
@@ -235,7 +235,7 @@ impl Session {
             options.output_shardings(),
             ProgramBoundarySide::Output,
         )?;
-        validate_output_types(&declared_output_types, lowered_program.output_types())?;
+        validate_output_types(&declared_output_types, lowered_program.invocation().output_types())?;
         Ok(lowered_program)
     }
 
@@ -543,7 +543,7 @@ impl Session {
             }
         }
         let expected_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
-        let invocation = InvocationMetadata::new(
+        let invocation = ProgramInvocationMetadata::new(
             compilation_options,
             inputs.types.into(),
             outputs.types.into(),
@@ -773,7 +773,7 @@ impl Session {
             .map_err(ProgramError::from)?;
         let lowered_capture_count = capture_count + constants.len();
 
-        let reference_state_indices = InvocationMetadata::reference_state_input_indices(
+        let reference_state_indices = ProgramInvocationMetadata::reference_state_input_indices(
             reference_states,
             &types,
             lowered_capture_count,
@@ -1056,10 +1056,11 @@ impl Session {
     /// is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
         program.required_identity()?;
-        self.ensure_runtime_requirements(program.runtime_requirements())?;
+        let invocation = program.invocation();
+        self.ensure_runtime_requirements(invocation.runtime_requirements())?;
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
-        let executable = self.client().compile(&pjrt_program, program.compilation_options())?;
+        let executable = self.client().compile(&pjrt_program, invocation.compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
         let output_shardings = resolve_output_shardings(&executable, program)?;
         CompiledProgram::new(program, executable, output_shardings, compilation_duration)
@@ -1130,7 +1131,7 @@ impl CompilationCacheDomain for Session {
     /// is led by process zero.
     #[inline]
     fn artifact_exchange_leader(&self, program: &Self::LoweredProgram) -> usize {
-        program.mesh().devices().iter().map(Device::process_index).min().unwrap_or(0)
+        program.invocation().mesh().devices().iter().map(Device::process_index).min().unwrap_or(0)
     }
 
     #[inline]
@@ -1659,7 +1660,7 @@ mod tests {
         .unwrap();
         let lowered = staged.lower(&session).unwrap();
         assert_eq!(
-            lowered.lowered_program().output_types()[0].sharding().unwrap().to_string(),
+            lowered.lowered_program().invocation().output_types()[0].sharding().unwrap().to_string(),
             "{mesh<['x'=2:auto]>, [{}]}",
         );
         assert_eq!(
@@ -1691,7 +1692,12 @@ mod tests {
                   func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
                         %arg1: tensor<i32>) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
                   }
                 }
             "},
@@ -1720,16 +1726,18 @@ mod tests {
 
         // Lowering starts from the template of the session and overlays the settings that it derives for the program.
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.compilation_options().matrix_unit_operand_precision, Precision::Highest as i32);
-        assert_eq!(lowered.compilation_options().executable_build_options.as_ref().unwrap().partition_count, 1);
+        let options = lowered.invocation().compilation_options();
+        assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(options.executable_build_options.as_ref().unwrap().partition_count, 1);
 
         // Compilation options that the options of one compilation supply replace the template for that compilation.
         let options = Options::new(mesh)
             .with_compilation_options(CompilationOptions { compile_portable_executable: true, ..Default::default() });
         let lowered = session.lower_program(&program, 0, &options).unwrap();
-        assert!(lowered.compilation_options().compile_portable_executable);
-        assert_eq!(lowered.compilation_options().matrix_unit_operand_precision, Precision::Default as i32);
-        assert_eq!(lowered.compilation_options().executable_build_options.as_ref().unwrap().partition_count, 1);
+        let options = lowered.invocation().compilation_options();
+        assert!(options.compile_portable_executable);
+        assert_eq!(options.matrix_unit_operand_precision, Precision::Default as i32);
+        assert_eq!(options.executable_build_options.as_ref().unwrap().partition_count, 1);
     }
 
     #[test]
@@ -1754,9 +1762,10 @@ mod tests {
             .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
             .with_compiler_option("xla_cpu_fast_math_honor_infs", OptionValue::BoolField(true));
         let lowered = session.lower_program(&program, 0, &options).unwrap();
-        assert_eq!(lowered.compilation_options().matrix_unit_operand_precision, Precision::Highest as i32);
+        let options = lowered.invocation().compilation_options();
+        assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
         assert_eq!(
-            lowered.compilation_options().environment_option_overrides,
+            options.environment_option_overrides,
             HashMap::from([
                 ("xla_cpu_enable_fast_math".to_string(), option(OptionValue::BoolField(false))),
                 ("xla_cpu_fast_math_honor_infs".to_string(), option(OptionValue::BoolField(true))),
@@ -2995,7 +3004,7 @@ mod tests {
         // A replicated override is what every replica computes anyway.
         let lowered = lower(&replicated).unwrap();
         assert_eq!(lowered.invocation().output_shardings(), &[replicated]);
-        assert_eq!(lowered.open_outputs(), &[false]);
+        assert_eq!(lowered.invocation().open_outputs(), Some([false].as_slice()));
     }
 
     #[test]
@@ -3644,7 +3653,8 @@ mod tests {
             let program: FlatProgram<Session> =
                 builder.build(vec![output], vec![Placeholder, Placeholder], vec![Placeholder]).unwrap();
             let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-            let executable_options = lowered.compilation_options().executable_build_options.as_ref().unwrap();
+            let executable_options =
+                lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
             assert!(executable_options.use_shardy_partitioner);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
@@ -3686,7 +3696,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let executable_options = lowered.compilation_options().executable_build_options.as_ref().unwrap();
+        let executable_options = lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
         assert_eq!(executable_options.replica_count, 4);
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
@@ -3759,7 +3769,7 @@ mod tests {
         let output = builder.add_instruction(NegOperation::new(), Vec::new(), vec![constrained], None).unwrap()[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let executable_options = lowered.compilation_options().executable_build_options.as_ref().unwrap();
+        let executable_options = lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
         assert_eq!(executable_options.replica_count, 1);
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
@@ -3930,7 +3940,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}) -> ",
@@ -4562,7 +4572,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<i1> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
@@ -5101,7 +5111,7 @@ mod tests {
         // axis `e` of size one that the output type records, because that axis does not change how the output is
         // stored. The two placements are physically the same along `e`, so the output keeps `e` from its type.
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.open_outputs(), &[true]);
+        assert_eq!(lowered.invocation().open_outputs(), Some([true].as_slice()));
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(
             compiled.invocation().output_shardings()[0].to_string(),
@@ -5259,7 +5269,7 @@ mod tests {
         // The compiler chooses the placement of an open output, so its placement in the executable may differ from
         // the one that the lowering declares.
         let open_lowered = lower(Options::new(mesh).with_input_shardings(vec![along_x.clone()]));
-        assert_eq!(open_lowered.open_outputs(), &[true]);
+        assert_eq!(open_lowered.invocation().open_outputs(), Some([true].as_slice()));
         assert_eq!(open_lowered.invocation().output_shardings(), &[replicated]);
         let open_compiled = Arc::new(session.compile_program(&open_lowered).unwrap());
         assert_eq!(open_compiled.invocation().output_shardings(), &[along_x]);

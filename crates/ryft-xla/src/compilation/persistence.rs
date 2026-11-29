@@ -31,7 +31,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
 use crate::compilation::options::persistent_compilation_options_bytes;
-use crate::compilation::programs::{CompiledProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment};
+use crate::compilation::programs::{
+    CompiledProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
+};
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::flatten_device_assignment;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
@@ -440,8 +442,8 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
     }
 }
 
-/// Persisted mirror of the part of an [`InvocationMetadata`] that compilation keys and stored executables share. The
-/// logical signature and the PJRT compilation options are encoded beside it, because a key encodes them canonically
+/// Persisted form of the [`ProgramInvocationMetadata`] fields shared by compilation keys and stored executables.
+/// The logical signature and PJRT compilation options are encoded beside it, because a key encodes them canonically
 /// (i.e., without the names of dimension variables and with sorted protobuf maps), while a stored executable encodes
 /// them so that they decode to what they were.
 #[derive(Serialize, Deserialize)]
@@ -522,7 +524,7 @@ pub(super) struct PersistentInvocation {
 impl PersistentInvocation {
     /// Encodes the contract of `invocation` in its stable format, with the positional encoding of its mesh when
     /// `positional_devices` is set (refer to [`PersistentDeviceMesh::new`]).
-    pub(super) fn encode(invocation: &InvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
+    pub(super) fn encode(invocation: &ProgramInvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
         let boundary_mapping = invocation.boundary_mapping();
         Ok(Self {
             input_mapping: persistent_mapping(boundary_mapping.input_mapping())?,
@@ -578,7 +580,7 @@ impl PersistentInvocation {
         output_device_assignment: OutputDeviceAssignment,
         identity: &TargetIdentity,
         target: &Target,
-    ) -> Result<Option<InvocationMetadata>, Error> {
+    ) -> Result<Option<ProgramInvocationMetadata>, Error> {
         let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
         let to_usize =
             |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
@@ -623,9 +625,9 @@ impl PersistentInvocation {
         }
 
         // Lowering admits reference states by the same rules (refer to
-        // `InvocationMetadata::reference_state_input_indices`), which are checked again here with its errors.
+        // `ProgramInvocationMetadata::reference_state_input_indices`), which are checked again here with its errors.
         let (input_types, output_types) = signature.decode()?;
-        let reference_state_input_indices = InvocationMetadata::reference_state_input_indices(
+        let reference_state_input_indices = ProgramInvocationMetadata::reference_state_input_indices(
             &reference_states,
             &input_types,
             capture_count,
@@ -783,7 +785,7 @@ impl PersistentInvocation {
         }
 
         Ok(Some(
-            InvocationMetadata::new(
+            ProgramInvocationMetadata::new(
                 compilation_options,
                 input_types.into(),
                 output_types.into(),
@@ -936,16 +938,17 @@ impl Session {
             return Ok(None);
         }
         let positional_devices = metadata.identity.identifies_devices_by_position();
+        let invocation = program.invocation();
         if persistent_compilation_options_bytes(&metadata.compilation_options()?, positional_devices)
-            != persistent_compilation_options_bytes(program.compilation_options(), positional_devices)
+            != persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices)
         {
             return Ok(None);
         }
         self.load_persisted_executable(
             metadata,
             executable_bytes,
-            Some(program.mesh()),
-            program.compilation_options().clone(),
+            Some(invocation.mesh()),
+            invocation.compilation_options().clone(),
         )
     }
 
@@ -1868,7 +1871,7 @@ mod tests {
             MlirProgramBoundaryMapping::new(&types, &types),
             MlirProgramBoundaryMapping::new(&types, &types).with_platform_index(),
         ] {
-            let invocation = InvocationMetadata::new(
+            let invocation = ProgramInvocationMetadata::new(
                 CompilationOptions::default(),
                 types.clone().into(),
                 types.clone().into(),
@@ -1949,23 +1952,16 @@ mod tests {
         let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
         let lowered = lowered.lowered_program();
         let restored = session.deserialize_program(lowered, bytes.as_slice()).unwrap().unwrap();
-        assert_eq!(restored.invocation().input_types(), compiled.compiled_program().invocation().input_types());
-        assert_eq!(
-            restored.invocation().all_output_types(),
-            compiled.compiled_program().invocation().all_output_types()
-        );
-        assert_eq!(
-            restored.invocation().boundary_mapping(),
-            compiled.compiled_program().invocation().boundary_mapping()
-        );
-        assert_eq!(restored.runtime_requirements(), compiled.compiled_program().runtime_requirements());
-        assert_eq!(restored.invocation().donation_flags(), compiled.compiled_program().invocation().donation_flags());
-        assert_eq!(restored.invocation().capture_count(), compiled.compiled_program().invocation().capture_count());
-        assert_eq!(
-            restored.invocation().expected_input_shardings(),
-            compiled.compiled_program().invocation().expected_input_shardings()
-        );
-        assert_eq!(restored.mesh(), compiled.compiled_program().mesh());
+        let stored = restored.invocation();
+        let original = compiled.compiled_program().invocation();
+        assert_eq!(stored.input_types(), original.input_types());
+        assert_eq!(stored.all_output_types(), original.all_output_types());
+        assert_eq!(stored.boundary_mapping(), original.boundary_mapping());
+        assert_eq!(stored.runtime_requirements(), original.runtime_requirements());
+        assert_eq!(stored.donation_flags(), original.donation_flags());
+        assert_eq!(stored.capture_count(), original.capture_count());
+        assert_eq!(stored.expected_input_shardings(), original.expected_input_shardings());
+        assert_eq!(stored.mesh(), original.mesh());
 
         // Reload validates the live facts before handing any native executable bytes to PJRT.
         let (_, executable) = decode_envelope(&bytes);
@@ -2000,10 +1996,10 @@ mod tests {
             vec![RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")];
         let explicit = session.deserialize_program(lowered, &encode(explicit)).unwrap().unwrap();
         assert_eq!(
-            explicit.runtime_requirements(),
+            explicit.invocation().runtime_requirements(),
             &[RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")],
         );
-        assert!(!explicit.requires_assertion_handler());
+        assert!(!explicit.invocation().boundary_mapping().requires_assertion_handler());
         assert!(!explicit.invocation().boundary_mapping().has_ordered_io());
 
         let mut invalid_signature_metadata = decode_envelope(&bytes).0;
@@ -2084,7 +2080,7 @@ mod tests {
             .proto()
             .unwrap();
         let lowered = lowered.lowered_program().clone();
-        let mut options = lowered.compilation_options().clone();
+        let mut options = lowered.invocation().compilation_options().clone();
         options.argument_layouts = vec![shape.clone()];
         options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
         let compiled = session.compile_program(&lowered.with_compilation_options(options)).unwrap();
@@ -2498,7 +2494,7 @@ mod tests {
         foreign_process_mesh.invocation.mesh.devices[0].process_index += 1;
         let corrupted = corrupt(foreign_process_mesh);
         let rebound = session.restore_compiled_program(&lowered, corrupted.as_slice()).unwrap().unwrap();
-        assert_eq!(rebound.mesh(), &mesh);
+        assert_eq!(rebound.invocation().mesh(), &mesh);
         assert!(matches!(
             session.load_compiled_program(corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
@@ -2714,7 +2710,7 @@ mod tests {
         assert_eq!(compiled.invocation().input_types(), &[state_type.clone(), state_type.clone()]);
         assert_eq!(compiled.invocation().all_output_types(), &[state_type.clone(), state_type.clone()]);
         assert_eq!(compiled.invocation().expected_input_shardings(), &[state_sharding.clone(), state_sharding]);
-        assert_eq!(compiled.mesh(), &mesh);
+        assert_eq!(compiled.invocation().mesh(), &mesh);
         assert_eq!(
             compiled.invocation().reference_states(),
             &[ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, Some(1))],
@@ -2729,7 +2725,7 @@ mod tests {
                     restored.invocation().expected_input_shardings(),
                     compiled.invocation().expected_input_shardings()
                 );
-                assert_eq!(restored.mesh(), compiled.mesh());
+                assert_eq!(restored.invocation().mesh(), compiled.invocation().mesh());
             }
             None => {
                 // The CPU plugin does not implement executable serialization for this two-device program, so `None`
@@ -2769,7 +2765,7 @@ mod tests {
         assert!(baseline.invocation.requires_assertion_handler);
         assert!(baseline.invocation.ordered_io);
         let restored = session.deserialize_program(&lowered, &bytes).unwrap().unwrap();
-        assert_eq!(restored.runtime_requirements(), baseline.invocation.runtime_requirements);
+        assert_eq!(restored.invocation().runtime_requirements(), baseline.invocation.runtime_requirements);
 
         // Only the identifier and ABI version of each requirement are written into the envelope.
         let metadata: serde_json::Value = serde_json::from_slice(metadata).unwrap();
@@ -2928,8 +2924,8 @@ mod tests {
         // A program on two other devices loads the executable for its own devices with its own options.
         let reader = lower("x", &devices[2..]);
         let restored = session.deserialize_program(&reader, &bytes).unwrap().unwrap();
-        assert_eq!(restored.mesh(), reader.mesh());
-        assert_eq!(restored.compilation_options(), reader.compilation_options());
+        assert_eq!(restored.invocation().mesh(), reader.invocation().mesh());
+        assert_eq!(restored.invocation().compilation_options(), reader.invocation().compilation_options());
         assert_eq!(
             flatten_device_assignment(&restored.executable().device_assignment().unwrap()).unwrap(),
             vec![devices[2].id() as u64, devices[3].id() as u64],
@@ -2937,7 +2933,7 @@ mod tests {
 
         // The stored contract as written keeps the devices of its writer.
         let stored = session.load_compiled_program(&bytes).unwrap().unwrap();
-        assert_eq!(stored.mesh(), writer.mesh());
+        assert_eq!(stored.invocation().mesh(), writer.invocation().mesh());
 
         // Another logical mesh, or another pattern of processes over the positions of the mesh, needs another
         // executable.
@@ -2956,7 +2952,7 @@ mod tests {
         let program = external_reference_read_program(replicated_scalar_type(&writer_mesh, DataType::F32));
         let lowered = writer.lower_program(&program, 0, &Options::new(writer_mesh.clone())).unwrap();
         let bytes = writer.compile_program(&lowered).unwrap().serialize().unwrap().unwrap();
-        assert_eq!(writer.load_compiled_program(&bytes).unwrap().unwrap().mesh(), &writer_mesh);
+        assert_eq!(writer.load_compiled_program(&bytes).unwrap().unwrap().invocation().mesh(), &writer_mesh);
 
         let reader_client = cpu_client(1);
         let reader = Session::builder().client(reader_client).build().unwrap();
@@ -2968,7 +2964,10 @@ mod tests {
         let reader_device = Device::from_pjrt(&reader_client.addressable_devices().unwrap()[0]).unwrap();
         let reader_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![reader_device]).unwrap();
         let rebound = reader.lower_program(&program, 0, &Options::new(reader_mesh.clone())).unwrap();
-        assert_eq!(reader.restore_compiled_program(&rebound, &bytes).unwrap().unwrap().mesh(), &reader_mesh);
+        assert_eq!(
+            reader.restore_compiled_program(&rebound, &bytes).unwrap().unwrap().invocation().mesh(),
+            &reader_mesh
+        );
     }
 
     #[test]
