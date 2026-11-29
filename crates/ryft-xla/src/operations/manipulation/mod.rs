@@ -1,34 +1,19 @@
-// TODO(eaplatanios): Review this module.
-
-/// StableHLO lowering of broadcasting operations.
-pub(crate) mod broadcasting;
-/// StableHLO lowering of concatenation operations. Concatenation output refinements resize bounded storage, so
-/// reconciling a different output extent or allocation bound requires finite input and output allocation bounds.
-mod concatenation;
-/// StableHLO lowering of conversion operations (i.e., element type conversions, bitcasts, precision reductions, and
-/// casts between compatible array types).
-pub(crate) mod conversions;
-/// StableHLO lowering of gathering operations.
-mod gathering;
-/// StableHLO lowering of memory placement operations.
-pub(crate) mod memory;
-/// StableHLO lowering of padding operations. Padding output refinements resize bounded storage, so reconciling a
-/// different output extent or allocation bound requires finite input and output allocation bounds.
-mod padding;
-/// StableHLO lowering of reshaping operations.
-mod reshaping;
-/// StableHLO lowering of reversing operations.
-mod reversing;
-/// StableHLO lowering of scattering operations.
-mod scattering;
-/// StableHLO lowering of slicing operations.
-mod slicing;
-/// StableHLO lowering of transposition operations.
-mod transposition;
+pub mod broadcasting;
+pub mod concatenation;
+pub mod conversions;
+pub mod gathering;
+pub mod memory;
+pub mod padding;
+pub mod reshaping;
+pub mod reversing;
+pub mod scattering;
+pub mod slicing;
+pub mod transposition;
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayOperation, ArrayType, BatchAxis, ConcatenateOperation, DataType, Dimension, DimensionAddOperation,
         DimensionBounds, DimensionMulOperation, DimensionOperation, DimensionSize, DimensionSizeOperation,
@@ -42,20 +27,22 @@ mod tests {
     use crate::operations::Operation;
     use crate::sessions::tests::{domain_mesh, read_first_shard};
     use crate::tests::{execution_client, values_to_bytes};
-    use crate::{Array, Constant, Options, Session, Type};
+    use crate::{Array, Constant, Error, Options, Session, Type};
 
     #[test]
-    fn test_compiled_indexing() {
+    fn test_compiled_indexing() -> Result<(), Error> {
         // Compiled basic and broadcast advanced reads and repeated indexed updates.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         let input_types = vec![
             ArrayType::new_static(DataType::F64, [3, 4]),
             ArrayType::new_static(DataType::I64, [2, 1]),
             ArrayType::new_static(DataType::I64, [3]),
             ArrayType::new_static(DataType::F64, [2, 3]),
         ];
+
+        // The traced closure of `compile` is infallible, so it unwraps.
         let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 let selection = index![&inputs[1], &inputs[2]];
@@ -69,8 +56,7 @@ mod tests {
             input_types.clone(),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
         let bytes = [
             values_to_bytes(&[0f64, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]),
             values_to_bytes(&[2i64, 0]),
@@ -80,30 +66,36 @@ mod tests {
         let inputs = input_types
             .into_iter()
             .zip(bytes)
-            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes).unwrap())
-            .collect::<Vec<_>>();
-        let outputs = compiled.executable().execute(&session, inputs).unwrap();
+            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = compiled.executable().execute(&session, inputs)?;
         assert_eq!(outputs[0].shape().as_slice(), &[3, 2]);
         assert_eq!(read_first_shard::<f64>(client, &outputs[0]), vec![9., 11., 5., 7., 1., 3.]);
         assert_eq!(outputs[1].shape().as_slice(), &[2, 3]);
         assert_eq!(read_first_shard::<f64>(client, &outputs[1]), vec![9., 9., 11., 1., 1., 3.]);
+
         // A huge negative stride selects only the last row and must not wrap when lowered to signed attributes.
         assert_eq!(outputs[3].shape().as_slice(), &[1, 4]);
         assert_eq!(read_first_shard::<f64>(client, &outputs[3]), vec![8., 9., 10., 11.]);
+
         // Duplicate advanced coordinates contribute twice, and the original input remains a value, not a mutable view.
         assert_eq!(
             read_first_shard::<f64>(client, &outputs[2]),
-            vec![0., 3., 2., 4., 4., 5., 6., 7., 8., 11., 10., 12.]
+            vec![0., 3., 2., 4., 4., 5., 6., 7., 8., 11., 10., 12.],
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_compiled_indexing_symbolic_extent() {
+    fn test_compiled_indexing_symbolic_extent() -> Result<(), Error> {
         // One symbolic indexing graph replays at distinct concrete extents.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6)).unwrap()));
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
+
+        // The traced closure of `stage` is infallible, so it unwraps.
         let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 // Runtime dimension operations live in the mixed IR family. Explicitly retain that family while
@@ -121,14 +113,14 @@ mod tests {
                 ArrayType::new_static(DataType::F64, [3]),
             ],
             Options::new(mesh.clone()),
-        )
-        .unwrap()
+        )?
         .into_inner();
         let program = staged.source_program().program().clone();
-        let linearization = program.linearize_with_respect_to(&[2]).unwrap();
-        let pullback = linearization.pullback().unwrap().into_program();
+        let linearization = program.linearize_with_respect_to(&[2])?;
+        let pullback = linearization.pullback()?.into_program();
+
         // Reuse one symbolic source graph at distinct concrete extents, including negative index normalization.
-        let execute = |values: &[f64]| {
+        let execute = |values: &[f64]| -> Result<Vec<Vec<f64>>, Error> {
             let input_types = vec![
                 ArrayType::new_static(DataType::F64, [values.len()]),
                 ArrayType::new_static(DataType::I64, [3]),
@@ -136,6 +128,8 @@ mod tests {
                 ArrayType::new_static(DataType::F64, [3]),
                 ArrayType::new_static(DataType::F64, [values.len()]),
             ];
+
+            // The traced closure of `compile` is infallible, so it unwraps.
             let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
@@ -152,8 +146,7 @@ mod tests {
                 input_types.clone(),
                 &session,
                 Options::new(mesh.clone()),
-            )
-            .unwrap();
+            )?;
             let bytes = [
                 values_to_bytes(values),
                 values_to_bytes(&[1i64, 1, -1]),
@@ -164,31 +157,30 @@ mod tests {
             let inputs = input_types
                 .into_iter()
                 .zip(bytes)
-                .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes).unwrap())
-                .collect::<Vec<_>>();
-            compiled
-                .executable()
-                .execute(&session, inputs)
-                .unwrap()
-                .iter()
-                .map(|output| read_first_shard::<f64>(client, output))
-                .collect::<Vec<_>>()
+                .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outputs = compiled.executable().execute(&session, inputs)?;
+            Ok(outputs.iter().map(|output| read_first_shard::<f64>(client, output)).collect())
         };
-        assert_eq!(execute(&[1., 2., 3., 4.]), vec![vec![2., 2., 4.], vec![1., 32., 3., 34.], vec![2., 2., 4.]]);
+
+        assert_eq!(execute(&[1., 2., 3., 4.])?, vec![vec![2., 2., 4.], vec![1., 32., 3., 34.], vec![2., 2., 4.]]);
         assert_eq!(
-            execute(&[1., 2., 3., 4., 5.]),
-            vec![vec![2., 2., 5.], vec![1., 32., 3., 4., 35.], vec![2., 2., 5.]]
+            execute(&[1., 2., 3., 4., 5.])?,
+            vec![vec![2., 2., 5.], vec![1., 32., 3., 4., 35.], vec![2., 2., 5.]],
         );
+
+        Ok(())
     }
 
     #[test]
-    fn test_compiled_symbolic_manipulation_primal_and_pullback() {
+    fn test_compiled_symbolic_manipulation_primal_and_pullback() -> Result<(), Error> {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+
         // Build each symbolic graph and its pullback once, then replay both at the two concrete signatures in the
-        // pinned JAX oracle, plus empty rows for the conveniences that admit them. Keep dimension residuals internal to
-        // a fused primal and pullback. This verifies retained graph specialization, without asserting reuse of one
+        // pinned JAX oracle, plus empty rows for the conveniences that admit them. Keep dimension residuals internal
+        // to a fused primal and pullback. This verifies retained graph specialization, without asserting reuse of one
         // bounded executable across physical shapes.
         for name in [
             "reshape",
@@ -216,7 +208,7 @@ mod tests {
                 Shape::new(vec![
                     Dimension::Dynamic(DimensionVariable::new(
                         "n",
-                        DimensionBounds::new(if allows_empty_rows { 0 } else { 4 }, Some(6)).unwrap(),
+                        DimensionBounds::new(if allows_empty_rows { 0 } else { 4 }, Some(6))?,
                     )),
                     Dimension::Static(4),
                 ]),
@@ -225,7 +217,7 @@ mod tests {
             let dynamic_query =
                 matches!(name, "dynamic_gather_query" | "dynamic_scatter_query" | "column_scatter_query");
             let query_dimension = if dynamic_query {
-                Dimension::Dynamic(DimensionVariable::new("queries", DimensionBounds::new(2, Some(4)).unwrap()))
+                Dimension::Dynamic(DimensionVariable::new("queries", DimensionBounds::new(2, Some(4))?))
             } else {
                 Dimension::Static(index_count)
             };
@@ -242,40 +234,37 @@ mod tests {
             let start = builder.add_input(ArrayType::scalar(DataType::I32).into());
             let zero = builder.add_input(ArrayType::scalar(DataType::I32).into());
             builder.add_input(updates_type.into());
-            let extent_operation = DimensionSizeOperation::new(&input_type, 0).unwrap();
+            let extent_operation = DimensionSizeOperation::new(&input_type, 0)?;
             let extent_type = extent_operation.output_type().clone();
-            let extent = builder.add_instruction(extent_operation, vec![], vec![input], None).unwrap()[0];
-            let two_value = DimensionValue::constant(2).unwrap();
+            let extent = builder.add_instruction(extent_operation, vec![], vec![input], None)?[0];
+            let two_value = DimensionValue::constant(2)?;
             let two_type = two_value.r#type().into_owned();
             let two = builder.add_constant(Constant::Dimension(two_value));
-            let four = builder.add_constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
+            let four = builder.add_constant(Constant::Dimension(DimensionValue::constant(4)?));
             let output = match name {
                 "reshape" => {
-                    let doubled = builder
-                        .add_instruction(
-                            DimensionOperation::Mul(DimensionMulOperation::new(&extent_type, &two_type).unwrap()),
-                            vec![],
-                            vec![extent, two],
-                            None,
-                        )
-                        .unwrap()[0];
-                    builder
-                        .add_instruction(DynamicReshapeOperation::new(), vec![], vec![input, two, doubled], None)
-                        .unwrap()[0]
-                }
-                "broadcast" => builder
-                    .add_instruction(
-                        DynamicBroadcastOperation::new(vec![1, 2]),
+                    let doubled = builder.add_instruction(
+                        DimensionOperation::Mul(DimensionMulOperation::new(&extent_type, &two_type)?),
                         vec![],
-                        vec![input, two, extent, four],
+                        vec![extent, two],
                         None,
-                    )
-                    .unwrap()[0],
+                    )?[0];
+                    builder.add_instruction(DynamicReshapeOperation::new(), vec![], vec![input, two, doubled], None)?[0]
+                }
+                "broadcast" => builder.add_instruction(
+                    DynamicBroadcastOperation::new(vec![1, 2]),
+                    vec![],
+                    vec![input, two, extent, four],
+                    None,
+                )?[0],
                 "concatenate" => {
-                    let addition = DimensionAddOperation::new(&extent_type, &extent_type).unwrap();
-                    let doubled = builder
-                        .add_instruction(DimensionOperation::Add(addition), vec![], vec![extent, extent], None)
-                        .unwrap()[0];
+                    let addition = DimensionAddOperation::new(&extent_type, &extent_type)?;
+                    let doubled = builder.add_instruction(
+                        DimensionOperation::Add(addition),
+                        vec![],
+                        vec![extent, extent],
+                        None,
+                    )?[0];
                     let operation = ConcatenateOperation::<Type>::new(
                         0,
                         &[
@@ -283,31 +272,26 @@ mod tests {
                             input_type.clone().into(),
                             builder.atoms()[doubled.index()].r#type().into_owned(),
                         ],
-                    )
-                    .unwrap();
-                    builder.add_instruction(operation, vec![], vec![input, input, doubled], None).unwrap()[0]
+                    )?;
+                    builder.add_instruction(operation, vec![], vec![input, input, doubled], None)?[0]
                 }
                 "gather" => {
                     let operation =
                         GatherOperation::new(GatherDimensionNumbers::new(vec![1], vec![0], vec![0]), vec![1, 4])
                             .with_mode(GatherMode::Clip);
-                    builder
-                        .add_instruction(
-                            Operation::Array(ArrayOperation::Gather(operation)),
-                            vec![],
-                            vec![input, indices],
-                            None,
-                        )
-                        .unwrap()[0]
-                }
-                "slice" => builder
-                    .add_instruction(
-                        Operation::Array(ArrayOperation::DynamicSlice(DynamicSliceOperation::new(vec![2, 4]))),
+                    builder.add_instruction(
+                        Operation::Array(ArrayOperation::Gather(operation)),
                         vec![],
-                        vec![input, start, zero],
+                        vec![input, indices],
                         None,
-                    )
-                    .unwrap()[0],
+                    )?[0]
+                }
+                "slice" => builder.add_instruction(
+                    Operation::Array(ArrayOperation::DynamicSlice(DynamicSliceOperation::new(vec![2, 4]))),
+                    vec![],
+                    vec![input, start, zero],
+                    None,
+                )?[0],
                 "gather_axis"
                 | "scatter_axis"
                 | "batched_slice"
@@ -322,11 +306,11 @@ mod tests {
                 | "index_axis" => input,
                 _ => unreachable!(),
             };
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 5], vec![Placeholder])
-                .unwrap();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 5], vec![Placeholder])?;
             let program = if matches!(name, "gather_axis" | "scatter_axis" | "batched_slice" | "mapped_source_slice") {
                 // The axis conveniences and batching trace use the same symbolic boundary as the mixed graphs.
+                // The traced closure of `stage` is infallible, so it unwraps.
                 let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
                     |inputs| {
                         let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(index_count)])).unwrap();
@@ -370,8 +354,7 @@ mod tests {
                         ArrayType::new_static(DataType::F64, [index_count, 4]),
                     ],
                     Options::new(mesh.clone()),
-                )
-                .unwrap()
+                )?
                 .into_inner();
                 staged.source_program().program().clone()
             } else {
@@ -419,14 +402,13 @@ mod tests {
                         }])
                     },
                     program.input_types().into_owned(),
-                )
-                .unwrap()
+                )?
                 .1
             } else {
                 program
             };
-            let linearization = program.linearize_with_respect_to(&[0]).unwrap();
-            let pullback = linearization.pullback().unwrap().into_program();
+            let linearization = program.linearize_with_respect_to(&[0])?;
+            let pullback = linearization.pullback()?.into_program();
             let sizes: &[usize] = if allows_empty_rows { &[0, 4, 5] } else { &[4, 5] };
             for &size in sizes {
                 let index_count = if dynamic_query { size - 2 } else { index_count };
@@ -511,9 +493,10 @@ mod tests {
                 ];
                 let specialized = program
                     .clone()
-                    .specialize(&input_types[..5].iter().cloned().map(Type::from).collect::<Vec<_>>())
-                    .unwrap();
+                    .specialize(&input_types[..5].iter().cloned().map(Type::from).collect::<Vec<_>>())?;
                 assert_eq!(specialized.output_types(), vec![Type::from(output_type.clone())], "{name}, n={size}");
+
+                // The traced closure of `compile` is infallible, so it unwraps.
                 let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
                     |inputs| {
                         let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
@@ -555,16 +538,16 @@ mod tests {
                 let inputs = input_types
                     .into_iter()
                     .zip(bytes)
-                    .map(|(r#type, bytes)| {
-                        Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes).unwrap()
-                    })
-                    .collect();
-                let outputs = compiled.executable().execute(&session, inputs).unwrap();
+                    .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let outputs = compiled.executable().execute(&session, inputs)?;
                 assert_eq!(outputs.len(), 2);
                 for output in &outputs {
                     assert_eq!(output.data_type(), DataType::F64);
                     assert_eq!(output.mesh(), &mesh);
                 }
+
+                // The output type was built from static extents.
                 assert_eq!(outputs[0].shape().as_slice(), output_type.static_shape().unwrap().as_slice());
                 assert_eq!(read_first_shard::<f64>(client, &outputs[0]), expected, "{name}, n={size}");
                 let mut gradient =
@@ -612,5 +595,7 @@ mod tests {
                 assert_eq!(read_first_shard::<f64>(client, &outputs[1]), gradient, "{name} pullback, n={size}");
             }
         }
+
+        Ok(())
     }
 }
