@@ -188,7 +188,7 @@ pub use references::{
 };
 pub use rounding::{
     CEIL_OPERATION_NAME, Ceil, CeilOperation, FLOOR_OPERATION_NAME, Floor, FloorOperation, ROUND_OPERATION_NAME, Round,
-    RoundOperation, RoundingOperations,
+    RoundOperation, RoundingMethod, RoundingOperations,
 };
 pub use sharding::{
     AxisTypesError, CONSTRAIN_SHARDING_OPERATION_NAME, ConstrainSharding, ConstrainShardingDispatch,

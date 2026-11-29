@@ -27,9 +27,8 @@ use crate::macros::{
     impl_differentiable_elementwise_operation,
 };
 use crate::operations::arithmetic::{Mul, Neg};
-use crate::operations::constants::fill::Fill;
+use crate::operations::constants::FillLike;
 use crate::operations::exponential::Exp;
-use crate::programs::{Typed, Value};
 
 /// Canonical operation name for [`ErfOperation`].
 pub const ERF_OPERATION_NAME: &str = "erf";
@@ -52,14 +51,12 @@ impl_differentiable_elementwise_operation! {
     ErfOperation,
     jvp<C>
     where
-        C::Value: Neg + Mul + Exp,
-        <C::Value as Value>::Domain: Fill<f64, C::Value>,
+        C::Value: Neg + Mul + Exp + FillLike,
     {
         // `d(erf(x)) = (2/√π) · exp(-x²) · dx`, with the coefficient `2/√π` rounded to the aligned input's element
-        // data type. Filling that type stages a scalar constant and broadcasts it when needed.
+        // data type. Filling it like the input also gives it the runtime extents and the manual variation of the input.
         |(input, input_tangent)| {
-            let input_type = input.r#type().into_owned();
-            let coefficient = input.domain().fill(&input_type, FRAC_2_SQRT_PI)?;
+            let coefficient = input.fill_like(FRAC_2_SQRT_PI)?;
             coefficient.mul(&input.mul(&input)?.neg()?.exp()?)?.mul(&input_tangent)?
         }
     },
@@ -95,7 +92,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        Array, ArrayOperation, ArrayType, DataType, LogicalMesh, MeshAxis, MeshAxisType, Sharding, f4e2m1fn, f8e8m0fnu,
+        Array, ArrayOperation, ArrayType, DataType, Dimension, DimensionBounds, DimensionVariable, LogicalMesh,
+        MeshAxis, MeshAxisType, Shape, Sharding, f4e2m1fn, f8e8m0fnu,
     };
     use crate::axes::NamedAxis;
     use crate::contexts::EagerContext;
@@ -106,7 +104,7 @@ mod tests {
         check_operation_transposition, check_operation_type_inference,
     };
     use crate::operations::reductions::{Reduce, ReductionKind};
-    use crate::programs::EmptyRegionDriver;
+    use crate::programs::{EmptyRegionDriver, Typed};
     use crate::tracing::TracingContext;
 
     use super::*;
@@ -219,6 +217,33 @@ mod tests {
         assert_eq!(primal.elements::<f8e8m0fnu>().unwrap()[0].to_bits(), 0x7e);
         assert_eq!(tangent.r#type().as_ref(), &ArrayType::scalar(DataType::F32));
         assert_abs_diff_eq!(tangent.elements::<f32>().unwrap()[0], 0.8787826, epsilon = 1e-7);
+    }
+
+    #[test]
+    fn test_erf_differentiation_dynamic_shape() -> Result<(), Box<dyn std::error::Error>> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let extent = DimensionVariable::new("n", DimensionBounds::non_negative(Some(5))?);
+        let varying_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+            .with_sharding(Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["x"])?)?;
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace_with_named_axes(
+            |input| input.erf(),
+            varying_type.clone(),
+            vec![("x".to_string(), NamedAxis::Mesh { axis: 0, size: 2, mesh, checks_manual_variation: true })],
+        )?;
+        let jvp = program.to_flat_program().jvp()?;
+
+        assert_eq!(jvp.output_type()?, vec![varying_type.clone(), varying_type.clone()]);
+        for extent in [0, 2] {
+            let concrete_type = varying_type.clone().with_shape([extent]);
+            let input = Array::from_elements(concrete_type.clone(), &vec![0.0f32; extent])?;
+            let tangent = Array::from_elements(concrete_type.clone(), &vec![1.0f32; extent])?;
+            let outputs = jvp.interpret(vec![input.clone(), tangent])?;
+            assert_eq!(
+                outputs,
+                vec![input, Array::from_elements(concrete_type, &vec![std::f32::consts::FRAC_2_SQRT_PI; extent])?,]
+            );
+        }
+        Ok(())
     }
 
     #[test]

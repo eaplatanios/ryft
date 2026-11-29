@@ -786,8 +786,8 @@ macro_rules! define_arithmetic_dimension_capability {
 ///   - `$name`: Identifier of an existing operation-name constant (e.g., `SIN_OPERATION_NAME`).
 ///   - `$capability`: Identifier of the value-level capability trait bound by the generated
 ///     [`InterpretableOperation`](crate::InterpretableOperation) implementation (e.g., `Sin`).
-///   - `$method`: Identifier of the capability trait method used for interpretation (e.g., `sin`). With `@accuracy`,
-///     it names the capability function that receives the operation's accuracy (e.g., `sin_with_accuracy`).
+///   - `$method`: Identifier of the capability trait method used for interpretation (e.g., `sin`). With
+///     `@accuracy` or `@rounding_method`, it names the function that receives the attribute (e.g., `sin_with_accuracy`).
 ///   - `infer_data_types`: Optional callable expression with signature `Fn(&[DataType]) -> Result<Vec<DataType>,
 ///     TypeError>`. It receives the operation's validated input data types and returns its single output data type.
 ///     Both closures and function paths are accepted. When omitted, unary operations preserve their input data type
@@ -1279,9 +1279,6 @@ macro_rules! define_elementwise_operation {
 ///     [`Accuracy`](crate::Accuracy), and `$method` becomes a provided function that requests the default accuracy.
 ///     Context-carrying values bind the operation with the requested accuracy directly rather than through an
 ///     [`OperationProvider`](crate::OperationProvider).
-///   - `@rounding_method`: Optional unary flag for the corresponding operation attribute. The configured method
-///     takes a [`RoundingMethod`](crate::RoundingMethod), which is also the request to its
-///     [`OperationProvider`](crate::OperationProvider).
 ///   - `$(#[$capability_documentation])*`: Documentation attributes attached to the generated capability trait.
 ///   - `$capability`: Identifier of the generated value-level capability trait (e.g., `Sin`).
 ///   - `$(#[$method_documentation])*`: Documentation attributes attached to the generated capability method.
@@ -1305,23 +1302,16 @@ macro_rules! define_elementwise_operation {
 ///     array member implements the capability, and its dimension member implements `$dimension_capability`.
 #[macro_export]
 macro_rules! define_elementwise_capability {
-    (@unary @accuracy $($tail:tt)*) => {
-        $crate::define_elementwise_capability!(@unary_attribute accuracy: Accuracy, $($tail)*);
-    };
-
-    (@unary @rounding_method $($tail:tt)*) => {
-        $crate::define_elementwise_capability!(@unary_attribute rounding_method: RoundingMethod, $($tail)*);
-    };
-
-    // The receiver-only method requests the default. Structured values forward the selected attribute to each leaf.
+    // This branch defines a unary capability whose operation carries a result accuracy. The accuracy-free function
+    // requests the default accuracy, and context-carrying values bind the operation with the requested accuracy.
     (
-        @unary_attribute $attribute:ident: $attribute_type:ident,
+        @unary @accuracy
         $(#[$capability_documentation:meta])*
         $capability:ident,
         $(#[$method_documentation:meta])+
         $method:ident,
-        $(#[$configured_method_documentation:meta])+
-        $configured_method:ident,
+        $(#[$accuracy_method_documentation:meta])+
+        $accuracy_method:ident,
         $operation:ident $(,)?
     ) => {
         $(#[$capability_documentation])*
@@ -1337,30 +1327,13 @@ macro_rules! define_elementwise_capability {
             $(#[$method_documentation])+
             #[inline]
             fn $method(&self) -> Result<Self, $crate::ProgramError> {
-                self.$configured_method(::std::default::Default::default())
+                self.$accuracy_method($crate::operations::Accuracy::Default)
             }
 
-            $(#[$configured_method_documentation])+
-            fn $configured_method(&self, $attribute: $crate::operations::$attribute_type) -> Result<Self, $crate::ProgramError>;
+            $(#[$accuracy_method_documentation])+
+            fn $accuracy_method(&self, accuracy: $crate::operations::Accuracy) -> Result<Self, $crate::ProgramError>;
         }
 
-        $crate::define_elementwise_capability!(@bind_attribute $attribute, $capability, $configured_method, $operation);
-
-        impl<
-            __T,
-            __P: $crate::Parameter + $capability<__T>,
-            __S: $crate::Parameterized<__P>,
-        > $capability<__T> for $crate::Parameterwise<__P, __S>
-        {
-            #[inline]
-            fn $configured_method(&self, $attribute: $crate::operations::$attribute_type) -> Result<Self, $crate::ProgramError> {
-                self.map(|parameter| <__P as $capability<__T>>::$configured_method(parameter, $attribute))
-            }
-        }
-    };
-
-    // Accuracy belongs to the operation payload in every supported type family.
-    (@bind_attribute accuracy, $capability:ident, $configured_method:ident, $operation:ident) => {
         impl<__T: $crate::Type, __V: $crate::Value<Type = __T, Dispatch = $crate::ValueDomainDispatch>>
             $capability<__T> for __V
         where
@@ -1372,7 +1345,7 @@ macro_rules! define_elementwise_capability {
                 >,
         {
             #[inline]
-            fn $configured_method(&self, accuracy: $crate::operations::Accuracy) -> Result<Self, $crate::ProgramError> {
+            fn $accuracy_method(&self, accuracy: $crate::operations::Accuracy) -> Result<Self, $crate::ProgramError> {
                 Ok($crate::Context::bind(
                     &$crate::Value::domain(self),
                     $operation::<__T>::new().with_accuracy(accuracy),
@@ -1382,31 +1355,16 @@ macro_rules! define_elementwise_capability {
                 .remove(0))
             }
         }
-    };
 
-    // Rounding is selected by the type family's provider, allowing custom families to implement either tie policy.
-    (@bind_attribute rounding_method, $capability:ident, $configured_method:ident, $operation:ident) => {
-        impl<__T: $crate::Type, __V: $crate::Value<Type = __T, Dispatch = $crate::ValueDomainDispatch>>
-            $capability<__T> for __V
-        where
-            $operation<__T>: $crate::OperationProvider<__T, $crate::RoundingMethod>,
-            __V::Domain: $crate::Context<
-                Type = __T,
-                Value = __V,
-                Operation: ::std::convert::From<
-                    <$operation<__T> as $crate::OperationProvider<__T, $crate::RoundingMethod>>::Operation,
-                >,
-            >,
+        impl<
+            __T,
+            __P: $crate::Parameter + $capability<__T>,
+            __S: $crate::Parameterized<__P>,
+        > $capability<__T> for $crate::Parameterwise<__P, __S>
         {
             #[inline]
-            fn $configured_method(&self, rounding_method: $crate::RoundingMethod) -> Result<Self, $crate::ProgramError> {
-                let input_type = $crate::Typed::r#type(self);
-                let operation = <$operation<__T> as $crate::OperationProvider<__T, $crate::RoundingMethod>>::provide(
-                    rounding_method, &[input_type.as_ref()],
-                )?;
-                Ok($crate::Context::bind(
-                    &$crate::Value::domain(self), operation, Vec::new(), ::std::slice::from_ref(self),
-                )?.remove(0))
+            fn $accuracy_method(&self, accuracy: $crate::operations::Accuracy) -> Result<Self, $crate::ProgramError> {
+                self.map(|parameter| <__P as $capability<__T>>::$accuracy_method(parameter, accuracy))
             }
         }
     };

@@ -372,7 +372,8 @@ macro_rules! dispatch_on_array_element_type {
 ///   - `$method`: Name of its function to implement. A unary capability whose operation carries a result
 ///     [`Accuracy`](crate::Accuracy) names that function's accuracy parameter in parentheses (e.g.,
 ///     `sin_with_accuracy(_accuracy)`). A unary capability with another configuration parameter specifies its type
-///     (e.g., `round_with_method(method: RoundingMethod)`).
+///     (e.g., `round_with_method(method: RoundingMethod)`). An optional `default = method` after that function
+///     defines a receiver-only entry point that forwards the parameter's default value.
 ///   - `operation = $operation`: Name used in diagnostics, such as `"min"`.
 ///   - `inputs = $(@selector)+`: Composable predicates over numeric elements, using the same intersection rules as
 ///     [`check_types!`](crate::check_types). `@numeric` accepts all numeric types, `@integer` accepts signed and
@@ -515,12 +516,20 @@ macro_rules! impl_array_elementwise_operation {
         $capability:path,
         $method:ident
         $(($argument:ident: $argument_type:ty))?,
+        $(default = $default_method:ident,)?
         operation = $operation:expr,
         inputs = $(@$selector:ident)+,
         checks = [$(@$check:ident),* $(,)?],
         |$input_element:ident| $body:expr $(,)?
     ) => {
         impl $capability for $crate::arrays::Array {
+            $(
+                #[inline]
+                fn $default_method(&self) -> Result<Self, $crate::programs::ProgramError> {
+                    self.$method(::std::default::Default::default())
+                }
+            )?
+
             fn $method(
                 &self
                 $(, $argument: $argument_type)?

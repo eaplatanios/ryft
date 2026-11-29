@@ -10,7 +10,7 @@
 //!
 //! Only real floating-point inputs are supported, similar to StableHLO's
 //! [`ceil`](https://openxla.org/stablehlo/spec#ceil), [`floor`](https://openxla.org/stablehlo/spec#floor),
-//! [`round`](https://openxla.org/stablehlo/spec#round), and
+//! [`round_nearest_afz`](https://openxla.org/stablehlo/spec#round_nearest_afz), and
 //! [`round_nearest_even`](https://openxla.org/stablehlo/spec#round_nearest_even). The output keeps the element type
 //! and array metadata of the input. NaNs remain NaN, signed zeros are preserved, and inputs that carry partial sums
 //! over unreduced mesh axes are rejected. A zero output in [`DataType::F8E8M0FNU`](crate::DataType::F8E8M0FNU), which
@@ -31,13 +31,17 @@
 
 use std::fmt::{Display, Formatter};
 
-use crate::arrays::RealFloatingPointArrayElement;
+use ryft_macros::capability;
+
+use crate::arrays::{ArrayIrType, ArrayType, RealFloatingPointArrayElement};
+use crate::contexts::Context;
 use crate::macros::{
-    check_count, define_elementwise_capability, define_elementwise_operation, impl_array_elementwise_operation,
+    define_elementwise_capability, define_elementwise_operation, impl_array_elementwise_operation,
     impl_differentiable_elementwise_operation,
 };
 use crate::operations::Capability;
-use crate::programs::{Operation, OperationProvider, ProgramError, Type};
+use crate::parameters::{Parameter, Parameterized, Parameterwise};
+use crate::programs::{OperationProvider, ProgramError, Type, Value, ValueDomainDispatch, ValueProjection};
 
 /// Canonical operation name for [`CeilOperation`].
 pub const CEIL_OPERATION_NAME: &str = "ceil";
@@ -175,7 +179,7 @@ pub const ROUND_OPERATION_NAME: &str = "round";
 
 define_elementwise_operation!(
     @unary @rounding_method
-    /// [`Operation`] that rounds each element to the nearest integer according to its [`RoundingMethod`],
+    /// [`Operation`](crate::Operation) that rounds each element to the nearest integer according to its [`RoundingMethod`],
     /// preserving the array metadata. Only real floating-point inputs without partial sums are supported.
     RoundOperation,
     ROUND_OPERATION_NAME,
@@ -187,40 +191,93 @@ define_elementwise_operation!(
 
 impl_differentiable_elementwise_operation!(@non_differentiable RoundOperation);
 
-impl<T: Type> OperationProvider<T, RoundingMethod> for RoundOperation<T>
-where
-    Self: Operation<Type = T>,
-{
-    type Operation = Self;
+/// Represents the ability to round each element to the nearest integer. Concrete arrays compute immediately while
+/// context-carrying values apply [`RoundOperation`] through their context.
+///
+/// For Rust floating-point primitives, use `Round::round(&value)` to select the ties-to-even default.
+/// Their inherent `value.round()` resolves ties away from zero.
+///
+/// The universe parameter `T` defaults to the [`Capability`] universe of the implementor, so that homogeneous array
+/// values implement this capability for [`ArrayType`], array IR values implement it for [`ArrayIrType`] through
+/// their array members, and host scalars `f32` and `f64` implement it in their own universes.
+#[capability]
+pub trait Round<T = <Self as Capability>::Universe>: Capability + Sized {
+    /// Rounds to the nearest integer with halfway ties going to the even integer. Returns an error if the input types
+    /// or metadata are unsupported.
+    fn round(&self) -> Result<Self, ProgramError>;
 
+    /// Rounds to the nearest integer using the provided [`RoundingMethod`] for halfway ties. Preserves signed zeros,
+    /// infinities, and NaNs subject to the element format. The default implementation supports ties to even through
+    /// [`Self::round`].
     #[inline]
-    fn provide(method: RoundingMethod, input_types: &[&T]) -> Result<Self::Operation, ProgramError> {
-        check_count!("input", input_types, 1, ProgramError);
-        Ok(Self::new().with_rounding_method(method))
+    fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
+        match method {
+            RoundingMethod::ToNearestEven => self.round(),
+            RoundingMethod::AwayFromZero => Err(ProgramError::UnsupportedOperation {
+                message: format!("rounding method `{method}` is unsupported for this value"),
+            }),
+        }
     }
 }
 
-define_elementwise_capability!(
-    @unary @rounding_method
-    /// Represents the ability to round each element to the nearest integer. Concrete arrays compute immediately
-    /// while context-carrying values apply [`RoundOperation`] through their context.
-    ///
-    /// For Rust floating-point primitives, use `Round::round(&value)` to select the ties-to-even default.
-    /// Their inherent `value.round()` resolves ties away from zero.
-    Round,
-    /// Rounds to the nearest integer with halfway ties going to the even integer. Returns an error if the input
-    /// types or metadata are unsupported.
-    round,
-    /// Rounds to the nearest integer using the provided [`RoundingMethod`] for halfway ties. Preserves signed
-    /// zeros, infinities, and NaNs subject to the element format.
-    round_with_method,
-    RoundOperation,
-);
+impl<T: Type, V: Value<Type = T, Dispatch = ValueDomainDispatch>> Round<T> for V
+where
+    RoundOperation<T>: OperationProvider<T>,
+    V::Domain: Context<Type = T, Value = V, Operation: From<<RoundOperation<T> as OperationProvider<T>>::Operation>>,
+{
+    #[inline]
+    fn round(&self) -> Result<Self, ProgramError> {
+        self.round_with_method(RoundingMethod::ToNearestEven)
+    }
+
+    fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
+        let input_type = self.r#type();
+        let input_types = [input_type.as_ref()];
+        let operation = match method {
+            RoundingMethod::ToNearestEven => RoundOperation::<T>::provide((), &input_types)?,
+            RoundingMethod::AwayFromZero => <RoundOperation<T> as OperationProvider<T>>::provide_configured(
+                RoundOperation::new().with_rounding_method(method),
+                &input_types,
+            )?,
+        };
+        Ok(self.domain().bind(operation, Vec::new(), std::slice::from_ref(self))?.remove(0))
+    }
+}
+
+impl<V: Value<Type = ArrayIrType> + ValueProjection<ArrayType>> Round<ArrayIrType> for V
+where
+    V::Projected: Round<ArrayType>,
+{
+    // Project both functions so the array member's implementation of the optional tie policy is preserved.
+
+    #[inline]
+    fn round(&self) -> Result<Self, ProgramError> {
+        Ok(Self::from_projected(self.clone().into_projected()?.round()?))
+    }
+
+    #[inline]
+    fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
+        Ok(Self::from_projected(self.clone().into_projected()?.round_with_method(method)?))
+    }
+}
+
+impl<T, P: Parameter + Round<T>, S: Parameterized<P>> Round<T> for Parameterwise<P, S> {
+    #[inline]
+    fn round(&self) -> Result<Self, ProgramError> {
+        self.map(Round::round)
+    }
+
+    #[inline]
+    fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
+        self.map(|parameter| parameter.round_with_method(method))
+    }
+}
 
 impl_array_elementwise_operation!(
     @unary
     Round,
     round_with_method(method: RoundingMethod),
+    default = round,
     operation = ROUND_OPERATION_NAME,
     inputs = @float @real,
     checks = [@no_unreduced],
@@ -231,6 +288,11 @@ impl_array_elementwise_operation!(
 macro_rules! impl_round_for_primitive {
     ($type:ty) => {
         impl Round for $type {
+            #[inline]
+            fn round(&self) -> Result<Self, ProgramError> {
+                Ok(<$type>::round_ties_even(*self))
+            }
+
             #[inline]
             fn round_with_method(&self, method: RoundingMethod) -> Result<Self, ProgramError> {
                 RealFloatingPointArrayElement::round_with_method(*self, method)
@@ -259,18 +321,35 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::arrays::{Array, ArrayOperation, ArrayType, DataType, f8e8m0fnu};
+    use crate::arrays::{Array, ArrayIrValue, ArrayOperation, ArrayType, DataType, f8e8m0fnu};
     use crate::contexts::EagerContext;
     use crate::differentiation::{DifferentiationError, differentiate_at};
     use crate::interpretation::InterpretableOperation;
     use crate::macros::{
-        check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
+        check_count, check_operation_batching, check_operation_differentiation, check_operation_partial_evaluation,
         check_operation_transposition, check_operation_type_inference,
     };
-    use crate::programs::EmptyRegionDriver;
+    use crate::operations::Sqrt;
+    use crate::programs::{EmptyRegionDriver, OperationProvider};
+    use crate::tests::{ProjectedMemberOperation, ProjectedMemberType, ProjectedMemberValue};
     use crate::tracing::TracingContext;
 
     use super::*;
+
+    impl Round for ProjectedMemberValue<0> {
+        fn round(&self) -> Result<Self, ProgramError> {
+            Ok(self.clone())
+        }
+    }
+
+    impl OperationProvider<ProjectedMemberType<0>> for RoundOperation<ProjectedMemberType<0>> {
+        type Operation = ProjectedMemberOperation<0>;
+
+        fn provide(_request: (), input_types: &[&ProjectedMemberType<0>]) -> Result<Self::Operation, ProgramError> {
+            check_count!("input", input_types, 1, ProgramError);
+            Ok(ProjectedMemberOperation::Identity)
+        }
+    }
 
     #[test]
     fn test_ceil_type_inference() {
@@ -544,12 +623,8 @@ mod tests {
     #[test]
     fn test_round() -> Result<(), ProgramError> {
         let input_type = ArrayType::scalar(DataType::F64);
-        let default = RoundOperation::provide((), &[&input_type])?;
-        let away = RoundOperation::provide(RoundingMethod::AwayFromZero, &[&input_type])?;
-        assert_eq!(
-            RoundOperation::<ArrayType>::provide(RoundingMethod::AwayFromZero, &[]),
-            Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
-        );
+        let default = RoundOperation::<ArrayType>::provide((), &[&input_type])?;
+        let away = RoundOperation::new().with_rounding_method(RoundingMethod::AwayFromZero);
         assert_eq!(default.rounding_method(), RoundingMethod::ToNearestEven);
         assert_eq!(away.rounding_method(), RoundingMethod::AwayFromZero);
         assert_ne!(default, away);
@@ -571,6 +646,59 @@ mod tests {
             .trim_end(),
         );
         assert_eq!(program.interpret(Array::scalar(2.5f64)?), Ok((Array::scalar(2.0f64)?, Array::scalar(3.0f64)?)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_handwritten_capability() {
+        // A handwritten receiver-only implementation supplies ties to even through the provided method.
+        let input = ProjectedMemberValue::<0>(7);
+        assert_eq!(input.round_with_method(RoundingMethod::ToNearestEven), Ok(input.clone()));
+        assert!(matches!(
+            input.round_with_method(RoundingMethod::AwayFromZero),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "rounding method `away_from_zero` is unsupported for this value"
+        ));
+    }
+
+    #[test]
+    fn test_round_array_ir_projection() -> Result<(), ProgramError> {
+        let input = ArrayIrValue::Array(Array::scalar(2.5f64)?);
+        assert_eq!(input.round(), Ok(ArrayIrValue::Array(Array::scalar(2.0f64)?)));
+        assert_eq!(
+            input.round_with_method(RoundingMethod::AwayFromZero),
+            Ok(ArrayIrValue::Array(Array::scalar(3.0f64)?)),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_custom_provider() -> Result<(), ProgramError> {
+        // A family with only a unit provider retains its selected operation for both spellings of ties to even.
+        let (_, program) = TracingContext::<ProjectedMemberValue<0>, ProjectedMemberOperation<0>>::trace(
+            |input| {
+                assert!(matches!(
+                    input.round_with_method(RoundingMethod::AwayFromZero),
+                    Err(ProgramError::UnsupportedOperation { message })
+                        if message == format!(
+                            "operation provider `{}` does not support explicit configuration",
+                            std::any::type_name::<RoundOperation<ProjectedMemberType<0>>>(),
+                        )
+                ));
+                input.round()?.round_with_method(RoundingMethod::ToNearestEven)
+            },
+            ProjectedMemberType::<0>,
+        )?;
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:member_0 .
+                let %1:member_0 = projected_member %0
+                    %2:member_0 = projected_member %1
+                in (%2)
+            "}
+            .trim_end(),
+        );
         Ok(())
     }
 
@@ -664,6 +792,22 @@ mod tests {
         let (_, pullback) =
             differentiate_at(input).vjp(|input| input.round_with_method(RoundingMethod::AwayFromZero))?;
         assert_eq!(pullback.apply_materialized(seed), Ok(zero));
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_differentiation_zero_before_singular_derivative() -> Result<(), Box<dyn std::error::Error>> {
+        // sqrt'(0) is singular. Keeping round's derivative structural avoids evaluating 0 / sqrt(0).
+        let input_type = ArrayType::new_static(DataType::F32, [2]);
+        let (_, program) = TracingContext::<Array, ArrayOperation<Array>>::trace(|x| x.round()?.sqrt(), input_type)?;
+        let zero = Array::vector(vec![0.0f32; 2])?;
+        assert_eq!(
+            program
+                .into_flat_program()
+                .jvp()?
+                .interpret(vec![zero.clone(), Array::vector(vec![f32::NAN; 2])?])?,
+            vec![zero.clone(), zero],
+        );
         Ok(())
     }
 

@@ -14,10 +14,9 @@ use crate::arrays::{
 use crate::axes::Axis;
 use crate::batching::{BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, ContextProjection, Domain, StagingContext};
-use crate::differentiation::elementwise::reduce_broadcast_cotangent;
+use crate::differentiation::elementwise::{reduce_broadcast_cotangent, unalign_broadcast_cotangent};
 use crate::differentiation::{
-    BroadcastDerivativeAlignment, DifferentiableType, DifferentiationDual, DifferentiationError, TransposableOperation,
-    TranspositionContext,
+    DifferentiableType, DifferentiationDual, DifferentiationError, TransposableOperation, TranspositionContext,
 };
 use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_operation, impl_reference_dischargeable_operation};
@@ -30,11 +29,11 @@ use crate::operations::constants::zero::ZeroOperation;
 use crate::operations::constants::zero_like::ZeroLikeOperation;
 use crate::operations::differentiation::linear_call::LinearCallOperation;
 use crate::operations::dimensions::dimension_size::{DimensionSize, DimensionSizeOperation};
-use crate::operations::manipulation::conversions::ConvertElementTypeOperation;
-use crate::operations::manipulation::reshaping::{DynamicReshapeOperation, ReshapeOperation};
+use crate::operations::manipulation::conversions::{ConvertElementType, ConvertElementTypeOperation};
+use crate::operations::manipulation::reshaping::{DynamicReshapeOperation, Reshape, ReshapeOperation};
 use crate::operations::manipulation::transposition::{Transpose, TransposeOperation};
-use crate::operations::reductions::{ReduceOperation, ReductionKind};
-use crate::operations::sharding::reshard::ReshardOperation;
+use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
+use crate::operations::sharding::reshard::{Reshard, ReshardOperation};
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
@@ -1890,7 +1889,7 @@ where
 
 /// Returns the contribution of the output `cotangent` of a broadcast to the cotangent of its broadcast input, whose
 /// type is `input_cotangent_type`, where `output_axes` contains, for each input axis, the output axis that it maps to.
-/// The local part of the pullback is [`BroadcastDerivativeAlignment::unalign_cotangent_along`]. A broadcast that places
+/// The local part of the pullback is [`unalign_broadcast_cotangent`]. A broadcast that places
 /// an invariant input along a manual mesh axis also makes its output vary along that axis (refer to
 /// [`validate_broadcast_manual_state`]), which treats the one shared input as one copy per device, exactly like
 /// [`ParallelVaryOperation`]. The adjoint of that implicit transition sums the contributions of the devices, so each
@@ -1907,7 +1906,7 @@ fn transpose_broadcast_cotangent<V, O>(
 where
     V: Value<Type = ArrayType>,
     O: Operation<Type = ArrayType> + OperationProvider<ArrayType, ParallelReduceOperation, Operation = O>,
-    Tracer<TracingContext<V, O>>: BroadcastDerivativeAlignment,
+    Tracer<TracingContext<V, O>>: Reduce + Transpose + Reshape + Broadcast + ConvertElementType + Reshard,
     TracingContext<V, O>: StagingContext<Type = ArrayType, Constant = V, Operation = O>,
 {
     let cotangent_type = cotangent.r#type();
@@ -1920,7 +1919,7 @@ where
         .cloned()
         .collect::<Vec<_>>();
     let Some(sharding) = cotangent_type.sharding().filter(|_| !introduced_axes.is_empty()) else {
-        return cotangent.unalign_cotangent_along(input_cotangent_type, output_axes);
+        return unalign_broadcast_cotangent(cotangent, input_cotangent_type, output_axes);
     };
 
     // Summing the contributions of the devices is the adjoint only when every device holds a whole copy of the input,
@@ -1958,7 +1957,7 @@ where
         .clone()
         .with_sharding(local_sharding)
         .map_err(|error| TypeError::invalid(error.to_string()))?;
-    let mut contribution = cotangent.unalign_cotangent_along(&local_type, output_axes)?;
+    let mut contribution = unalign_broadcast_cotangent(cotangent, &local_type, output_axes)?;
     for axis_name in introduced_axes {
         let reduction = O::provide(
             ParallelReduceOperation::new(ReductionKind::Sum, axis_name).with_mesh(sharding.mesh().clone()),
@@ -1973,7 +1972,7 @@ where
     // sharding does not have, so the contribution is finally pinned to the input cotangent type.
     if contribution.r#type().as_ref() != input_cotangent_type {
         let axes = (0..input_cotangent_type.rank()).collect::<Vec<_>>();
-        contribution = contribution.unalign_cotangent_along(input_cotangent_type, axes.as_slice())?;
+        contribution = unalign_broadcast_cotangent(&contribution, input_cotangent_type, axes.as_slice())?;
     }
 
     Ok(contribution)

@@ -16,6 +16,7 @@ use crate::differentiation::{
     MemberDifferentiableOperation, MemberTransposableOperation, ResidualZeroProvider, TransposableOperation,
     TranspositionContext, TranspositionDriver,
 };
+use crate::macros::check_count;
 use crate::operations::{
     AddOperation, ConstantOperation, DimensionSizeOperation, DimensionToScalarOperation, DynamicBroadcastOperation,
     GuardOperation, LinearCallOperation, Permutation, Reduce, ReduceOperation, ReductionKind,
@@ -37,8 +38,61 @@ where
     O: Operation<Type = ArrayType> + From<ZeroOperation<ArrayType>> + From<ZeroLikeOperation<ArrayType>>,
 {
     #[inline]
+    fn zero_residual_types(r#type: &ArrayType) -> Vec<ArrayType> {
+        if Self::requires_zero_source(r#type) { vec![r#type.clone()] } else { Vec::new() }
+    }
+
+    #[inline]
     fn requires_zero_source(r#type: &ArrayType) -> bool {
         r#type.identities().any(|(position, _)| position == TypeIdentityPosition::Reference)
+    }
+
+    fn capture_zero_residuals<V: Value<Type = ArrayType>>(
+        builder: &mut ProgramBuilder<V, O>,
+        source: AtomId,
+        r#type: &ArrayType,
+    ) -> Result<Vec<AtomId>, ProgramError> {
+        if !Self::requires_zero_source(r#type) {
+            return Ok(Vec::new());
+        }
+
+        // The source is the exemplar itself. A source with another representation (e.g., the `f8e8m0fnu[n]` primal
+        // of an `f32[n]` tangent) cannot supply this zero, because nothing here converts it to the requested type.
+        let source_type = builder.atoms()[source.index()].r#type();
+        if source_type.as_ref() != r#type {
+            return Err(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "cannot materialize a zero of type {type} from a source of type {source_type}, which is not \
+                     exactly that type",
+                ),
+            });
+        }
+        Ok(vec![source])
+    }
+
+    #[inline]
+    fn capture_zero_residual_value<C: Context<Type = ArrayType, Operation = O>>(
+        _context: &C,
+        source: &C::Value,
+        residual_type: &ArrayType,
+    ) -> Result<Option<C::Value>, ProgramError> {
+        Ok((source.r#type().as_ref() == residual_type).then(|| source.clone()))
+    }
+
+    fn zero_operation_with_residuals<R: Clone>(
+        r#type: ArrayType,
+        residuals: &[R],
+    ) -> Result<(O, Vec<R>), ProgramError> {
+        if Self::requires_zero_source(&r#type) {
+            check_count!("input", residuals, 1, ProgramError);
+            return Ok((O::from(ZeroLikeOperation::new()), residuals.to_vec()));
+        }
+        if !residuals.is_empty() {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("input-free zero expected 0 residuals but got {}", residuals.len()),
+            });
+        }
+        Ok((O::from(ZeroOperation::new(r#type)), Vec::new()))
     }
 
     fn materialize_zero_from_residual_sources<

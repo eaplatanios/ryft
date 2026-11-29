@@ -4049,8 +4049,8 @@ mod tests {
         let expected = Array::from_elements(
             input.r#type().into_owned(),
             &[
-                ComplexNumber::new(0f64, 4.0).exp().ln() + ComplexNumber::new(1f64, 0.0),
-                ComplexNumber::new(0f64, -4.0).exp().ln() + ComplexNumber::new(1f64, 0.0),
+                ComplexNumber::new(1f64, 4f64.sin().atan2(4f64.cos())),
+                ComplexNumber::new(1f64, (-4f64).sin().atan2((-4f64).cos())),
             ],
         )
         .unwrap();
@@ -4062,7 +4062,9 @@ mod tests {
         let first = ComplexNumber::new(1.0f64, 0.5);
         let second = ComplexNumber::new(3.0f64, -2.0);
         let shift = ComplexNumber::new(3.0f64, 0.0);
-        let expected = ((first - shift).exp() + (second - shift).exp()).ln() + shift;
+        let sum = FloatingPointArrayElement::exp(first - shift).unwrap()
+            + FloatingPointArrayElement::exp(second - shift).unwrap();
+        let expected = FloatingPointArrayElement::log(sum).unwrap() + shift;
         for padding in [Vec::new(), vec![ComplexNumber::new(f64::NEG_INFINITY, 0.0)]] {
             assert_eq!(
                 Array::vector([vec![first, second], padding].concat())
