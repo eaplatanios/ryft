@@ -13,14 +13,116 @@ use crate::operations::attention::select_attention_implementation;
 use crate::operations::call::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
 use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
-// TODO(eaplatanios): Review this module.
+impl<V: Typed + Parameter, RegionOperation, S: CustomRuleSource<V, RegionOperation>> LowerableOperation
+    for CompositeOperation<V, RegionOperation, S>
+where
+    V::Type: Eq + Hash + DifferentiableType + Into<Type>,
+    Self: Operation<Type = V::Type>,
+{
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Self::Type],
+        output_types: &[Self::Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // A named composite call lowers to the backend implementation that replaces it, if any, and otherwise to a call
+        // of the shared function that implements its body, if it has one, before falling back to inlining its body.
+        if let Some(key) = self.key() {
+            let input_types = input_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
+            let output_types = output_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
+            let target_platform = context.target_platform();
+            if let Some(backend) =
+                NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform)
+            {
+                return backend.lower(context, input_values, &input_types, &output_types);
+            }
 
-/// Backend implementation that replaces the calls of a named composite when the XLA lowering targets a
-/// platform that supports it. Implementations are selected from an explicit table by the name and version of the
-/// definition, together with the boundary of the call and the target platform, before anything is emitted, so that
-/// a call either lowers to its implementation or never touches one (i.e., declining emits nothing). A call that no
-/// implementation replaces lowers its body. Every implementation must validate the attributes of the key and the
-/// boundary that it supports and decline any other call, because its key alone does not fix them.
+            // Calls whose key and boundary are shared by calls with another body have no function under that key and
+            // boundary, so they find their shared function by their own body instead, as `NamedFunctionKey` explains.
+            let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+            let named_key = NamedFunctionKey::new(key.clone(), input_types.clone(), output_types.clone());
+            if let Some(function) = context.shared_function(&named_key) {
+                let symbol = function.symbol();
+                return lower_shared_function_call(
+                    symbol,
+                    &output_types,
+                    input_values,
+                    &mut block,
+                    mlir_context,
+                    location,
+                );
+            }
+
+            if let Some(primal) = context.regions().first()
+                && let Some(outputs) = lower_shared_call(context, primal, 0, input_values)?
+            {
+                return Ok(outputs);
+            }
+        }
+
+        let [_, ..] = context.regions() else {
+            return Err(Error::from(ProgramError::MalformedProgram(format!(
+                "`{COMPOSITE_OPERATION_NAME}` expected a primal region but got no regions",
+            ))));
+        };
+
+        if context.regions().len() != self.region_slots().len() {
+            return Err(Error::from(ProgramError::MalformedProgram(format!(
+                "`{}` expected {} attached regions but got {}",
+                COMPOSITE_OPERATION_NAME,
+                self.region_slots().len(),
+                context.regions().len(),
+            ))));
+        }
+
+        // Composite call regions are traced through contexts with fresh roots whose local capture tables are discarded,
+        // so they can never legally reference the enclosing function's captures, because the trace boundary rejects
+        // bodies that register captures. Lowering the primal region with an empty capture namespace turns any constant
+        // that references a capture and still sneaks in into a loud `MissingCapturedConstant` error instead of silently
+        // aliasing whatever value occupies the referenced slot of the enclosing capture prefix. The body inherits the
+        // session constant bindings visible in the enclosing scope. Lowering visits only the primal region because
+        // attached rules are dormant and retained rules are callbacks. Regions traced as nested programs (i.e.,
+        // those of `while`, `scan`, `condition`, and `linear_call`) share the enclosing capture scope.
+        let regions = context.replace_regions(Vec::new());
+        let session_constant_values = context.session_constant_values().into();
+        let captured_values = context.replace_captured_values(session_constant_values);
+        let outputs = regions[0].lower_inline(context, input_values);
+        context.replace_captured_values(captured_values);
+        outputs
+    }
+}
+
+impl<V: Typed + Parameter, RegionOperation, S> LowerableOperation for CompositeTransposeOperation<V, RegionOperation, S>
+where
+    Self: Operation,
+{
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Self::Type],
+        output_types: &[Self::Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Array and backend dispatch reject this carrier if it survives transposition.
+        let _ = (context, input_values, input_types, output_types);
+        Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "a `{COMPOSITE_TRANSPOSE_OPERATION_NAME}` has no forward program and cannot be lowered to \
+                 StableHLO; transpose it before lowering",
+            ),
+        }
+        .into())
+    }
+}
+
+// TODO(eaplatanios): Why do we need to hardcode specific operation types here? This does not seem very extensible.
+/// Backend implementation that replaces the calls of a named composite when the XLA lowering targets a platform that
+/// supports it. Implementations are selected from an explicit table by the name and version of the definition, together
+/// with the boundary of the call and the target platform, before anything is emitted, so that a call either lowers to
+/// its implementation or never touches one (i.e., declining emits nothing). A call that no implementation replaces
+/// lowers its body. Every implementation must validate the attributes of the key and the boundary that it supports
+/// and decline any other call, because its key alone does not fix them.
 pub(crate) enum NamedCompositeImplementation {
     /// cuDNN fused attention kernels for a call of the forward attention definition, which
     /// [`select_attention_implementation`] selects.
@@ -95,10 +197,12 @@ impl NamedCompositeImplementation {
             #[cfg(test)]
             Self::TestSquare => return None,
         };
+
         let reason = reason.unwrap_or(
             "eager execution replays the body of a call whose inputs refine the types at which it was staged; \
              execute the compiled program instead",
         );
+
         Some(Error::Lowering(LoweringError::UnsupportedOperation {
             operation: name.to_string(),
             reason: format!("the fused attention implementation is unavailable because {reason}"),
@@ -106,112 +210,13 @@ impl NamedCompositeImplementation {
     }
 }
 
-impl<V: Typed + Parameter, RegionOperation, S: CustomRuleSource<V, RegionOperation>> LowerableOperation
-    for CompositeOperation<V, RegionOperation, S>
-where
-    V::Type: Eq + Hash + DifferentiableType + Into<Type>,
-    Self: Operation<Type = V::Type>,
-{
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Self::Type],
-        output_types: &[Self::Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // A named composite call lowers to the backend implementation that replaces it, if any, and otherwise to a call
-        // of the shared function that implements its body, if it has one, before falling back to inlining its body.
-        if let Some(key) = self.key() {
-            let input_types = input_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
-            let output_types = output_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
-            let target_platform = context.target_platform();
-            if let Some(backend) =
-                NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform)
-            {
-                return backend.lower(context, input_values, &input_types, &output_types);
-            }
-            // Calls whose key and boundary are shared by calls with another body have no function under that key and
-            // boundary, so they find their shared function by their own body instead, as `NamedFunctionKey` explains.
-            let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-            let named_key = NamedFunctionKey::new(key.clone(), input_types.clone(), output_types.clone());
-            if let Some(function) = context.shared_function(&named_key) {
-                let symbol = function.symbol();
-                return lower_shared_function_call(
-                    symbol,
-                    &output_types,
-                    input_values,
-                    &mut block,
-                    mlir_context,
-                    location,
-                );
-            }
-            if let Some(primal) = context.regions().first()
-                && let Some(outputs) = lower_shared_call(context, primal, 0, input_values)?
-            {
-                return Ok(outputs);
-            }
-        }
-
-        let [_, ..] = context.regions() else {
-            return Err(Error::from(ProgramError::MalformedProgram(format!(
-                "`{COMPOSITE_OPERATION_NAME}` expected a primal region but got no regions"
-            ))));
-        };
-        if context.regions().len() != self.region_slots().len() {
-            return Err(Error::from(ProgramError::MalformedProgram(format!(
-                "`{}` expected {} attached regions but got {}",
-                COMPOSITE_OPERATION_NAME,
-                self.region_slots().len(),
-                context.regions().len(),
-            ))));
-        }
-        // Composite call regions are traced through contexts with fresh roots whose local capture tables are
-        // discarded, so they can never legally reference the enclosing function's captures, because the trace boundary
-        // rejects bodies that register captures. Lowering the primal region with an empty capture namespace turns any
-        // constant that references a capture and still sneaks in into a loud `MissingCapturedConstant` error instead of
-        // silently aliasing whatever value occupies the referenced slot of the enclosing capture prefix. The body
-        // inherits the session constant bindings visible in the enclosing scope. Lowering visits only the primal
-        // region because attached rules are dormant and retained rules are callbacks. Regions traced as nested programs
-        // (i.e., those of `while`, `scan`, `condition`, and `linear_call`) share the enclosing capture scope.
-        let regions = context.replace_regions(Vec::new());
-        let session_constant_values = context.session_constant_values().into();
-        let captured_values = context.replace_captured_values(session_constant_values);
-        let outputs = regions[0].lower_inline(context, input_values);
-        context.replace_captured_values(captured_values);
-        outputs
-    }
-}
-
-impl<V: Typed + Parameter, RegionOperation, S> LowerableOperation for CompositeTransposeOperation<V, RegionOperation, S>
-where
-    Self: Operation,
-{
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Self::Type],
-        output_types: &[Self::Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(ProgramError::UnsupportedOperation {
-            message: format!(
-                "a `{COMPOSITE_TRANSPOSE_OPERATION_NAME}` has no forward program and cannot be lowered to \
-                 StableHLO; transpose it before lowering",
-            ),
-        }
-        .into())
-    }
-}
-
-/// Returns the backend-local input types of a named decomposition after boundary validation and differentiation, which
-/// are `input_types` with their varying manual axes cleared.
-///
-/// Private decomposition functions contain local array computations and bind no manual axes. Manual variation has
-/// already determined the explicit transitions and adjoints of the enclosing program, so it must not trigger new
-/// transitions when expanding these functions. Retain mesh placement and reduction state, and keep the original types
-/// in the [`NamedCompositionKey`](crate::lowering::NamedCompositionKey) so the external operation contract remains
-/// unchanged.
+/// Returns the backend-local input types of a named decomposition after boundary validation and differentiation,
+/// which are `input_types` with their varying manual axes cleared. Private decomposition functions contain local array
+/// computations and bind no manual axes. Manual variation has already determined the explicit transitions and adjoints
+/// of the enclosing program, so it must not trigger new transitions when expanding these functions. Retain mesh
+/// placement and reduction state, and keep the original types in the
+/// [`NamedCompositionKey`](crate::NamedCompositionKey) so the external
+/// operation contract remains unchanged.
 pub(crate) fn named_composition_input_types(input_types: &[ArrayType]) -> Result<Vec<Type>, Error> {
     input_types
         .iter()
@@ -231,6 +236,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, BatchAxis, BatchingLevelExtent, Compare, ComparisonDirection, CompositeJvpRule,
         CustomRuleDefinition, CustomRuleRegistration, DataType, DimensionValue, DomainTracer, Error as CoreError,
@@ -242,10 +248,9 @@ mod tests {
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::test_vector_type;
-    use crate::operations::Operation;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{Array, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{Array, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session};
 
     use super::*;
 
@@ -258,20 +263,17 @@ mod tests {
         rules: &CustomRuleRegistration<Constant, Operation>,
         body: &Arc<Program<Constant, Operation, Vec<Constant>, Vec<Constant>>>,
         calls: usize,
-    ) -> FlatProgram<Session> {
-        let vector_type = test_vector_type(4);
+    ) -> Result<FlatProgram<Session>, Error> {
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(vector_type.clone().into());
+        let input = builder.add_input(test_vector_type(4).into());
         let outputs = (0..calls)
             .map(|_| {
                 let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
-                let regions = vec![builder.intern_callee(body, None).unwrap()];
-                builder.add_instruction(operation, regions, vec![input], None).unwrap()[0]
+                let regions = vec![builder.intern_callee(body, None)?];
+                Ok(builder.add_instruction(operation, regions, vec![input], None)?[0])
             })
-            .collect::<Vec<_>>();
-        builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; calls])
-            .unwrap()
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; calls])?)
     }
 
     /// Returns a named composite definition `x ↦ x + x` with the provided key name and version.
@@ -283,11 +285,11 @@ mod tests {
     }
 
     /// Returns the program `x ↦ x + x` over the test vector type, shared as a named composite body.
-    fn doubled_body() -> Arc<Program<Constant, Operation, Vec<Constant>, Vec<Constant>>> {
+    fn doubled_body() -> Result<Arc<Program<Constant, Operation, Vec<Constant>, Vec<Constant>>>, Error> {
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(test_vector_type(4).into());
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-        Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap())
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+        Ok(Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?))
     }
 
     /// Lowers `program`, whose outputs all have the test vector type, for `target_platform`.
@@ -308,7 +310,31 @@ mod tests {
     }
 
     #[test]
-    fn test_named_composite_implementation_body_substitution_error() {
+    fn test_named_composite_implementation_select() -> Result<(), Error> {
+        // Selection depends on the name, the version, and the target platform of the call. Definitions that no
+        // implementation recognizes, including attention definitions behind other names, lower their body.
+        let types = [Type::from(test_vector_type(4))];
+        let select = |name: &str, version: u32, target_platform: Option<&str>| {
+            let key = CompositeKey::new(name.to_string(), version);
+            NamedCompositeImplementation::select(&key, &types, &types, target_platform)
+        };
+        assert!(matches!(
+            select("ryft.tests.xla_named_square", 1, Some("cuda")),
+            Some(NamedCompositeImplementation::TestSquare),
+        ));
+        assert!(matches!(
+            select("ryft.tests.xla_cpu_named_square", 1, Some("cpu")),
+            Some(NamedCompositeImplementation::TestSquare),
+        ));
+        assert!(select("ryft.tests.xla_named_square", 1, Some("cpu")).is_none());
+        assert!(select("ryft.tests.xla_named_square", 1, None).is_none());
+        assert!(select("ryft.tests.xla_named_square", 2, Some("cuda")).is_none());
+        assert!(select("ryft.tests.xla_named_unrecognized", 1, Some("cuda")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_named_composite_implementation_body_substitution_error() -> Result<(), Error> {
         // An implementation that the call explicitly requests rejects substituting the portable body, while other
         // implementations accept it.
         let unavailable = NamedCompositeImplementation::FusedAttentionUnavailable {
@@ -322,10 +348,11 @@ mod tests {
                     && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
         ));
         assert!(NamedCompositeImplementation::TestSquare.body_substitution_error().is_none());
+        Ok(())
     }
 
     #[test]
-    fn test_named_composite_implementation_lower() {
+    fn test_named_composite_implementation_lower() -> Result<(), Error> {
         // An unavailable fused attention implementation reports why instead of emitting anything.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
@@ -343,10 +370,11 @@ mod tests {
                     && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
         ));
         assert!(block.as_ref().is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_inlines_only_the_primal_program() {
+    fn test_composite_operation_lower() -> Result<(), Error> {
         // A retained `composite` call lowers only its primal program and threads its effects onto the enclosing
         // ordered I/O chain, for every rule layout. Nothing from the rule programs that the user supplies, which the
         // multiplies on the tangent and cotangent sides mark here, reaches the emitted module.
@@ -354,55 +382,45 @@ mod tests {
         let primal = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(vector_type.clone().into());
-            let printed = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("primal"), Vec::new(), vec![input], None)
-                .unwrap()[0];
-            let output =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![printed, printed], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let printed =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("primal"), Vec::new(), vec![input], None)?[0];
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![printed, printed], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
         };
         let jvp = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(vector_type.clone().into());
             let tangent = builder.add_input(vector_type.clone().into());
-            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
             let output_tangent =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![tangent, tangent], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![output, output_tangent],
-                    vec![Placeholder, Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap()
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![tangent, tangent], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output, output_tangent],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder, Placeholder],
+            )?
         };
         let forward = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(vector_type.clone().into());
-            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![output, input],
-                    vec![Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap()
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output, input],
+                vec![Placeholder],
+                vec![Placeholder, Placeholder],
+            )?
         };
         let backward = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let residual = builder.add_input(vector_type.clone().into());
             let cotangent = builder.add_input(vector_type.clone().into());
             let input_cotangent =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, cotangent], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![input_cotangent],
-                    vec![Placeholder, Placeholder],
-                    vec![Placeholder],
-                )
-                .unwrap()
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, cotangent], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![input_cotangent],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder],
+            )?
         };
         for (operation, rules) in [
             (CompositeOperation::from_rule_regions(CompositeJvpRule::Explicit, false), vec![&jvp]),
@@ -413,12 +431,10 @@ mod tests {
             let mut regions = vec![builder.import_region(primal.entry_region_ref())];
             regions.extend(rules.into_iter().map(|rule| builder.import_region(rule.entry_region_ref())));
             let input = builder.add_input(vector_type.clone().into());
-            let output =
-                builder.add_instruction(Operation::Composite(operation), regions, vec![input], None).unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            let output = builder.add_instruction(Operation::Composite(operation), regions, vec![input], None)?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
             assert_eq!(
                 module,
@@ -434,10 +450,48 @@ mod tests {
                 "#},
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_rejects_malformed_instructions() {
+    fn test_composite_operation_lower_custom_rule_inlines_only_the_primal_program() -> Result<(), Error> {
+        // A custom rule call lowers only its primal program, because its derivative rules are retained callbacks, not
+        // regions.
+        let vector_type = test_vector_type(4);
+        let rules = CustomRuleRegistration::new(CustomRuleDefinition::<Constant, Operation>::new("doubled"));
+        let primal = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let primal_region = builder.import_region(primal.entry_region_ref());
+        let input = builder.add_input(vector_type.clone().into());
+        let output = builder.add_instruction(
+            Operation::Composite(CompositeOperation::new(rules.reference())),
+            vec![primal_region],
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
         // A call without a key lowers its primal region, so it needs the primal region and one region per rule slot.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
@@ -454,7 +508,7 @@ mod tests {
             ),
         ));
         let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
-            .with_regions(vec![doubled_body().as_ref().clone()]);
+            .with_regions(vec![doubled_body()?.as_ref().clone()]);
         assert!(matches!(
             operation.lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -463,16 +517,385 @@ mod tests {
                     if *message == "`composite` expected 2 attached regions but got 1",
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_executes_batching_rule() {
+    fn test_composite_operation_lower_named_composite_shares_one_function_per_specialization() -> Result<(), Error> {
+        // Repeated named composite calls with one body specialization lower to calls of one shared private function
+        // named after the definition, while a single call inlines its body.
+        let rules = named_rules_with_version("ryft.tests.xla_named_shared", 1);
+        let body = doubled_body()?;
+        assert_eq!(
+            lower_named_calls(&named_calls_program(&rules, &body, 2)?, None)?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_shared.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_shared.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_shared.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            lower_named_calls(&named_calls_program(&rules, &body, 1)?, None)?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_selects_backend_implementations() -> Result<(), Error> {
+        // A backend implementation replaces the calls on its target, which then need no shared function, and calls
+        // lower their body elsewhere.
+        let rules = named_rules_with_version("ryft.tests.xla_named_square", 1);
+        let body = doubled_body()?;
+        let program = named_calls_program(&rules, &body, 2)?;
+        assert_eq!(
+            lower_named_calls(&program, Some("cuda"))?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    %1 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            lower_named_calls(&program, None)?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_square.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_square.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_square.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+
+        // Calls of definitions that no backend implementation recognizes lower their body on every target.
+        let rules = named_rules_with_version("ryft.tests.xla_named_unrecognized", 1);
+        let program = named_calls_program(&rules, &body, 1)?;
+        assert_eq!(
+            lower_named_calls(&program, Some("cuda"))?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_selects_backends_per_key_of_a_shared_body() -> Result<(), Error> {
+        // Calls of two versions share one interned body region, but only the first version has a backend implementation
+        // on CUDA. The second version's calls must still share a function of their own instead of following the first
+        // version's selection.
+        let replaced = named_rules_with_version("ryft.tests.xla_named_square", 1);
+        let lowered = named_rules_with_version("ryft.tests.xla_named_square", 2);
+        let body = doubled_body()?;
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let outputs = [&replaced, &lowered, &lowered]
+            .into_iter()
+            .map(|rules| {
+                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+                let regions = vec![builder.intern_callee(&body, None)?];
+                Ok(builder.add_instruction(operation, regions, vec![input], None)?[0])
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 3])?;
+        assert_eq!(
+            lower_named_calls(&program, Some("cuda"))?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_square.v2(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_square.v2(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %2 = call @ryft.tests.xla_named_square.v2(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1, %2 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_separates_conflicting_bodies() -> Result<(), Error> {
+        // Two separately registered definitions share one key and boundary but carry different bodies (e.g., because
+        // their named axes differ). Each call must still lower to the shared function of its own body.
+        let first = named_rules_with_version("ryft.tests.xla_named_conflict", 1);
+        let second = named_rules_with_version("ryft.tests.xla_named_conflict", 1);
+        let doubled = doubled_body()?;
+        let squared = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(test_vector_type(4).into());
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?)
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let outputs = [(&first, &doubled), (&second, &squared), (&first, &doubled), (&second, &squared)]
+            .into_iter()
+            .map(|(rules, body)| {
+                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+                let regions = vec![builder.intern_callee(body, None)?];
+                Ok(builder.add_instruction(operation, regions, vec![input], None)?[0])
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])?;
+        assert_eq!(
+            lower_named_calls(&program, None)?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_conflict.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func private @ryft.tests.xla_named_conflict.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_conflict.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_conflict.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %2 = call @ryft.tests.xla_named_conflict.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %3 = call @ryft.tests.xla_named_conflict.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_separates_bodies_calling_other_versions() -> Result<(), Error> {
+        // Two definitions with one key have bodies that differ only in the version of the named composite that they
+        // call. Their renderings include that version, so their bodies are not merged and each keeps its own call. The
+        // nested calls of both versions have structurally equal bodies, which share one function named after the first.
+        let inner_body = doubled_body()?;
+        let outer_body = |version: u32| -> Result<_, Error> {
+            let inner = named_rules_with_version("ryft.tests.xla_named_inner", version);
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(test_vector_type(4).into());
+            let regions = vec![builder.intern_callee(&inner_body, None)?];
+            let operation = Operation::Composite(CompositeOperation::new(inner.reference()));
+            let output = builder.add_instruction(operation, regions, vec![input], None)?[0];
+            Ok((inner, Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?)))
+        };
+        let (_first_inner, first_body) = outer_body(1)?;
+        let (_second_inner, second_body) = outer_body(2)?;
+        assert_ne!(first_body.to_string(), second_body.to_string());
+        let first = named_rules_with_version("ryft.tests.xla_named_outer", 1);
+        let second = named_rules_with_version("ryft.tests.xla_named_outer", 1);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let outputs = [(&first, &first_body), (&second, &second_body), (&first, &first_body), (&second, &second_body)]
+            .into_iter()
+            .map(|(rules, body)| {
+                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+                let regions = vec![builder.intern_callee(body, None)?];
+                Ok(builder.add_instruction(operation, regions, vec![input], None)?[0])
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])?;
+        assert_eq!(
+            lower_named_calls(&program, None)?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_inner.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func private @ryft.tests.xla_named_outer.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = call @ryft.tests.xla_named_inner.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func private @ryft.tests.xla_named_outer.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = call @ryft.tests.xla_named_inner.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_outer.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_outer.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %2 = call @ryft.tests.xla_named_outer.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %3 = call @ryft.tests.xla_named_outer.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_shares_bodies_with_constants() -> Result<(), Error> {
+        // Two definitions share one key and boundary, and the body of the first holds a constant. Each body is shared
+        // as a function of its own, and each call calls the function of its own body.
+        let first = named_rules_with_version("ryft.tests.xla_named_constant", 1);
+        let second = named_rules_with_version("ryft.tests.xla_named_constant", 1);
+        let with_constant = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(test_vector_type(4).into());
+            builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?)
+        };
+        let doubled = doubled_body()?;
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let outputs = [(&first, &with_constant), (&second, &doubled), (&first, &with_constant), (&second, &doubled)]
+            .into_iter()
+            .map(|(rules, body)| {
+                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+                let regions = vec![builder.intern_callee(body, None)?];
+                Ok(builder.add_instruction(operation, regions, vec![input], None)?[0])
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])?;
+        assert_eq!(
+            lower_named_calls(&program, None)?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_constant.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func private @ryft.tests.xla_named_constant.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_constant.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_constant.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %2 = call @ryft.tests.xla_named_constant.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %3 = call @ryft.tests.xla_named_constant.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_through_a_wrapping_family() -> Result<(), Error> {
+        // A family that wraps this backend's family answers for the named composite calls that it holds, so the
+        // analysis of the program and the lowering of the call select the same implementation. On CUDA the call is
+        // replaced and its body is never visited, and elsewhere the call lowers its body.
+
+        /// Downstream operation family that holds the operations of this backend in a nested family.
+        #[derive(Clone, Debug, ryft_macros::Operation)]
+        #[ryft(crate = "ryft_core", type(Type), constant(Constant))]
+        enum WrappingOperation {
+            #[ryft(family)]
+            Xla(Box<Operation>),
+        }
+
+        impl LowerableOperation for WrappingOperation {
+            fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+                &self,
+                context: &mut LoweringContext<'b, 'c, 't, O>,
+                input_values: &[ValueRef<'b, 'c, 't>],
+                input_types: &[Type],
+                output_types: &[Type],
+            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+                let Self::Xla(operation) = self;
+                operation.lower(context, input_values, input_types, output_types)
+            }
+        }
+
+        let rules = named_rules_with_version("ryft.tests.xla_named_square", 1);
+        let wrap = |operation: Operation| WrappingOperation::Xla(Box::new(operation));
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, WrappingOperation>::new();
+            let input = builder.add_input(test_vector_type(4).into());
+            let add = wrap(Operation::from(AddOperation::<ArrayType>::new()));
+            let output = builder.add_instruction(add, Vec::new(), vec![input, input], None)?[0];
+            Arc::new(builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder],
+                vec![Placeholder],
+            )?)
+        };
+        let mut builder = ProgramBuilder::<Constant, WrappingOperation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let call = wrap(Operation::Composite(CompositeOperation::new(rules.reference())));
+        assert_eq!(call.composite_key(), rules.reference().key());
+        let regions = vec![builder.intern_callee(&body, None)?];
+        let output = builder.add_instruction(call, regions, vec![input], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let lower = |target_platform: Option<&str>| {
+            let options = ProgramLoweringOptions::new().without_pruning().with_target_platform(target_platform);
+            program.to_rendered_mlir("main", &options)
+        };
+        assert_eq!(
+            lower(Some("cuda"))?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            lower(None)?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_executes_batching_rule() -> Result<(), Error> {
         // A composite with a custom batching rule executes through the projection of the session onto arrays,
         // which lifts the regions of the calls that it binds. Its unbatched derivative differentiates the primal `x²`,
         // while batching it, before or after differentiating it, applies the rule, which computes `2x²` so that its use
         // is observable.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let input = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&[0.5f32, 1.0, 1.5]));
         let tangent = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&[1f32, 1.0, 1.0]));
@@ -482,13 +905,12 @@ mod tests {
             },
         );
 
-        let (value, derivative) = differentiate_at(input.clone()).jvp(tangent.clone(), |x| function.call(x)).unwrap();
-        assert_eq!(value.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![0.25f32, 1.0, 2.25]);
-        assert_eq!(derivative.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1f32, 2.0, 3.0]);
+        let (value, derivative) = differentiate_at(input.clone()).jvp(tangent.clone(), |x| function.call(x))?;
+        assert_eq!(value.copy_to_host()?.elements::<f32>()?, vec![0.25f32, 1.0, 2.25]);
+        assert_eq!(derivative.copy_to_host()?.elements::<f32>()?, vec![1f32, 2.0, 3.0]);
 
-        let batched: Array =
-            batch(|x| function.call(x), input.clone(), BatchAxis::new(0), BatchAxis::new(0), None).unwrap();
-        assert_eq!(batched.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![0.5f32, 2.0, 4.5]);
+        let batched: Array = batch(|x| function.call(x), input.clone(), BatchAxis::new(0), BatchAxis::new(0), None)?;
+        assert_eq!(batched.copy_to_host()?.elements::<f32>()?, vec![0.5f32, 2.0, 4.5]);
 
         let (value, derivative): (Array, Array) = batch(
             |(x, tangent)| Ok(differentiate_at(x).jvp(tangent, |x| function.call(x))?),
@@ -496,20 +918,20 @@ mod tests {
             (BatchAxis::new(0), BatchAxis::new(0)),
             (BatchAxis::new(0), BatchAxis::new(0)),
             None,
-        )
-        .unwrap();
-        assert_eq!(value.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![0.5f32, 2.0, 4.5]);
-        assert_eq!(derivative.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2f32, 4.0, 6.0]);
+        )?;
+        assert_eq!(value.copy_to_host()?.elements::<f32>()?, vec![0.5f32, 2.0, 4.5]);
+        assert_eq!(derivative.copy_to_host()?.elements::<f32>()?, vec![2f32, 4.0, 6.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_executes_broadcast_sensitive_batching_rule() {
+    fn test_composite_operation_lower_executes_broadcast_sensitive_batching_rule() -> Result<(), Error> {
         // A batching rule that is sensitive to broadcasting depends on the batch axes of its inputs (i.e., it computes
         // `2xy` when both inputs are mapped and `3xy` otherwise). Batching the derivative with a replicated `y` whose
         // tangent is mapped yields the exact tangents `3(ẋy + xẏ)` of each batch item, which requires taking a
         // diagonal on device.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| Ok(x * y)).with_broadcast_sensitive_batching(
             |(x, y): (ArrayTracer, ArrayTracer),
@@ -535,426 +957,20 @@ mod tests {
             ((BatchAxis::new(0), BatchAxis::replicated()), (BatchAxis::new(0), BatchAxis::new(0))),
             (BatchAxis::new(0), BatchAxis::new(0)),
             None,
-        )
-        .unwrap();
-        assert_eq!(value.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![12f32, 24.0, 36.0]);
-        assert_eq!(derivative.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![18f32, 24.0, 39.0]);
+        )?;
+        assert_eq!(value.copy_to_host()?.elements::<f32>()?, vec![12f32, 24.0, 36.0]);
+        assert_eq!(derivative.copy_to_host()?.elements::<f32>()?, vec![18f32, 24.0, 39.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_custom_rule_inlines_only_the_primal_program() {
-        // A custom rule call lowers only its primal program, because its derivative rules are retained callbacks, not
-        // regions.
-        let vector_type = test_vector_type(4);
-        let rules = CustomRuleRegistration::new(CustomRuleDefinition::<Constant, Operation>::new("doubled"));
-        let primal = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(vector_type.clone().into());
-            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let primal_region = builder.import_region(primal.entry_region_ref());
-        let input = builder.add_input(vector_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Composite(CompositeOperation::new(rules.reference())),
-                vec![primal_region],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_shares_one_function_per_specialization() {
-        // Repeated named composite calls with one body specialization lower to calls of one shared private function
-        // named after the definition, while a single call inlines its body.
-        let rules = named_rules_with_version("ryft.tests.xla_named_shared", 1);
-        let body = doubled_body();
-        assert_eq!(
-            lower_named_calls(&named_calls_program(&rules, &body, 2), None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_shared.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
-                    %0 = call @ryft.tests.xla_named_shared.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_shared.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-        assert_eq!(
-            lower_named_calls(&named_calls_program(&rules, &body, 1), None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_selects_backend_implementations() {
-        // A backend implementation replaces the calls on its target, which then need no shared function, and calls
-        // lower their body elsewhere.
-        let rules = named_rules_with_version("ryft.tests.xla_named_square", 1);
-        let body = doubled_body();
-        let program = named_calls_program(&rules, &body, 2);
-        assert_eq!(
-            lower_named_calls(&program, Some("cuda")).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
-                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    %1 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-        assert_eq!(
-            lower_named_calls(&program, None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_square.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
-                    %0 = call @ryft.tests.xla_named_square.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_square.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-
-        // Calls of definitions that no backend implementation recognizes lower their body on every target.
-        let rules = named_rules_with_version("ryft.tests.xla_named_unrecognized", 1);
-        let program = named_calls_program(&rules, &body, 1);
-        assert_eq!(
-            lower_named_calls(&program, Some("cuda")).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_separates_conflicting_bodies() {
-        // Two separately registered definitions share one key and boundary but carry different bodies (e.g., because
-        // their named axes differ). Each call must still lower to the shared function of its own body.
-        let first = named_rules_with_version("ryft.tests.xla_named_conflict", 1);
-        let second = named_rules_with_version("ryft.tests.xla_named_conflict", 1);
-        let doubled = doubled_body();
-        let squared = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(test_vector_type(4).into());
-            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap())
-        };
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let outputs = [(&first, &doubled), (&second, &squared), (&first, &doubled), (&second, &squared)]
-            .into_iter()
-            .map(|(rules, body)| {
-                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
-                let regions = vec![builder.intern_callee(body, None).unwrap()];
-                builder.add_instruction(operation, regions, vec![input], None).unwrap()[0]
-            })
-            .collect::<Vec<_>>();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])
-            .unwrap();
-        assert_eq!(
-            lower_named_calls(&program, None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_conflict.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func private @ryft.tests.xla_named_conflict.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
-                    %0 = call @ryft.tests.xla_named_conflict.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_conflict.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %2 = call @ryft.tests.xla_named_conflict.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %3 = call @ryft.tests.xla_named_conflict.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_separates_bodies_calling_different_versions() {
-        // Two definitions with one key have bodies that differ only in the version of the named composite that they
-        // call. Their renderings include that version, so their bodies are not merged and each keeps its own call. The
-        // nested calls of both versions have structurally equal bodies, which share one function named after the first.
-        let inner_body = doubled_body();
-        let outer_body = |version: u32| {
-            let inner = named_rules_with_version("ryft.tests.xla_named_inner", version);
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(test_vector_type(4).into());
-            let regions = vec![builder.intern_callee(&inner_body, None).unwrap()];
-            let operation = Operation::Composite(CompositeOperation::new(inner.reference()));
-            let output = builder.add_instruction(operation, regions, vec![input], None).unwrap()[0];
-            (inner, Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()))
-        };
-        let (_first_inner, first_body) = outer_body(1);
-        let (_second_inner, second_body) = outer_body(2);
-        assert_ne!(first_body.to_string(), second_body.to_string());
-        let first = named_rules_with_version("ryft.tests.xla_named_outer", 1);
-        let second = named_rules_with_version("ryft.tests.xla_named_outer", 1);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let outputs = [(&first, &first_body), (&second, &second_body), (&first, &first_body), (&second, &second_body)]
-            .into_iter()
-            .map(|(rules, body)| {
-                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
-                let regions = vec![builder.intern_callee(body, None).unwrap()];
-                builder.add_instruction(operation, regions, vec![input], None).unwrap()[0]
-            })
-            .collect::<Vec<_>>();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])
-            .unwrap();
-        assert_eq!(
-            lower_named_calls(&program, None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_inner.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func private @ryft.tests.xla_named_outer.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = call @ryft.tests.xla_named_inner.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func private @ryft.tests.xla_named_outer.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = call @ryft.tests.xla_named_inner.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
-                    %0 = call @ryft.tests.xla_named_outer.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_outer.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %2 = call @ryft.tests.xla_named_outer.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %3 = call @ryft.tests.xla_named_outer.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_selects_backends_per_key_of_a_shared_body() {
-        // Calls of two versions share one interned body region, but only the first version has a backend implementation
-        // on CUDA. The second version's calls must still share a function of their own instead of following the first
-        // version's selection.
-        let replaced = named_rules_with_version("ryft.tests.xla_named_square", 1);
-        let lowered = named_rules_with_version("ryft.tests.xla_named_square", 2);
-        let body = doubled_body();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let outputs = [&replaced, &lowered, &lowered]
-            .into_iter()
-            .map(|rules| {
-                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
-                let regions = vec![builder.intern_callee(&body, None).unwrap()];
-                builder.add_instruction(operation, regions, vec![input], None).unwrap()[0]
-            })
-            .collect::<Vec<_>>();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 3])
-            .unwrap();
-        assert_eq!(
-            lower_named_calls(&program, Some("cuda")).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_square.v2(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
-                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_square.v2(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %2 = call @ryft.tests.xla_named_square.v2(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1, %2 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    /// Downstream operation family that holds the operations of this backend in a nested family.
-    #[derive(Clone, Debug, ryft_macros::Operation)]
-    #[ryft(crate = "ryft_core", type(Type), constant(Constant))]
-    enum WrappingOperation {
-        #[ryft(family)]
-        Xla(Box<Operation>),
-    }
-
-    impl LowerableOperation for WrappingOperation {
-        fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-            &self,
-            context: &mut LoweringContext<'b, 'c, 't, O>,
-            input_values: &[ValueRef<'b, 'c, 't>],
-            input_types: &[Type],
-            output_types: &[Type],
-        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            let Self::Xla(operation) = self;
-            operation.lower(context, input_values, input_types, output_types)
-        }
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_through_a_wrapping_family() {
-        // A family that wraps this backend's family answers for the named composite calls that it holds, so the
-        // analysis of the program and the lowering of the call select the same implementation. On CUDA the call is
-        // replaced and its body is never visited, and elsewhere the call lowers its body.
-        let rules = named_rules_with_version("ryft.tests.xla_named_square", 1);
-        let wrap = |operation: Operation| WrappingOperation::Xla(Box::new(operation));
-        let body = {
-            let mut builder = ProgramBuilder::<Constant, WrappingOperation>::new();
-            let input = builder.add_input(test_vector_type(4).into());
-            let add = wrap(Operation::from(AddOperation::<ArrayType>::new()));
-            let output = builder.add_instruction(add, Vec::new(), vec![input, input], None).unwrap()[0];
-            Arc::new(
-                builder
-                    .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                    .unwrap(),
-            )
-        };
-        let mut builder = ProgramBuilder::<Constant, WrappingOperation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let call = wrap(Operation::Composite(CompositeOperation::new(rules.reference())));
-        assert_eq!(call.composite_key(), rules.reference().key());
-        let regions = vec![builder.intern_callee(&body, None).unwrap()];
-        let output = builder.add_instruction(call, regions, vec![input], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let lower = |target_platform: Option<&str>| {
-            let options = ProgramLoweringOptions::new().without_pruning().with_target_platform(target_platform);
-            program.to_rendered_mlir("main", &options).unwrap()
-        };
-        assert_eq!(
-            lower(Some("cuda")),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-        assert_eq!(
-            lower(None),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_named_composite_shares_bodies_with_constants() {
-        // Two definitions share one key and boundary, and the body of the first holds a constant. Each body is shared
-        // as a function of its own, and each call calls the function of its own body.
-        let first = named_rules_with_version("ryft.tests.xla_named_constant", 1);
-        let second = named_rules_with_version("ryft.tests.xla_named_constant", 1);
-        let with_constant = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(test_vector_type(4).into());
-            builder.add_constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
-            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap())
-        };
-        let doubled = doubled_body();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let outputs = [(&first, &with_constant), (&second, &doubled), (&first, &with_constant), (&second, &doubled)]
-            .into_iter()
-            .map(|(rules, body)| {
-                let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
-                let regions = vec![builder.intern_callee(body, None).unwrap()];
-                builder.add_instruction(operation, regions, vec![input], None).unwrap()[0]
-            })
-            .collect::<Vec<_>>();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 4])
-            .unwrap();
-        assert_eq!(
-            lower_named_calls(&program, None).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func private @ryft.tests.xla_named_constant.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func private @ryft.tests.xla_named_constant.v1_1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
-                    %0 = call @ryft.tests.xla_named_constant.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %1 = call @ryft.tests.xla_named_constant.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %2 = call @ryft.tests.xla_named_constant.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    %3 = call @ryft.tests.xla_named_constant.v1_1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0, %1, %2, %3 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_composite_operation_lower_executes_softmax_as_one_eager_dispatch() {
+    fn test_composite_operation_lower_executes_softmax_as_one_eager_dispatch() -> Result<(), Error> {
         // A held softmax function executes each eager call as one dispatch of its whole body, where the capability
         // dispatches every operation of the same decomposition separately. Both compute the same probabilities bit for
         // bit, including the rows with NaN, positive infinity, only excluded classes, ties, and a saturated maximum.
         // NaN results are compared as NaN, because their payloads are not part of the contract.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let (nan, infinity) = (f32::NAN, f32::INFINITY);
         let values = [
@@ -968,16 +984,16 @@ mod tests {
             (statistics.misses, statistics.hits)
         };
 
-        let first = function.call(logits.clone()).unwrap();
+        let first = function.call(logits.clone())?;
         assert_eq!(dispatches(), (1, 0));
-        let second = function.call(logits.clone()).unwrap();
+        let second = function.call(logits.clone())?;
         assert_eq!(dispatches(), (1, 1));
         // The capability dispatches its 21 operations one by one, and 8 of them reuse the programs that earlier ones of
         // equal types compiled.
-        let primitive = logits.softmax(-1).unwrap();
+        let primitive = logits.softmax(-1)?;
         assert_eq!(dispatches(), (14, 9));
-        let assert_same = |actual: &Array, expected: &[f32]| {
-            let actual = actual.copy_to_host().unwrap().elements::<f32>().unwrap();
+        let assert_same = |actual: &Array, expected: &[f32]| -> Result<(), Error> {
+            let actual = actual.copy_to_host()?.elements::<f32>()?;
             assert_eq!(actual.len(), expected.len());
             for (actual, expected) in actual.iter().zip(expected) {
                 assert!(
@@ -985,10 +1001,11 @@ mod tests {
                     "{actual} differs from {expected}",
                 );
             }
+            Ok(())
         };
-        let probabilities = primitive.copy_to_host().unwrap().elements::<f32>().unwrap();
-        assert_same(&first, &probabilities);
-        assert_same(&second, &probabilities);
+        let probabilities = primitive.copy_to_host()?.elements::<f32>()?;
+        assert_same(&first, &probabilities)?;
+        assert_same(&second, &probabilities)?;
         assert!(probabilities[..9].iter().all(|probability| probability.is_nan()));
         // The saturated maximum rounds to the largest value below one on the CPU and to one on CUDA, whose exponential
         // is less accurate.
@@ -999,23 +1016,22 @@ mod tests {
         let weights = replicated_array(&session, &mesh, DataType::F32, &[6, 3], &values_to_bytes(&weights));
         let gradient = differentiate_at(logits.clone())
             .with_captures(weights.clone())
-            .gradient(|logits, weights| function.call(logits)?.mul(&weights)?.reduce_sum(&[0, 1], None))
-            .unwrap();
+            .gradient(|logits, weights| function.call(logits)?.mul(&weights)?.reduce_sum(&[0, 1], None))?;
         let expected = differentiate_at(logits)
             .with_captures(weights)
-            .gradient(|logits, weights| logits.softmax(-1)?.mul(&weights)?.reduce_sum(&[0, 1], None))
-            .unwrap();
-        assert_same(&gradient, &expected.copy_to_host().unwrap().elements::<f32>().unwrap());
+            .gradient(|logits, weights| logits.softmax(-1)?.mul(&weights)?.reduce_sum(&[0, 1], None))?;
+        assert_same(&gradient, &expected.copy_to_host()?.elements::<f32>()?)?;
+        Ok(())
     }
 
     #[test]
-    fn test_composite_operation_lower_executes_softmax_non_finite_rows_after_other_programs() {
+    fn test_composite_operation_lower_executes_softmax_non_finite_rows_after_other_programs() -> Result<(), Error> {
         // XLA's CPU backend on aarch64 Linux returned garbage instead of NaN for the non-finite rows of a compiled
         // softmax once other programs had been compiled on the same client, when the body applied `exp` to a constant
         // NaN. The softmax now selects the NaN after its exponential. Compiling the one-bit integer comparisons of
         // `test_compare_operation_lower_one_bit_integers` first was one known trigger.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         for data_type in [DataType::Boolean, DataType::I1, DataType::U1] {
             let left = replicated_array(&session, &mesh, data_type, &[4], &[0, 0, 1, 1]);
@@ -1030,7 +1046,7 @@ mod tests {
                 (ComparisonDirection::GreaterThanOrEqual, [true, signed, !signed, true]),
             ] {
                 assert_eq!(
-                    left.compare(&right, direction).unwrap().copy_to_host().unwrap().elements::<bool>().unwrap(),
+                    left.compare(&right, direction)?.copy_to_host()?.elements::<bool>()?,
                     expected,
                     "{data_type} {direction:?}",
                 );
@@ -1042,16 +1058,17 @@ mod tests {
         let values = [nan, 0.0, 1.0, infinity, 0.0, 1.0, -infinity, -infinity, -infinity, 0.0, 0.0, 0.0];
         let logits = replicated_array(&session, &mesh, DataType::F32, &[4, 3], &values_to_bytes(&values));
         let function = softmax::<ProjectedContext<Session, ArrayType>>(-1);
-        let probabilities = function.call(logits).unwrap().copy_to_host().unwrap().elements::<f32>().unwrap();
+        let probabilities = function.call(logits)?.copy_to_host()?.elements::<f32>()?;
         assert!(probabilities[..9].iter().all(|probability| probability.is_nan()), "{probabilities:?}");
         assert!(
             probabilities[9..].iter().all(|probability| (probability - 1.0 / 3.0).abs() < 1e-7),
             "{probabilities:?}",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_composite_transpose_operation_lower() {
+    fn test_composite_transpose_operation_lower() -> Result<(), Error> {
         // A composite transpose with an attached backward rule exists only in reverse mode and must be transposed away
         // before lowering, so lowering it is rejected.
         let vector_type = test_vector_type(4);
@@ -1059,11 +1076,12 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let residual = builder.add_input(vector_type.clone().into());
             let cotangent = builder.add_input(vector_type.clone().into());
-            let output =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, cotangent], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap()
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![residual, cotangent], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder],
+            )?
         };
         let operation = CompositeTransposeOperation::<Constant, Operation>::from_backward_region(
             1,
@@ -1074,17 +1092,17 @@ mod tests {
         let backward_region = builder.import_region(backward.entry_region_ref());
         let tangent = builder.add_input(vector_type.clone().into());
         let residual = builder.add_input(vector_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::CompositeTranspose(operation),
-                vec![backward_region],
-                vec![tangent, residual],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            Operation::CompositeTranspose(operation),
+            vec![backward_region],
+            vec![tangent, residual],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
 
         assert!(matches!(
             program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
@@ -1095,30 +1113,28 @@ mod tests {
                         StableHLO; transpose it before lowering",
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_named_composition_input_types() {
+    fn test_named_composition_input_types() -> Result<(), Error> {
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("varying", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("placed", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("reduced", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("unreduced", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
-        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["placed"])])
-            .unwrap()
-            .with_reduced_axes(["reduced"])
-            .unwrap()
-            .with_unreduced_axes(["unreduced"])
-            .unwrap();
-        let local = ArrayType::new(DataType::F32, Shape::new(vec![4.into()])).with_sharding(sharding.clone()).unwrap();
-        let boundary = local.clone().with_sharding(sharding.with_varying_manual_axes(["varying"]).unwrap()).unwrap();
+            MeshAxis::new("varying", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("placed", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("reduced", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("unreduced", 2, MeshAxisType::Explicit)?,
+        ])?;
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["placed"])])?
+            .with_reduced_axes(["reduced"])?
+            .with_unreduced_axes(["unreduced"])?;
+        let local = ArrayType::new(DataType::F32, Shape::new(vec![4.into()])).with_sharding(sharding.clone())?;
+        let boundary = local.clone().with_sharding(sharding.with_varying_manual_axes(["varying"])?)?;
         let unsharded = ArrayType::scalar(DataType::F32);
 
         assert_eq!(
-            named_composition_input_types(&[boundary, unsharded.clone()]).unwrap(),
+            named_composition_input_types(&[boundary, unsharded.clone()])?,
             vec![Type::from(local), Type::from(unsharded)],
         );
+        Ok(())
     }
 }

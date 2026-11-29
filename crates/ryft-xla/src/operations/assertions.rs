@@ -35,7 +35,7 @@ use ryft_pjrt::extensions::ffi::FfiStream;
 // TODO(eaplatanios): Review this module.
 
 /// Name of the typed XLA FFI custom call that reports failed runtime assertions.
-const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
+pub(crate) const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
 
 /// Backend config attribute containing the canonical Ryft operation name that owns the assertion.
 pub(crate) const ASSERT_ACTOR_ATTRIBUTE: &str = "actor";
