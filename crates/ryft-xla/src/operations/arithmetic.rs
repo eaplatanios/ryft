@@ -22,7 +22,7 @@ impl LowerableOperation for AddOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let result = context.block().append_operation(stable_hlo::add(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0).unwrap().as_ref(), &output_types[0])?])
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -36,7 +36,7 @@ impl LowerableOperation for SubOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let result = context.block().append_operation(stable_hlo::subtract(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0).unwrap().as_ref(), &output_types[0])?])
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -55,15 +55,12 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
             let right = context.block().append_operation(stable_hlo::minimum(left, right, context.location())?)?;
             let difference = context.block().append_operation(stable_hlo::subtract(
                 left,
-                right.result(0).unwrap().as_ref(),
+                right.result(0)?.as_ref(),
                 context.location(),
             )?)?;
-            return Ok(vec![lower_arithmetic_output(
-                context,
-                difference.result(0).unwrap().as_ref(),
-                &output_types[0],
-            )?]);
+            return Ok(vec![lower_arithmetic_output(context, difference.result(0)?.as_ref(), &output_types[0])?]);
         }
+
         if !data_type.is_signed() {
             return Err(Error::Lowering(LoweringError::UnsupportedDataType {
                 data_type,
@@ -83,9 +80,10 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
                 let elements =
                     carrier_data_type.lower_i64_splat_attribute(scalar_type, value, context.mlir_context())?;
                 let constant = context.block().append_operation(stable_hlo::constant(elements, context.location())?)?;
+
                 // Broadcasting against a normalized input retains its runtime extents for bounded dynamic arrays.
                 Ok(normalize_binary_elementwise_inputs(
-                    &[constant.result(0).unwrap().as_ref(), left],
+                    &[constant.result(0)?.as_ref(), left],
                     std::slice::from_ref(&carrier_type),
                     &mut context.block(),
                     context.mlir_context(),
@@ -95,33 +93,34 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
             .collect::<Result<Vec<_>, Error>>()?;
         let [minimum, maximum, zero] = constants.as_slice() else { unreachable!() };
 
-        // Clamp the minuend to [MIN + max(right, 0), MAX + min(right, 0)] before subtracting. Each bound addition
+        // Clamp the minuend to `[MIN + max(right, 0), MAX + min(right, 0)]` before subtracting. Each bound addition
         // stays in range, and the final difference cannot overflow. This also avoids assumptions about intermediate
         // wrapping in native sub-byte arithmetic, while I64 needs no wider representation.
         let positive = context.block().append_operation(stable_hlo::maximum(right, *zero, context.location())?)?;
         let negative = context.block().append_operation(stable_hlo::minimum(right, *zero, context.location())?)?;
         let lower = context.block().append_operation(stable_hlo::add(
             *minimum,
-            positive.result(0).unwrap().as_ref(),
+            positive.result(0)?.as_ref(),
             context.location(),
         )?)?;
         let upper = context.block().append_operation(stable_hlo::add(
             *maximum,
-            negative.result(0).unwrap().as_ref(),
+            negative.result(0)?.as_ref(),
             context.location(),
         )?)?;
         let clamped = context.block().append_operation(stable_hlo::clamp(
-            lower.result(0).unwrap().as_ref(),
+            lower.result(0)?.as_ref(),
             left,
-            upper.result(0).unwrap().as_ref(),
+            upper.result(0)?.as_ref(),
             context.location(),
         )?)?;
         let difference = context.block().append_operation(stable_hlo::subtract(
-            clamped.result(0).unwrap().as_ref(),
+            clamped.result(0)?.as_ref(),
             right,
             context.location(),
         )?)?;
-        Ok(vec![lower_arithmetic_output(context, difference.result(0).unwrap().as_ref(), &output_types[0])?])
+
+        Ok(vec![lower_arithmetic_output(context, difference.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -135,7 +134,7 @@ impl LowerableOperation for MulOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let result = context.block().append_operation(stable_hlo::multiply(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0).unwrap().as_ref(), &output_types[0])?])
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -149,7 +148,7 @@ impl LowerableOperation for DivOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let result = context.block().append_operation(stable_hlo::divide(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0).unwrap().as_ref(), &output_types[0])?])
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -166,7 +165,7 @@ impl LowerableOperation for NegOperation<ArrayType> {
             return Ok(vec![input_values[0]]);
         }
         let result = context.block().append_operation(stable_hlo::negate(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -184,7 +183,7 @@ impl LowerableOperation for SqrtOperation<ArrayType> {
             self.accuracy().lower(),
             context.location(),
         )?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -202,7 +201,7 @@ impl LowerableOperation for RsqrtOperation<ArrayType> {
             self.accuracy().lower(),
             context.location(),
         )?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -223,7 +222,7 @@ impl LowerableOperation for PowOperation<ArrayType> {
             context.location(),
         )?;
         let result = context.block().append_operation(stable_hlo::power(left, right, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -240,7 +239,7 @@ impl LowerableOperation for SignOperation<ArrayType> {
             return Ok(vec![input_values[0]]);
         }
         let result = context.block().append_operation(stable_hlo::sign(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -254,7 +253,7 @@ impl LowerableOperation for RemOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
         let result = context.block().append_operation(stable_hlo::remainder(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0).unwrap().as_ref(), &output_types[0])?])
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
@@ -268,77 +267,77 @@ impl LowerableOperation for AbsOperation<ArrayType> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         let result = context.block().append_operation(stable_hlo::abs(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
 /// Recovers signed one-bit values before promotion and computes one-bit arithmetic in a byte carrier.
 fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    context: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[ArrayType],
     output_types: &[ArrayType],
 ) -> Result<[ValueRef<'b, 'c, 't>; 2], Error> {
     check_count!("input", input_values, 2, ProgramError);
     check_count!("output", output_types, 1, ProgramError);
+
     let mut inputs = [input_values[0], input_values[1]];
     for (input, input_type) in inputs.iter_mut().zip(input_types) {
         if input_type.data_type() == DataType::I1 {
-            *input = input.widen_i1_to_i8(&mut lowering_context.block(), lowering_context.location())?;
+            *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
         }
     }
+
     let output_type = match output_types[0].data_type() {
         DataType::I1 => output_types[0].clone().with_data_type(DataType::I8),
         DataType::U1 => output_types[0].clone().with_data_type(DataType::U8),
         _ => output_types[0].clone(),
     };
+
     normalize_binary_elementwise_inputs(
         &inputs,
         &[output_type],
-        &mut lowering_context.block(),
-        lowering_context.mlir_context(),
-        lowering_context.location(),
+        &mut context.block(),
+        context.mlir_context(),
+        context.location(),
     )
 }
 
 /// Restores wrapping one-bit arithmetic by retaining the low bit before converting to the predicate carrier.
 fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    context: &mut LoweringContext<'b, 'c, 't, O>,
     output: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     if !matches!(output_type.data_type(), DataType::I1 | DataType::U1) {
         return Ok(output);
     }
-    // A direct conversion from an integer to a predicate tests nonzero, which would incorrectly turn an even sum into
-    // one.
+
+    // A direct conversion from an integer to a predicate tests nonzero, which would incorrectly turn an even sum
+    // into one.
     let tensor_type = output.r#type()?.cast::<TensorTypeRef>().unwrap();
-    let scalar_type = lowering_context.mlir_context().tensor_type(
-        tensor_type.element_type()?,
-        &[],
-        None,
-        lowering_context.location(),
-    )?;
+    let scalar_type = context.mlir_context().tensor_type(tensor_type.element_type()?, &[], None, context.location())?;
     let data_type = if output_type.data_type() == DataType::I1 { DataType::I8 } else { DataType::U8 };
-    let one = data_type.lower_i64_splat_attribute(scalar_type, 1, lowering_context.mlir_context())?;
-    let one = lowering_context.block().append_operation(stable_hlo::constant(one, lowering_context.location())?)?;
+
+    let one = data_type.lower_i64_splat_attribute(scalar_type, 1, context.mlir_context())?;
+    let one = context.block().append_operation(stable_hlo::constant(one, context.location())?)?;
     let one = normalize_binary_elementwise_inputs(
-        &[one.result(0).unwrap().as_ref(), output],
+        &[one.result(0)?.as_ref(), output],
         &[output_type.clone().with_data_type(data_type)],
-        &mut lowering_context.block(),
-        lowering_context.mlir_context(),
-        lowering_context.location(),
+        &mut context.block(),
+        context.mlir_context(),
+        context.location(),
     )?[0];
-    let masked =
-        lowering_context
-            .block()
-            .append_operation(stable_hlo::and(output, one, lowering_context.location())?)?;
-    let narrowed = lowering_context.block().append_operation(stable_hlo::convert(
-        masked.result(0).unwrap().as_ref(),
-        output_type.lower(lowering_context.mlir_context(), lowering_context.location())?,
-        lowering_context.location(),
+
+    let masked = context.block().append_operation(stable_hlo::and(output, one, context.location())?)?;
+
+    let narrowed = context.block().append_operation(stable_hlo::convert(
+        masked.result(0)?.as_ref(),
+        output_type.lower(context.mlir_context(), context.location())?,
+        context.location(),
     )?)?;
-    Ok(narrowed.result(0).unwrap().as_ref())
+
+    Ok(narrowed.result(0)?.as_ref())
 }
 
 #[cfg(test)]
