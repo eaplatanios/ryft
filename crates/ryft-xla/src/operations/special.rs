@@ -33,68 +33,67 @@ impl LowerableOperation for ErfOperation<ArrayType> {
         )?;
 
         if matches!(output_type.data_type(), DataType::F32 | DataType::F64) {
-            Ok(vec![lower_erf_subnormal_result(context, input, result[0], output_type)?])
+            // Restore the linear term for subnormal inputs that the backend can flush to zero.
+            let ordinary = result[0];
+
+            // The two coefficient words encode the fractional binary digits of `2/√π - 1`. For a subnormal with
+            // magnitude bits `k`, the result encoding is `k + round(k · (2/√π - 1))`. Even at the largest subnormal,
+            // the cubic term is smaller than 2⁻²²⁹ ULP in `F32` and 2⁻¹⁹⁹² ULP in `F64`. The spacing stays constant
+            // through the first normal exponent, so the same formula covers a result that rounds into that range.
+            let (bits_data_type, fraction_bits, sign_mask, coefficient_high, coefficient_low) =
+                if output_type.data_type() == DataType::F32 {
+                    (DataType::U32, 23, 1u64 << 31, 0x20dd_7504u64, 0x29b6_d11au64)
+                } else {
+                    (DataType::U64, 52, 1u64 << 63, 0x20dd_7504_29b6_d11a, 0xe3a9_14fe_d7fd_8688)
+                };
+
+            let location = context.location();
+            let bits_type = output_type.clone().with_data_type(bits_data_type);
+            let bits_tensor = bits_type.lower(context.mlir_context(), location)?;
+            let output_tensor = output_type.lower(context.mlir_context(), location)?;
+            let block = &mut context.block();
+            let input_bits = block
+                .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+            let half = lower_integer_splat_like(sign_mask as i64, input_bits, &bits_type, block, location)?;
+            let minimum_normal = lower_integer_splat_like(1 << fraction_bits, input_bits, &bits_type, block, location)?;
+            let high = lower_integer_splat_like(coefficient_high as i64, input_bits, &bits_type, block, location)?;
+            let low = lower_integer_splat_like(coefficient_low as i64, input_bits, &bits_type, block, location)?;
+            let mask = block.append_operation(stable_hlo::not(half, location)?)?.result(0)?.as_ref();
+            let magnitude = block.append_operation(stable_hlo::and(input_bits, mask, location)?)?.result(0)?.as_ref();
+            let sign = block.append_operation(stable_hlo::and(input_bits, half, location)?)?.result(0)?.as_ref();
+
+            // The high word's product supplies the integer increment and its remainder. The low word moves the rounding
+            // midpoint by at most k units of the remainder, accounting for inputs close to a half-integer.
+            let increment = block.append_operation(chlo::mulhi(magnitude, high, location)?)?.result(0)?.as_ref();
+            let remainder =
+                block.append_operation(stable_hlo::multiply(magnitude, high, location)?)?.result(0)?.as_ref();
+            let tail = block.append_operation(chlo::mulhi(magnitude, low, location)?)?.result(0)?.as_ref();
+            let midpoint = block.append_operation(stable_hlo::subtract(half, tail, location)?)?.result(0)?.as_ref();
+            let round_up =
+                ComparisonDirection::GreaterThanOrEqual.lower_comparison(remainder, midpoint, block, location)?;
+            let round_up =
+                block.append_operation(stable_hlo::convert(round_up, bits_tensor, location)?)?.result(0)?.as_ref();
+            let rounded = block.append_operation(stable_hlo::add(increment, round_up, location)?)?.result(0)?.as_ref();
+            let encoded = block.append_operation(stable_hlo::add(magnitude, rounded, location)?)?.result(0)?.as_ref();
+            let encoded = block.append_operation(stable_hlo::or(sign, encoded, location)?)?.result(0)?.as_ref();
+            let small = block
+                .append_operation(stable_hlo::bitcast_convert(encoded, output_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+            let subnormal =
+                ComparisonDirection::LessThan.lower_comparison(magnitude, minimum_normal, block, location)?;
+            Ok(vec![
+                block
+                    .append_operation(stable_hlo::select(subnormal, small, ordinary, location)?)?
+                    .result(0)?
+                    .as_ref(),
+            ])
         } else {
             Ok(result)
         }
     }
-}
-
-/// Restores the linear term of `erf` for `binary32` and `binary64` inputs that the backend can flush to zero.
-fn lower_erf_subnormal_result<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    context: &mut LoweringContext<'b, 'c, 't, O>,
-    input: ValueRef<'b, 'c, 't>,
-    ordinary: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    // The two coefficient words encode the fractional binary digits of `2/√π - 1`. For a subnormal with magnitude bits
-    // `k`, the result encoding is `k + round(k · (2/√π - 1))`. Even at the largest subnormal, the cubic term is smaller
-    // than 2⁻²²⁹ ULP in `F32` and 2⁻¹⁹⁹² ULP in `F64`. The spacing stays constant through the first normal exponent,
-    // so the same formula covers a result that rounds into that range.
-    let (bits_data_type, fraction_bits, sign_mask, coefficient_high, coefficient_low) =
-        if output_type.data_type() == DataType::F32 {
-            (DataType::U32, 23, 1u64 << 31, 0x20dd_7504u64, 0x29b6_d11au64)
-        } else {
-            (DataType::U64, 52, 1u64 << 63, 0x20dd_7504_29b6_d11a, 0xe3a9_14fe_d7fd_8688)
-        };
-
-    let location = context.location();
-    let bits_type = output_type.clone().with_data_type(bits_data_type);
-    let bits_tensor = bits_type.lower(context.mlir_context(), location)?;
-    let output_tensor = output_type.lower(context.mlir_context(), location)?;
-    let block = &mut context.block();
-    let input_bits = block
-        .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let half = lower_integer_splat_like(sign_mask as i64, input_bits, &bits_type, block, location)?;
-    let minimum_normal = lower_integer_splat_like(1 << fraction_bits, input_bits, &bits_type, block, location)?;
-    let high = lower_integer_splat_like(coefficient_high as i64, input_bits, &bits_type, block, location)?;
-    let low = lower_integer_splat_like(coefficient_low as i64, input_bits, &bits_type, block, location)?;
-    let mask = block.append_operation(stable_hlo::not(half, location)?)?.result(0)?.as_ref();
-    let magnitude = block.append_operation(stable_hlo::and(input_bits, mask, location)?)?.result(0)?.as_ref();
-    let sign = block.append_operation(stable_hlo::and(input_bits, half, location)?)?.result(0)?.as_ref();
-
-    // The high word's product supplies the integer increment and its remainder. The low word moves the rounding
-    // midpoint by at most k units of the remainder, accounting for inputs close to a half-integer.
-    let increment = block.append_operation(chlo::mulhi(magnitude, high, location)?)?.result(0)?.as_ref();
-    let remainder = block.append_operation(stable_hlo::multiply(magnitude, high, location)?)?.result(0)?.as_ref();
-    let tail = block.append_operation(chlo::mulhi(magnitude, low, location)?)?.result(0)?.as_ref();
-    let midpoint = block.append_operation(stable_hlo::subtract(half, tail, location)?)?.result(0)?.as_ref();
-    let round_up = ComparisonDirection::GreaterThanOrEqual.lower_comparison(remainder, midpoint, block, location)?;
-    let round_up = block.append_operation(stable_hlo::convert(round_up, bits_tensor, location)?)?.result(0)?.as_ref();
-    let rounded = block.append_operation(stable_hlo::add(increment, round_up, location)?)?.result(0)?.as_ref();
-    let encoded = block.append_operation(stable_hlo::add(magnitude, rounded, location)?)?.result(0)?.as_ref();
-    let encoded = block.append_operation(stable_hlo::or(sign, encoded, location)?)?.result(0)?.as_ref();
-    let small = block
-        .append_operation(stable_hlo::bitcast_convert(encoded, output_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let subnormal = ComparisonDirection::LessThan.lower_comparison(magnitude, minimum_normal, block, location)?;
-    Ok(block
-        .append_operation(stable_hlo::select(subnormal, small, ordinary, location)?)?
-        .result(0)?
-        .as_ref())
 }
 
 #[cfg(test)]
@@ -252,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_erf_subnormal_result() -> Result<(), Error> {
+    fn test_erf_operation_lower_subnormal_result() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);

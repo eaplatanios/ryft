@@ -6,7 +6,7 @@ use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{chlo, stable_hlo};
 use ryft_mlir::{Block, Operation as MlirOperation, Region, Value as MlirValue, ValueRef};
 
-use crate::operations::complex::lower_select_principal_phase;
+use crate::operations::complex::lower_select_wrapped_phase_if_out_of_range;
 use crate::operations::exponential::lower_log_add_exp;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::{
@@ -324,8 +324,9 @@ impl LowerableOperation for CumulativeOperation {
                 .append_operation(stable_hlo::cosine(imaginary, Accuracy::Default, location)?)?
                 .result(0)?
                 .as_ref();
-            let reduced = block.append_operation(stable_hlo::atan2(sine, cosine, location)?)?.result(0)?.as_ref();
-            let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
+            let wrapped_phase = block.append_operation(stable_hlo::atan2(sine, cosine, location)?)?.result(0)?.as_ref();
+            let imaginary =
+                lower_select_wrapped_phase_if_out_of_range(imaginary, wrapped_phase, &part_type, block, location)?;
             block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref()
         } else {
             result

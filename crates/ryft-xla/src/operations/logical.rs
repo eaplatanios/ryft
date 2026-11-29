@@ -1,11 +1,10 @@
+use ryft_core::macros::check_count;
 use ryft_core::{AndOperation, ArrayType, NotOperation, OrOperation, XorOperation};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::normalize_binary_elementwise_inputs;
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for NotOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -16,8 +15,9 @@ impl LowerableOperation for NotOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
+        check_count!("input", input_values, 1, ProgramError);
         let result = context.block().append_operation(stable_hlo::not(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -38,7 +38,7 @@ impl LowerableOperation for AndOperation<ArrayType> {
             context.location(),
         )?;
         let result = context.block().append_operation(stable_hlo::and(left, right, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -59,7 +59,7 @@ impl LowerableOperation for OrOperation<ArrayType> {
             context.location(),
         )?;
         let result = context.block().append_operation(stable_hlo::or(left, right, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -80,7 +80,7 @@ impl LowerableOperation for XorOperation<ArrayType> {
             context.location(),
         )?;
         let result = context.block().append_operation(stable_hlo::xor(left, right, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -88,18 +88,20 @@ impl LowerableOperation for XorOperation<ArrayType> {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayOperation, DataType, Placeholder};
 
-    use crate::ArrayConstant;
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
-    use crate::lowering::tests::{ProgramBuilder, lowered_unary_module, unproject_plain_program};
+    use ryft_core::{And, ArrayOperation, DataType, Not};
+
+    use crate::Session;
+    use crate::lowering::tests::{lowered_binary_module, lowered_unary_module};
+    use crate::sessions::tests::domain_mesh;
+    use crate::tests::{execution_client, replicated_array, values_to_bytes};
 
     use super::*;
 
     #[test]
-    fn test_not_operation_lower() {
+    fn test_not_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Not(NotOperation::new()), DataType::Boolean, vec![4]).unwrap(),
+            lowered_unary_module(ArrayOperation::Not(NotOperation::new()), DataType::Boolean, vec![4])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xi1>) -> tensor<4xi1> {
@@ -109,23 +111,31 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_and_operation_lower() {
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let right = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let output = builder
-            .add_instruction(ArrayOperation::And(AndOperation::new()), Vec::new(), vec![left, right], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+    fn test_not_operation_lower_integers() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Integer negation is bitwise within the logical width of the data type.
+        let input = replicated_array(&session, &mesh, DataType::U4, &[3], &[0, 1, 15]);
+        assert_eq!(input.not()?.copy_to_host_bytes()?, [15, 14, 0]);
+        let input = replicated_array(&session, &mesh, DataType::I8, &[3], &values_to_bytes(&[0i8, -1, 5]));
+        assert_eq!(input.not()?.copy_to_host()?.elements::<i8>()?, [-1, 0, -6]);
+        for data_type in [DataType::I1, DataType::U1] {
+            let input = replicated_array(&session, &mesh, data_type, &[2], &[0, 1]);
+            assert_eq!(input.not()?.copy_to_host_bytes()?, [1, 0], "{data_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_and_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(AndOperation::new(), [(DataType::Boolean, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xi1>, %arg1: tensor<4xi1>) -> tensor<4xi1> {
@@ -135,23 +145,26 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_or_operation_lower() {
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let right = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let output = builder
-            .add_instruction(ArrayOperation::Or(OrOperation::new()), Vec::new(), vec![left, right], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+    fn test_and_operation_lower_integers() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Integer conjunction is bitwise, and a rank-0 input broadcasts.
+        let left = replicated_array(&session, &mesh, DataType::U8, &[2], &[0b1100, 0b1010]);
+        let right = replicated_array(&session, &mesh, DataType::U8, &[], &[0b0110]);
+        assert_eq!(left.and(&right)?.copy_to_host_bytes()?, [0b0100, 0b0010]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_or_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(OrOperation::new(), [(DataType::Boolean, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xi1>, %arg1: tensor<4xi1>) -> tensor<4xi1> {
@@ -161,23 +174,13 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_xor_operation_lower() {
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let right = builder.add_input(ArrayType::new_static(DataType::Boolean, [4]));
-        let output = builder
-            .add_instruction(ArrayOperation::Xor(XorOperation::new()), Vec::new(), vec![left, right], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+    fn test_xor_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(XorOperation::new(), [(DataType::Boolean, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xi1>, %arg1: tensor<4xi1>) -> tensor<4xi1> {
@@ -187,5 +190,6 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 }

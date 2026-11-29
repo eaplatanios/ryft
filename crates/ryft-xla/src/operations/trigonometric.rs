@@ -100,7 +100,7 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
         let output_type = &output_types[0];
         let carrier = tangent_carrier_data_type(output_type.data_type());
         let carrier_type = output_type.clone().with_data_type(carrier);
-        let [left, right] = normalize_binary_elementwise_inputs(
+        let [y, x] = normalize_binary_elementwise_inputs(
             input_values,
             input_types,
             std::slice::from_ref(&carrier_type),
@@ -109,18 +109,143 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
             context.location(),
         )?;
 
-        if output_type.data_type().is_complex() {
-            return Ok(vec![lower_complex_atan2(left, right, output_type, &mut context.block(), context.location())?]);
-        }
-
         let location = context.location();
         let block = &mut context.block();
+        if output_type.data_type().is_complex() {
+            // A shared positive scale preserves the angle and keeps the squared complex coordinates in range.
+            let mut components = |value| -> Result<_, Error> {
+                let real = block.append_operation(stable_hlo::real(value, location)?)?.result(0)?.as_ref();
+                let imaginary = block.append_operation(stable_hlo::imag(value, location)?)?.result(0)?.as_ref();
+                let abs_real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
+                let abs_imaginary = block.append_operation(stable_hlo::abs(imaginary, location)?)?.result(0)?.as_ref();
+                let largest =
+                    block.append_operation(stable_hlo::maximum(abs_real, abs_imaginary, location)?)?.result(0)?;
+                Ok((real, imaginary, largest.as_ref()))
+            };
 
-        let value = if matches!(output_type.data_type(), DataType::BF16 | DataType::F32 | DataType::F64) {
-            lower_real_atan2(left, right, &carrier_type, block, location)?
+            let (y_real, y_imaginary, y_max) = components(y)?;
+            let (x_real, x_imaginary, x_max) = components(x)?;
+
+            let scale = block.append_operation(stable_hlo::maximum(y_max, x_max, location)?)?.result(0)?.as_ref();
+
+            // Strip the fraction to get an exact power-of-two divisor. Dividing by the largest component itself can
+            // round two distinct coordinates onto a singularity of `atan2`.
+            let (part_data_type, bits_data_type, exponent_mask, minimum_normal) =
+                if output_type.data_type() == DataType::C64 {
+                    (DataType::F32, DataType::U32, f32::INFINITY.to_bits() as i64, f32::MIN_POSITIVE as f64)
+                } else {
+                    (DataType::F64, DataType::U64, f64::INFINITY.to_bits() as i64, f64::MIN_POSITIVE)
+                };
+            let bits_type = output_type.clone().with_data_type(bits_data_type);
+            let bits_tensor = bits_type.lower(block.context(), location)?;
+            let bits = block
+                .append_operation(stable_hlo::bitcast_convert(scale, bits_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+            let scalar = ArrayType::scalar(bits_data_type).lower_i64_splat(exponent_mask, block, location)?;
+            let mask = broadcast_scalar_like(scalar, bits, &bits_type, block, location)?;
+            let exponent = block.append_operation(stable_hlo::and(bits, mask, location)?)?.result(0)?.as_ref();
+            let part_type = output_type.clone().with_data_type(part_data_type);
+            let part_tensor = part_type.lower(block.context(), location)?;
+            let power = block
+                .append_operation(stable_hlo::bitcast_convert(exponent, part_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+
+            // A subnormal input has a zero exponent field. The smallest normal divisor keeps zero and subnormals in
+            // range. Leave nonfinite inputs at their original scale to retain the native operation's exceptional
+            // values.
+            let mut splat = |value| -> Result<_, Error> {
+                let scalar = ArrayType::scalar(part_data_type).lower_f64_splat(value, block, location)?;
+                broadcast_scalar_like(scalar, scale, &part_type, block, location)
+            };
+
+            let minimum_normal = splat(minimum_normal)?;
+            let one = splat(1.0)?;
+
+            let power =
+                block.append_operation(stable_hlo::maximum(power, minimum_normal, location)?)?.result(0)?.as_ref();
+            let finite = block.append_operation(stable_hlo::is_finite(scale, location)?)?.result(0)?.as_ref();
+            let divisor =
+                block.append_operation(stable_hlo::select(finite, power, one, location)?)?.result(0)?.as_ref();
+            let minimum_bits = block
+                .append_operation(stable_hlo::bitcast_convert(minimum_normal, bits_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+            let one_bits = block
+                .append_operation(stable_hlo::bitcast_convert(one, bits_tensor, location)?)?
+                .result(0)?
+                .as_ref();
+            let subnormal_scale =
+                block.append_operation(stable_hlo::divide(minimum_normal, divisor, location)?)?.result(0)?.as_ref();
+
+            let mut normalize = |real, imaginary| -> Result<_, Error> {
+                let mut component = |value| -> Result<_, Error> {
+                    // The CPU can flush a subnormal numerator even when the normalized quotient is an ordinary finite
+                    // value.
+                    let bits = block
+                        .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
+                        .result(0)?
+                        .as_ref();
+                    let abs = block.append_operation(stable_hlo::abs(value, location)?)?.result(0)?.as_ref();
+                    let abs_bits = block
+                        .append_operation(stable_hlo::bitcast_convert(abs, bits_tensor, location)?)?
+                        .result(0)?
+                        .as_ref();
+                    let small =
+                        ComparisonDirection::LessThan.lower_comparison(abs_bits, minimum_bits, block, location)?;
+                    let fraction = lower_subnormal_fraction(bits, one_bits, one, part_tensor, block, location)?;
+                    let scaled = block
+                        .append_operation(stable_hlo::multiply(fraction, subnormal_scale, location)?)?
+                        .result(0)?
+                        .as_ref();
+                    let ordinary =
+                        block.append_operation(stable_hlo::divide(value, divisor, location)?)?.result(0)?.as_ref();
+                    Ok(block
+                        .append_operation(stable_hlo::select(small, scaled, ordinary, location)?)?
+                        .result(0)?
+                        .as_ref())
+                };
+                let real = component(real)?;
+                let imaginary = component(imaginary)?;
+                Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref())
+            };
+
+            let y = normalize(y_real, y_imaginary)?;
+            let x = normalize(x_real, x_imaginary)?;
+
+            let value = block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref();
+            return Ok(vec![value]);
+        }
+
+        // When either coordinate is subnormal, divide both by the smallest normal magnitude. Decode subnormal
+        // coordinates exactly so a backend that flushes them to zero still sees the correct angle. The scaled
+        // normal coordinate can overflow only when the angle rounds to an axis or is itself subnormal.
+        let (y, x) = if matches!(output_type.data_type(), DataType::BF16 | DataType::F32 | DataType::F64)
+            && let (Some((y_subnormal, y_ratio)), Some((x_subnormal, x_ratio))) = (
+                lower_subnormal_ratio(y, &carrier_type, block, location)?,
+                lower_subnormal_ratio(x, &carrier_type, block, location)?,
+            ) {
+            let exponent = if carrier_type.data_type() == DataType::F64 { 1022 } else { 126 };
+            let scale = lower_float_splat_like(2f64.powi(exponent), y, &carrier_type, block, location)?;
+            let either =
+                block.append_operation(stable_hlo::or(y_subnormal, x_subnormal, location)?)?.result(0)?.as_ref();
+            let mut rescale = |value, subnormal, ratio| -> Result<ValueRef<'b, 'c, 't>, Error> {
+                let raised = block.append_operation(stable_hlo::multiply(value, scale, location)?)?.result(0)?.as_ref();
+                let rescaled = block
+                    .append_operation(stable_hlo::select(subnormal, ratio, raised, location)?)?
+                    .result(0)?
+                    .as_ref();
+                Ok(block.append_operation(stable_hlo::select(either, rescaled, value, location)?)?.result(0)?.as_ref())
+            };
+            let y = rescale(y, y_subnormal, y_ratio)?;
+            let x = rescale(x, x_subnormal, x_ratio)?;
+            (y, x)
         } else {
-            block.append_operation(stable_hlo::atan2(left, right, location)?)?.result(0)?.as_ref()
+            (y, x)
         };
+
+        let value = block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref();
 
         if carrier == output_type.data_type() {
             return Ok(vec![value]);
@@ -340,143 +465,6 @@ fn tangent_carrier_data_type(data_type: DataType) -> DataType {
     if carrier.is_floating_point() && carrier.bit_width() == 8 { DataType::F32 } else { carrier }
 }
 
-/// Rescales the two complex coordinates before StableHLO evaluates the principal angle. Its formula squares both
-/// coordinates, although dividing both by the same positive real scale leaves the angle unchanged.
-fn lower_complex_atan2<'b, 'c: 'b, 't: 'c>(
-    y: ValueRef<'b, 'c, 't>,
-    x: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let mut components = |value| -> Result<_, Error> {
-        let real = block.append_operation(stable_hlo::real(value, location)?)?.result(0)?.as_ref();
-        let imaginary = block.append_operation(stable_hlo::imag(value, location)?)?.result(0)?.as_ref();
-        let abs_real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
-        let abs_imaginary = block.append_operation(stable_hlo::abs(imaginary, location)?)?.result(0)?.as_ref();
-        let largest = block.append_operation(stable_hlo::maximum(abs_real, abs_imaginary, location)?)?.result(0)?;
-        Ok((real, imaginary, largest.as_ref()))
-    };
-
-    let (y_real, y_imaginary, y_max) = components(y)?;
-    let (x_real, x_imaginary, x_max) = components(x)?;
-
-    let scale = block.append_operation(stable_hlo::maximum(y_max, x_max, location)?)?.result(0)?.as_ref();
-
-    // Strip the fraction to get an exact power-of-two divisor. Dividing by the largest component itself can
-    // round two distinct coordinates onto a singularity of `atan2`.
-    let (part_data_type, bits_data_type, exponent_mask, minimum_normal) = if output_type.data_type() == DataType::C64 {
-        (DataType::F32, DataType::U32, f32::INFINITY.to_bits() as i64, f32::MIN_POSITIVE as f64)
-    } else {
-        (DataType::F64, DataType::U64, f64::INFINITY.to_bits() as i64, f64::MIN_POSITIVE)
-    };
-    let bits_type = output_type.clone().with_data_type(bits_data_type);
-    let bits_tensor = bits_type.lower(block.context(), location)?;
-    let bits = block
-        .append_operation(stable_hlo::bitcast_convert(scale, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let scalar = ArrayType::scalar(bits_data_type).lower_i64_splat(exponent_mask, block, location)?;
-    let mask = broadcast_scalar_like(scalar, bits, &bits_type, block, location)?;
-    let exponent = block.append_operation(stable_hlo::and(bits, mask, location)?)?.result(0)?.as_ref();
-    let part_type = output_type.clone().with_data_type(part_data_type);
-    let part_tensor = part_type.lower(block.context(), location)?;
-    let power = block
-        .append_operation(stable_hlo::bitcast_convert(exponent, part_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // A subnormal input has a zero exponent field. The smallest normal divisor keeps zero and subnormals in range.
-    // Leave nonfinite inputs at their original scale to retain the native operation's exceptional values.
-    let mut splat = |value| -> Result<_, Error> {
-        let scalar = ArrayType::scalar(part_data_type).lower_f64_splat(value, block, location)?;
-        broadcast_scalar_like(scalar, scale, &part_type, block, location)
-    };
-
-    let minimum_normal = splat(minimum_normal)?;
-    let one = splat(1.0)?;
-
-    let power = block.append_operation(stable_hlo::maximum(power, minimum_normal, location)?)?.result(0)?.as_ref();
-    let finite = block.append_operation(stable_hlo::is_finite(scale, location)?)?.result(0)?.as_ref();
-    let divisor = block.append_operation(stable_hlo::select(finite, power, one, location)?)?.result(0)?.as_ref();
-    let minimum_bits = block
-        .append_operation(stable_hlo::bitcast_convert(minimum_normal, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let one_bits = block
-        .append_operation(stable_hlo::bitcast_convert(one, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let subnormal_scale =
-        block.append_operation(stable_hlo::divide(minimum_normal, divisor, location)?)?.result(0)?.as_ref();
-
-    let mut normalize = |real, imaginary| -> Result<_, Error> {
-        let mut component = |value| -> Result<_, Error> {
-            // The CPU can flush a subnormal numerator even when the normalized quotient is an ordinary finite value.
-            let bits = block
-                .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
-                .result(0)?
-                .as_ref();
-            let abs = block.append_operation(stable_hlo::abs(value, location)?)?.result(0)?.as_ref();
-            let abs_bits = block
-                .append_operation(stable_hlo::bitcast_convert(abs, bits_tensor, location)?)?
-                .result(0)?
-                .as_ref();
-            let small = ComparisonDirection::LessThan.lower_comparison(abs_bits, minimum_bits, block, location)?;
-            let fraction = lower_subnormal_fraction(bits, one_bits, one, part_tensor, block, location)?;
-            let scaled = block
-                .append_operation(stable_hlo::multiply(fraction, subnormal_scale, location)?)?
-                .result(0)?
-                .as_ref();
-            let ordinary = block.append_operation(stable_hlo::divide(value, divisor, location)?)?.result(0)?.as_ref();
-            Ok(block.append_operation(stable_hlo::select(small, scaled, ordinary, location)?)?.result(0)?.as_ref())
-        };
-        let real = component(real)?;
-        let imaginary = component(imaginary)?;
-        Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref())
-    };
-
-    let y = normalize(y_real, y_imaginary)?;
-    let x = normalize(x_real, x_imaginary)?;
-
-    Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref())
-}
-
-/// Lowers the two-argument arc tangent of real coordinates in their `F32` or `F64` carrier. A backend that flushes
-/// subnormal inputs takes the angle of a zero coordinate instead (e.g., zero rather than π/4 for two equal subnormal
-/// coordinates). The angle is invariant under a common positive scale, so when either coordinate is subnormal both
-/// are divided by the smallest normal magnitude. A subnormal coordinate decodes to that exact ratio, and the other
-/// coordinate is multiplied by the reciprocal power of two. That product only overflows when the exact angle differs
-/// from the angle of an axis by less than the smallest normal magnitude, so the result rounds to that axis or is
-/// itself subnormal.
-fn lower_real_atan2<'b, 'c: 'b, 't: 'c>(
-    y: ValueRef<'b, 'c, 't>,
-    x: ValueRef<'b, 'c, 't>,
-    carrier_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (Some((y_subnormal, y_ratio)), Some((x_subnormal, x_ratio))) = (
-        lower_subnormal_ratio(y, carrier_type, block, location)?,
-        lower_subnormal_ratio(x, carrier_type, block, location)?,
-    ) else {
-        return Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref());
-    };
-
-    let exponent = if carrier_type.data_type() == DataType::F64 { 1022 } else { 126 };
-    let scale = lower_float_splat_like(2f64.powi(exponent), y, carrier_type, block, location)?;
-    let either = block.append_operation(stable_hlo::or(y_subnormal, x_subnormal, location)?)?.result(0)?.as_ref();
-    let mut rescale = |value, subnormal, ratio| -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let raised = block.append_operation(stable_hlo::multiply(value, scale, location)?)?.result(0)?.as_ref();
-        let rescaled =
-            block.append_operation(stable_hlo::select(subnormal, ratio, raised, location)?)?.result(0)?.as_ref();
-        Ok(block.append_operation(stable_hlo::select(either, rescaled, value, location)?)?.result(0)?.as_ref())
-    };
-    let y = rescale(y, y_subnormal, y_ratio)?;
-    let x = rescale(x, x_subnormal, x_ratio)?;
-    Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref())
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -526,6 +514,7 @@ mod tests {
         let sines = input.sin_with_accuracy(Accuracy::Highest)?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(sines.len(), values.len());
         assert!((sines[0] - values[0].sin()).norm() < 3e-16, "{}", sines[0]);
+
         // A tiny hyperbolic sine survives cancellation, and a zero real input keeps a positive zero even at NaN.
         assert_eq!(sines[1].re.to_bits(), 0);
         assert_eq!(sines[1].im, -1e-30);
@@ -548,7 +537,8 @@ mod tests {
             Options::new(mesh),
         )?;
 
-        // The F32 consumer observes the BF16 rounding of sin(0.5) and sin(1), even when XLA fuses the conversion.
+        // The `F32` consumer observes the `BF16` rounding of `sin(0.5)` and `sin(1)`, even when XLA fuses the
+        // conversion.
         assert_eq!(
             compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?,
             [0.478515625, 0.83984375],
@@ -585,7 +575,8 @@ mod tests {
         let cosines = input.cos_with_accuracy(Accuracy::Highest)?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(cosines.len(), values.len());
         assert!((cosines[0] - values[0].cos()).norm() < 3e-16, "{}", cosines[0]);
-        // The imaginary component is -sin(1) * sinh(-0) on the real axis and positive zero for a zero real input.
+
+        // The imaginary component is `-sin(1) * sinh(-0)` on the real axis and positive zero for a zero real input.
         assert_eq!(cosines[1].im.to_bits(), 0);
         assert!(cosines[2].re.is_nan());
         assert_eq!(cosines[2].im.to_bits(), 0);
@@ -632,7 +623,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The tangent of ±1.5 saturates to ±7.5 in E2M3 and rounds to ±14 in E3M2.
+        // The tangent of ±1.5 saturates to ±7.5 in `E2M3` and rounds to ±14 in `E3M2`.
         for (data_type, inputs, outputs) in
             [(DataType::F6E2M3FN, [0x0c, 0x2c], [0x1f, 0x3f]), (DataType::F6E3M2FN, [0x0e, 0x2e], [0x1b, 0x3b])]
         {
@@ -733,8 +724,8 @@ mod tests {
         )?[0];
         let program = unproject_plain_program(builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?);
 
-        // The scalar broadcasts over the live prefix. Even the smallest E8M0 input contributes to the angle,
-        // and each angle rounds to the exponent-only result type before it reaches the F64 consumer.
+        // The scalar broadcasts over the live prefix. Even the smallest `E8M0` input contributes to the angle,
+        // and each angle rounds to the exponent-only result type before it reaches the `F64` consumer.
         let minimum = 2f64.powi(-127);
         let inputs = [
             MixedValue::Array(vec![minimum, 2.0 * minimum, 1.0, 1.0, 1.0, 1.0], vec![2, 3]),
@@ -770,6 +761,7 @@ mod tests {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
+
         // Real parts large enough to overflow the intermediate exponentials saturate to `±1 + 0i` without NaN.
         let input = replicated_array(
             &session,
@@ -797,7 +789,7 @@ mod tests {
 
         // Hyperbolic factors need not overflow with their exponential intermediates, and a small real factor can keep
         // one component finite beyond the range of the hyperbolic factor itself. The finite components near overflow
-        // depend on the backend's exponential approximation, so they are compared within a few ulps.
+        // depend on the backend's exponential approximation, so they are compared within a few ULPs.
         let input = replicated_array(
             &session,
             &mesh,
@@ -863,6 +855,7 @@ mod tests {
             ArrayOperation::Cos(CosOperation::new().with_accuracy(Accuracy::Highest)),
         ] {
             let module = lowered_unary_module(operation, DataType::C64, vec![])?;
+
             // Each component function contributes to the final complex result and receives the requested accuracy.
             let annotated = module
                 .lines()
@@ -944,11 +937,12 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // The tangent of ±80 rounds to ±10 in E5M2. Native FP8 evaluation returns ±8.
+        // The tangent of ±80 rounds to ±10 in `E5M2`. Native `FP8` evaluation returns ±8.
         let input = replicated_array(&session, &mesh, DataType::F8E5M2, &[2], &[0x55, 0xd5]);
         assert_eq!(input.tan()?.copy_to_host_bytes()?, [0x49, 0xc9]);
 
-        // The magnitude of atan2(±3/64, 2) falls just below the midpoint between the first two positive E3M4 values.
+        // The magnitude of `atan2(±3/64, 2)` falls just below the midpoint between the first two positive
+        // `E3M4` values.
         let y = replicated_array(&session, &mesh, DataType::F8E3M4, &[2], &[0x03, 0x83]);
         let x = replicated_array(&session, &mesh, DataType::F8E3M4, &[], &[0x40]);
         assert_eq!(y.atan2(&x)?.copy_to_host_bytes()?, [0x01, 0x81]);
@@ -956,12 +950,12 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_atan2() -> Result<(), Error> {
+    fn test_atan2_operation_lower_complex_near_singularity() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // x + iy is one ULP away from zero. Dividing each component by 1.125 rounds this difference to zero and
+        // `x + iy` is one ULP away from zero. Dividing each component by 1.125 rounds this difference to zero and
         // turns a finite principal angle into a singularity.
         let a = 1.125f64;
         let b = 0.171875f64;
@@ -971,7 +965,7 @@ mod tests {
         let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(angles.len(), 1);
 
-        // The reference evaluates (x + iy)(x - iy) before taking the principal root. StableHLO's sum of
+        // The reference evaluates `(x + iy)(x - iy)` before taking the principal root. StableHLO's sum of
         // squares loses precision this close to the singularity, but still gives the correct branch.
         let expected = Complex::new(-0.8612009071165847, 19.472780776760654);
         assert!((angles[0] - expected).norm() < 0.11, "{}", angles[0]);
@@ -979,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_atan2_subnormal_coordinates() -> Result<(), Error> {
+    fn test_atan2_operation_lower_complex_subnormal_coordinates() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -1009,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_real_atan2() -> Result<(), Error> {
+    fn test_atan2_operation_lower_real_subnormal_coordinates() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -1041,7 +1035,7 @@ mod tests {
             assert!(angle.to_bits().abs_diff(expected.to_bits()) <= 2, "atan2({y:e}, {x:e}) = {angle:e}");
         }
 
-        // BF16 coordinates widen to F32, where they are subnormal as well. The angle π/4 rounds to 0x3f49.
+        // `BF16` coordinates widen to `F32`, where they are subnormal as well. The angle π/4 rounds to `0x3f49`.
         let coordinates = replicated_array(&session, &mesh, DataType::BF16, &[2], &values_to_bytes(&[1u16, 0x007f]));
         assert_eq!(coordinates.atan2(&coordinates)?.copy_to_host_bytes()?, values_to_bytes(&[0x3f49u16, 0x3f49]));
         Ok(())

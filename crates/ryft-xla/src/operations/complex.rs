@@ -1,7 +1,6 @@
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, ComplexOperation, ConjugateOperation, DataType, ImaginaryOperation, RealOperation};
+use ryft_core::{ArrayType, ComplexOperation, ConjugateOperation, ImaginaryOperation, RealOperation};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::broadcast_scalar_like;
@@ -82,42 +81,11 @@ impl LowerableOperation for ImaginaryOperation<ArrayType> {
     }
 }
 
-/// Brings the imaginary component of the complex `value` onto the principal branch `[-π, π]`, which is where the
-/// prefixes of a complex log-sum-exp `cumulative` that are raw inputs must land to agree with its combined prefixes.
-/// Phases that already lie on the branch are kept exactly as they are, and others are reduced through `atan2` of
-/// their sine and cosine rather than through a floating-point remainder by `2π`, which cannot reduce huge arguments
-/// accurately.
-pub(crate) fn lower_principal_phase<'b, 'c: 'b, 't: 'c>(
-    value: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let part_type = output_type.clone().with_data_type(if output_type.data_type() == DataType::C64 {
-        DataType::F32
-    } else {
-        DataType::F64
-    });
-    let real = block.append_operation(stable_hlo::real(value, location)?)?.result(0)?.as_ref();
-    let imaginary = block.append_operation(stable_hlo::imag(value, location)?)?.result(0)?.as_ref();
-    let sine = block
-        .append_operation(stable_hlo::sine(imaginary, Accuracy::Default, location)?)?
-        .result(0)?
-        .as_ref();
-    let cosine = block
-        .append_operation(stable_hlo::cosine(imaginary, Accuracy::Default, location)?)?
-        .result(0)?
-        .as_ref();
-    let reduced = block.append_operation(stable_hlo::atan2(sine, cosine, location)?)?.result(0)?.as_ref();
-    let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
-    Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref())
-}
-
-/// Selects the real `phase` where it already lies on the principal branch `[-π, π]`, and the `reduced` phase
-/// elsewhere.
-pub(crate) fn lower_select_principal_phase<'b, 'c: 'b, 't: 'c>(
+/// Keeps the original `phase` wherever it lies in `[-π, π]` and selects the supplied `wrapped_phase` elsewhere.
+/// Keeping the original value avoids rounding phases that are already in range.
+pub(crate) fn lower_select_wrapped_phase_if_out_of_range<'b, 'c: 'b, 't: 'c>(
     phase: ValueRef<'b, 'c, 't>,
-    reduced: ValueRef<'b, 'c, 't>,
+    wrapped_phase: ValueRef<'b, 'c, 't>,
     part_type: &ArrayType,
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
@@ -147,7 +115,7 @@ pub(crate) fn lower_select_principal_phase<'b, 'c: 'b, 't: 'c>(
         .as_ref();
     let principal = block.append_operation(stable_hlo::and(above_lower, below_upper, location)?)?.result(0)?.as_ref();
     Ok(block
-        .append_operation(stable_hlo::select(principal, phase, reduced, location)?)?
+        .append_operation(stable_hlo::select(principal, phase, wrapped_phase, location)?)?
         .result(0)?
         .as_ref())
 }
@@ -158,7 +126,7 @@ mod tests {
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{ArrayOperation, Conjugate, Real, differentiate_at};
+    use ryft_core::{ArrayOperation, Conjugate, DataType, Real, differentiate_at};
     use ryft_mlir::{Context as MlirContext, Location};
 
     use crate::Session;
@@ -267,43 +235,8 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_principal_phase() -> Result<(), Error> {
-        // The phase reduces through the arc tangent of its sine and cosine, and the real component passes through.
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let output_type = ArrayType::new_static(DataType::C64, [2]);
-        let block = context.block(&[(output_type.lower(&context, location)?, location)]);
-        let mut block_ref = block.as_ref();
-        let value = block.argument(0)?.as_ref();
-        lower_principal_phase(value, &output_type, &mut block_ref, location.as_ref())?;
-        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "%0 = stablehlo.real <<UNKNOWN SSA VALUE>> : (tensor<2xcomplex<f32>>) -> tensor<2xf32>",
-                "%0 = stablehlo.imag <<UNKNOWN SSA VALUE>> : (tensor<2xcomplex<f32>>) -> tensor<2xf32>",
-                "%0 = stablehlo.sine <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.cosine <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.atan2 <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%cst = stablehlo.constant dense<3.14159274> : tensor<f32>",
-                "%0 = stablehlo.broadcast_in_dim <<UNKNOWN SSA VALUE>>, dims = [] : (tensor<f32>) -> tensor<2xf32>",
-                "%0 = stablehlo.negate <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.compare GE, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<2xf32>, \
-                 tensor<2xf32>) -> tensor<2xi1>",
-                "%0 = stablehlo.compare LE, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<2xf32>, \
-                 tensor<2xf32>) -> tensor<2xi1>",
-                "%0 = stablehlo.and <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xi1>",
-                "%0 = stablehlo.select <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : \
-                 tensor<2xi1>, tensor<2xf32>",
-                "%0 = stablehlo.complex <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xcomplex<f32>>",
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_select_principal_phase() -> Result<(), Error> {
-        // A phase within both closed bounds is kept, and any other phase takes the reduced value.
+    fn test_lower_select_wrapped_phase_if_out_of_range() -> Result<(), Error> {
+        // A phase within both closed bounds is kept, and any other phase takes the wrapped value.
         let context = MlirContext::new();
         let location = context.unknown_location();
         let part_type = ArrayType::new_static(DataType::F32, [2]);
@@ -311,8 +244,14 @@ mod tests {
         let block = context.block(&[(part_tensor, location), (part_tensor, location)]);
         let mut block_ref = block.as_ref();
         let phase = block.argument(0)?.as_ref();
-        let reduced = block.argument(1)?.as_ref();
-        lower_select_principal_phase(phase, reduced, &part_type, &mut block_ref, location.as_ref())?;
+        let wrapped_phase = block.argument(1)?.as_ref();
+        lower_select_wrapped_phase_if_out_of_range(
+            phase,
+            wrapped_phase,
+            &part_type,
+            &mut block_ref,
+            location.as_ref(),
+        )?;
         let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(
             operations.iter().map(ToString::to_string).collect::<Vec<_>>(),

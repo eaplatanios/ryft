@@ -12,7 +12,7 @@ use crate::operations::arithmetic::{
     arithmetic_carrier_data_type, lower_float_splat_like, lower_unary_arithmetic, validate_unary_arithmetic_input,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::complex::lower_select_principal_phase;
+use crate::operations::complex::lower_select_wrapped_phase_if_out_of_range;
 use crate::operations::manipulation::conversions::{lower_bf16_to_f64, lower_conversion_round_to_odd};
 use crate::operations::{AccuracyLoweringExtension, lower_subnormal_fraction, normalize_binary_elementwise_inputs};
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
@@ -361,8 +361,8 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
         let block = &mut context.block();
         let accuracy = self.accuracy().lower();
         if data_type.is_complex() {
-            // Use (1 - t)² + 4t cos²(y/2), with t = exp(-|x|), as the squared denominator.
-            // This preserves the distance to a pole even when cos(y) rounds to minus one.
+            // Use `(1 - t)² + 4t cos²(y/2)`, with `t = exp(-|x|)`, as the squared denominator. This preserves the
+            // distance to a pole even when `cos(y)` rounds to minus one.
             let part_type = complex_component_type(output_type);
             let x = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
             let y = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
@@ -604,6 +604,7 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     let native_real = block.append_operation(stable_hlo::real(exponential, location)?)?.result(0)?.as_ref();
     let native_imaginary = block.append_operation(stable_hlo::imag(exponential, location)?)?.result(0)?.as_ref();
     let abs_phase = block.append_operation(stable_hlo::abs(phase, location)?)?.result(0)?.as_ref();
+
     let mut bits = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
         Ok(block
             .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
@@ -616,6 +617,7 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     let minimum_bits = bits(minimum_normal)?;
     let zero_bits = bits(zero)?;
     let one_bits = bits(one)?;
+
     let is_zero = ComparisonDirection::Equal.lower_comparison(magnitude_bits, zero_bits, block, location)?;
     let subnormal = ComparisonDirection::LessThan.lower_comparison(magnitude_bits, minimum_bits, block, location)?;
     let real_exp = lower_real_exponential(real, &part_type, accuracy, block, location)?;
@@ -764,7 +766,9 @@ fn lower_scaled_complex_log<'b, 'c: 'b, 't: 'c>(
     let bits_tensor = output_type.clone().with_data_type(bits_data_type).lower(block.context(), location)?;
     let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
+
     let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
+
     let boost = 2.0f64.powi(fraction_bits);
     let one = splat(1.0)?;
     let minimum = splat(minimum_normal)?;
@@ -772,6 +776,7 @@ fn lower_scaled_complex_log<'b, 'c: 'b, 't: 'c>(
     let factor = splat(boost)?;
     let offset = splat(boost.ln())?;
     let threshold = splat(1.0 / boost)?;
+
     let one_bits = block
         .append_operation(stable_hlo::bitcast_convert(one, bits_tensor, location)?)?
         .result(0)?
@@ -814,7 +819,7 @@ fn lower_scaled_complex_log<'b, 'c: 'b, 't: 'c>(
     let angle = block.append_operation(stable_hlo::imag(logarithm, location)?)?.result(0)?.as_ref();
 
     // For two tiny components, undo the exponent shift in the logarithm. If only the smaller coordinate is tiny and
-    // the larger exceeds 1/boost, its square contributes less than one ULP and log(largest) avoids cancellation.
+    // the larger exceeds `1/boost`, its square contributes less than one ULP and `log(largest)` avoids cancellation.
     let restored = block.append_operation(stable_hlo::subtract(magnitude, offset, location)?)?.result(0)?.as_ref();
     let dominant = block.append_operation(stable_hlo::log(largest, accuracy, location)?)?.result(0)?.as_ref();
     let tiny = ComparisonDirection::LessThan.lower_comparison(largest, threshold, block, location)?;
@@ -1012,11 +1017,12 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
             block.append_operation(stable_hlo::multiply(rotation, scaled_sum, location)?)?.result(0)?.as_ref();
         let rotated_real = block.append_operation(stable_hlo::real(rotated, location)?)?.result(0)?.as_ref();
         let rotated_imaginary = block.append_operation(stable_hlo::imag(rotated, location)?)?.result(0)?.as_ref();
-        let reduced = block
+        let wrapped_phase = block
             .append_operation(stable_hlo::atan2(rotated_imaginary, rotated_real, location)?)?
             .result(0)?
             .as_ref();
-        let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
+        let imaginary =
+            lower_select_wrapped_phase_if_out_of_range(imaginary, wrapped_phase, &part_type, block, location)?;
         return Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref());
     }
 
@@ -1130,7 +1136,7 @@ fn lower_log_add_exp_shift<'b, 'c: 'b, 't: 'c>(
 
     let simple = block.append_operation(stable_hlo::add(shift, correction, location)?)?.result(0)?.as_ref();
 
-    // Throughout this interval log1p(exponential) rounds to exponential. Native log1p and addition may flush
+    // Throughout this interval `log1p(exponential)` rounds to exponential. Native `log1p` and addition may flush
     // either a subnormal operand or a subnormal result even when both inputs are normal.
     let one_bits = block
         .append_operation(stable_hlo::bitcast_convert(one, bits_tensor, location)?)?
