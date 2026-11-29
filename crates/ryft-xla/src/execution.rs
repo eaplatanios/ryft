@@ -39,7 +39,7 @@ use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
-    RuntimeRequirement, Session, ToPjrt, Type, Value,
+    ProgramBoundarySide, RuntimeRequirement, Session, ToPjrt, Type, Value,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -238,22 +238,22 @@ impl ExecutionPlan {
         // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
         // declared layouts, including when rebuilding a plan for a persistent executable. Unspecified layouts impose
         // no constraint, and tokens are excluded from these physical array type lists.
-        for (kind, types, layouts) in [
-            ("input", physical_input_types.as_slice(), input_layouts.as_deref().unwrap_or_default()),
-            ("output", physical_output_types.as_slice(), output_layouts.as_slice()),
+        for (side, types, layouts) in [
+            (ProgramBoundarySide::Input, physical_input_types.as_slice(), input_layouts.as_deref().unwrap_or_default()),
+            (ProgramBoundarySide::Output, physical_output_types.as_slice(), output_layouts.as_slice()),
         ] {
             for (index, array_type) in types.iter().enumerate() {
                 if let Some(expected) = array_type.layout() {
                     let layout = layouts.get(index).ok_or_else(|| {
                         Error::Compilation(CompilationError::IncompatibleExecutable {
-                            reason: format!("executable {kind} {index} has no physical layout"),
+                            reason: format!("executable {side} {index} has no physical layout"),
                         })
                     })?;
                     let actual = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.serialize()?.proto()?)?)?;
                     if &actual != expected {
                         return Err(Error::Compilation(CompilationError::IncompatibleExecutable {
                             reason: format!(
-                                "executable {kind} {index} uses layout `{actual}` but its type declares `{expected}`",
+                                "executable {side} {index} uses layout `{actual}` but its type declares `{expected}`",
                             ),
                         }));
                     }
@@ -287,9 +287,9 @@ impl ExecutionPlan {
                 Err(error) => return Err(error.into()),
             }
         };
-        for (kind, types, memory_kinds) in [
-            ("input", physical_input_types.as_slice(), &input_memory_kinds),
-            ("output", physical_output_types.as_slice(), &output_memory_kinds),
+        for (side, types, memory_kinds) in [
+            (ProgramBoundarySide::Input, physical_input_types.as_slice(), &input_memory_kinds),
+            (ProgramBoundarySide::Output, physical_output_types.as_slice(), &output_memory_kinds),
         ] {
             let Some(memory_kinds) = memory_kinds else {
                 continue;
@@ -301,12 +301,12 @@ impl ExecutionPlan {
                 };
                 let actual = memory_kinds.get(index).ok_or_else(|| {
                     Error::Compilation(CompilationError::IncompatibleExecutable {
-                        reason: format!("executable {kind} {index} has no memory kind"),
+                        reason: format!("executable {side} {index} has no memory kind"),
                     })
                 })?;
                 if actual.as_ref() != expected {
                     return Err(CompilationError::ExecutableMemoryKindMismatch {
-                        kind,
+                        side,
                         index,
                         expected: expected.to_string(),
                         actual: actual.to_string(),
@@ -2505,11 +2505,11 @@ mod tests {
             compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(result_shape.clone());
             session.compile_program(&lowered.with_compilation_options(compilation_options))
         };
-        for (r#type, argument_shape, result_shape, kind, expected, actual) in [
-            (&host_type, &device_shape, &host_shape, "input", "pinned_host", "device"),
-            (&device_type, &host_shape, &device_shape, "input", "device", "pinned_host"),
-            (&host_type, &host_shape, &device_shape, "output", "pinned_host", "device"),
-            (&device_type, &device_shape, &host_shape, "output", "device", "pinned_host"),
+        for (r#type, argument_shape, result_shape, side, expected, actual) in [
+            (&host_type, &device_shape, &host_shape, ProgramBoundarySide::Input, "pinned_host", "device"),
+            (&device_type, &host_shape, &device_shape, ProgramBoundarySide::Input, "device", "pinned_host"),
+            (&host_type, &host_shape, &device_shape, ProgramBoundarySide::Output, "pinned_host", "device"),
+            (&device_type, &device_shape, &host_shape, ProgramBoundarySide::Output, "device", "pinned_host"),
         ] {
             let Err(error) = compile(r#type, argument_shape, result_shape) else {
                 panic!("conflicting executable memory unexpectedly accepted");
@@ -2517,7 +2517,7 @@ mod tests {
             assert_eq!(
                 error,
                 Error::Compilation(CompilationError::ExecutableMemoryKindMismatch {
-                    kind,
+                    side,
                     index: 0,
                     expected: expected.to_string(),
                     actual: actual.to_string(),
@@ -2526,7 +2526,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "incompatible XLA executable: executable {kind} 0 uses memory kind `{actual}` but its type \
+                    "incompatible XLA executable: executable {side} 0 uses memory kind `{actual}` but its type \
                      declares `{expected}`"
                 ),
             );

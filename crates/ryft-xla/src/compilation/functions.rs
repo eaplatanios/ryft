@@ -262,11 +262,11 @@ use ryft_core::{
 };
 use ryft_pjrt::Execution;
 
-use crate::compilation::CompilationError;
 use crate::compilation::options::Options;
 use crate::compilation::placements::with_input_shardings;
 use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
+use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
@@ -933,6 +933,35 @@ where
     #[inline]
     pub(crate) fn staged_program(&self) -> &StagedProgram<Session> {
         self.function.staged_program()
+    }
+
+    /// Returns the parameter structure of the inputs of this function, whose paths the export of staged functions
+    /// records (refer to [`export`](crate::export)).
+    #[inline]
+    pub(crate) fn input_structure(&self) -> &In::ParameterStructure {
+        self.function.input_structure()
+    }
+
+    /// Returns the parameter structure of the outputs of this function, whose paths the export of staged functions
+    /// records (refer to [`export`](crate::export)).
+    #[inline]
+    pub(crate) fn output_structure(&self) -> &Out::ParameterStructure {
+        self.function.output_structure()
+    }
+
+    /// Calls this function with the flat leaves of its inputs in `context` and returns the flat leaves of its outputs,
+    /// binding one `call` operation, which the export of the derivatives of staged functions uses (refer to
+    /// [`export`](crate::export)).
+    #[inline]
+    pub(crate) fn call_flat_in_context<C, Path>(
+        &self,
+        context: &C,
+        inputs: Vec<C::Value>,
+    ) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
+    {
+        self.function.call_flat_in_context(context, inputs)
     }
 
     /// Calls this function as a `call` operation in the array IR context `C` recovered from `inputs`.
@@ -2191,7 +2220,7 @@ where
     let outputs = outputs.into_parameters().collect::<Vec<_>>();
     if shardings.len() != outputs.len() {
         return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-            kind: "output",
+            side: ProgramBoundarySide::Output,
             expected: outputs.len(),
             actual: shardings.len(),
         }));
@@ -2263,9 +2292,9 @@ mod tests {
     use ryft_macros::Parameterized;
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
 
-    use crate::compilation::CompilationError;
     use crate::compilation::options::Options;
     use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
+    use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{CallTraversal, ProgramSessionConstants, RegionLoweringExtension};
     use crate::sessions::tests::{
         domain_mesh, read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
@@ -11562,7 +11591,11 @@ mod tests {
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(
             result,
-            Err(Error::Compilation(CompilationError::ShardingCountMismatch { kind: "input", expected: 1, actual: 2 })),
+            Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                side: ProgramBoundarySide::Input,
+                expected: 1,
+                actual: 2
+            })),
         ));
     }
 
@@ -11630,7 +11663,11 @@ mod tests {
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(
             result,
-            Err(Error::Compilation(CompilationError::ShardingCountMismatch { kind: "output", expected: 1, actual: 2 })),
+            Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                side: ProgramBoundarySide::Output,
+                expected: 1,
+                actual: 2
+            })),
         ));
     }
 

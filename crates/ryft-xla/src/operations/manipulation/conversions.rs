@@ -25,7 +25,7 @@ use crate::{
 impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -36,48 +36,45 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
         let input_type = &input_types[0];
         let mut input_data_type = input_type.data_type();
         let output_data_type = output_types[0].data_type();
-        let output_type = output_types[0].lower(lowering_context.mlir_context(), lowering_context.location())?;
+        let output_type = output_types[0].lower(context.mlir_context(), context.location())?;
         let mut input = input_values[0];
         if self.bitcast() {
             return Ok(vec![lower_bitcast_to_mlir(
                 input,
                 input_type,
                 &output_types[0],
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             )?]);
         }
 
         // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests
         // the entire value for nonzero, including purely imaginary values and NaNs in either component.
         if input_data_type.is_complex() && output_data_type == DataType::Boolean {
-            let real =
-                lowering_context.block().append_operation(stable_hlo::real(input, lowering_context.location())?)?;
-            let imaginary =
-                lowering_context.block().append_operation(stable_hlo::imag(input, lowering_context.location())?)?;
-            let real = lowering_context.block().append_operation(stable_hlo::convert(
+            let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
+            let imaginary = context.block().append_operation(stable_hlo::imag(input, context.location())?)?;
+            let real = context.block().append_operation(stable_hlo::convert(
                 real.result(0).unwrap().as_ref(),
                 output_type,
-                lowering_context.location(),
+                context.location(),
             )?)?;
-            let imaginary = lowering_context.block().append_operation(stable_hlo::convert(
+            let imaginary = context.block().append_operation(stable_hlo::convert(
                 imaginary.result(0).unwrap().as_ref(),
                 output_type,
-                lowering_context.location(),
+                context.location(),
             )?)?;
-            let result = lowering_context.block().append_operation(stable_hlo::or(
+            let result = context.block().append_operation(stable_hlo::or(
                 real.result(0).unwrap().as_ref(),
                 imaginary.result(0).unwrap().as_ref(),
-                lowering_context.location(),
+                context.location(),
             )?)?;
             return Ok(vec![result.result(0).unwrap().as_ref()]);
         }
 
         // Floating destinations use the real component, retaining its precision for the rounding adjustment below.
         if input_data_type.is_complex() && output_data_type.is_floating_point() {
-            let real =
-                lowering_context.block().append_operation(stable_hlo::real(input, lowering_context.location())?)?;
+            let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
             input = real.result(0).unwrap().as_ref();
             input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
         }
@@ -90,7 +87,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             return Ok(vec![input]);
         }
         if input_data_type == DataType::I1 {
-            input = input.widen_i1_to_i8(&mut lowering_context.block(), lowering_context.location())?;
+            input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
         }
         if matches!(
             output_data_type,
@@ -105,12 +102,11 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 DataType::U8
             };
             let carrier_type = ArrayType::new(carrier_data_type, input_type.shape().clone());
-            let carrier_tensor_type =
-                carrier_type.lower(lowering_context.mlir_context(), lowering_context.location())?;
-            let converted = lowering_context.block().append_operation(stable_hlo::convert(
+            let carrier_tensor_type = carrier_type.lower(context.mlir_context(), context.location())?;
+            let converted = context.block().append_operation(stable_hlo::convert(
                 input,
                 carrier_tensor_type,
-                lowering_context.location(),
+                context.location(),
             )?)?;
             let mut converted = converted.result(0).unwrap().as_ref();
             if input_data_type.is_floating_point() || input_data_type.is_complex() {
@@ -122,21 +118,13 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     DataType::U2 => (0, 3),
                     _ => (0, 15),
                 };
-                let minimum = carrier_type.lower_i64_splat(
-                    minimum,
-                    &mut lowering_context.block(),
-                    lowering_context.location(),
-                )?;
-                let maximum = carrier_type.lower_i64_splat(
-                    maximum,
-                    &mut lowering_context.block(),
-                    lowering_context.location(),
-                )?;
-                let clamped = lowering_context.block().append_operation(stable_hlo::clamp(
+                let minimum = carrier_type.lower_i64_splat(minimum, &mut context.block(), context.location())?;
+                let maximum = carrier_type.lower_i64_splat(maximum, &mut context.block(), context.location())?;
+                let clamped = context.block().append_operation(stable_hlo::clamp(
                     minimum,
                     converted,
                     maximum,
-                    lowering_context.location(),
+                    context.location(),
                 )?)?;
                 converted = clamped.result(0).unwrap().as_ref();
             }
@@ -146,14 +134,10 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     DataType::I2 | DataType::U2 => 3,
                     _ => 15,
                 },
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?;
-            let masked = lowering_context.block().append_operation(stable_hlo::and(
-                converted,
-                mask,
-                lowering_context.location(),
-            )?)?;
+            let masked = context.block().append_operation(stable_hlo::and(converted, mask, context.location())?)?;
             input = masked.result(0).unwrap().as_ref();
         }
         if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
@@ -165,57 +149,46 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             input = lower_conversion_round_to_odd(
                 input,
                 &input_type.clone().with_data_type(input_data_type),
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             )?;
         }
         if matches!(output_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
             // These formats have no NaN or infinity encodings. Normalize exceptional values and clamp finite
             // overflow before native conversion, whose handling otherwise differs across CPU and GPU backends.
             let float_type = input_type.clone().with_data_type(DataType::F32);
-            let float_tensor_type = float_type.lower(lowering_context.mlir_context(), lowering_context.location())?;
-            let converted = lowering_context.block().append_operation(stable_hlo::convert(
-                input,
-                float_tensor_type,
-                lowering_context.location(),
-            )?)?;
+            let float_tensor_type = float_type.lower(context.mlir_context(), context.location())?;
+            let converted =
+                context
+                    .block()
+                    .append_operation(stable_hlo::convert(input, float_tensor_type, context.location())?)?;
             input = converted.result(0).unwrap().as_ref();
             let maximum = match output_data_type {
                 DataType::F4E2M1FN => 6.0,
                 DataType::F6E2M3FN => 7.5,
                 _ => 28.0,
             };
-            let minimum =
-                float_type.lower_f64_splat(-maximum, &mut lowering_context.block(), lowering_context.location())?;
-            let maximum =
-                float_type.lower_f64_splat(maximum, &mut lowering_context.block(), lowering_context.location())?;
-            let is_nan = lowering_context.block().append_operation(stable_hlo::compare(
+            let minimum = float_type.lower_f64_splat(-maximum, &mut context.block(), context.location())?;
+            let maximum = float_type.lower_f64_splat(maximum, &mut context.block(), context.location())?;
+            let is_nan = context.block().append_operation(stable_hlo::compare(
                 input,
                 input,
                 stable_hlo::ComparisonDirection::NotEqual,
                 stable_hlo::ComparisonType::Float,
-                lowering_context.location(),
+                context.location(),
             )?)?;
-            let clamped = lowering_context.block().append_operation(stable_hlo::clamp(
-                minimum,
-                input,
-                maximum,
-                lowering_context.location(),
-            )?)?;
-            let normalized = lowering_context.block().append_operation(stable_hlo::select(
+            let clamped =
+                context.block().append_operation(stable_hlo::clamp(minimum, input, maximum, context.location())?)?;
+            let normalized = context.block().append_operation(stable_hlo::select(
                 is_nan.result(0).unwrap().as_ref(),
                 maximum,
                 clamped.result(0).unwrap().as_ref(),
-                lowering_context.location(),
+                context.location(),
             )?)?;
             input = normalized.result(0).unwrap().as_ref();
         }
-        let result = lowering_context.block().append_operation(stable_hlo::convert(
-            input,
-            output_type,
-            lowering_context.location(),
-        )?)?;
+        let result = context.block().append_operation(stable_hlo::convert(input, output_type, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -223,18 +196,18 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
 impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         check_count!("input", input_values, 1, ProgramError);
-        let result = lowering_context.block().append_operation(stable_hlo::reduce_precision(
+        let result = context.block().append_operation(stable_hlo::reduce_precision(
             input_values[0],
             self.exponent_bits(),
             self.mantissa_bits(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -243,24 +216,24 @@ impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
 impl LowerableOperation for CastOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(lowering_context, input_values, input_types, output_types)
+        self.lower_operation(context, input_values, input_types, output_types)
     }
 }
 
 impl LowerableOperation for CastOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(lowering_context, input_values, input_types, output_types)
+        self.lower_operation(context, input_values, input_types, output_types)
     }
 }
 

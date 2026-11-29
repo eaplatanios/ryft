@@ -9,19 +9,19 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ReverseOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
-        let result = lowering_context.block().append_operation(stable_hlo::reverse(
+        let result = context.block().append_operation(stable_hlo::reverse(
             input_values[0],
             self.axes()
                 .normalize(output_types[0].rank())
                 .map_err(|error| ProgramError::from(TypeError::invalid(error.to_string())))?
                 .as_slice(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }

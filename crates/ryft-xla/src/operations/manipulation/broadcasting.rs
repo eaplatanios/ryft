@@ -21,13 +21,13 @@ impl LowerableOperation for BroadcastOperation {
     /// Lowers a [`BroadcastOperation`] and explicitly constrains any placement transition over an explicit mesh axis.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let block = &mut lowering_context.block();
-        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
+        let block = &mut context.block();
+        let (mlir_context, location) = (context.mlir_context(), context.location());
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input", input_types, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
@@ -36,7 +36,7 @@ impl LowerableOperation for BroadcastOperation {
         // A static output can refine exact symbolic input axes. Expose their proved physical sizes so that XLA does not
         // retain a dynamic unit axis that would prevent a subsequent singleton expansion.
         let input = if output_type.static_shape().is_some() {
-            input_types[0].lower_physical_storage(input, block, context, location)?
+            input_types[0].lower_physical_storage(input, block, mlir_context, location)?
         } else {
             input
         };
@@ -73,7 +73,7 @@ impl LowerableOperation for BroadcastOperation {
                 location,
             )?)?;
             let result = broadcast.result(0).unwrap().as_ref();
-            let expected_type = output_type.lower(context, location)?;
+            let expected_type = output_type.lower(mlir_context, location)?;
             if result.r#type()? == expected_type.as_ref() {
                 result
             } else {
@@ -97,12 +97,12 @@ impl LowerableOperation for BroadcastOperation {
                 input,
                 PhysicalStoragePadding::Constant(0.0),
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
             let broadcast = block.append_operation(stable_hlo::broadcast(
                 physical_input,
-                physical_type.lower(context, location)?,
+                physical_type.lower(mlir_context, location)?,
                 self.output_axes(),
                 location,
             )?)?;
@@ -112,11 +112,11 @@ impl LowerableOperation for BroadcastOperation {
             for (input_axis, output_axis) in self.output_axes().iter().enumerate() {
                 sources[*output_axis] = (input, input_axis);
             }
-            output_type.restore_dynamic_dimensions(result, &sources, block, context, location)?
+            output_type.restore_dynamic_dimensions(result, &sources, block, mlir_context, location)?
         } else {
             let broadcast = block.append_operation(stable_hlo::broadcast(
                 input,
-                output_type.lower(context, location)?,
+                output_type.lower(mlir_context, location)?,
                 self.output_axes(),
                 location,
             )?)?;
@@ -124,7 +124,7 @@ impl LowerableOperation for BroadcastOperation {
         };
         let result = if broadcast_changes_explicit_sharding(&input_types[0], &output_types[0], self.output_axes()) {
             let sharding = output_types[0].sharding().unwrap();
-            lowering_context.lower_sharding_constraint(sharding, result, OpenDimensions::All, block, location)?
+            context.lower_sharding_constraint(sharding, result, OpenDimensions::All, block, location)?
         } else {
             result
         };
@@ -135,7 +135,7 @@ impl LowerableOperation for BroadcastOperation {
 impl LowerableOperation for BroadcastLikeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -143,9 +143,9 @@ impl LowerableOperation for BroadcastLikeOperation {
         check_count!("input", input_values, 2, ProgramError);
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         let output_type = &output_types[0];
         // The exemplar only provides the logical sizes of the dynamic axes. The value is broadcast at the physical
         // allocation, where a stretched unit axis has a static extent even when its output axis is dynamic, and
@@ -155,21 +155,21 @@ impl LowerableOperation for BroadcastLikeOperation {
             input_values[0],
             PhysicalStoragePadding::Constant(0.0),
             block,
-            context,
+            mlir_context,
             location,
         )?;
         let broadcast = block.append_operation(stable_hlo::broadcast(
             value,
-            physical_type.lower(context, location)?,
+            physical_type.lower(mlir_context, location)?,
             self.output_axes(),
             location,
         )?)?;
         let result = broadcast.result(0).unwrap().as_ref();
         let result = physical_type.lower_layout_constraint(result, block, location)?;
         let sources = (0..output_type.rank()).map(|axis| (input_values[1], axis)).collect::<Vec<_>>();
-        let result = output_type.restore_dynamic_dimensions(result, &sources, block, context, location)?;
+        let result = output_type.restore_dynamic_dimensions(result, &sources, block, mlir_context, location)?;
         let result = if broadcast_changes_explicit_sharding(&input_types[0], output_type, self.output_axes()) {
-            lowering_context.lower_sharding_constraint(
+            context.lower_sharding_constraint(
                 output_type.sharding().unwrap(),
                 result,
                 OpenDimensions::All,
@@ -186,14 +186,14 @@ impl LowerableOperation for BroadcastLikeOperation {
 impl LowerableOperation for DynamicBroadcastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         let Some((input, output_extents)) = input_values.split_first() else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
         };
@@ -208,8 +208,8 @@ impl LowerableOperation for DynamicBroadcastOperation {
         let result = if output_type.static_shape().is_some() {
             // Exact symbolic axes have no inactive storage, and must lose their dynamic bit before a static output
             // is consumed as singleton broadcast storage by a later operation.
-            let input = input_type.lower_physical_storage(*input, block, context, location)?;
-            let output_tensor_type = output_type.lower(context, location)?;
+            let input = input_type.lower_physical_storage(*input, block, mlir_context, location)?;
+            let output_tensor_type = output_type.lower(mlir_context, location)?;
             let broadcast = block.append_operation(stable_hlo::broadcast(
                 input,
                 output_tensor_type,
@@ -235,10 +235,10 @@ impl LowerableOperation for DynamicBroadcastOperation {
                 *input,
                 PhysicalStoragePadding::Constant(0.0),
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
-            let output_tensor_type = physical_type.lower(context, location)?;
+            let output_tensor_type = physical_type.lower(mlir_context, location)?;
             let broadcast = block.append_operation(stable_hlo::broadcast(
                 input,
                 output_tensor_type,
@@ -252,7 +252,7 @@ impl LowerableOperation for DynamicBroadcastOperation {
                 &declared_type,
                 physical_type,
                 block,
-                context,
+                mlir_context,
                 location,
             )?
             .remove(0)
@@ -273,7 +273,7 @@ impl LowerableOperation for DynamicBroadcastOperation {
                 location,
             )?)?;
             let result = broadcast.result(0).unwrap().as_ref();
-            let expected_type = output_type.lower(context, location)?;
+            let expected_type = output_type.lower(mlir_context, location)?;
             if result.r#type()? == expected_type.as_ref() {
                 result
             } else {
@@ -282,7 +282,7 @@ impl LowerableOperation for DynamicBroadcastOperation {
             }
         };
         let result = if broadcast_changes_explicit_sharding(input_type, output_type, self.output_axes()) {
-            lowering_context.lower_sharding_constraint(
+            context.lower_sharding_constraint(
                 output_type.sharding().unwrap(),
                 result,
                 OpenDimensions::All,

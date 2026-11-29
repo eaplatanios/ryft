@@ -20,7 +20,7 @@ use crate::{
 impl LowerableOperation for GatherOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -29,20 +29,20 @@ impl LowerableOperation for GatherOperation {
             input_values,
             input_types,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         if self.output_sharding().is_none() {
             return Ok(values);
         }
         check_count!("input", values, 1, ProgramError);
-        let value = lowering_context.lower_sharding_constraint(
+        let value = context.lower_sharding_constraint(
             output_types[0].sharding().unwrap(),
             values[0],
             OpenDimensions::All,
-            &mut lowering_context.block(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.location(),
         )?;
         Ok(vec![value])
     }

@@ -48,12 +48,12 @@ use crate::{
 impl LowerableOperation for ScanOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -67,7 +67,7 @@ impl LowerableOperation for ScanOperation<ArrayType> {
 impl LowerableOperation for ScanOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -89,11 +89,11 @@ impl LowerableOperation for ScanOperation<Type> {
         //
         // The program that attaches the scan validated its region and input counts, so a mismatch here is an internal
         // error, reported as the operation's own region contract and input count would report it.
-        lowering_context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
-        self.validate_region_count(lowering_context.regions().len())?;
-        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
-        let block = &mut lowering_context.block();
-        let regions = lowering_context.replace_regions(Vec::new());
+        context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
+        self.validate_region_count(context.regions().len())?;
+        let (mlir_context, location) = (context.mlir_context(), context.location());
+        let block = &mut context.block();
+        let regions = context.replace_regions(Vec::new());
         let body = &regions[0];
         let (carry_count, length) = (self.carry_count(), self.iteration_count());
         let body_input_types = body.input_types();
@@ -180,7 +180,7 @@ impl LowerableOperation for ScanOperation<Type> {
             },
             reverse: self.reverse(),
             threaded_effects: lowered_effect_classes(body)?,
-            mlir_context: context,
+            mlir_context,
             location,
         };
 
@@ -192,7 +192,7 @@ impl LowerableOperation for ScanOperation<Type> {
             .zip(input_types)
             .zip(&entry_types)
             .map(|((value, input_type), carry_type)| {
-                lower_refined_region_input(*value, input_type, carry_type, block, context, location)
+                lower_refined_region_input(*value, input_type, carry_type, block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
         // The body enters with the carries and with slices of the stacked inputs, whose identities the declared stacked
@@ -203,9 +203,9 @@ impl LowerableOperation for ScanOperation<Type> {
             &entry_types,
             input_types,
             input_values,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             block,
-            context,
+            mlir_context,
             location,
         )?;
 
@@ -218,14 +218,7 @@ impl LowerableOperation for ScanOperation<Type> {
         } else if let Some(length) = static_length.filter(|length| unroll >= *length) {
             let stacked_output_accumulators = inputs.lower_accumulators(block)?;
             let stacked_inputs = &input_values[carry_count..stack_end];
-            inputs.lower_static_iterations(
-                lowering_context,
-                0,
-                length,
-                carries,
-                stacked_inputs,
-                stacked_output_accumulators,
-            )?
+            inputs.lower_static_iterations(context, 0, length, carries, stacked_inputs, stacked_output_accumulators)?
         } else {
             let mut state_values = vec![lower_index_constant(0, block, location)?];
             state_values.extend(carries);
@@ -238,17 +231,17 @@ impl LowerableOperation for ScanOperation<Type> {
                     &input_types[index],
                     &entry_types[index],
                     block,
-                    context,
+                    mlir_context,
                     location,
                 )?);
             }
             state_values.extend(inputs.lower_accumulators(block)?);
-            let mut state = inputs.lower_loop(lowering_context, state_values, unroll, block)?;
+            let mut state = inputs.lower_loop(context, state_values, unroll, block)?;
 
             // The iterations that do not fill a whole trip of the unrolled loop follow it. They become a second loop
             // with one body copy per trip for a dynamic length, and straight-line body copies for a static length.
             if static_length.is_none() && unroll > 1 {
-                state = inputs.lower_loop(lowering_context, state, 1, block)?;
+                state = inputs.lower_loop(context, state, 1, block)?;
             }
             let mut stacked_output_accumulators = state.split_off(1 + stack_end);
             let stacked_inputs = state.split_off(1 + carry_count);
@@ -257,7 +250,7 @@ impl LowerableOperation for ScanOperation<Type> {
                 Some(length) if length % unroll != 0 => {
                     let first_iteration = length - length % unroll;
                     inputs.lower_static_iterations(
-                        lowering_context,
+                        context,
                         first_iteration,
                         length,
                         carries,
@@ -275,8 +268,8 @@ impl LowerableOperation for ScanOperation<Type> {
         // The lowering produces the carries at their declared types and the stacked outputs stacked over the declared
         // length, which the output types of the scan may refine (e.g., to the trip count of an exact runtime length).
         let results =
-            lower_refined_region_outputs(results, &region_output_types, output_types, block, context, location)?;
-        lower_explicit_sharding_constraints(lowering_context, results, output_types, block, location)
+            lower_refined_region_outputs(results, &region_output_types, output_types, block, mlir_context, location)?;
+        lower_explicit_sharding_constraints(context, results, output_types, block, location)
     }
 }
 

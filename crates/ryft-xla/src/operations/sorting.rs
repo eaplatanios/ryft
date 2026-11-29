@@ -12,19 +12,13 @@ use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringConte
 impl LowerableOperation for SortOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
-        self.lower_to_mlir(
-            input_values,
-            output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
-        )
+        self.lower_to_mlir(input_values, output_types, &mut context.block(), context.mlir_context(), context.location())
     }
 }
 

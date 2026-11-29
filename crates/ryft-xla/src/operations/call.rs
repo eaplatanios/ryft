@@ -404,6 +404,9 @@ impl CallEagerExtension for CallOperation<Type> {
                 Value::Dimension(_) | Value::Reference(_) => None,
             }
         }
+        // TODO(eaplatanios): Skip the public inputs that the callee never reads as well (refer to
+        // `Options::with_keep_unused`), which an execution of the compiled callee no longer admits or moves. The call
+        // would have to record whether its callee keeps unused inputs.
         // A capture that the executable of the callee has no physical input for is neither admitted, moved, nor
         // required to hold buffers here, as an execution of the callee requires nothing of it. A callee without
         // captures pays one comparison, and one with captures a look-up.
@@ -747,19 +750,19 @@ impl InterpretableOperation<Session> for CallOperation<Type> {
 impl LowerableOperation for CallOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.validate_region_count(lowering_context.regions().len())?;
+        self.validate_region_count(context.regions().len())?;
         // A capture that the callee never reads receives a bufferless value, just like an unread entry argument.
         // Both capture analysis and session constant partitioning use the same decision about those inputs.
         let unread = match self.capture_count() {
             0 => None,
-            capture_count => lowering_context.regions()[0].entry_region_ref().unread_lifted_captures(
+            capture_count => context.regions()[0].entry_region_ref().unread_lifted_captures(
                 capture_count,
-                lowering_context.target_platform(),
+                context.target_platform(),
                 &mut UnreadLiftedCaptures::new(),
             ),
         };
@@ -770,9 +773,9 @@ impl LowerableOperation for CallOperation<Type> {
             .map(|(index, (&value, ty))| {
                 let Type::Array(actual) = ty else { return Ok(value) };
                 if unread.as_deref().is_some_and(|unread| unread.get(index).copied().unwrap_or(false)) {
-                    return actual.lower_i64_splat(0, &mut lowering_context.block(), lowering_context.location());
+                    return actual.lower_i64_splat(0, &mut context.block(), context.location());
                 }
-                let callee = lowering_context.regions()[0].entry_region_ref();
+                let callee = context.regions()[0].entry_region_ref();
                 let declared = &callee.interface().input_types()[index];
                 // The callee receives the input as its entry function holds an argument that arrives at the boundary
                 // sharding, with the reduction state over auto mesh axes that an override may state completed (refer to
@@ -785,13 +788,12 @@ impl LowerableOperation for CallOperation<Type> {
                 else {
                     return Ok(value);
                 };
-                lower_boundary_constraint(lowering_context, value, ty, &sharding.without_auto_reduction_axes())
+                lower_boundary_constraint(context, value, ty, &sharding.without_auto_reduction_axes())
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let output_values = {
-            let (mut block, context, location) =
-                (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
-            let regions = lowering_context.replace_regions(Vec::new());
+            let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+            let regions = context.replace_regions(Vec::new());
             let [callee] = regions.as_slice() else { unreachable!("validated call region count") };
 
             // An input whose type refines the callee input type (e.g., with a static extent for a bounded dynamic one)
@@ -807,16 +809,16 @@ impl LowerableOperation for CallOperation<Type> {
                 .zip(input_types.iter().zip(callee_input_types.iter()))
                 .map(|(&value, (r#type, declared))| match r#type == declared {
                     true => Ok(value),
-                    false => r#type.lower_cast_shape(value, declared, &mut block, context, location),
+                    false => r#type.lower_cast_shape(value, declared, &mut block, mlir_context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let output_values = callee.lower_call(lowering_context, self.capture_count(), &input_values)?;
+            let output_values = callee.lower_call(context, self.capture_count(), &input_values)?;
             output_values
                 .into_iter()
                 .zip(callee.output_types().iter().zip(output_types))
                 .map(|(value, (declared, r#type))| match declared == r#type {
                     true => Ok(value),
-                    false => declared.lower_cast_shape(value, r#type, &mut block, context, location),
+                    false => declared.lower_cast_shape(value, r#type, &mut block, mlir_context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?
         };
@@ -825,7 +827,7 @@ impl LowerableOperation for CallOperation<Type> {
             .zip(output_types)
             .enumerate()
             .map(|(index, (value, r#type))| match self.output_sharding(index) {
-                Some(sharding) => lower_boundary_constraint(lowering_context, value, r#type, sharding),
+                Some(sharding) => lower_boundary_constraint(context, value, r#type, sharding),
                 None => Ok(value),
             })
             .collect()

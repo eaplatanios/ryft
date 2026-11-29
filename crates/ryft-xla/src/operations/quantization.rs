@@ -106,20 +106,20 @@ impl LowerableOperation for ScaledDotOperation {
     /// the composite.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let block = &mut lowering_context.block();
-        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
+        let block = &mut context.block();
+        let (mlir_context, location) = (context.mlir_context(), context.location());
         let expected_input_count = 2 + usize::from(self.has_lhs_scale()) + usize::from(self.has_rhs_scale());
         check_count!("input", input_values, expected_input_count, ProgramError);
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, 1, ProgramError);
         let input_values = &lower_scaled_dot_input_barrier(input_values, input_types, block, location)?;
         if let Some(permutations) =
-            block_scaled_dot_custom_call_permutations(self, input_types, lowering_context.target_platform())?
+            block_scaled_dot_custom_call_permutations(self, input_types, context.target_platform())?
         {
             return self.lower_block_custom_call(
                 &permutations,
@@ -127,23 +127,30 @@ impl LowerableOperation for ScaledDotOperation {
                 input_types,
                 output_types,
                 block,
-                context,
+                mlir_context,
                 location,
             );
         }
         let uses_physical_boundary =
-            scaled_dot_uses_cuda_physical_boundary(self, input_types, lowering_context.target_platform())?;
+            scaled_dot_uses_cuda_physical_boundary(self, input_types, context.target_platform())?;
         // The composition types are present because the call does not lower to the custom call.
         let (composition_input_types, composition_output_types) =
-            scaled_dot_composition_types(self, input_types, output_types, lowering_context.target_platform())?.unwrap();
+            scaled_dot_composition_types(self, input_types, output_types, context.target_platform())?.unwrap();
         // The module emits the decomposition as a private function because this call requests it here.
         let key = scaled_dot_composition_key(self, &composition_input_types, &composition_output_types)?;
-        let symbol = lowering_context.require_function(key, SCALED_DOT_COMPOSITION_NAME, || {
+        let symbol = context.require_function(key, SCALED_DOT_COMPOSITION_NAME, || {
             trace_scaled_dot_composition(self, &composition_input_types)
         })?;
-        if lowering_context.target_platform() == Some("cuda") && !uses_physical_boundary {
+        if context.target_platform() == Some("cuda") && !uses_physical_boundary {
             let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-            return lower_shared_function_call(symbol.as_ref(), &output_types, input_values, block, context, location);
+            return lower_shared_function_call(
+                symbol.as_ref(),
+                &output_types,
+                input_values,
+                block,
+                mlir_context,
+                location,
+            );
         }
         let composition_input_values = if uses_physical_boundary {
             input_values
@@ -154,7 +161,7 @@ impl LowerableOperation for ScaledDotOperation {
                         *value,
                         PhysicalStoragePadding::Constant(0.0),
                         block,
-                        context,
+                        mlir_context,
                         location,
                     )
                 })
@@ -186,7 +193,7 @@ impl LowerableOperation for ScaledDotOperation {
                     dummy,
                     sources.as_slice(),
                     block,
-                    context,
+                    mlir_context,
                     location,
                 )?);
             }
@@ -200,15 +207,15 @@ impl LowerableOperation for ScaledDotOperation {
             render_axes(self.dimensions().rhs_batching_dimensions()),
         );
         let attributes = HashMap::from([
-            (StringRef::from("dimension_numbers"), context.parse_attribute(dimensions.as_str())?),
+            (StringRef::from("dimension_numbers"), mlir_context.parse_attribute(dimensions.as_str())?),
             (
                 StringRef::from("preferred_element_type"),
-                context.type_attribute(self.accumulation_type().lower(context)?).as_ref(),
+                mlir_context.type_attribute(self.accumulation_type().lower(mlir_context)?).as_ref(),
             ),
         ]);
         let result_types = composition_output_types
             .iter()
-            .map(|r#type| r#type.lower(context, location).map(|r#type| r#type.as_ref()))
+            .map(|r#type| r#type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let composite = block.append_operation(stable_hlo::composite(
             SCALED_DOT_COMPOSITION_NAME,
@@ -229,7 +236,7 @@ impl LowerableOperation for ScaledDotOperation {
             results[0],
             scaled_dot_output_sources(self, input_values, input_types).as_slice(),
             block,
-            context,
+            mlir_context,
             location,
         )?]);
     }

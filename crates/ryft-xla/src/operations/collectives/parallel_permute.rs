@@ -11,14 +11,14 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ParallelPermuteOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        lowering_context.validate_manual_collective(
+        context.validate_manual_collective(
             self.name(),
             self.axes(),
             self.axis_size(),
@@ -32,12 +32,7 @@ impl LowerableOperation for ParallelPermuteOperation {
                 operation.infer_output_types(input_types, &[])
             },
         )?;
-        self.lower_to_mlir(
-            lowering_context,
-            input_values[0],
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )
+        self.lower_to_mlir(context, input_values[0], &mut context.block(), context.location())
     }
 }
 

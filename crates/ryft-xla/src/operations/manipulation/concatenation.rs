@@ -23,33 +23,28 @@ use crate::{
 impl LowerableOperation for ConcatenateOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        Ok(vec![lower_concatenate_tree(
-            input_values,
-            self.axis(),
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )?])
+        Ok(vec![lower_concatenate_tree(input_values, self.axis(), &mut context.block(), context.location())?])
     }
 }
 
 impl LowerableOperation for ConcatenateOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         let Some((output_extent, array_inputs)) = input_values.split_last() else {
             return Err(ProgramError::InvalidInputCount { expected: 2, actual: 0 }.into());
         };
@@ -65,7 +60,7 @@ impl LowerableOperation for ConcatenateOperation<Type> {
             // The callback receives every concrete logical input extent and computes their checked sum on the
             // host. This avoids both overflow in a speculative StableHLO sum and false rejection from conservative
             // declared maxima. A type-derived proof omits this entire assertion path for static signatures.
-            let i64_type = ArrayType::scalar(DataType::I64).lower(context, location)?;
+            let i64_type = ArrayType::scalar(DataType::I64).lower(mlir_context, location)?;
             let mut input_extents = Vec::with_capacity(array_inputs.len());
             for (input, r#type) in array_inputs.iter().zip(array_input_types) {
                 let r#type = <&ArrayType>::try_from(r#type)?;
@@ -87,7 +82,7 @@ impl LowerableOperation for ConcatenateOperation<Type> {
                 input_extents.as_slice(),
                 effect_tokens,
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
         }
@@ -99,7 +94,7 @@ impl LowerableOperation for ConcatenateOperation<Type> {
             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
         };
         let output_type = <&ArrayType>::try_from(output_type)?;
-        let expected_type = output_type.lower(context, location)?;
+        let expected_type = output_type.lower(mlir_context, location)?;
         if result.r#type()? != expected_type.as_ref() {
             let inputs = array_input_types.iter().map(<&ArrayType>::try_from).collect::<Result<Vec<_>, _>>()?;
             let mut inferred_extent = DimensionSizeOperation::new(inputs[0], self.axis())
@@ -128,7 +123,7 @@ impl LowerableOperation for ConcatenateOperation<Type> {
                 result,
                 PhysicalStoragePadding::Constant(padding_value as f64),
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
             let mut high_padding = vec![0; output_type.rank()];
@@ -154,7 +149,7 @@ impl LowerableOperation for ConcatenateOperation<Type> {
                 result,
                 &(0..output_type.rank()).map(|axis| (logical_result, axis)).collect::<Vec<_>>(),
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
         }

@@ -25,20 +25,20 @@ use crate::{
 impl LowerableOperation for ReshapeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, 1, ProgramError);
         self.lower_to_mlir(
-            lowering_context,
+            context,
             &input_types[0],
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )
     }
 }
@@ -46,14 +46,14 @@ impl LowerableOperation for ReshapeOperation {
 impl LowerableOperation for DynamicReshapeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         let Some((input, output_extents)) = input_values.split_first() else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
         };
@@ -113,9 +113,9 @@ impl LowerableOperation for DynamicReshapeOperation {
             lower_reshape_element_count_assertion(
                 &input_extents,
                 output_extents,
-                lowering_context.effect_tokens_mut(),
+                context.effect_tokens_mut(),
                 block,
-                context,
+                mlir_context,
                 location,
             )?;
         }
@@ -143,7 +143,7 @@ impl LowerableOperation for DynamicReshapeOperation {
             let reshape =
                 block.append_operation(stable_hlo::dynamic_reshape(input, shape, &output_bounds, location)?)?;
             let result = reshape.result(0).unwrap().as_ref();
-            let expected_type = output_type.lower(context, location)?;
+            let expected_type = output_type.lower(mlir_context, location)?;
             if result.r#type()? == expected_type.as_ref() {
                 result
             } else {
@@ -153,7 +153,7 @@ impl LowerableOperation for DynamicReshapeOperation {
         };
         let result = if self.output_sharding().is_some() {
             let output_sharding = output_type.sharding().unwrap();
-            lowering_context.lower_sharding_constraint(output_sharding, result, OpenDimensions::All, block, location)?
+            context.lower_sharding_constraint(output_sharding, result, OpenDimensions::All, block, location)?
         } else {
             result
         };

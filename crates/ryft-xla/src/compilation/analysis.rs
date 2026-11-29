@@ -238,9 +238,14 @@ pub struct CompilationAnalysis {
 
 impl CompilationAnalysis {
     /// Returns a deterministic JSON representation suitable for machine-readable diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError::EncodingFailed`] if the analysis cannot be encoded as JSON.
     pub fn to_json(&self) -> Result<String, Error> {
-        serde_json::to_string(self)
-            .map_err(|error| Error::Compilation(CompilationError::InvalidAnalysis { reason: error.to_string() }))
+        serde_json::to_string(self).map_err(|error| {
+            Error::Compilation(CompilationError::EncodingFailed { reason: format!("analysis JSON: {error}") })
+        })
     }
 
     /// Returns the estimated floating-point operation count from the plugin cost analysis, when available.

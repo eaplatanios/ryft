@@ -282,8 +282,8 @@ impl LoweredProgram {
                 identity: self.identity(),
             };
             let bytes = serde_json::to_vec(&key).map_err(|error| {
-                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                    reason: format!("failed to encode persistent key: {error}"),
+                Error::Compilation(CompilationError::EncodingFailed {
+                    reason: format!("persistent compilation key: {error}"),
                 })
             })?;
             Ok(bytes.into())

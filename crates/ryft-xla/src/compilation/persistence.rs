@@ -588,6 +588,10 @@ impl PersistentInvocation {
             None => stored_mesh,
         };
         let runtime_requirements = normalize_runtime_requirements(self.runtime_requirements)?;
+        let device_kinds = match target.mesh_device_kinds(&mesh) {
+            Err(CompilationError::UnknownTargetDevice { .. }) => return Ok(None),
+            result => result?,
+        };
         if let Some(expected) = &self.kernel_execution_facts {
             let actual = crate::kernels::KernelExecutionFacts::from_target(target, &mesh)?.configuration_key()?;
             if expected != &actual {
@@ -600,13 +604,11 @@ impl PersistentInvocation {
         if !reference_states.is_empty() && !target.is_participating_mesh(&mesh) {
             return Err(invalid("reference-state mesh does not include an addressable device of this process".into()));
         }
-        if identity.device_kinds() != target.mesh_device_kinds(&mesh)? {
-            return Ok(None);
-        }
-        if mesh
-            .devices()
-            .iter()
-            .any(|device| target.device(device.id()).is_none_or(|live| live.device() != *device))
+        if identity.device_kinds() != device_kinds
+            || mesh
+                .devices()
+                .iter()
+                .any(|device| target.device(device.id()).is_none_or(|live| live.device() != *device))
         {
             return Ok(None);
         }
@@ -781,7 +783,7 @@ pub(crate) fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option
             index
                 .map(|index| {
                     u64::try_from(index).map_err(|_| {
-                        Error::Compilation(CompilationError::InvalidPersistentExecutable {
+                        Error::Compilation(CompilationError::EncodingFailed {
                             reason: format!("executable signature index {index} does not fit in `u64`"),
                         })
                     })
@@ -1077,8 +1079,8 @@ impl PersistentExecutableMetadata {
     /// Writes the envelope of this metadata record and the serialized `executable`.
     fn to_envelope(&self, executable: &[u8]) -> Result<Vec<u8>, Error> {
         let metadata = serde_json::to_vec(self).map_err(|error| {
-            Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                reason: format!("failed to encode metadata: {error}"),
+            Error::Compilation(CompilationError::EncodingFailed {
+                reason: format!("persistent executable metadata: {error}"),
             })
         })?;
         Ok(PersistentEnvelope::write(PERSISTENT_EXECUTABLE_MAGIC, metadata.as_slice(), executable))
@@ -2822,6 +2824,30 @@ mod tests {
         let (mut metadata, executable) = decode_envelope(&bytes);
         metadata.invocation.mesh.devices[1].process_index += 1;
         assert!(session.deserialize_program(&reader, &encode_envelope(&metadata, executable)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_session_restore_compiled_program_with_unavailable_devices() {
+        let writer_client = cpu_client(2);
+        let writer = Session::builder().client(writer_client).build().unwrap();
+        let writer_device = Device::from_pjrt(&writer_client.addressable_devices().unwrap()[1]).unwrap();
+        let writer_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![writer_device]).unwrap();
+        let program = external_reference_read_program(replicated_scalar_type(&writer_mesh, DataType::F32));
+        let lowered = writer.lower_program(&program, 0, &Options::new(writer_mesh.clone())).unwrap();
+        let bytes = writer.compile_program(&lowered).unwrap().serialize().unwrap().unwrap();
+        assert_eq!(writer.load_compiled_program(&bytes).unwrap().unwrap().mesh(), &writer_mesh);
+
+        let reader_client = cpu_client(1);
+        let reader = Session::builder().client(reader_client).build().unwrap();
+        assert!(reader.target().unwrap().device(writer_device.id()).is_none());
+        assert!(reader.load_compiled_program(&bytes).unwrap().is_none());
+        assert!(reader.restore_compiled_program(&lowered, &bytes).unwrap().is_none());
+
+        // A requester can still use the executable by binding its mesh position to a device the reader has.
+        let reader_device = Device::from_pjrt(&reader_client.addressable_devices().unwrap()[0]).unwrap();
+        let reader_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![reader_device]).unwrap();
+        let rebound = reader.lower_program(&program, 0, &Options::new(reader_mesh.clone())).unwrap();
+        assert_eq!(reader.restore_compiled_program(&rebound, &bytes).unwrap().unwrap().mesh(), &reader_mesh);
     }
 
     #[test]

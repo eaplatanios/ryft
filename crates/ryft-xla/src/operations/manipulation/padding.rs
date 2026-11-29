@@ -24,7 +24,7 @@ use crate::{
 impl LowerableOperation for PadOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -34,9 +34,9 @@ impl LowerableOperation for PadOperation<ArrayType> {
             input_types,
             output_types,
             None,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )
     }
 }
@@ -44,15 +44,15 @@ impl LowerableOperation for PadOperation<ArrayType> {
 impl LowerableOperation for PadOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         let [output_type] = output_types else {
             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
         };
@@ -72,7 +72,7 @@ impl LowerableOperation for PadOperation<Type> {
                     input_values[axis + 2],
                     effect_tokens,
                     block,
-                    context,
+                    mlir_context,
                     location,
                 )?;
             }
@@ -87,7 +87,7 @@ impl LowerableOperation for PadOperation<Type> {
             std::slice::from_ref(output_type),
             Some(&input_values[2..]),
             block,
-            context,
+            mlir_context,
             location,
         )?;
         Ok(results)

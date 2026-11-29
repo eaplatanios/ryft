@@ -43,17 +43,16 @@ impl CoreOperation for TwiceOperation {
 impl LowerableOperation for TwiceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let doubled = lowering_context.block().append_operation(stable_hlo::add(
-            input_values[0],
-            input_values[0],
-            lowering_context.location(),
-        )?)?;
+        let doubled =
+            context
+                .block()
+                .append_operation(stable_hlo::add(input_values[0], input_values[0], context.location())?)?;
         Ok(vec![doubled.result(0).unwrap().as_ref()])
     }
 }
@@ -83,7 +82,7 @@ impl CoreOperation for SquareOperation {
 impl LowerableOperation for SquareOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -94,15 +93,15 @@ impl LowerableOperation for SquareOperation {
         };
         let composite = CompositeKey::new("downstream.square", 1);
         let key = NamedCompositionKey::new(composite, vec![array_type.clone()], vec![array_type.clone()]);
-        let symbol = lowering_context.require_function(key, "downstream.square", || {
+        let symbol = context.require_function(key, "downstream.square", || {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(input_types[0].clone());
             let multiply = Operation::from(MulOperation::<ArrayType>::new());
             let output = builder.add_instruction(multiply, Vec::new(), vec![input, input], None)?[0];
             Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?)
         })?;
-        let result_type = lowering_context.lower_tensor_type(array_type)?;
-        let composite = lowering_context.block().append_operation(stable_hlo::composite(
+        let result_type = context.lower_tensor_type(array_type)?;
+        let composite = context.block().append_operation(stable_hlo::composite(
             "downstream.square",
             1,
             None::<&HashMap<StringRef, AttributeRef>>,
@@ -110,7 +109,7 @@ impl LowerableOperation for SquareOperation {
             symbol.as_ref(),
             Vec::new(),
             &[result_type],
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![composite.result(0).unwrap().as_ref()])
     }
@@ -140,12 +139,12 @@ impl CoreOperation for IdentityOperation {
 impl LowerableOperation for IdentityOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_types, output_types);
+        let _ = (context, input_types, output_types);
         Ok(input_values.to_vec())
     }
 }
@@ -164,16 +163,16 @@ enum ExtendedOperation {
 impl LowerableOperation for ExtendedOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         match self {
-            Self::Xla(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
-            Self::Twice(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
-            Self::Square(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
-            Self::Identity(operation) => operation.lower(lowering_context, input_values, input_types, output_types),
+            Self::Xla(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Twice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Square(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Identity(operation) => operation.lower(context, input_values, input_types, output_types),
         }
     }
 }

@@ -103,6 +103,8 @@ pub(crate) mod dimensions;
 pub mod dot;
 /// StableHLO lowering of exponential and logarithmic operations.
 pub(crate) mod exponential;
+/// Calls of exported functions inside traces, whose lowering imports the modules of those functions.
+pub mod exported_calls;
 /// StableHLO lowering of extrema operations (i.e., `min`, `max`, and `clamp`).
 pub(crate) mod extrema;
 /// StableHLO lowering of logical operations.
@@ -134,6 +136,7 @@ pub use comparisons::ComparisonDirectionLoweringExtension;
 pub use debugging::{
     PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, ensure_print_handler_registered, with_captured_prints,
 };
+pub use exported_calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 
 /// Ordinary universe of staged operations that the XLA backend owns.
 ///
@@ -340,6 +343,10 @@ where
 
     /// Call to a flat staged program, which this crate lowers and applies eagerly (refer to `operations::call`).
     Call(CallOperation<Type>),
+
+    /// Call of an exported function, whose lowering imports the module of that function into the module of the caller
+    /// (refer to [`ExportedCallOperation`]).
+    ExportedCall(ExportedCallOperation),
 
     /// Core `shard_map` operation, i.e., a [`ShardMapOperation`], which lowering emits as a Shardy
     /// `sdy.manual_computation` through its dedicated path rather than through the core array IR lowering.
@@ -718,7 +725,7 @@ macro_rules! forward_lowering {
 impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -727,7 +734,7 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
         // Downstream families that embed `ArrayOperation` must also reject outputs that shard a local dimension over
         // a bound manual mesh axis.
         forward_lowering!(
-            self, lowering_context, input_values, input_types, output_types;
+            self, context, input_values, input_types, output_types;
             Zero, ZeroLike, One, OneLike, Constant, FillLike, Iota, IotaLike,
             Min, Max, Clamp, Sign, Neg, Add, Sub, SaturatingSub,
             Mul, Div, Rem, Pow, Sqrt, Rsqrt, Abs, Sin, Cos, Tan, Tanh, Atan2, Exp, ExpM1, Log, Ln1p, LogAddExp,
@@ -747,13 +754,13 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
 impl LowerableOperation for DimensionOperation<DimensionValue> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         forward_lowering!(
-            self, lowering_context, input_values, input_types, output_types;
+            self, context, input_values, input_types, output_types;
             Constant, Max, Min, Add, Sub, SaturatingSub, Mul, Div, Rem, Pow,
         )
     }
@@ -779,6 +786,7 @@ impl Operation {
             }
             Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
             Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
+            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
             Self::ReferenceNew(_)
             | Self::ReferenceRead(_)
             | Self::ReferenceWrite(_)
@@ -929,6 +937,7 @@ impl LowerableOperation for Operation {
                 operation.lower(context, input_values, input_types, output_types)
             }
             Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ExportedCall(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
         }
     }

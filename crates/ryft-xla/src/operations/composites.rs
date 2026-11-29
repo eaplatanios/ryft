@@ -111,7 +111,7 @@ impl NamedCompositeImplementation {
     /// one MLIR value per output.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -130,18 +130,18 @@ impl NamedCompositeImplementation {
                 input_values,
                 array_types(input_types)?.as_slice(),
                 array_types(output_types)?.as_slice(),
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             ),
             Self::AttentionBackward { configuration, input_structure } => (*configuration).lower_fused_backward(
                 *input_structure,
                 input_values,
                 array_types(input_types)?.as_slice(),
                 array_types(output_types)?.as_slice(),
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             ),
             Self::FusedAttentionUnavailable { name, reason } => {
                 Err(Error::Lowering(LoweringError::UnsupportedOperation {
@@ -151,10 +151,10 @@ impl NamedCompositeImplementation {
             }
             #[cfg(test)]
             Self::TestSquare => {
-                let multiply = lowering_context.block().append_operation(ryft_mlir::dialects::stable_hlo::multiply(
+                let multiply = context.block().append_operation(ryft_mlir::dialects::stable_hlo::multiply(
                     input_values[0],
                     input_values[0],
-                    lowering_context.location(),
+                    context.location(),
                 )?)?;
                 Ok(vec![multiply.result(0).unwrap().as_ref()])
             }
@@ -170,7 +170,7 @@ where
 {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Self::Type],
         output_types: &[Self::Type],
@@ -180,39 +180,45 @@ where
         if let Some(key) = self.key() {
             let input_types = input_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
             let output_types = output_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
-            let target_platform = lowering_context.target_platform();
+            let target_platform = context.target_platform();
             if let Some(backend) =
                 NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform)
             {
-                return backend.lower(lowering_context, input_values, &input_types, &output_types);
+                return backend.lower(context, input_values, &input_types, &output_types);
             }
             // Calls whose key and boundary are shared by calls with another body have no function under that key and
             // boundary, so they find their shared function by their own body instead, as `NamedFunctionKey` explains.
-            let (mut block, context, location) =
-                (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+            let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
             let named_key = NamedFunctionKey::new(key.clone(), input_types.clone(), output_types.clone());
-            if let Some(function) = lowering_context.shared_function(&named_key) {
+            if let Some(function) = context.shared_function(&named_key) {
                 let symbol = function.symbol();
-                return lower_shared_function_call(symbol, &output_types, input_values, &mut block, context, location);
+                return lower_shared_function_call(
+                    symbol,
+                    &output_types,
+                    input_values,
+                    &mut block,
+                    mlir_context,
+                    location,
+                );
             }
-            if let Some(primal) = lowering_context.regions().first()
-                && let Some(outputs) = lower_shared_call(lowering_context, primal, 0, input_values)?
+            if let Some(primal) = context.regions().first()
+                && let Some(outputs) = lower_shared_call(context, primal, 0, input_values)?
             {
                 return Ok(outputs);
             }
         }
 
-        let [_, ..] = lowering_context.regions() else {
+        let [_, ..] = context.regions() else {
             return Err(Error::from(ProgramError::MalformedProgram(format!(
                 "`{COMPOSITE_OPERATION_NAME}` expected a primal region but got no regions"
             ))));
         };
-        if lowering_context.regions().len() != self.region_slots().len() {
+        if context.regions().len() != self.region_slots().len() {
             return Err(Error::from(ProgramError::MalformedProgram(format!(
                 "`{}` expected {} attached regions but got {}",
                 COMPOSITE_OPERATION_NAME,
                 self.region_slots().len(),
-                lowering_context.regions().len(),
+                context.regions().len(),
             ))));
         }
         // Composite call regions are traced through contexts with fresh roots whose local capture tables are
@@ -223,11 +229,11 @@ where
         // inherits the session constant bindings visible in the enclosing scope. Lowering visits only the primal
         // region because attached rules are dormant and retained rules are callbacks. Regions traced as nested programs
         // (i.e., those of `while`, `scan`, `condition`, and `linear_call`) share the enclosing capture scope.
-        let regions = lowering_context.replace_regions(Vec::new());
-        let session_constant_values = lowering_context.session_constant_values().into();
-        let captured_values = lowering_context.replace_captured_values(session_constant_values);
-        let outputs = regions[0].lower_inline(lowering_context, input_values);
-        lowering_context.replace_captured_values(captured_values);
+        let regions = context.replace_regions(Vec::new());
+        let session_constant_values = context.session_constant_values().into();
+        let captured_values = context.replace_captured_values(session_constant_values);
+        let outputs = regions[0].lower_inline(context, input_values);
+        context.replace_captured_values(captured_values);
         outputs
     }
 }
@@ -238,12 +244,12 @@ where
 {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Self::Type],
         output_types: &[Self::Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "a `{COMPOSITE_TRANSPOSE_OPERATION_NAME}` has no forward program and cannot be lowered to \
@@ -881,13 +887,13 @@ mod tests {
     impl LowerableOperation for WrappingOperation {
         fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             &self,
-            lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
             input_values: &[ValueRef<'b, 'c, 't>],
             input_types: &[Type],
             output_types: &[Type],
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
             let Self::Xla(operation) = self;
-            operation.lower(lowering_context, input_values, input_types, output_types)
+            operation.lower(context, input_values, input_types, output_types)
         }
     }
 

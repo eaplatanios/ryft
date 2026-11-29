@@ -14,7 +14,7 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for MaxOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -23,22 +23,22 @@ impl LowerableOperation for MaxOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         // Floating-point values take the form of the target, because the native operation does not propagate NaNs
         // or order the signed zeros on every backend (e.g., XLA's CPU backend returns its left-hand side input when
         // the right-hand side one is a NaN and for a tie between the signed zeros).
-        let form = FloatExtremumForm::for_elementwise(lowering_context.target_platform());
+        let form = FloatExtremumForm::for_elementwise(context.target_platform());
         Ok(vec![lower_extremum_to_mlir(
             true,
             output_types[0].data_type(),
             left,
             right,
             form,
-            &mut lowering_context.block(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.location(),
         )?])
     }
 }
@@ -46,7 +46,7 @@ impl LowerableOperation for MaxOperation<ArrayType> {
 impl LowerableOperation for MinOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -55,22 +55,22 @@ impl LowerableOperation for MinOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         // Floating-point values take the form of the target, because the native operation does not propagate NaNs
         // or order the signed zeros on every backend (e.g., XLA's CPU backend returns its left-hand side input when
         // the right-hand side one is a NaN and for a tie between the signed zeros).
-        let form = FloatExtremumForm::for_elementwise(lowering_context.target_platform());
+        let form = FloatExtremumForm::for_elementwise(context.target_platform());
         Ok(vec![lower_extremum_to_mlir(
             false,
             output_types[0].data_type(),
             left,
             right,
             form,
-            &mut lowering_context.block(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.location(),
         )?])
     }
 }
@@ -78,7 +78,7 @@ impl LowerableOperation for MinOperation<ArrayType> {
 impl LowerableOperation for ClampOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -90,9 +90,9 @@ impl LowerableOperation for ClampOperation<ArrayType> {
         let input = normalize_elementwise_input(
             input_values[1],
             output_type,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         let data_type = output_type.data_type();
         if data_type.is_complex() || data_type.is_floating_point() {
@@ -105,30 +105,23 @@ impl LowerableOperation for ClampOperation<ArrayType> {
                 normalize_elementwise_input(
                     bound,
                     output_type,
-                    &mut lowering_context.block(),
-                    lowering_context.mlir_context(),
-                    lowering_context.location(),
+                    &mut context.block(),
+                    context.mlir_context(),
+                    context.location(),
                 )
             });
             let (lower, upper) = (lower?, upper?);
-            let form = FloatExtremumForm::for_elementwise(lowering_context.target_platform());
-            let clamped_below = lower_extremum_to_mlir(
-                true,
-                data_type,
-                input,
-                lower,
-                form,
-                &mut lowering_context.block(),
-                lowering_context.location(),
-            )?;
+            let form = FloatExtremumForm::for_elementwise(context.target_platform());
+            let clamped_below =
+                lower_extremum_to_mlir(true, data_type, input, lower, form, &mut context.block(), context.location())?;
             return Ok(vec![lower_extremum_to_mlir(
                 false,
                 data_type,
                 clamped_below,
                 upper,
                 form,
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?]);
         }
 
@@ -142,17 +135,15 @@ impl LowerableOperation for ClampOperation<ArrayType> {
             *bound = normalize_elementwise_input(
                 *bound,
                 &bound_type,
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             )?;
         }
-        let result = lowering_context.block().append_operation(stable_hlo::clamp(
-            bounds[0],
-            input,
-            bounds[1],
-            lowering_context.location(),
-        )?)?;
+        let result =
+            context
+                .block()
+                .append_operation(stable_hlo::clamp(bounds[0], input, bounds[1], context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

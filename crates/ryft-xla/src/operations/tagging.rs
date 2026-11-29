@@ -8,12 +8,12 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for TagOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_types, output_types);
+        let _ = (context, input_types, output_types);
         // `tag` only affects rematerialization policies, so by lowering time it is the identity and the input is
         // forwarded without emitting any MLIR operation.
         if input_values.len() != 1 {

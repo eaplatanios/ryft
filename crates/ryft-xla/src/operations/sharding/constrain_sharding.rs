@@ -10,7 +10,7 @@ use crate::{Error, LowerableOperation, LoweringContext, OpenDimensions, ProgramL
 impl LowerableOperation for ConstrainShardingOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -22,7 +22,7 @@ impl LowerableOperation for ConstrainShardingOperation {
         let input_type = &input_types[0];
         let declared = self.lowered_sharding(input_type).map_err(ProgramError::from)?;
         let value = lower_declared_sharding_constraint(
-            lowering_context,
+            context,
             input_values[0],
             input_type,
             &declared,

@@ -16,12 +16,12 @@ use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLo
 impl LowerableOperation for StopGradientOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_types, output_types);
+        let _ = (context, input_types, output_types);
         // `stop_gradient` only affects differentiation, so by lowering time it is the identity and every input is
         // forwarded without emitting any MLIR operation, which matches JAX's lowering.
         Ok(input_values.to_vec())
@@ -31,12 +31,12 @@ impl LowerableOperation for StopGradientOperation<ArrayType> {
 impl LowerableOperation for RematerializeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: "higher-order operation must be stored directly in the enclosing backend operation family"
                 .to_string(),
@@ -48,12 +48,12 @@ impl LowerableOperation for RematerializeOperation<ArrayType> {
 impl LowerableOperation for LinearCallOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -67,15 +67,15 @@ impl LowerableOperation for LinearCallOperation<ArrayType> {
 impl LowerableOperation for RematerializeOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let mut block = lowering_context.block();
-        let location = lowering_context.location();
-        let regions = lowering_context.replace_regions(Vec::new());
+        let mut block = context.block();
+        let location = context.location();
+        let regions = context.replace_regions(Vec::new());
         let [body] = regions.as_slice() else {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
@@ -97,7 +97,7 @@ impl LowerableOperation for RematerializeOperation<Type> {
                 // (https://openxla.org/stablehlo/spec#optimization_barrier).
                 let first_token = barrier_inputs.len();
                 let live_tokens = [EffectClass::OrderedAssertion, EffectClass::OrderedIo]
-                    .map(|class| lowering_context.effect_tokens().get(class).map(|token| (class, token)))
+                    .map(|class| context.effect_tokens().get(class).map(|token| (class, token)))
                     .into_iter()
                     .flatten();
                 barrier_inputs.extend(live_tokens.clone().map(|(_, token)| token));
@@ -106,16 +106,16 @@ impl LowerableOperation for RematerializeOperation<Type> {
                     inputs.to_mut()[index] = barrier.result(result)?.as_ref();
                 }
                 for (result, (class, _)) in (first_token..).zip(live_tokens) {
-                    lowering_context.effect_tokens_mut().set(class, barrier.result(result)?.as_ref());
+                    context.effect_tokens_mut().set(class, barrier.result(result)?.as_ref());
                 }
             }
         }
         // Like composite bodies, rematerialized bodies have fresh tracing roots. They inherit only the session
         // constants visible in the enclosing scope.
-        let session_constant_values = lowering_context.session_constant_values().into();
-        let captured_values = lowering_context.replace_captured_values(session_constant_values);
-        let outputs = body.lower_inline(lowering_context, &inputs);
-        lowering_context.replace_captured_values(captured_values);
+        let session_constant_values = context.session_constant_values().into();
+        let captured_values = context.replace_captured_values(session_constant_values);
+        let outputs = body.lower_inline(context, &inputs);
+        context.replace_captured_values(captured_values);
         outputs
     }
 }
@@ -123,7 +123,7 @@ impl LowerableOperation for RematerializeOperation<Type> {
 impl LowerableOperation for LinearCallOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -131,16 +131,16 @@ impl LowerableOperation for LinearCallOperation<Type> {
         let _ = (input_types, output_types);
         // The forward region is traced as a nested program, so it shares the enclosing capture scope. The transpose
         // region is dormant under lowering.
-        if lowering_context.regions().len() != 2 {
+        if context.regions().len() != 2 {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
                 reason: format!(
                     "`{LINEAR_CALL_OPERATION_NAME}` expected 2 attached regions but got {}",
-                    lowering_context.regions().len(),
+                    context.regions().len(),
                 ),
             }));
         }
-        lowering_context.lower_region_inline(0, input_values)
+        context.lower_region_inline(0, input_values)
     }
 }
 

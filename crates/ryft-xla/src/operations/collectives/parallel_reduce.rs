@@ -189,7 +189,7 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
 impl LowerableOperation for ParallelReduceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -206,7 +206,7 @@ impl LowerableOperation for ParallelReduceOperation {
         // A mesh reduction tracks manual variation, so its binding must check it. Inside a checked binding, a meshless
         // (e.g., grouped) reduction must keep its recorded output varying along the axis, because otherwise that
         // binding would accept an output that is typed as invariant although the devices can hold different values.
-        if let Some(boundary) = lowering_context.manual_axis_region(self.axis_name()) {
+        if let Some(boundary) = context.manual_axis_region(self.axis_name()) {
             let axis_name = self.axis_name();
             let operation_name = self.name();
             if !boundary.checks_manual_variation() && self.mesh().is_some() {
@@ -230,12 +230,12 @@ impl LowerableOperation for ParallelReduceOperation {
         }
 
         let result = self.lower_to_all_reduce(
-            lowering_context,
+            context,
             input_values[0],
             &output_types[0],
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         Ok(vec![result])
     }

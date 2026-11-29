@@ -16,7 +16,7 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ParallelBroadcastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -24,7 +24,7 @@ impl LowerableOperation for ParallelBroadcastOperation {
         let input_count = if self.source() == ParallelBroadcastSource::Dynamic(()) { 2 } else { 1 };
         check_count!("input", input_values, input_count, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        lowering_context.validate_manual_collective(
+        context.validate_manual_collective(
             self.name(),
             self.axes(),
             self.axis_size(),
@@ -41,11 +41,11 @@ impl LowerableOperation for ParallelBroadcastOperation {
         if self.source() == ParallelBroadcastSource::Dynamic(()) {
             // Trace the operation's canonical checked interpretation in the actual manual-axis environment. The
             // decomposition retains exact copies and assertion tokens on targets without native root support.
-            let axes = lowering_context
+            let axes = context
                 .bound_manual_axes()
                 .iter()
                 .map(|name| {
-                    let boundary = lowering_context.manual_axis_region(name).unwrap();
+                    let boundary = context.manual_axis_region(name).unwrap();
                     let mesh = boundary.mesh().clone();
                     let axis = mesh.axis_index(name).unwrap();
                     (
@@ -73,21 +73,16 @@ impl LowerableOperation for ParallelBroadcastOperation {
             )?;
             // The traced program has no captures of its own and inlines its calls. It is lowered into the block of
             // this instruction, so it continues the effect chains of the enclosing scope.
-            let mut program_context = lowering_context
-                .with_block(lowering_context.block())
+            let mut program_context = context
+                .with_block(context.block())
                 .without_shared_functions()
                 .with_captured_values(&[])
-                .with_effect_tokens(*lowering_context.effect_tokens());
+                .with_effect_tokens(*context.effect_tokens());
             let outputs = program.lower_inline(&mut program_context, input_values)?;
-            *lowering_context.effect_tokens_mut() = *program_context.effect_tokens();
+            *context.effect_tokens_mut() = *program_context.effect_tokens();
             return Ok(outputs);
         }
-        self.lower_static_to_mlir(
-            lowering_context,
-            input_values[0],
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )
+        self.lower_static_to_mlir(context, input_values[0], &mut context.block(), context.location())
     }
 }
 

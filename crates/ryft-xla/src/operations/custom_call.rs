@@ -26,44 +26,43 @@ use crate::{
 impl LowerableOperation for CustomCallOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowering_context.add_runtime_requirement(requirement)?;
+            context.add_runtime_requirement(requirement)?;
         }
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let results = self.lower_to_mlir(
             input_values,
             input_types,
             output_types,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             &mut block,
-            context,
+            mlir_context,
             location,
         )?;
-        lower_custom_call_output_memories(results, output_types, &mut block, context, location)
+        lower_custom_call_output_memories(results, output_types, &mut block, mlir_context, location)
     }
 }
 
 impl MemberLowerableOperation<Type> for CustomCallOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         for requirement in self.runtime_requirements()? {
-            lowering_context.add_runtime_requirement(requirement)?;
+            context.add_runtime_requirement(requirement)?;
         }
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         let dynamic_output_dimension_count = self
             .output_types()
             .iter()
@@ -106,7 +105,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             &refined_output_types,
             effect_tokens,
             block,
-            context,
+            mlir_context,
             location,
         )?;
         let physical_input_types = array_input_types
@@ -131,7 +130,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
         let physical_inputs = array_inputs
             .iter()
             .zip(&array_input_types)
-            .map(|(input, input_type)| input_type.lower_physical_storage(*input, block, context, location))
+            .map(|(input, input_type)| input_type.lower_physical_storage(*input, block, mlir_context, location))
             .collect::<Result<Vec<_>, _>>()?;
         let results = if let Some(predicate) = validation {
             // A separate assertion token cannot gate a pure or nullary foreign ABI. The conditional keeps every
@@ -140,8 +139,8 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             let token_class = custom_call_token_class(self)?;
             let entry_token =
                 token_class.map(|class| effect_tokens.get_or_create(class, block, location)).transpose()?;
-            let mut true_region = context.region();
-            let true_block = true_region.append_block(context.block_with_no_arguments())?;
+            let mut true_region = mlir_context.region();
+            let true_block = true_region.append_block(mlir_context.block_with_no_arguments())?;
             {
                 let mut true_block = true_block.as_ref();
                 let mut true_tokens = *effect_tokens;
@@ -151,7 +150,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                     &physical_output_types,
                     &mut true_tokens,
                     &mut true_block,
-                    context,
+                    mlir_context,
                     location,
                 )?;
                 if let Some(class) = token_class {
@@ -159,8 +158,8 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 }
                 true_block.append_operation(stable_hlo::r#return(&outputs, location)?)?;
             }
-            let mut false_region = context.region();
-            let false_block = false_region.append_block(context.block_with_no_arguments())?;
+            let mut false_region = mlir_context.region();
+            let false_block = false_region.append_block(mlir_context.block_with_no_arguments())?;
             {
                 let mut false_block = false_block.as_ref();
                 let mut outputs = physical_output_types
@@ -195,13 +194,14 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 &physical_output_types,
                 effect_tokens,
                 block,
-                context,
+                mlir_context,
                 location,
             )?
         };
         // The declared memories apply to the allocations at the bounds, after the conditional that may guard the call.
-        let mut results = lower_custom_call_output_memories(results, &physical_output_types, block, context, location)?;
-        let i32_scalar_type = context.tensor_type(context.signless_integer_type(32), &[], None, location)?;
+        let mut results =
+            lower_custom_call_output_memories(results, &physical_output_types, block, mlir_context, location)?;
+        let i32_scalar_type = mlir_context.tensor_type(mlir_context.signless_integer_type(32), &[], None, location)?;
         let mut output_extents = output_extents.iter();
         for (output_index, output_type) in self.output_types().iter().enumerate() {
             let mut refined_type = physical_output_types[output_index].clone();
@@ -219,7 +219,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 let mut dimensions = refined_type.shape().dimensions().to_vec();
                 dimensions[axis] = dimension;
                 refined_type = refined_type.with_shape(Shape::new(dimensions));
-                let refined_tensor_type = refined_type.lower(context, location)?;
+                let refined_tensor_type = refined_type.lower(mlir_context, location)?;
                 let result = block.append_operation(stable_hlo::set_dimension_size(
                     results[output_index],
                     extent,

@@ -21,14 +21,14 @@ use crate::{Error, LowerableOperation, LoweringContext, MemberLowerableOperation
 impl LowerableOperation for ParallelSumScatterOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        lowering_context.validate_manual_collective(
+        context.validate_manual_collective(
             self.name(),
             self.axes(),
             self.axis_size(),
@@ -43,12 +43,12 @@ impl LowerableOperation for ParallelSumScatterOperation {
             },
         )?;
         self.lower_to_mlir(
-            lowering_context,
+            context,
             input_values[0],
             &output_types[0],
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )
     }
 }
@@ -56,15 +56,15 @@ impl LowerableOperation for ParallelSumScatterOperation {
 impl MemberLowerableOperation<Type> for ParallelSumScatterOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        lowering_context.validate_manual_collective(
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        context.validate_manual_collective(
             self.name(),
             self.axes(),
             self.axis_size(),
@@ -85,8 +85,8 @@ impl MemberLowerableOperation<Type> for ParallelSumScatterOperation {
             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
         };
         let output_type = <&ArrayType>::try_from(output_type)?;
-        let result = self.lower_to_mlir(lowering_context, *input, output_type, block, context, location)?.remove(0);
-        refine_collective_result_dimensions(result, &input_values[1..], output_type, block, context, location)
+        let result = self.lower_to_mlir(context, *input, output_type, block, mlir_context, location)?.remove(0);
+        refine_collective_result_dimensions(result, &input_values[1..], output_type, block, mlir_context, location)
     }
 }
 

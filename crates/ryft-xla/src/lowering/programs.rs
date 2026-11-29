@@ -1881,6 +1881,9 @@ impl ProgramBoundary {
 
                 let input_sharding = &input_shardings[logical_input_index];
 
+                // TODO(eaplatanios): Mark a donated input whose only candidate outputs are open on several devices
+                //  with `jax.buffer_donor`, as JAX does, so that XLA can decide whether to reuse its buffer, instead of
+                //  reporting the donation as unusable.
                 // The compiler places an open output itself, and only on a single device is that placement certain to
                 // be the placement of the input.
                 let has_single_device = input_sharding.as_ref().is_none_or(|sharding| {
@@ -2116,6 +2119,11 @@ impl ProgramBoundary {
         Ok((function_arguments, function_results))
     }
 
+    // TODO(eaplatanios): Support automatic layouts, where the compiler chooses the layout of an input or output (JAX
+    //  lowers `mhlo.layout_mode = "auto"` and reads the chosen layouts back from the executable). This needs a request
+    //  in `Options`, a query of the compiled layouts that feeds the output types and the expected inputs, and a
+    //  relayout of mismatched inputs at dispatch. The CPU and CUDA plugins choose default layouts, so validating more
+    //  than the plumbing needs a platform that honors other layouts.
     /// Encodes the layout of an executable input or output as the PJRT `mhlo.layout_mode` attribute. An array
     /// without a requested layout leaves the attribute unset. Internal layout constraints apply to intermediate
     /// values, so executable inputs and outputs need their own layout attributes.
@@ -3777,6 +3785,9 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         target_platform: Option<&str>,
         unread_lifted_captures: &mut UnreadLiftedCaptures,
     ) -> Vec<bool> {
+        // TODO(eaplatanios): Treat an input that only regions which lowering omits read (e.g., the stacked input of a
+        //  scan without iterations) as unread. It counts as read today, because it is still an input of the instruction
+        //  that carries the omitted region.
         let inputs = self.input_ids().iter().enumerate().map(|(index, id)| (*id, index)).collect::<HashMap<_, _>>();
         let mut is_read = vec![false; inputs.len()];
         self.visit_atom_reads(target_platform, unread_lifted_captures, |id, is_live| {

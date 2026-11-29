@@ -28,16 +28,16 @@ use crate::{
 impl LowerableOperation for ShardMapOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let [body] = lowering_context.regions() else {
+        let [body] = context.regions() else {
             return Err(Error::from(ProgramError::MalformedProgram(format!(
                 "`{SHARD_MAP_OPERATION_NAME}` expected 1 attached region but got {}",
-                lowering_context.regions().len(),
+                context.regions().len(),
             ))));
         };
         let simplified_body = body.clone().into_simplified()?;
@@ -55,22 +55,21 @@ impl LowerableOperation for ShardMapOperation {
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
-        let mut effect_tokens = *lowering_context.effect_tokens();
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+        let mut effect_tokens = *context.effect_tokens();
         let outputs = lower_manual_computation(
-            lowering_context,
+            context,
             &mut block,
             input_values,
             self.boundary(),
             &simplified_body,
             local_input_types.as_slice(),
             global_output_types.as_slice(),
-            context,
+            mlir_context,
             location,
             &mut effect_tokens,
         )?;
-        *lowering_context.effect_tokens_mut() = effect_tokens;
+        *context.effect_tokens_mut() = effect_tokens;
         Ok(outputs)
     }
 }

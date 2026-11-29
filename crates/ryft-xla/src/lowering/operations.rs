@@ -23,19 +23,19 @@ use crate::{Error, Type};
 /// Operations lower attached regions through methods such as [`LoweringContext::lower_region_inline`]. This keeps the
 /// bounds of a family's lowering implementation from depending recursively on its own lowering rules.
 pub trait LowerableOperation: CoreOperation {
-    /// Lowers this operation to one or more StableHLO operations emitted into the block of `lowering_context`,
-    /// returning one MLIR value per output.
+    /// Lowers this operation to one or more StableHLO operations emitted into the block of `context`, returning one
+    /// MLIR value per output.
     ///
     /// # Parameters
     ///
-    ///   - `lowering_context`: Lowering state of the instruction applying this operation, with access to attached
+    ///   - `context`: Lowering state of the instruction applying this operation, with access to attached
     ///     regions of the enclosing program's operation family, `O`.
     ///   - `input_values`: Lowered MLIR values of the instruction inputs, one per input.
     ///   - `input_types`: Declared types of the instruction inputs, in input order.
     ///   - `output_types`: Declared types of the instruction outputs, in output order.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Self::Type],
         output_types: &[Self::Type],
@@ -48,17 +48,17 @@ pub trait LowerableOperation: CoreOperation {
 /// of [`MemberOperation`](ryft_core::MemberOperation). Families call [`Self::lower_in_parent`] for mixed members.
 pub trait MemberLowerableOperation<T: CoreType>: CoreOperation {
     /// Lowers this operation, applied by an instruction of the parent universe `T`, to one or more StableHLO operations
-    /// emitted into the block of `lowering_context`, returning one MLIR value per output.
+    /// emitted into the block of `context`, returning one MLIR value per output.
     ///
     /// # Parameters
     ///
-    ///   - `lowering_context`: Lowering state of the instruction applying this operation.
+    ///   - `context`: Lowering state of the instruction applying this operation.
     ///   - `input_values`: Lowered MLIR values of the instruction inputs, one per input.
     ///   - `input_types`: Declared parent-universe types of the instruction inputs, in input order.
     ///   - `output_types`: Declared parent-universe types of the instruction outputs, in output order.
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[T],
         output_types: &[T],
@@ -167,12 +167,12 @@ mod tests {
     impl LowerableOperation for BorrowingOperation<'_> {
         fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             &self,
-            lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
             input_values: &[ValueRef<'b, 'c, 't>],
             input_types: &[Type],
             output_types: &[Type],
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-            let _ = (lowering_context, input_types, output_types);
+            let _ = (context, input_types, output_types);
             Ok(self.positions.iter().map(|position| input_values[*position]).collect())
         }
     }

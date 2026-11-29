@@ -24,13 +24,13 @@ use crate::{
 impl LowerableOperation for ParallelRaggedAllToAllOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("output", output_types, 1, ProgramError);
-        lowering_context.validate_manual_collective(
+        context.validate_manual_collective(
             self.name(),
             self.axis_name(),
             self.axis_size(),
@@ -45,12 +45,12 @@ impl LowerableOperation for ParallelRaggedAllToAllOperation {
             },
         )?;
         self.lower_to_mlir(
-            lowering_context,
+            context,
             input_values,
             input_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )
     }
 }
@@ -58,15 +58,15 @@ impl LowerableOperation for ParallelRaggedAllToAllOperation {
 impl MemberLowerableOperation<Type> for ParallelRaggedAllToAllOperation {
     fn lower_in_parent<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        lowering_context.validate_manual_collective(
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        context.validate_manual_collective(
             self.name(),
             self.axis_name(),
             self.axis_size(),
@@ -94,7 +94,7 @@ impl MemberLowerableOperation<Type> for ParallelRaggedAllToAllOperation {
             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: output_types.len() }.into());
         };
         <&ArrayType>::try_from(output_type)?;
-        self.lower_to_mlir(lowering_context, input_values, array_input_types.as_slice(), block, context, location)
+        self.lower_to_mlir(context, input_values, array_input_types.as_slice(), block, mlir_context, location)
     }
 }
 

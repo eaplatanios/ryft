@@ -10,19 +10,19 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ReshardOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
         check_count!("input", input_values, 1, ProgramError);
-        let value = lowering_context.lower_sharding_constraint(
+        let value = context.lower_sharding_constraint(
             self.sharding(),
             input_values[0],
             OpenDimensions::All,
-            &mut lowering_context.block(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.location(),
         )?;
         Ok(vec![value])
     }

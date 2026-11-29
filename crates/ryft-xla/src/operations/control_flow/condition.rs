@@ -25,12 +25,12 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ConditionOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -44,7 +44,7 @@ impl LowerableOperation for ConditionOperation<ArrayType> {
 impl LowerableOperation for ConditionOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -64,14 +64,13 @@ impl LowerableOperation for ConditionOperation<Type> {
         //
         // The program that attaches the condition validated its region and input counts, so a mismatch here is an
         // internal error, reported as the operation's own region contract and input count would report it.
-        lowering_context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
-        self.validate_region_count(lowering_context.regions().len())?;
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
+        self.validate_region_count(context.regions().len())?;
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         // The tokens of the enclosing scope are advanced on a copy, which is written back once the conditional is
         // emitted, so that the branches can read the context while the tokens change.
-        let regions = lowering_context.replace_regions(Vec::new());
-        let mut scope_effect_tokens = *lowering_context.effect_tokens();
+        let regions = context.replace_regions(Vec::new());
+        let mut scope_effect_tokens = *context.effect_tokens();
         let effect_tokens = &mut scope_effect_tokens;
         let (true_branch, false_branch) = (&regions[0], &regions[1]);
         let branch_input_types = true_branch.input_types();
@@ -88,7 +87,7 @@ impl LowerableOperation for ConditionOperation<Type> {
             .zip(&input_types[1..])
             .zip(branch_input_types.iter())
             .map(|((value, input_type), branch_input_type)| {
-                lower_refined_region_input(*value, input_type, branch_input_type, &mut block, context, location)
+                lower_refined_region_input(*value, input_type, branch_input_type, &mut block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
         // Both branches declare the same inputs, so guarding their shared entry before the conditional checks exactly
@@ -101,7 +100,7 @@ impl LowerableOperation for ConditionOperation<Type> {
             &input_values[1..],
             effect_tokens,
             &mut block,
-            context,
+            mlir_context,
             location,
         )?;
         // Each ordered class used by either branch is captured and returned independently. Both branches carry the
@@ -117,7 +116,7 @@ impl LowerableOperation for ConditionOperation<Type> {
         // refinement, so each branch normalizes its outputs to the condition's output types.
         let [true_branch_region, false_branch_region] = [true_branch, false_branch].map(|branch| {
             branch.lower_control_flow_region(
-                &*lowering_context,
+                &*context,
                 &branch_inputs,
                 output_types,
                 entry_effect_tokens,
@@ -134,9 +133,9 @@ impl LowerableOperation for ConditionOperation<Type> {
         set_threaded_effect_tokens(effect_tokens, threaded_effects, |offset| {
             operation.result(output_count + offset).unwrap().as_ref()
         });
-        *lowering_context.effect_tokens_mut() = scope_effect_tokens;
+        *context.effect_tokens_mut() = scope_effect_tokens;
         let outputs = (0..output_count).map(|index| operation.result(index).unwrap().as_ref()).collect();
-        lower_explicit_sharding_constraints(lowering_context, outputs, output_types, &mut block, location)
+        lower_explicit_sharding_constraints(context, outputs, output_types, &mut block, location)
     }
 }
 

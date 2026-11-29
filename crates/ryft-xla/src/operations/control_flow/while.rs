@@ -41,12 +41,12 @@ use crate::{
 impl LowerableOperation for WhileOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_values, input_types, output_types);
+        let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
@@ -60,7 +60,7 @@ impl LowerableOperation for WhileOperation<ArrayType> {
 impl LowerableOperation for WhileOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
@@ -82,11 +82,11 @@ impl LowerableOperation for WhileOperation<Type> {
         // The program that attaches the loop validated its regions, their signatures, and its input count, so a
         // mismatch here is an internal error, reported as the operation's own region contract and input count would
         // report it.
-        lowering_context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
-        self.validate_region_count(lowering_context.regions().len())?;
-        let (context, location) = (lowering_context.mlir_context(), lowering_context.location());
-        let block = &mut lowering_context.block();
-        let regions = lowering_context.replace_regions(Vec::new());
+        context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
+        self.validate_region_count(context.regions().len())?;
+        let (mlir_context, location) = (context.mlir_context(), context.location());
+        let block = &mut context.block();
+        let regions = context.replace_regions(Vec::new());
         let (condition, body) = (&regions[0], &regions[1]);
         let state_types = body.input_types();
         let state_count = state_types.len();
@@ -103,9 +103,9 @@ impl LowerableOperation for WhileOperation<Type> {
             &state_types,
             input_types,
             input_values,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             block,
-            context,
+            mlir_context,
             location,
         )?;
         // Inputs only need to refine the state types, so each one is converted to the lowered type of its state first.
@@ -114,7 +114,7 @@ impl LowerableOperation for WhileOperation<Type> {
             .zip(input_types)
             .zip(state_types.iter())
             .map(|((value, input_type), state_type)| {
-                lower_refined_region_input(*value, input_type, state_type, block, context, location)
+                lower_refined_region_input(*value, input_type, state_type, block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let input_values = input_values.as_slice();
@@ -167,7 +167,7 @@ impl LowerableOperation for WhileOperation<Type> {
         }
         let mut lowered_state_types = full_state_types
             .iter()
-            .map(|r#type| r#type.lower(context, location).map(|tensor_type| tensor_type.as_ref()))
+            .map(|r#type| r#type.lower(mlir_context, location).map(|tensor_type| tensor_type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
 
         // Seed the loop state. A threaded predicate is evaluated once on the entry state in the enclosing block. For an
@@ -178,22 +178,22 @@ impl LowerableOperation for WhileOperation<Type> {
         }
         state_values.extend_from_slice(input_values);
         if threaded_predicate {
-            let initial_predicate = condition.lower_inline(lowering_context, input_values)?;
+            let initial_predicate = condition.lower_inline(context, input_values)?;
             state_values.push(initial_predicate[0]);
         }
         append_loop_effect_tokens(
             threaded_effects,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             &mut state_values,
             &mut lowered_state_types,
             block,
-            context,
+            mlir_context,
             location,
         )?;
         let block_arguments = lowered_state_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>();
 
-        let mut condition_region = context.region();
-        let condition_block = context.block(block_arguments.as_slice());
+        let mut condition_region = mlir_context.region();
+        let condition_block = mlir_context.block(block_arguments.as_slice());
         {
             let mut condition_block_ref = condition_block.as_ref();
             // A threaded predicate is read from the loop state. Batched predicates are reduced with Boolean `or`, so
@@ -209,7 +209,7 @@ impl LowerableOperation for WhileOperation<Type> {
                         &ArrayType::scalar(DataType::Boolean),
                         FloatExtremumForm::TotalOrder,
                         &mut condition_block_ref,
-                        context,
+                        mlir_context,
                         location,
                     )?
                 } else {
@@ -225,7 +225,7 @@ impl LowerableOperation for WhileOperation<Type> {
                 });
                 let entry_effect_tokens = condition_effect_tokens;
                 let mut condition_context =
-                    lowering_context.with_block(condition_block_ref).with_effect_tokens(condition_effect_tokens);
+                    context.with_block(condition_block_ref).with_effect_tokens(condition_effect_tokens);
                 let condition_outputs = condition.lower_inline(&mut condition_context, condition_inputs.as_slice())?;
                 let condition_effect_tokens = *condition_context.effect_tokens();
                 // The condition region of a `stablehlo.while` returns only the predicate, so it threads no token.
@@ -255,8 +255,8 @@ impl LowerableOperation for WhileOperation<Type> {
         }
         condition_region.append_block(condition_block)?;
 
-        let mut body_region = context.region();
-        let body_block = context.block(block_arguments.as_slice());
+        let mut body_region = mlir_context.region();
+        let body_block = mlir_context.block(block_arguments.as_slice());
         {
             let mut body_block_ref = body_block.as_ref();
             let body_inputs = (counter_offset..counter_offset + state_count)
@@ -267,7 +267,7 @@ impl LowerableOperation for WhileOperation<Type> {
                 body_block_ref.argument(token_start_index + offset).unwrap().as_ref()
             });
             let entry_effect_tokens = body_effect_tokens;
-            let mut body_context = lowering_context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
+            let mut body_context = context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
             let body_outputs = body.lower_inline(&mut body_context, body_inputs.as_slice())?;
             body_effect_tokens = *body_context.effect_tokens();
             // For a batched predicate, mask each carry update under the carried predicate of the incoming state, so
@@ -296,7 +296,7 @@ impl LowerableOperation for WhileOperation<Type> {
                             if state_type.static_shape().is_some() {
                                 let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
                                     carried_predicate,
-                                    mask_type.lower(context, location)?,
+                                    mask_type.lower(mlir_context, location)?,
                                     predicate_dimensions.as_slice(),
                                     location,
                                 )?)?;
@@ -309,12 +309,12 @@ impl LowerableOperation for WhileOperation<Type> {
                                     carried_predicate,
                                     PhysicalStoragePadding::Constant(0.0),
                                     &mut body_block_ref,
-                                    context,
+                                    mlir_context,
                                     location,
                                 )?;
                                 let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
                                     predicate,
-                                    physical_type.lower(context, location)?,
+                                    physical_type.lower(mlir_context, location)?,
                                     predicate_dimensions.as_slice(),
                                     location,
                                 )?)?;
@@ -323,7 +323,7 @@ impl LowerableOperation for WhileOperation<Type> {
                                     broadcast.result(0).unwrap().as_ref(),
                                     &sources,
                                     &mut body_block_ref,
-                                    context,
+                                    mlir_context,
                                     location,
                                 )?
                             } else {
@@ -340,7 +340,7 @@ impl LowerableOperation for WhileOperation<Type> {
                                     location,
                                 )?)?;
                                 let result = broadcast.result(0).unwrap().as_ref();
-                                let expected_type = mask_type.lower(context, location)?;
+                                let expected_type = mask_type.lower(mlir_context, location)?;
                                 if result.r#type()? == expected_type.as_ref() {
                                     result
                                 } else {
@@ -393,8 +393,8 @@ impl LowerableOperation for WhileOperation<Type> {
                         body_effect_tokens,
                         threaded_effects,
                     )?;
-                    let mut finished_region = context.region();
-                    let finished_block = context.block_with_no_arguments();
+                    let mut finished_region = mlir_context.region();
+                    let finished_block = mlir_context.block_with_no_arguments();
                     {
                         let mut finished_block_ref = finished_block.as_ref();
                         let mut finished_outputs = vec![body_block_ref.argument(predicate_index).unwrap().as_ref()];
@@ -438,13 +438,13 @@ impl LowerableOperation for WhileOperation<Type> {
             body_region,
             location,
         )?)?;
-        set_threaded_effect_tokens(lowering_context.effect_tokens_mut(), threaded_effects, |offset| {
+        set_threaded_effect_tokens(context.effect_tokens_mut(), threaded_effects, |offset| {
             operation.result(token_start_index + offset).unwrap().as_ref()
         });
         let results =
             (0..state_count).map(|index| operation.result(counter_offset + index).unwrap().as_ref()).collect();
-        let results = lower_refined_region_outputs(results, &state_types, output_types, block, context, location)?;
-        lower_explicit_sharding_constraints(lowering_context, results, output_types, block, location)
+        let results = lower_refined_region_outputs(results, &state_types, output_types, block, mlir_context, location)?;
+        lower_explicit_sharding_constraints(context, results, output_types, block, location)
     }
 }
 

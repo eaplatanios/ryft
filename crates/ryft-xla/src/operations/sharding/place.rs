@@ -27,7 +27,7 @@ impl PlaceDispatch<ArrayType, Array> for ValueDomainDispatch {
 impl LowerableOperation for PlaceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -72,7 +72,7 @@ impl LowerableOperation for PlaceOperation {
         // move values, so an in-place target, which leaves the value on the devices of the region and changes only its
         // storage, is lowered there like anywhere else. Batching can release every manual axis of a region. If no
         // enclosing region still binds one, the body operates on global values and may place them over the mesh.
-        if target.moves() && !lowering_context.bound_manual_axes().is_empty() {
+        if target.moves() && !context.bound_manual_axes().is_empty() {
             return Err(LoweringError::UnsupportedOperation {
                 operation: PLACE_OPERATION_NAME.to_string(),
                 reason: "a value inside a manual region cannot be moved to another placement".to_string(),
@@ -96,10 +96,10 @@ impl LowerableOperation for PlaceOperation {
             PlacementRequest::InPlace { .. } => None,
         };
         if let Some(sharding) = sharding {
-            let location = lowering_context.location();
-            lowering_context.require_mesh(sharding.mesh())?;
+            let location = context.location();
+            context.require_mesh(sharding.mesh())?;
             let sharding = sharding.lower(OpenDimensions::None, location)?;
-            value = lowering_context
+            value = context
                 .block()
                 .append_operation(shardy::sharding_constraint(value, sharding, location)?)?
                 .result(0)
@@ -107,14 +107,14 @@ impl LowerableOperation for PlaceOperation {
                 .as_ref();
         }
         if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
-            value = output_type.lower_layout_conversion(lowering_context, value)?;
+            value = output_type.lower_layout_conversion(context, value)?;
         }
         if output_type.memory() != input_type.memory() {
             value = output_type.memory().lower_transfer(
                 &[value],
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             )?[0];
         }
         Ok(vec![value])
@@ -827,7 +827,7 @@ mod tests {
         );
         assert!(matches!(
             &error,
-            Error::Compilation(CompilationError::PlacementMeshMismatch { target, mesh: program_mesh })
+            Error::Compilation(CompilationError::PlacementMeshMismatch { target, program_mesh })
                 if target == &reversed && program_mesh == &mesh,
         ));
         let device_ids = |mesh: &DeviceMesh| mesh.devices().iter().map(|device| device.id()).collect::<Vec<_>>();
@@ -854,7 +854,7 @@ mod tests {
         );
         assert!(matches!(
             &error,
-            Error::Compilation(CompilationError::PlacementMeshMismatch { target, mesh: program_mesh })
+            Error::Compilation(CompilationError::PlacementMeshMismatch { target, program_mesh })
                 if target == &single_device_mesh && program_mesh == &mesh,
         ));
     }

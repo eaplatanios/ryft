@@ -21,7 +21,6 @@ use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::OptionOverride;
 
 use crate::arrays::host::validate_mesh_devices;
-use crate::compilation::CompilationError;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
 use crate::compilation::options::{Options, jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::placements::{
@@ -33,6 +32,7 @@ use crate::compilation::programs::{
     CompiledProgram, EagerDispatchProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, ProgramLowering,
     RemoteEagerProgram, SessionConstantBinding,
 };
+use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::execution::ExecutionPlan;
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramLoweringExtension,
@@ -228,7 +228,11 @@ impl Session {
         // Lowering gives the program outputs the types of the output sharding overrides without their auto mesh axes,
         // so the staged output types are checked against the lowered ones with those same overrides applied.
         let mut declared_output_types = output_types.to_vec();
-        apply_signature_shardings(declared_output_types.iter_mut(), options.output_shardings(), "output")?;
+        apply_signature_shardings(
+            declared_output_types.iter_mut(),
+            options.output_shardings(),
+            ProgramBoundarySide::Output,
+        )?;
         validate_output_types(&declared_output_types, lowered_program.output_types())?;
         Ok(lowered_program)
     }
@@ -838,14 +842,14 @@ impl Session {
         // The executable expects the buffers of every input to be split evenly (refer to `validate_even_sharding`),
         // so an input that a placement splits unevenly is rejected here rather than when execution launches.
         for (index, (array_type, sharding)) in types.iter().zip(&shardings).enumerate() {
-            let (kind, index) = if index < capture_count {
-                ("capture", index)
+            let position = if index < capture_count {
+                ProgramBoundaryPosition::Capture(index)
             } else if index < lowered_capture_count {
-                ("retained array", index - capture_count)
+                ProgramBoundaryPosition::RetainedArray(index - capture_count)
             } else {
-                ("input", index - lowered_capture_count)
+                ProgramBoundaryPosition::Input(index - lowered_capture_count)
             };
-            validate_even_sharding(kind, index, array_type, sharding)?;
+            validate_even_sharding(position, array_type, sharding)?;
         }
         for &index in &reference_state_indices {
             if types[index].static_shape().is_some() {
@@ -916,7 +920,11 @@ impl Session {
     ) -> Result<OutputBoundary, Error> {
         let mesh = options.mesh().logical_mesh();
         let mut public_output_types = program.output_types()[..output_count].to_vec();
-        apply_signature_shardings(public_output_types.iter_mut(), options.output_shardings(), "output")?;
+        apply_signature_shardings(
+            public_output_types.iter_mut(),
+            options.output_shardings(),
+            ProgramBoundarySide::Output,
+        )?;
         let mut types = public_output_types
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
@@ -951,7 +959,7 @@ impl Session {
         // The executable returns its outputs split evenly as well, so an output that its annotation splits unevenly
         // could not be reconstructed with its runtime placement. Hidden reference states are placed as their inputs.
         for (index, (array_type, sharding)) in types.iter().zip(&annotations).enumerate() {
-            validate_even_sharding("output", index, array_type, sharding)?;
+            validate_even_sharding(ProgramBoundaryPosition::Output(index), array_type, sharding)?;
         }
         // Reconstruct the outputs with the placements of their executable annotations, preserving authored
         // unconstrained dimensions in runtime metadata (refer to `runtime_output_sharding`).
@@ -2996,13 +3004,13 @@ mod tests {
         // same devices can.
         assert!(matches!(
             session.lower_program(&program(&second_mesh, &single_replicated, &vector_type), 0, &Options::new(first_mesh.clone())),
-            Err(Error::Compilation(CompilationError::CalleeMeshMismatch { callee, mesh }))
-                if callee == second_mesh && mesh == first_mesh,
+            Err(Error::Compilation(CompilationError::CalleeMeshMismatch { callee, program_mesh }))
+                if callee == second_mesh && program_mesh == first_mesh,
         ));
         assert_eq!(
             Error::Compilation(CompilationError::CalleeMeshMismatch {
                 callee: second_mesh.clone(),
-                mesh: first_mesh.clone()
+                program_mesh: first_mesh.clone()
             })
             .to_string(),
             "cannot `call` a function compiled for the devices [1] of mesh `['x'=1:explicit]` inside a program \
@@ -3055,28 +3063,61 @@ mod tests {
                 options,
             )
         };
-        let uneven = |kind: &str| {
-            format!(
-                "the sharding of {kind} 0 splits dimension 0 of extent 5 into 2 shards, but the boundary of an \
-                 executable requires shards of equal extent, while XLA pads the last shards of an uneven split",
-            )
+        let uneven = |position| {
+            Error::Compilation(CompilationError::UnevenBoundarySharding {
+                position,
+                dimension: 0,
+                extent: 5,
+                shard_count: 2,
+            })
         };
 
-        // The SPMD partitioner has no uneven splits, so an executable whose executable input splits five elements over
-        // two devices would expect buffers other than the `[3]` and `[2]` shards of its runtime array. Compilation
-        // rejects such a placement, whether an input override requests it or a resident array has it.
+        // Both an override and a resident array's placement can split the public input unevenly.
         let input_options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
-        assert!(matches!(
-            compile(5, input_options.clone()),
-            Err(Error::Compilation(CompilationError::UnevenBoundarySharding { .. })),
-        ));
-        assert_eq!(compile(5, input_options).err().unwrap().to_string(), uneven("input"));
+        let input_error = compile(5, input_options).err().unwrap();
+        assert_eq!(input_error, uneven(ProgramBoundaryPosition::Input(0)));
+        assert_eq!(
+            input_error.to_string(),
+            "the sharding of input 0 splits dimension 0 of extent 5 into 2 shards, but the boundary of an \
+             executable requires shards of equal extent, while XLA pads the last shards of an uneven split",
+        );
         let placement_options = Options::new(mesh.clone()).with_input_placements(vec![Some(sharded.clone())].into());
-        assert_eq!(compile(5, placement_options).err().unwrap().to_string(), uneven("input"));
+        assert_eq!(compile(5, placement_options).err(), Some(uneven(ProgramBoundaryPosition::Input(0))));
 
         // An output that the executable returns split unevenly would not match its runtime placement either.
         let output_options = Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
-        assert_eq!(compile(5, output_options).err().unwrap().to_string(), uneven("output"));
+        assert_eq!(compile(5, output_options).err(), Some(uneven(ProgramBoundaryPosition::Output(0))));
+
+        // One capture and one retained array precede the public input in the executable. Each error identifies the
+        // position within its own group, even when that group starts after other executable inputs.
+        for (capture, retained, public, position) in [
+            (&sharded, &replicated, &replicated, ProgramBoundaryPosition::Capture(0)),
+            (&replicated, &sharded, &replicated, ProgramBoundaryPosition::RetainedArray(0)),
+            (&replicated, &replicated, &sharded, ProgramBoundaryPosition::Input(0)),
+        ] {
+            let r#type = ArrayType::new_static(DataType::F32, [5]);
+            let array = Array::from_host_buffer(
+                &session,
+                r#type.clone(),
+                mesh.clone(),
+                Some(retained.clone()),
+                values_to_bytes(&[1f32; 5]),
+            )
+            .unwrap();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let capture_input = builder.add_input(r#type.clone().into());
+            let retained_input = builder.add_constant(Constant::Session(RetainedArray::new(&array)));
+            let public_input = builder.add_input(r#type.into());
+            let outputs = [capture_input, retained_input, public_input]
+                .map(|input| builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0]);
+            let program = builder
+                .build::<Vec<Constant>, Vec<Constant>>(outputs.to_vec(), vec![Placeholder; 2], vec![Placeholder; 3])
+                .unwrap();
+            let options = Options::new(mesh.clone())
+                .with_capture_placements(vec![Some(capture.clone())].into())
+                .with_input_placements(vec![Some(public.clone())].into());
+            assert_eq!(session.lower_program(&program, 1, &options).err(), Some(uneven(position)));
+        }
 
         // Even splits compile, and the executable returns the exact shards of its runtime placement.
         let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
@@ -3410,7 +3451,7 @@ mod tests {
         let (eager, compiled) = place(&committed, &source);
         assert_eq!(eager, Ok((devices[..2].to_vec(), true, vec![1., 2., 3., 4.])));
         assert_eq!(compiled, eager);
-        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), mesh };
+        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), program_mesh: mesh };
         assert_eq!(reverse(&committed, &source), Some(Error::Compilation(rejection).to_string()));
 
         let source = PlacementRequest::from(devices[3]);
@@ -3419,7 +3460,7 @@ mod tests {
         assert_eq!(compiled, eager);
         // The untracked input leaves the transposed placement's source as a bare device request.
         let rejection =
-            CompilationError::PlacementDeviceMismatch { device: devices[3], mesh: uncommitted.mesh().clone() };
+            CompilationError::PlacementDeviceMismatch { device: devices[3], program_mesh: uncommitted.mesh().clone() };
         assert_eq!(reverse(&uncommitted, &source), Some(Error::Compilation(rejection).to_string()));
 
         let (eager, compiled) =
@@ -5211,8 +5252,8 @@ mod tests {
             );
             assert!(matches!(
                 attempted,
-                Err(Error::Compilation(CompilationError::PlacementDeviceMismatch { device, mesh }))
-                    if device == capture_device && mesh == target_mesh
+                Err(Error::Compilation(CompilationError::PlacementDeviceMismatch { device, program_mesh }))
+                    if device == capture_device && program_mesh == target_mesh
             ));
             assert_eq!(session.array_statistics(), statistics);
         }
@@ -5589,10 +5630,9 @@ mod tests {
         // this process cannot address to this process, or a device of another process that the session does not know
         // (e.g., a mistyped identifier) is rejected before anything is lowered or compiled, as a placement of a capture
         // rejects it (refer to `test_placed_constant_rejects_misattributed_devices_before_the_placement_attempt`), so
-        // every process rejects it alike, also for a function without captures. A session that declares that device
-        // passes this check, and a CPU client, which lists only its own devices, then cannot assign the program to that
-        // device. Before, it compiled, and an execution either failed for a missing shard or returned a
-        // output on the misattributed mesh, and a device that the session does not know compiled as well.
+        // every process rejects it alike, also for a function without captures. Declaring the remote device in the
+        // session admits its mesh, but the CPU client lists only local devices. Assigning the program to that device
+        // therefore fails with `UnknownTargetDevice`.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
@@ -5624,11 +5664,10 @@ mod tests {
             ],
         );
         let declared = session_with_remote_devices(client, [unknown]);
-        assert!(matches!(
-            declared.lower_program(&program, 0, &Options::new(mesh(unknown))),
-            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "device 999 is not visible to the live client",
-        ));
+        assert_eq!(
+            declared.lower_program(&program, 0, &Options::new(mesh(unknown))).err(),
+            Some(Error::Compilation(CompilationError::UnknownTargetDevice { device: unknown })),
+        );
     }
 
     #[test]

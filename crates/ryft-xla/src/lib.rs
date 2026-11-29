@@ -43,8 +43,9 @@ pub use compilation::{
     AdaptiveProfileGuidedStatistics, AnalysisValue, CompilationAnalysis, CompilationError, CompilationKey,
     CompileTracer, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey, ExecutableFunction,
     FeedbackDirectedProfile, InputBoundBucketing, LoweredProgram, MemoryAnalysis, OptimizedProgram, Options,
-    StagedFunction, StatefulCompileTracer, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue,
-    compile, compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
+    ProgramBoundaryPosition, ProgramBoundarySide, StagedFunction, StatefulCompileTracer, StatefulCompiledFunction,
+    StatefulCompiledFunctionDispatcher, StatefulValue, compile, compile_statefully, infer_output_types, jit,
+    jit_statefully, stage, with_input_shardings,
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
@@ -78,7 +79,8 @@ pub use lowering::{
     lower_index_constant, lower_u64_scalar_constant,
 };
 pub use operations::{
-    Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, ensure_print_handler_registered, with_captured_prints,
+    EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE,
+    ensure_print_handler_registered, with_captured_prints,
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{

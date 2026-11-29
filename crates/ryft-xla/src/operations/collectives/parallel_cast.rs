@@ -10,7 +10,7 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for ParallelCastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -21,7 +21,7 @@ impl LowerableOperation for ParallelCastOperation {
         // validates the source state and guarantees this mesh and axis exist before the owning binder is checked.
         let inferred = self.infer_output_types(input_types, &[]).map_err(ProgramError::from)?;
         let mesh = input_types[0].sharding().unwrap().mesh();
-        lowering_context.validate_manual_collective(
+        context.validate_manual_collective(
             self.name(),
             self.axis_name(),
             mesh.axis_size(self.axis_name()).unwrap(),

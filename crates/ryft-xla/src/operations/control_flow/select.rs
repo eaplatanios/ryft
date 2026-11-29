@@ -28,7 +28,7 @@ use crate::{
 impl LowerableOperation for SelectOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -37,16 +37,14 @@ impl LowerableOperation for SelectOperation<ArrayType> {
             input_values,
             input_types,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result = lowering_context.block().append_operation(stable_hlo::select(
-            condition,
-            on_true,
-            on_false,
-            lowering_context.location(),
-        )?)?;
+        let result =
+            context
+                .block()
+                .append_operation(stable_hlo::select(condition, on_true, on_false, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

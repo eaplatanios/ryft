@@ -15,65 +15,99 @@
 //!  StagedFunction ──export_staged_function──▶ ExportedFunction ──serialize──▶ bytes
 //!                                                     ▲                         │
 //!                                                     └───────deserialize───────┘
-//!  ExportedFunction + DeviceMesh ──load_exported_function──▶ ExecutableFunction<Vec<ArrayType>, Vec<ArrayType>>
+//!  ExportedFunction + DeviceMesh + structures ──load_exported_function──▶ ExecutableFunction<In, Out>
 //! ```
 //!
 //! # Artifact
 //!
 //! A serialized exported function is an envelope that consists of a fixed magic header, the little-endian length of a
-//! JSON record, that record, and the module. The envelope format is shared with the stored executables of
+//! JSON record, that record, and a payload that holds the module followed by the bytes of the hidden inputs and, for a
+//! function exported with a positive VJP order (refer to [`ExportOptions::with_vjp_order`]), by the serialized
+//! exported function that computes its vector-Jacobian product, whose own envelope holds the higher orders. The
+//! envelope format is shared with the stored executables of
 //! [`compilation::persistence`](crate::compilation::persistence). The module is a
 //! [StableHLO portable artifact](https://openxla.org/stablehlo/compatibility) for the version that the four week
 //! compatibility requirement selects, as JAX uses, with the Shardy meshes, shardings, and operations of the module kept
 //! as plain MLIR bytecode next to the versioned StableHLO operations, which is what JAX calls mixed serialization. The
 //! record holds a schema version and a calling convention version, both of which are 1 in this version of Ryft, the
-//! StableHLO version of the module, the size and SHA-256 digest of the module, the logical input and output types with
-//! their shared dimension variables, the mapping between logical values and executable slots, the effects and runtime
-//! requirements, the target platforms, the logical mesh and the device count, the shardings of the inputs and outputs
-//! over that logical mesh, whether the module is partitioned by Shardy, and the donation flags. It names no devices,
-//! and the shardings of the module are positional over the mesh, so an exported function runs on whatever devices
-//! the mesh that loads it provides, as the exported functions of JAX do.
+//! StableHLO version of the module, the size and SHA-256 digest of the module, the logical types of all inputs, hidden
+//! ones first, and of the outputs with their shared dimension variables, the node and leaf paths of the parameter
+//! structures of the public inputs and outputs, the mapping between logical values and executable slots, the effects
+//! and runtime requirements, the target platforms, the logical mesh and the device count, the shardings of the inputs
+//! and outputs over that logical mesh, whether the module is partitioned by Shardy, the donation flags, the sharding,
+//! location in the payload, size, and SHA-256 digest of each hidden input, and the location, size, and SHA-256 digest
+//! of the serialized vector-Jacobian product, if any. It names no devices, and the shardings of the module are
+//! positional over the mesh, so an exported function runs on whatever devices the mesh that loads it provides, as the
+//! exported functions of JAX do.
+//!
+//! The hidden inputs are the arrays that the staged function captures, followed by the session constants that its
+//! lowering binds, as for the functions that a session compiles. Their dense row-major bytes are stored as payload
+//! sections rather than as constants of the module, which would grow the module, repeat the data in the body of each
+//! platform, and turn sharded data into literals of the full array.
 //!
 //! # Calling Convention
 //!
 //! Calling convention 1 is the executable boundary of the compiled functions of a [`Session`]. The entry function
-//! `main` of the module takes the arrays of the logical inputs that it reads, in logical order and without the
-//! statically shaped arrays of the zero data type, then one `i32` extent for each bounded dynamic dimension of those
-//! inputs, then the ordered I/O token when the function has ordered effects, and then the index of the platform that
-//! executes the module, as an `i32` scalar, when it was exported for several platforms. It returns the arrays of the
-//! logical outputs, then one `i64` extent for each bounded dynamic dimension of those outputs, and then the ordered
-//! I/O token. Loading selects the position of the platform of the session among the exported platforms as the
-//! platform index, and every execution passes it.
+//! `main` of the module takes the arrays of the logical inputs that it reads, in logical order (i.e., the hidden
+//! inputs and then the public ones) and without the statically shaped arrays of the zero data type, then one `i32`
+//! extent for each bounded dynamic dimension of those inputs, then the ordered I/O token when the function has ordered
+//! effects, and then the index of the platform that executes the module, as an `i32` scalar, when it was exported for
+//! several platforms. It returns the arrays of the logical outputs, then one `i64` extent for each bounded dynamic
+//! dimension of those outputs, and then the ordered I/O token. Loading selects the position of the platform of the
+//! session among the exported platforms as the platform index, and every execution passes it. Loading also uploads
+//! the hidden inputs once with their recorded shardings, and every execution passes them before its public inputs.
+//! Hidden inputs are never donated.
 //!
-//! A loaded function takes and returns flat [`Vec`]s of arrays in logical order, because the Rust structure of the
-//! inputs and outputs is not recorded. Export follows the options of the staged function, so by default the module
-//! drops the inputs that it never reads (refer to [`Options::with_keep_unused`](crate::Options::with_keep_unused)),
-//! as JAX records the indices of the arguments that it keeps. The loaded function still takes every declared input
-//! and ignores the dropped ones, so its signature is the declared one either way.
+//! The Rust structure of the inputs and outputs cannot be rebuilt from recorded data, because a parameter structure
+//! also carries fields that are not parameters, the lengths of vectors, and the variants of enums. The caller of
+//! [`Session::load_exported_function`] therefore supplies the structures, which loading checks against the recorded
+//! paths, and the flat view of one leaf per public input or output (refer to
+//! [`ExportedFunction::flat_input_structure`]) is accepted for every exported function. Export follows the options of
+//! the staged function, so by default the module drops the inputs that it never reads (refer to
+//! [`Options::with_keep_unused`](crate::Options::with_keep_unused)), as JAX records the indices of the arguments that
+//! it keeps. The loaded function still takes every declared input and ignores the dropped ones, so its signature is
+//! the declared one either way.
 //!
 //! # Validation
 //!
 //! Deserialization validates everything that it reads from the record without trusting any of it, because executions
-//! trust the result. It checks the versions, the size and digest of the module, the internal consistency of the
-//! contract (i.e., that the slot mapping is the one that the logical types and effects determine, that shardings are
-//! over the logical mesh, that effects declare their runtime requirements, and that the platform index is present
-//! exactly when there are several platforms), and that the StableHLO version is one that this build reads. Loading
-//! rejects a mesh with another device count or logical mesh, a session whose platform is not among the exported
+//! trust the result. It checks the versions, the sizes and digests of the module, of the hidden inputs, and of the
+//! vector-Jacobian product and that they fill the payload, the vector-Jacobian product itself and that it matches the
+//! signature, the platforms, and the mesh of the function, the internal consistency of the contract (i.e., that the
+//! slot mapping is the one that the logical types and effects determine, that shardings are over the logical mesh with
+//! its axis types, that effects declare their runtime requirements, that the platform index is present exactly when
+//! there are several platforms, and that the hidden inputs are static values of their types), and that the StableHLO
+//! version is one that this build reads. Loading rejects structures that are neither the recorded ones nor the flat
+//! view, a mesh with another device count or logical mesh, a session whose platform is not among the exported
 //! platforms, and a Shardy module on a platform without Shardy. It then deserializes the module and checks that the
 //! types and boundary shardings of its entry function are those that the contract describes, before compiling it with
-//! the compilation options of the session for the devices of the mesh. A module is therefore never compiled for a
-//! mesh, platform, or device count that its record does not describe. The body of the module is compiled as it is,
-//! so exported functions must come from trusted producers, like any executable code.
+//! the compilation options of the session for the devices of the mesh. A module is therefore never compiled for a mesh,
+//! platform, or device count that its record does not describe. The body of the module is compiled as it is, so
+//! exported functions must come from trusted producers, like any executable code.
 //!
 //! # Limitations
 //!
-//! A function cannot be exported in this version when it has captures, when its lowering binds session constants,
-//! when it binds external reference state, when it embeds kernels whose executables depend on facts of the machine,
-//! and when it has bounded dynamic shapes and runs on several devices, which Shardy cannot partition. Each case is
-//! rejected with its own [`ExportError`]. Calling an exported function inside another compiled function, structured
-//! signatures, exporting derivatives, shape polymorphism, persistent caching of loaded functions (whose platform index
-//! the stored executable format does not record), disabling safety checks, and device count polymorphism are not
-//! supported yet.
+//! A function cannot be exported in this version when it captures values that are not arrays, when it binds external
+//! reference state, when it embeds kernels whose executables depend on facts of the machine, and when it has bounded
+//! dynamic shapes and runs on several devices, which Shardy cannot partition. Each case is rejected with its own
+//! [`ExportError`]. Whether Shardy partitions the module is decided by the plugin of the exporting session, not by the
+//! target platforms, so a module exported from a session whose plugin compiles with Shardy loads only on platforms
+//! whose plugins do too. Persistent caching of loaded functions (whose platform index the stored executable format
+//! does not record), disabling safety checks, and device count polymorphism are not supported yet.
+//!
+//! An exported function can also be called inside another function, eagerly, and under transforms through
+//! [`ExportedFunction::call`], which binds an [`ExportedCallOperation`](crate::ExportedCallOperation) whose lowering
+//! imports the module of the exported function into the module of the caller. Such calls support reverse mode
+//! differentiation to the VJP order that the function was exported with and reject forward mode differentiation and
+//! batching, as in JAX. The [`operations::exported_calls`](crate::operations::exported_calls) module describes their
+//! own limitations.
+//!
+//! Shape polymorphism differs from JAX by design, because it belongs to the dimension system. JAX exports symbolic
+//! dimensions that can be unbounded, carry arithmetic relations between dimensions inside types, and take constraints
+//! from the user, and it specializes the module for the concrete shapes of each call. An exported Ryft function keeps
+//! the bounded dimension variables of its types with their shared identities and bounds, computes with first-class
+//! dimension values rather than with dimension expressions inside types, and checks the extents of its inputs when it
+//! runs.
 //!
 //! [`Session`]: crate::Session
 //! [`Session::export_staged_function`]: crate::Session::export_staged_function
@@ -139,14 +173,11 @@ pub enum ExportError {
     )]
     UnsupportedShardy { platform: String },
 
-    #[error("cannot export a function with {count} capture(s), because exported functions take no captures")]
-    UnsupportedCaptures { count: usize },
-
     #[error(
-        "cannot export a function whose lowering binds {count} session constant(s), because exported functions take no \
-         captures"
+        "cannot export a function with {count} capture(s) that are not arrays, because exported functions store only \
+         array captures"
     )]
-    UnsupportedSessionConstants { count: usize },
+    UnsupportedCaptures { count: usize },
 
     #[error("cannot export a function with external reference state")]
     UnsupportedReferenceState,
@@ -155,17 +186,35 @@ pub enum ExportError {
     UnsupportedKernels,
 
     #[error(
-        "cannot export or load a function with bounded dynamic shapes on {device_count} devices, because Shardy cannot \
+        "cannot export a function with bounded dynamic shapes on {device_count} devices, because Shardy cannot \
          partition dynamic shapes"
     )]
     UnsupportedDynamicMultiDevice { device_count: usize },
+
+    #[error("cannot call an exported function with bounded dynamic shapes inside another function")]
+    UnsupportedDynamicCall,
+
+    #[error(
+        "the function was exported for the logical mesh `{expected}`, but it is called in a module whose mesh is \
+         `{actual}`, which has another topology"
+    )]
+    CallMeshMismatch { expected: LogicalMesh, actual: LogicalMesh },
+
+    #[error("the {side} structure does not match the {side} structure of the exported function: {reason}")]
+    StructureMismatch {
+        /// Side of the signature whose structure differs, which is `input` or `output`.
+        side: String,
+
+        /// Description of the first difference between the two structures.
+        reason: String,
+    },
 }
 
 #[cfg(test)]
 mod tests {
-    use ryft_core::{ArrayType, DataType, Dimension, Shape, Sin};
+    use ryft_core::{ArrayType, DataType, DeviceMesh, Dimension, Shape, Sin};
 
-    use crate::sessions::tests::domain_mesh;
+    use crate::sessions::tests::{domain_mesh, f32_vector};
     use crate::tests::cpu_client;
     use crate::{Options, Session, StagedFunction};
 
@@ -182,5 +231,21 @@ mod tests {
         )
         .unwrap();
         (session, staged)
+    }
+
+    /// Returns a session of a CPU client with one device, the mesh `x` of that device, and a function staged on that
+    /// mesh, which adds the captured `f32` vector `[1, 2, 3, 4]` to its input.
+    pub(super) fn add_capture_function() -> (Session, DeviceMesh, StagedFunction<ArrayType, ArrayType>) {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 1);
+        let staged = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, captures, input| Ok(captures[0].clone() + input),
+            vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])],
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        (session, mesh, staged)
     }
 }

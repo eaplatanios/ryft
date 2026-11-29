@@ -11,7 +11,7 @@ use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringConte
 impl LowerableOperation for SinOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -22,14 +22,14 @@ impl LowerableOperation for SinOperation<ArrayType> {
                 input_values[0],
                 &output_types[0],
                 true,
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?]);
         }
-        let result = lowering_context.block().append_operation(stable_hlo::sine(
+        let result = context.block().append_operation(stable_hlo::sine(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -38,7 +38,7 @@ impl LowerableOperation for SinOperation<ArrayType> {
 impl LowerableOperation for CosOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -49,14 +49,14 @@ impl LowerableOperation for CosOperation<ArrayType> {
                 input_values[0],
                 &output_types[0],
                 false,
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?]);
         }
-        let result = lowering_context.block().append_operation(stable_hlo::cosine(
+        let result = context.block().append_operation(stable_hlo::cosine(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -65,16 +65,16 @@ impl LowerableOperation for CosOperation<ArrayType> {
 impl LowerableOperation for TanOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowering_context.block().append_operation(stable_hlo::tan(
+        let result = context.block().append_operation(stable_hlo::tan(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -83,7 +83,7 @@ impl LowerableOperation for TanOperation<ArrayType> {
 impl LowerableOperation for Atan2Operation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -92,14 +92,11 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result =
-            lowering_context
-                .block()
-                .append_operation(stable_hlo::atan2(left, right, lowering_context.location())?)?;
+        let result = context.block().append_operation(stable_hlo::atan2(left, right, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -107,16 +104,16 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
 impl LowerableOperation for TanhOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowering_context.block().append_operation(stable_hlo::tanh(
+        let result = context.block().append_operation(stable_hlo::tanh(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }

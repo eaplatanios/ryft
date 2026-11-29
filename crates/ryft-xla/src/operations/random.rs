@@ -19,7 +19,7 @@ use crate::{
 impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -28,9 +28,9 @@ impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
         self.algorithm().lower_bit_generator(
             self.output_type(),
             input_values,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )
     }
 }
@@ -38,14 +38,14 @@ impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
 impl LowerableOperation for RngBitGeneratorOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         // Type inference refines the declared dynamic output axes whose extents are exact (e.g., those of eager
         // dimension values) to static axes, so only the refined bits type decides whether the generator can be
         // lowered. Their extent inputs can be omitted after validating symbolic inputs against the refined extents.
@@ -78,19 +78,19 @@ impl LowerableOperation for RngBitGeneratorOperation<Type> {
             &input_values[1..],
             &input_types[1..],
             std::slice::from_ref(bits_type),
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             block,
-            context,
+            mlir_context,
             location,
         )?;
-        self.algorithm().lower_bit_generator(bits_type, &input_values[..1], block, context, location)
+        self.algorithm().lower_bit_generator(bits_type, &input_values[..1], block, mlir_context, location)
     }
 }
 
 impl LowerableOperation for DropoutOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -116,9 +116,9 @@ impl LowerableOperation for DropoutOperation {
                 reason: format!("`{DROPOUT_OPERATION_NAME}` with dynamic input extents"),
             }));
         }
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         let (algorithm, state) = match input_values.get(1) {
             Some(state) => (RandomAlgorithm::from_state_type(&input_types[1])?, *state),
             None => {
@@ -128,7 +128,7 @@ impl LowerableOperation for DropoutOperation {
             }
         };
         let mask_type = self.mask_type(input_type)?;
-        let generated = algorithm.lower_unplaced_bit_generator(&mask_type, &[state], block, context, location)?;
+        let generated = algorithm.lower_unplaced_bit_generator(&mask_type, &[state], block, mlir_context, location)?;
         let threshold = mask_type.lower_i64_splat(i64::from(self.drop_threshold()), block, location)?;
         let keep = block
             .append_operation(stable_hlo::compare(
@@ -145,7 +145,7 @@ impl LowerableOperation for DropoutOperation {
             keep
         } else {
             let keep_type = input_type.clone().with_data_type(DataType::Boolean).with_layout(None);
-            let keep_tensor_type = keep_type.lower(context, location)?;
+            let keep_tensor_type = keep_type.lower(mlir_context, location)?;
             let dimensions = (0..input_type.rank()).collect::<Vec<_>>();
             block
                 .append_operation(stable_hlo::broadcast(keep, keep_tensor_type, &dimensions, location)?)?

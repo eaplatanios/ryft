@@ -136,17 +136,14 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// Returns [`CompilationError::InvalidPersistentExecutable`] if a mesh device identifier is absent from the
-    /// snapshot.
+    /// Returns [`CompilationError::UnknownTargetDevice`] if a mesh device identifier is absent from the snapshot.
     pub fn mesh_device_kinds(&self, mesh: &DeviceMesh) -> Result<Vec<String>, CompilationError> {
         mesh.devices()
             .iter()
             .map(|mesh_device| {
-                self.device(mesh_device.id()).map(|device| device.kind.clone()).ok_or_else(|| {
-                    CompilationError::InvalidPersistentExecutable {
-                        reason: format!("device {} is not visible to the live client", mesh_device.id()),
-                    }
-                })
+                self.device(mesh_device.id())
+                    .map(|device| device.kind.clone())
+                    .ok_or(CompilationError::UnknownTargetDevice { device: *mesh_device })
             })
             .collect()
     }
@@ -321,10 +318,10 @@ mod tests {
             target.mesh_device_kinds(&mesh(vec![Device::new(9, 0), Device::new(7, 0)])).unwrap(),
             vec!["second", "first"],
         );
+        let unknown = Device::new(usize::MAX, 1);
         assert!(matches!(
-            target.mesh_device_kinds(&mesh(vec![Device::new(usize::MAX, 0)])),
-            Err(CompilationError::InvalidPersistentExecutable { reason })
-                if reason == format!("device {} is not visible to the live client", usize::MAX),
+            target.mesh_device_kinds(&mesh(vec![unknown])),
+            Err(CompilationError::UnknownTargetDevice { device }) if device == unknown,
         ));
     }
 

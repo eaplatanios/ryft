@@ -24,7 +24,7 @@ use crate::{
 impl LowerableOperation for SliceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -34,9 +34,9 @@ impl LowerableOperation for SliceOperation {
         // sliced with that bound as the limit along each such axis, and the logical extents of the output's dynamic
         // axes are then restored from the same axes of the input. The elements beyond each logical extent are never
         // masked, because restoring the logical extents discards them again.
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input", input_types, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
@@ -54,7 +54,7 @@ impl LowerableOperation for SliceOperation {
 
         let input_type = &input_types[0];
         let physical_type = input_type.physical_bound_type()?;
-        let size_type = ArrayType::scalar(DataType::I32).lower(context, location)?;
+        let size_type = ArrayType::scalar(DataType::I32).lower(mlir_context, location)?;
         let mut physical = input_values[0];
         let mut physical_dimensions = input_type.shape().dimensions().to_vec();
         for (axis, dimension) in physical_type.shape().dimensions().iter().enumerate() {
@@ -62,7 +62,7 @@ impl LowerableOperation for SliceOperation {
                 continue;
             }
             let extent = dimension_extent_to_i32(dimension.value().unwrap())?;
-            let elements = context.dense_i32_elements_attribute(size_type, &[extent])?;
+            let elements = mlir_context.dense_i32_elements_attribute(size_type, &[extent])?;
             let size = block.append_operation(stable_hlo::constant(elements, location)?)?.result(0).unwrap().as_ref();
             physical_dimensions[axis] = dimension.clone();
             let physical_type = input_type.clone().with_shape(Shape::new(physical_dimensions.clone()));
@@ -70,7 +70,7 @@ impl LowerableOperation for SliceOperation {
                 .append_operation(stable_hlo::set_dimension_size(
                     physical,
                     size,
-                    physical_type.lower(context, location)?,
+                    physical_type.lower(mlir_context, location)?,
                     axis,
                     location,
                 )?)?
@@ -93,14 +93,14 @@ impl LowerableOperation for SliceOperation {
         )?)?;
         let result = result.result(0).unwrap().as_ref();
         let sources = (0..input_type.rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
-        Ok(vec![output_types[0].restore_dynamic_dimensions(result, &sources, block, context, location)?])
+        Ok(vec![output_types[0].restore_dynamic_dimensions(result, &sources, block, mlir_context, location)?])
     }
 }
 
 impl LowerableOperation for UpdateSliceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -111,13 +111,13 @@ impl LowerableOperation for UpdateSliceOperation {
         let index_values = self
             .start_indices()
             .iter()
-            .map(|index| lower_index_constant(*index, &mut lowering_context.block(), lowering_context.location()))
+            .map(|index| lower_index_constant(*index, &mut context.block(), context.location()))
             .collect::<Result<Vec<_>, _>>()?;
-        let result = lowering_context.block().append_operation(stable_hlo::dynamic_update_slice(
+        let result = context.block().append_operation(stable_hlo::dynamic_update_slice(
             input_values[0],
             input_values[1],
             index_values.as_slice(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -126,7 +126,7 @@ impl LowerableOperation for UpdateSliceOperation {
 impl LowerableOperation for DynamicSliceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -141,15 +141,15 @@ impl LowerableOperation for DynamicSliceOperation {
             &input_types[1..],
             self.sizes(),
             self.allows_negative_indices(),
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result = lowering_context.block().append_operation(stable_hlo::dynamic_slice(
+        let result = context.block().append_operation(stable_hlo::dynamic_slice(
             input_values[0],
             &starts,
             self.sizes(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -158,7 +158,7 @@ impl LowerableOperation for DynamicSliceOperation {
 impl LowerableOperation for DynamicUpdateSliceOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -176,15 +176,15 @@ impl LowerableOperation for DynamicUpdateSliceOperation {
             &input_types[2..],
             &sizes,
             self.allows_negative_indices(),
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result = lowering_context.block().append_operation(stable_hlo::dynamic_update_slice(
+        let result = context.block().append_operation(stable_hlo::dynamic_update_slice(
             input_values[0],
             input_values[1],
             &starts,
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -193,15 +193,15 @@ impl LowerableOperation for DynamicUpdateSliceOperation {
 impl LowerableOperation for DynamicSliceOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         check_count!("input", input_types, input_values.len(), ProgramError);
         let Some((input, bounds)) = input_values.split_first() else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
@@ -229,7 +229,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             let unknown_start = DimensionType::new("start", DimensionBounds::unbounded());
             let start_type = match &start_types[axis] {
                 Type::Array(array_start_type) => {
-                    starts[axis] = lower_array_start(starts[axis], array_start_type, block, context, location)?;
+                    starts[axis] = lower_array_start(starts[axis], array_start_type, block, mlir_context, location)?;
                     &unknown_start
                 }
                 start_type => <&DimensionType>::try_from(start_type)?,
@@ -306,7 +306,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                     sizes[axis],
                     effect_tokens,
                     block,
-                    context,
+                    mlir_context,
                     location,
                 )?;
             }
@@ -323,7 +323,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             *input,
             PhysicalStoragePadding::Constant(padding_value as f64),
             block,
-            context,
+            mlir_context,
             location,
         )?;
         let padding = ArrayType::scalar(input_type.data_type()).lower_i64_splat(padding_value, block, location)?;
@@ -355,7 +355,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             result = slice.result(0).unwrap().as_ref();
         }
 
-        let i32_scalar_type = context.tensor_type(context.signless_integer_type(32), &[], None, location)?;
+        let i32_scalar_type = mlir_context.tensor_type(mlir_context.signless_integer_type(32), &[], None, location)?;
         let mut refined_type = output_type
             .clone()
             .with_shape(Shape::new(physical_sizes.iter().copied().map(Dimension::Static).collect()));
@@ -368,7 +368,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             let mut dimensions = refined_type.shape().dimensions().to_vec();
             dimensions[axis] = dimension;
             refined_type = refined_type.with_shape(Shape::new(dimensions));
-            let refined_tensor_type = refined_type.lower(context, location)?;
+            let refined_tensor_type = refined_type.lower(mlir_context, location)?;
             let refined = block.append_operation(stable_hlo::set_dimension_size(
                 result,
                 size,

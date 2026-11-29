@@ -23,7 +23,7 @@ use crate::{
 impl LowerableOperation for CumulativeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -35,10 +35,10 @@ impl LowerableOperation for CumulativeOperation {
             self.reverse(),
             input_values[0],
             &output_types[0],
-            lowering_context.target_platform(),
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            context.target_platform(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         Ok(vec![value])
     }

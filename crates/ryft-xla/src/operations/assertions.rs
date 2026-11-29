@@ -587,7 +587,7 @@ pub(crate) unsafe fn copy_cuda_bytes(
 impl LowerableOperation for GuardOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -595,27 +595,20 @@ impl LowerableOperation for GuardOperation<ArrayType> {
         let declared_types = self.declared_types().iter().cloned().map(Type::from).collect::<Vec<_>>();
         let input_types = input_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
         let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-        lower_guard_with_outputs(
-            lowering_context,
-            self.boundary(),
-            &declared_types,
-            input_values,
-            &input_types,
-            &output_types,
-        )
+        lower_guard_with_outputs(context, self.boundary(), &declared_types, input_values, &input_types, &output_types)
     }
 }
 
 impl LowerableOperation for GuardOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         lower_guard_with_outputs(
-            lowering_context,
+            context,
             self.boundary(),
             self.declared_types(),
             input_values,
@@ -628,15 +621,14 @@ impl LowerableOperation for GuardOperation<Type> {
 impl LowerableOperation for AssertOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowering_context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         lower_assert_to_custom_call(
             self.name(),
             self.message(),
@@ -644,9 +636,9 @@ impl LowerableOperation for AssertOperation<ArrayType> {
             self.failure_limit(),
             input_types,
             input_values,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             &mut block,
-            context,
+            mlir_context,
             location,
         )?;
         Ok(Vec::new())
@@ -656,17 +648,17 @@ impl LowerableOperation for AssertOperation<ArrayType> {
 impl LowerableOperation for AssertOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        lowering_context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         lower_assert_to_custom_call(
             self.name(),
             self.message(),
@@ -685,7 +677,7 @@ impl LowerableOperation for AssertOperation<Type> {
             input_values,
             effect_tokens,
             block,
-            context,
+            mlir_context,
             location,
         )?;
         Ok(Vec::new())

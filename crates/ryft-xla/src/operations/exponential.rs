@@ -21,16 +21,16 @@ use crate::{
 impl LowerableOperation for ExpOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowering_context.block().append_operation(stable_hlo::exponential(
+        let result = context.block().append_operation(stable_hlo::exponential(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -39,7 +39,7 @@ impl LowerableOperation for ExpOperation<ArrayType> {
 impl LowerableOperation for ExpM1Operation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -50,15 +50,15 @@ impl LowerableOperation for ExpM1Operation<ArrayType> {
                 input_values[0],
                 &output_types[0],
                 self.accuracy().lower(),
-                &mut lowering_context.block(),
-                lowering_context.mlir_context(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.mlir_context(),
+                context.location(),
             )?]);
         }
-        let result = lowering_context.block().append_operation(stable_hlo::exponential_minus_one(
+        let result = context.block().append_operation(stable_hlo::exponential_minus_one(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -67,16 +67,16 @@ impl LowerableOperation for ExpM1Operation<ArrayType> {
 impl LowerableOperation for LogOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowering_context.block().append_operation(stable_hlo::log(
+        let result = context.block().append_operation(stable_hlo::log(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -85,7 +85,7 @@ impl LowerableOperation for LogOperation<ArrayType> {
 impl LowerableOperation for Ln1pOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -95,14 +95,14 @@ impl LowerableOperation for Ln1pOperation<ArrayType> {
             return Ok(vec![lower_complex_ln_1p_to_mlir(
                 input_values[0],
                 &output_types[0],
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?]);
         }
-        let result = lowering_context.block().append_operation(stable_hlo::log_plus_one(
+        let result = context.block().append_operation(stable_hlo::log_plus_one(
             input_values[0],
             self.accuracy().lower(),
-            lowering_context.location(),
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
@@ -113,7 +113,7 @@ impl LowerableOperation for Ln1pOperation<ArrayType> {
 impl LowerableOperation for LogAddExpOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -122,19 +122,19 @@ impl LowerableOperation for LogAddExpOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let form = FloatExtremumForm::for_elementwise(lowering_context.target_platform());
+        let form = FloatExtremumForm::for_elementwise(context.target_platform());
         let value = lower_log_add_exp_to_mlir(
             left,
             right,
             &output_types[0],
             form,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         Ok(vec![value])
     }
@@ -143,7 +143,7 @@ impl LowerableOperation for LogAddExpOperation<ArrayType> {
 impl LowerableOperation for LogisticOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -155,15 +155,11 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
         let complex = output_type.data_type().is_complex();
         let narrow = !complex && !matches!(output_type.data_type(), DataType::F32 | DataType::F64);
         let working_type = if narrow { output_type.clone().with_data_type(DataType::F32) } else { output_type.clone() };
-        let working_tensor_type = working_type.lower(lowering_context.mlir_context(), lowering_context.location())?;
+        let working_tensor_type = working_type.lower(context.mlir_context(), context.location())?;
         let input = if narrow {
-            lowering_context
+            context
                 .block()
-                .append_operation(stable_hlo::convert(
-                    input_values[0],
-                    working_tensor_type,
-                    lowering_context.location(),
-                )?)?
+                .append_operation(stable_hlo::convert(input_values[0], working_tensor_type, context.location())?)?
                 .result(0)
                 .unwrap()
                 .as_ref()
@@ -176,9 +172,9 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
             data_type => data_type,
         });
         let real = if complex {
-            lowering_context
+            context
                 .block()
-                .append_operation(stable_hlo::real(input, lowering_context.location())?)?
+                .append_operation(stable_hlo::real(input, context.location())?)?
                 .result(0)
                 .unwrap()
                 .as_ref()
@@ -189,93 +185,89 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
             1.0,
             real,
             &part_type,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
         let zero = lower_exponential_constant_like(
             0.0,
             real,
             &part_type,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let nonnegative = lowering_context
+        let nonnegative = context
             .block()
             .append_operation(stable_hlo::compare(
                 real,
                 zero,
                 stable_hlo::ComparisonDirection::GreaterThanOrEqual,
                 stable_hlo::ComparisonType::Float,
-                lowering_context.location(),
+                context.location(),
             )?)?
             .result(0)
             .unwrap()
             .as_ref();
         let one = if complex {
-            lowering_context
+            context
                 .block()
-                .append_operation(stable_hlo::complex(one, zero, lowering_context.location())?)?
+                .append_operation(stable_hlo::complex(one, zero, context.location())?)?
                 .result(0)
                 .unwrap()
                 .as_ref()
         } else {
             one
         };
-        let negative_input = lowering_context
+        let negative_input = context
             .block()
-            .append_operation(stable_hlo::negate(input, lowering_context.location())?)?
+            .append_operation(stable_hlo::negate(input, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let exponential_input = lowering_context
+        let exponential_input = context
             .block()
-            .append_operation(stable_hlo::select(nonnegative, negative_input, input, lowering_context.location())?)?
+            .append_operation(stable_hlo::select(nonnegative, negative_input, input, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let exponential = lowering_context
+        let exponential = context
             .block()
-            .append_operation(stable_hlo::exponential(
-                exponential_input,
-                self.accuracy().lower(),
-                lowering_context.location(),
-            )?)?
+            .append_operation(stable_hlo::exponential(exponential_input, self.accuracy().lower(), context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let denominator = lowering_context
+        let denominator = context
             .block()
-            .append_operation(stable_hlo::add(one, exponential, lowering_context.location())?)?
+            .append_operation(stable_hlo::add(one, exponential, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let positive = lowering_context
+        let positive = context
             .block()
-            .append_operation(stable_hlo::divide(one, denominator, lowering_context.location())?)?
+            .append_operation(stable_hlo::divide(one, denominator, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let negative = lowering_context
+        let negative = context
             .block()
-            .append_operation(stable_hlo::divide(exponential, denominator, lowering_context.location())?)?
+            .append_operation(stable_hlo::divide(exponential, denominator, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
-        let output = lowering_context
+        let output = context
             .block()
-            .append_operation(stable_hlo::select(nonnegative, positive, negative, lowering_context.location())?)?
+            .append_operation(stable_hlo::select(nonnegative, positive, negative, context.location())?)?
             .result(0)
             .unwrap()
             .as_ref();
         Ok(vec![if narrow {
-            lowering_context
+            context
                 .block()
                 .append_operation(stable_hlo::convert(
                     output,
-                    output_type.lower(lowering_context.mlir_context(), lowering_context.location())?,
-                    lowering_context.location(),
+                    output_type.lower(context.mlir_context(), context.location())?,
+                    context.location(),
                 )?)?
                 .result(0)
                 .unwrap()

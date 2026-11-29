@@ -19,9 +19,9 @@ use ryft_pjrt::LoadedExecutable;
 use ryft_pjrt::protos::OpShardingType;
 
 use crate::arrays::host::validate_mesh_devices;
-use crate::compilation::CompilationError;
 use crate::compilation::options::Options;
 use crate::compilation::programs::LoweredProgram;
+use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::execution::validate_capture_reduction;
 use crate::lowering::programs::{CallTraversal, ProgramLoweringAnalysisExtension, RegionLoweringExtension};
 use crate::{
@@ -92,7 +92,7 @@ pub(super) fn apply_input_shardings<T>(
             reason: "external reference inputs do not support explicit input shardings".to_string(),
         }));
     }
-    apply_signature_shardings(inputs.iter_mut().map(input_type), Some(input_shardings), "input")
+    apply_signature_shardings(inputs.iter_mut().map(input_type), Some(input_shardings), ProgramBoundarySide::Input)
 }
 
 /// Returns the constant that a trace whose capture placement is `capture_placement` (refer to
@@ -323,7 +323,7 @@ pub(super) fn validate_output_shardings(output_types: &[Type], options: &Options
     };
     if output_shardings.len() != output_types.len() {
         return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-            kind: "output",
+            side: ProgramBoundarySide::Output,
             expected: output_types.len(),
             actual: output_shardings.len(),
         }));
@@ -358,14 +358,14 @@ pub(super) fn validate_output_shardings(output_types: &[Type], options: &Options
 pub(super) fn apply_signature_shardings<'t>(
     types: impl ExactSizeIterator<Item = &'t mut Type>,
     shardings: Option<&[Sharding]>,
-    kind: &'static str,
+    side: ProgramBoundarySide,
 ) -> Result<(), Error> {
     let Some(shardings) = shardings else {
         return Ok(());
     };
     if shardings.len() != types.len() {
         return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-            kind,
+            side,
             expected: types.len(),
             actual: shardings.len(),
         }));
@@ -409,21 +409,20 @@ pub(super) fn runtime_output_sharding(
     Ok(annotation.with_dimensions(dimensions)?)
 }
 
-/// Validates that `sharding`, the placement of the input or output `index` of kind `kind` (e.g., `"input"`) of an
-/// executable, splits every static extent of `array_type` evenly. The SPMD partitioner splits a dimension into shards
-/// of one size and pads the last ones, so an uneven split (e.g., five elements over two devices) makes the executable
-/// expect or return buffers other than the exact shards (i.e., `[3]` and `[2]`) that the runtime placement describes,
-/// which launching the executable or reconstructing its outputs would reject. A dimension is split into as many shards
-/// as the product of the sizes of the mesh axes that it is sharded along. The check applies to static extents of
-/// values with executable buffers. Statically shaped [`DataType::Zero`](ryft_core::DataType::Zero) values need no
-/// buffer, so their extents can split unevenly (e.g., a `Zero[5]` split into shards of lengths 3 and 2).
+/// Validates that `sharding` at the executable boundary `position` splits every static extent of `array_type` evenly.
+/// The SPMD partitioner splits a dimension into shards of one size and pads the last ones. An uneven split (e.g.,
+/// five elements over two devices) therefore makes the executable expect or return buffers other than the exact shards
+/// (i.e., `[3]` and `[2]`) that the runtime placement describes, which launching the executable or reconstructing its
+/// outputs would reject. The shard count is the product of the sizes of the mesh axes that shard the dimension.
+/// Statically shaped [`DataType::Zero`](ryft_core::DataType::Zero) values need no buffer, so their extents can split
+/// unevenly (e.g., a `Zero[5]` split into shards of lengths 3 and 2).
 ///
 /// # Errors
 ///
-/// Returns [`CompilationError::UnevenBoundarySharding`] for the first dimension whose static extent that number does not divide.
+/// Returns [`CompilationError::UnevenBoundarySharding`] for the first dimension whose static extent is not divisible
+/// by its shard count.
 pub(super) fn validate_even_sharding(
-    kind: &'static str,
-    index: usize,
+    position: ProgramBoundaryPosition,
     array_type: &ArrayType,
     sharding: &Sharding,
 ) -> Result<(), Error> {
@@ -439,8 +438,7 @@ pub(super) fn validate_even_sharding(
         let shard_count = axes.iter().filter_map(|axis| sharding.mesh().axis_size(axis)).product::<usize>();
         if extent % shard_count != 0 {
             return Err(Error::Compilation(CompilationError::UnevenBoundarySharding {
-                kind,
-                index,
+                position,
                 dimension,
                 extent: *extent,
                 shard_count,
@@ -569,7 +567,7 @@ pub(super) fn validate_placements(
                 {
                     return Err(Error::Compilation(CompilationError::CalleeMeshMismatch {
                         callee: call_mesh.clone(),
-                        mesh: mesh.clone(),
+                        program_mesh: mesh.clone(),
                     }));
                 }
                 if !use_shardy_partitioner && mesh.devices().len() > 1 {
@@ -620,7 +618,7 @@ pub(super) fn validate_placements(
                 Some(PlacementRequest::Device { device, .. }) if mesh.devices() != [*device] => {
                     return Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
                         device: *device,
-                        mesh: mesh.clone(),
+                        program_mesh: mesh.clone(),
                     }));
                 }
                 Some(PlacementRequest::Resolved(placement)) => {
@@ -630,7 +628,7 @@ pub(super) fn validate_placements(
                     {
                         return Err(Error::Compilation(CompilationError::PlacementMeshMismatch {
                             target: placement_mesh.clone(),
-                            mesh: mesh.clone(),
+                            program_mesh: mesh.clone(),
                         }));
                     }
                     // An unconstrained dimension is stored replicated, as at the boundary of a call.
@@ -805,7 +803,7 @@ mod tests {
             validate(Some("cpu")),
             Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
                 device: elsewhere,
-                mesh: mesh.clone()
+                program_mesh: mesh.clone()
             })
             .to_string()),
         );
@@ -838,7 +836,7 @@ mod tests {
         let error = place_error(devices[1], &mesh);
         assert!(matches!(
             &error,
-            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, mesh: program_mesh })
+            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, program_mesh })
                 if device == &devices[1] && program_mesh == &mesh,
         ));
         assert_eq!(
@@ -857,7 +855,7 @@ mod tests {
         let error = place_error(devices[0], &mesh);
         assert!(matches!(
             &error,
-            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, mesh: program_mesh })
+            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, program_mesh })
                 if device == &devices[0] && program_mesh == &mesh,
         ));
         assert_eq!(
@@ -943,7 +941,7 @@ mod tests {
         };
         let rejected = Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
             device: elsewhere,
-            mesh: mesh.clone(),
+            program_mesh: mesh.clone(),
         })
         .to_string());
         assert_eq!(validate(0, Some("cpu")), Ok(()));

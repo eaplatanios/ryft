@@ -10,15 +10,13 @@ use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation
 impl LowerableOperation for NotOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let result = lowering_context
-            .block()
-            .append_operation(stable_hlo::not(input_values[0], lowering_context.location())?)?;
+        let result = context.block().append_operation(stable_hlo::not(input_values[0], context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -26,7 +24,7 @@ impl LowerableOperation for NotOperation<ArrayType> {
 impl LowerableOperation for AndOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -35,14 +33,11 @@ impl LowerableOperation for AndOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result =
-            lowering_context
-                .block()
-                .append_operation(stable_hlo::and(left, right, lowering_context.location())?)?;
+        let result = context.block().append_operation(stable_hlo::and(left, right, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -50,7 +45,7 @@ impl LowerableOperation for AndOperation<ArrayType> {
 impl LowerableOperation for OrOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -59,14 +54,11 @@ impl LowerableOperation for OrOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result =
-            lowering_context
-                .block()
-                .append_operation(stable_hlo::or(left, right, lowering_context.location())?)?;
+        let result = context.block().append_operation(stable_hlo::or(left, right, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }
@@ -74,7 +66,7 @@ impl LowerableOperation for OrOperation<ArrayType> {
 impl LowerableOperation for XorOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -83,14 +75,11 @@ impl LowerableOperation for XorOperation<ArrayType> {
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
             output_types,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
-        let result =
-            lowering_context
-                .block()
-                .append_operation(stable_hlo::xor(left, right, lowering_context.location())?)?;
+        let result = context.block().append_operation(stable_hlo::xor(left, right, context.location())?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
 }

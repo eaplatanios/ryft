@@ -28,14 +28,14 @@ use crate::{
 impl LowerableOperation for DimensionSizeOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
+        let location = context.location();
+        let block = &mut context.block();
         let [input] = input_values else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: input_values.len() }.into());
         };
@@ -54,20 +54,20 @@ impl LowerableOperation for DimensionSizeOperation {
 impl LowerableOperation for DimensionFromScalarOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        let context = lowering_context.mlir_context();
-        let location = lowering_context.location();
-        let block = &mut lowering_context.block();
-        let effect_tokens = lowering_context.effect_tokens_mut();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let block = &mut context.block();
+        let effect_tokens = context.effect_tokens_mut();
         let [input] = input_values else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: input_values.len() }.into());
         };
-        let i64_type = ArrayType::scalar(DataType::I64).lower(context, location)?;
+        let i64_type = ArrayType::scalar(DataType::I64).lower(mlir_context, location)?;
         let converted = block.append_operation(stable_hlo::convert(*input, i64_type, location)?)?;
         let converted = converted.result(0).unwrap().as_ref();
         let bounds = self.output_type().bounds();
@@ -87,22 +87,33 @@ impl LowerableOperation for DimensionFromScalarOperation {
             }
             None => at_least_lower,
         };
-        let backend_config = context.dictionary_attribute(&[
-            context.named_attribute(context.identifier(ASSERT_ACTOR_ATTRIBUTE), context.string_attribute(self.name())),
-            context.named_attribute(
-                context.identifier(ASSERT_KIND_ATTRIBUTE),
-                context.string_attribute(ASSERT_BOUNDS_KIND),
+        let backend_config = mlir_context.dictionary_attribute(&[
+            mlir_context.named_attribute(
+                mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                mlir_context.string_attribute(self.name()),
             ),
-            context.named_attribute(
-                context.identifier(ASSERT_LEFT_ATTRIBUTE),
-                context.string_attribute(self.output_type().dimension().to_string().as_str()),
+            mlir_context.named_attribute(
+                mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                mlir_context.string_attribute(ASSERT_BOUNDS_KIND),
             ),
-            context.named_attribute(
-                context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                context.string_attribute(bounds.to_string().as_str()),
+            mlir_context.named_attribute(
+                mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
+                mlir_context.string_attribute(self.output_type().dimension().to_string().as_str()),
+            ),
+            mlir_context.named_attribute(
+                mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
+                mlir_context.string_attribute(bounds.to_string().as_str()),
             ),
         ]);
-        lower_assertion_custom_call(predicate, &[converted], backend_config, effect_tokens, block, context, location)?;
+        lower_assertion_custom_call(
+            predicate,
+            &[converted],
+            backend_config,
+            effect_tokens,
+            block,
+            mlir_context,
+            location,
+        )?;
         Ok(vec![converted])
     }
 }
@@ -110,12 +121,12 @@ impl LowerableOperation for DimensionFromScalarOperation {
 impl LowerableOperation for DimensionToScalarOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (lowering_context, input_types, output_types);
+        let _ = (context, input_types, output_types);
         let [input] = input_values else {
             return Err(ProgramError::InvalidInputCount { expected: 1, actual: input_values.len() }.into());
         };
@@ -126,7 +137,7 @@ impl LowerableOperation for DimensionToScalarOperation {
 impl LowerableOperation for ConstantOperation<DimensionValue> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
@@ -135,124 +146,124 @@ impl LowerableOperation for ConstantOperation<DimensionValue> {
         if !input_values.is_empty() {
             return Err(ProgramError::InvalidInputCount { expected: 0, actual: input_values.len() }.into());
         }
-        Ok(vec![self.value().lower(&mut lowering_context.block(), lowering_context.location())?])
+        Ok(vec![self.value().lower(&mut context.block(), context.location())?])
     }
 }
 
 impl LowerableOperation for DimensionMaxOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Max(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Max(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionMinOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Min(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Min(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionAddOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Add(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Add(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionSubOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Sub(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Sub(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for SaturatingSubOperation<DimensionType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::SaturatingSub(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::SaturatingSub(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionMulOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Mul(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Mul(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionDivOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Div(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Div(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionRemOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Rem(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Rem(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 
 impl LowerableOperation for DimensionPowOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        (DimensionOperation::Pow(self.clone())).lower_arithmetic(lowering_context, input_values, input_types)
+        (DimensionOperation::Pow(self.clone())).lower_arithmetic(context, input_values, input_types)
     }
 }
 

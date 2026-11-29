@@ -105,7 +105,7 @@ impl AxisIndexOperationLoweringExtension for AxisIndexOperation {
 impl LowerableOperation for AxisIndexOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
         output_types: &[ArrayType],
@@ -113,7 +113,7 @@ impl LowerableOperation for AxisIndexOperation {
         let _ = input_types;
         check_count!("input", input_values, 0, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        if let Some(boundary) = lowering_context.manual_axis_region(self.axis_name()) {
+        if let Some(boundary) = context.manual_axis_region(self.axis_name()) {
             if boundary.checks_manual_variation() && self.mesh().is_none() {
                 return Err(ProgramError::MalformedProgram(
                     "`axis_index` requires mesh metadata inside a manual region".to_string(),
@@ -127,12 +127,8 @@ impl LowerableOperation for AxisIndexOperation {
                 .into());
             }
         }
-        let result = self.lower_to_coordinate(
-            lowering_context,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
-        )?;
+        let result =
+            self.lower_to_coordinate(context, &mut context.block(), context.mlir_context(), context.location())?;
         Ok(vec![result])
     }
 }
