@@ -104,11 +104,16 @@ mod tests {
                   func.func @main(%arg0: tensor<4x2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}, {"y"}]>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}], replicated={"y"}>}) {
                     %0 = sdy.sharding_constraint %arg0 <@mesh, [{?}, {"y", ?}]> : tensor<4x2xf32>
                     %1 = stablehlo.sine %0 : tensor<4x2xf32>
-                    %2 = stablehlo.add %1, %1 : tensor<4x2xf32>
-                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-                    %3 = stablehlo.reduce(%2 init: %cst) applies stablehlo.add across dimensions = [1] : (tensor<4x2xf32>, tensor<f32>) -> tensor<4xf32>
-                    %4 = sdy.sharding_constraint %3 <@mesh, [{"x"}], replicated={"y"}> : tensor<4xf32>
-                    return %4 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %2 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4x2xf32>
+                    %3 = stablehlo.abs %0 : tensor<4x2xf32>
+                    %4 = stablehlo.compare LT, %3, %2, FLOAT : (tensor<4x2xf32>, tensor<4x2xf32>) -> tensor<4x2xi1>
+                    %5 = stablehlo.select %4, %0, %1 : tensor<4x2xi1>, tensor<4x2xf32>
+                    %6 = stablehlo.add %5, %5 : tensor<4x2xf32>
+                    %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %7 = stablehlo.reduce(%6 init: %cst_0) applies stablehlo.add across dimensions = [1] : (tensor<4x2xf32>, tensor<f32>) -> tensor<4xf32>
+                    %8 = sdy.sharding_constraint %7 <@mesh, [{"x"}], replicated={"y"}> : tensor<4xf32>
+                    return %8 : tensor<4xf32>
                   }
                 }
             "#},

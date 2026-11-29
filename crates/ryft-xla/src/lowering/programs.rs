@@ -5058,8 +5058,13 @@ mod tests {
                   func.func @main(%arg0: tensor<8xf32>) -> \
                         (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<8xf32>
-                    %1 = sdy.sharding_constraint %0 <@mesh, [{\"x\"}]> : tensor<8xf32>
-                    return %1 : tensor<8xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<8xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<8xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<8xi1>, tensor<8xf32>
+                    %5 = sdy.sharding_constraint %4 <@mesh, [{\"x\"}]> : tensor<8xf32>
+                    return %5 : tensor<8xf32>
                   }
                 }
             "},
@@ -5092,6 +5097,7 @@ mod tests {
         let sum = body.add_instruction(AddOperation::new(), vec![], vec![item, offset], None).unwrap()[0];
         let body: FlatProgram<Session> = body.build(vec![sum], vec![Placeholder; 3], vec![Placeholder]).unwrap();
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
+
         // The public input establishes the symbolic width used by the retained array.
         builder.add_input(width_type.clone().into());
         let region = builder.import_region(body.entry_region_ref());
@@ -6037,7 +6043,12 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<i32>) -> tensor<4xf32> {
                     %0 = stablehlo.sine %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
                   }
                 }
             "},
@@ -6267,8 +6278,13 @@ mod tests {
                   func.func @main(%arg0: tensor<8xf32>) -> \
                         (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<8xf32>
-                    %1 = sdy.sharding_constraint %0 <@mesh, [{\"x\"}]> : tensor<8xf32>
-                    return %1 : tensor<8xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<8xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<8xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<8xi1>, tensor<8xf32>
+                    %5 = sdy.sharding_constraint %4 <@mesh, [{\"x\"}]> : tensor<8xf32>
+                    return %5 : tensor<8xf32>
                   }
                 }
             "},
@@ -6415,8 +6431,12 @@ mod tests {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>) -> tensor<f64> {
                     %0 = stablehlo.multiply %arg0, %arg1 : tensor<f64>
                     %1 = stablehlo.sine %arg0 : tensor<f64>
-                    %2 = stablehlo.add %0, %1 : tensor<f64>
-                    return %2 : tensor<f64>
+                    %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
+                    %2 = stablehlo.abs %arg0 : tensor<f64>
+                    %3 = stablehlo.compare LT, %2, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                    %4 = stablehlo.select %3, %arg0, %1 : tensor<i1>, tensor<f64>
+                    %5 = stablehlo.add %0, %4 : tensor<f64>
+                    return %5 : tensor<f64>
                   }
                 }
             "#},
@@ -6617,15 +6637,20 @@ mod tests {
                       %3 = stablehlo.negate %2 : tensor<4x4xf32>
                       %4 = stablehlo.cosine %3 : tensor<4x4xf32>
                       %5 = stablehlo.sine %4 : tensor<4x4xf32>
-                      %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+                      %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
                       %6 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4x4xf32>
-                      %7 = sdy.sharding_constraint %6 <@mesh, [{}, {}]> : tensor<4x4xf32>
-                      %8 = stablehlo.multiply %5, %7 : tensor<4x4xf32>
-                      %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-                      %9 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f32>) -> tensor<4x4xf32>
-                      %10 = sdy.sharding_constraint %9 <@mesh, [{}, {}]> : tensor<4x4xf32>
-                      %11 = stablehlo.add %8, %10 : tensor<4x4xf32>
-                      sdy.return %11 : tensor<4x4xf32>
+                      %7 = stablehlo.abs %4 : tensor<4x4xf32>
+                      %8 = stablehlo.compare LT, %7, %6, FLOAT : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xi1>
+                      %9 = stablehlo.select %8, %4, %5 : tensor<4x4xi1>, tensor<4x4xf32>
+                      %cst_0 = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+                      %10 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f32>) -> tensor<4x4xf32>
+                      %11 = sdy.sharding_constraint %10 <@mesh, [{}, {}]> : tensor<4x4xf32>
+                      %12 = stablehlo.multiply %9, %11 : tensor<4x4xf32>
+                      %cst_1 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                      %13 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f32>) -> tensor<4x4xf32>
+                      %14 = sdy.sharding_constraint %13 <@mesh, [{}, {}]> : tensor<4x4xf32>
+                      %15 = stablehlo.add %12, %14 : tensor<4x4xf32>
+                      sdy.return %15 : tensor<4x4xf32>
                     } : (tensor<4x4xf32>) -> tensor<8x4xf32>
                     return %0 : tensor<8x4xf32>
                   }
@@ -7132,7 +7157,12 @@ mod tests {
                   func.func @main(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) -> \
                         (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<8xf32>
-                    return %0 : tensor<8xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<8xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<8xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<8xi1>, tensor<8xf32>
+                    return %4 : tensor<8xf32>
                   }
                 }
             "},
@@ -7143,7 +7173,12 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
                     %0 = stablehlo.sine %arg0 : tensor<8xf32>
-                    return %0 : tensor<8xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<8xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<8xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<8xi1>, tensor<8xf32>
+                    return %4 : tensor<8xf32>
                   }
                 }
             "},

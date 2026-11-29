@@ -30,69 +30,16 @@ impl LowerableOperation for CumulativeOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
         check_count!("output", output_types, 1, ProgramError);
-        let value = self.kind().lower(
-            self.axis(),
-            self.reverse(),
-            input_values[0],
-            &output_types[0],
-            context.target_platform(),
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
-        Ok(vec![value])
-    }
-}
+        let kind = self.kind();
+        let axis = self.axis();
+        let reverse = self.reverse();
+        let input_value = input_values[0];
+        let output_array_type = &output_types[0];
+        let target_platform = context.target_platform();
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
 
-/// Lowering of cumulative operations of a [`CumulativeKind`] to StableHLO.
-trait CumulativeKindLoweringExtension {
-    /// Lowers one prefix scan dispatch to a `stablehlo.reduce_window` whose window spans the whole scanned axis.
-    ///
-    /// The window has extent `n` along the scanned axis and extent one everywhere else, and the scan direction is
-    /// expressed purely through the padding of that axis. A forward scan pads `(n - 1, 0)` so that output position `i`
-    /// covers input positions `0..=i`, and a reverse scan pads `(0, n - 1)` so that it covers `i..n`. The reducer body
-    /// and the initial value come from the scan's [`CumulativeKind`], whose identity is what makes the padded positions
-    /// inert.
-    ///
-    /// The window form looks quadratic, but it is the same emission JAX's `cumred_reduce_window_impl` produces, and
-    /// XLA's `TryOptimizeAssociativeScan` rewriter recognizes the shape of a window over the full prefix and rewrites
-    /// it into a tree of strided `reduce-window`s with logarithmic depth. On the pinned XLA version, the rewriter
-    /// matches both the forward and the reverse padding, as observed in the optimized HLO of a CUDA compilation.
-    ///
-    /// On GPU targets (i.e., when `target_platform` is `"cuda"` or `"rocm"`), a forward [`CumulativeKind::Sum`] over a
-    /// statically shaped real numeric input lowers to a
-    /// [`chlo.scan`](https://openxla.org/stablehlo/generated/chlo#chloscan_chloscanop) instead, which is what JAX's
-    /// `_cumred_gpu_lowering` emits. The scan carries one running sum per row of the unscanned axes, seeded with the
-    /// sum identity, and its body adds each slice to that carry. Reverse, Boolean, and complex sums keep the window
-    /// form, as they do in JAX. XLA imports the scan as an associative HLO `scan`, which leaves the choice of a scan
-    /// implementation to the GPU backend. The pinned XLA version has no dedicated prefix sum kernel (e.g., one backed
-    /// by CUB) and expands it into the same `reduce-window` tree with logarithmic depth as the window form.
-    fn lower<'b, 'c: 'b, 't: 'c>(
-        self,
-        axis: usize,
-        reverse: bool,
-        input_value: ValueRef<'b, 'c, 't>,
-        output_array_type: &ArrayType,
-        target_platform: Option<&str>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
-}
-
-impl CumulativeKindLoweringExtension for CumulativeKind {
-    #[allow(clippy::too_many_arguments)]
-    fn lower<'b, 'c: 'b, 't: 'c>(
-        self,
-        axis: usize,
-        reverse: bool,
-        input_value: ValueRef<'b, 'c, 't>,
-        output_array_type: &ArrayType,
-        target_platform: Option<&str>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
         // The scanned extent is static by construction, because `ryft-core` type inference rejects a dynamic scanned
         // axis, so a dynamic extent here means the staged program bypassed that rule.
         let extent = match output_array_type.shape().dimensions().get(axis) {
@@ -101,22 +48,25 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: CUMULATIVE_OPERATION_NAME.to_string(),
                     reason: format!(
-                        "`{CUMULATIVE_OPERATION_NAME}` with kind `{self}` over dynamically sized axis {axis}"
+                        "`{CUMULATIVE_OPERATION_NAME}` with kind `{kind}` over dynamically sized axis {axis}"
                     ),
                 }));
             }
         };
         // An empty scanned axis accumulates nothing, and a window with zero extent is not a valid `reduce_window`.
         if extent == 0 {
-            return Ok(input_value);
+            return Ok(vec![input_value]);
         }
         let element_type = output_array_type.data_type();
         // A structural zero has no payload and both its prefix sums and products stay zero. In particular, its
         // product must not construct a multiplicative identity, which this element type cannot represent.
         if element_type == DataType::Zero {
-            return Ok(input_value);
+            return Ok(vec![input_value]);
         }
-        if self == CumulativeKind::Sum
+        // JAX's GPU lowering uses `chlo.scan` for forward sums of statically shaped real arrays. The pinned XLA
+        // version imports it as an associative scan and lowers it to a logarithmic tree of reductions.
+        // Reverse, Boolean, and complex sums use the window path below.
+        if kind == CumulativeKind::Sum
             && !reverse
             && matches!(target_platform, Some("cuda" | "rocm"))
             && element_type.is_real()
@@ -162,22 +112,22 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
                 body_region,
                 location,
             )?)?;
-            return Ok(scan.result(0).unwrap().as_ref());
+            return Ok(vec![scan.result(0).unwrap().as_ref()]);
         }
         // Rounded pairwise identities stay neutral in any binary tree, independent of the window extent.
-        if matches!(self, CumulativeKind::LogSumExp) && matches!(element_type, DataType::F8E8M0FNU | DataType::F6E2M3FN)
+        if matches!(kind, CumulativeKind::LogSumExp) && matches!(element_type, DataType::F8E8M0FNU | DataType::F6E2M3FN)
         {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: CUMULATIVE_OPERATION_NAME.to_string(),
                 reason: format!(
-                    "`{CUMULATIVE_OPERATION_NAME}` with kind `{self}` over `{element_type}`, whose lowest value is not a \
+                    "`{CUMULATIVE_OPERATION_NAME}` with kind `{kind}` over `{element_type}`, whose lowest value is not a \
                      `log_add_exp` identity",
                 ),
             }));
         }
         // A finite log-sum-exp identity is neutral only after rounding each pair. GPU float normalization can widen
         // the reducer and remove those conversions, so carry the narrow encodings as integers through the window.
-        let carrier_type = match (self, target_platform, element_type) {
+        let carrier_type = match (kind, target_platform, element_type) {
             (CumulativeKind::LogSumExp, Some("cuda" | "rocm"), DataType::F4E2M1FN) => Some(DataType::U4),
             (
                 CumulativeKind::LogSumExp,
@@ -186,7 +136,7 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
             ) => Some(DataType::U8),
             _ => None,
         };
-        let initial_value = build_cumulative_initial_value(self, element_type, block, mlir_context, location)?;
+        let initial_value = build_cumulative_initial_value(kind, element_type, block, mlir_context, location)?;
         let (input_value, initial_value) = if let Some(carrier_type) = carrier_type {
             let input_type = output_array_type.clone().with_data_type(carrier_type).lower(mlir_context, location)?;
             let initial_type = ArrayType::scalar(carrier_type).lower(mlir_context, location)?;
@@ -197,8 +147,11 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
         } else {
             (input_value, initial_value)
         };
-        let body_region = build_cumulative_body_region(self, element_type, carrier_type, mlir_context, location)?;
+        let body_region = build_cumulative_body_region(kind, element_type, carrier_type, mlir_context, location)?;
         let rank = output_array_type.rank();
+        // Use JAX's full-width window, padding one end to cover prefixes or suffixes. The reducer's identity makes
+        // that padding inert. XLA's `TryOptimizeAssociativeScan` recognizes both padding directions and rewrites
+        // the windows into a logarithmic tree of strided reductions.
         let mut window_dimensions = vec![1; rank];
         window_dimensions[axis] = extent;
         let mut padding = vec![(0, 0); rank];
@@ -221,12 +174,14 @@ impl CumulativeKindLoweringExtension for CumulativeKind {
         if carrier_type.is_some() {
             let output_type = output_array_type.lower(mlir_context, location)?;
             let result = block.append_operation(stable_hlo::bitcast_convert(result, output_type, location)?)?;
-            return Ok(result.result(0).unwrap().as_ref());
+            return Ok(vec![result.result(0).unwrap().as_ref()]);
         }
-        match self == CumulativeKind::LogSumExp && element_type.is_complex() {
-            true => lower_principal_phase(result, output_array_type, block, location),
-            false => Ok(result),
-        }
+        let result = if kind == CumulativeKind::LogSumExp && element_type.is_complex() {
+            lower_principal_phase(result, output_array_type, block, location)?
+        } else {
+            result
+        };
+        Ok(vec![result])
     }
 }
 

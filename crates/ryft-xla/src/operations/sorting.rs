@@ -1,7 +1,7 @@
 use ryft_core::{ArrayType, DataType, ProgramError, SORT_OPERATION_NAME, SortDirection, SortOperation, SortOrdering};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Region, Value as MlirValue,
+    Block, BlockRef, LocationRef, Operation as MlirOperation, Region, Value as MlirValue,
     ValueRef,
 };
 
@@ -18,51 +18,15 @@ impl LowerableOperation for SortOperation {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
-        self.lower_to_mlir(input_values, output_types, &mut context.block(), context.mlir_context(), context.location())
-    }
-}
-
-/// Lowering of a [`SortOperation`] for its values.
-trait SortOperationLoweringExtension {
-    /// Lowers one sort instruction to a `stablehlo.sort` with a synthesized comparator region. The region takes two
-    /// scalar block arguments per operand and compares the first `key_count` operand pairs lexicographically with the
-    /// sort's direction (i.e., `LT` for ascending and `GT` for descending), so that the operands that are not keys ride
-    /// along as passengers. Each key contributes one comparison component, except for complex keys, which contribute
-    /// their real part followed by their imaginary part. For components `0..N`, the synthesized result is `cmp_0 OR
-    /// (eq_0 AND (cmp_1 OR (eq_1 AND … cmp_{N-1})))`, built right to left, where `cmp_i` is the direction comparison of
-    /// component pair `i` and `eq_i` its equality comparison. Each component derives its own comparison type from its
-    /// data type. Floating-point components compare with `TOTALORDER` semantics for both the direction and the equality
-    /// comparison, so that NaN ties fall through deterministically. Boolean and unsigned integer components compare
-    /// `UNSIGNED`, and signed integer components compare `SIGNED`. Under [`SortOrdering::Canonical`], every
-    /// floating-point component is first canonicalized exactly like JAX's `lax.sort` comparator does it (i.e.,
-    /// `select(x == 0, 0, x)` followed by `select(x != x, NaN, ·)`), so that signed zeros and all NaNs compare equal.
-    /// Each step is omitted for data types that cannot need it, which are those that have no negative zero or a single
-    /// NaN encoding. The emitted sort is always stable, which is what routes ranking ties to the lowest index.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl SortOperationLoweringExtension for SortOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let mlir_context = context.mlir_context();
+        let location = context.location();
         if output_types.is_empty() {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!("`{SORT_OPERATION_NAME}` needs at least one input"),
             }
             .into());
         }
+        // The comparator receives two scalars per input. Only the key prefix contributes to its result.
         let mut comparator_arguments = Vec::with_capacity(2 * output_types.len());
         for output_type in output_types {
             let scalar_type = (ArrayType::scalar(output_type.data_type())).lower(mlir_context, location)?;
@@ -165,8 +129,10 @@ impl SortOperationLoweringExtension for SortOperation {
         // A `SortOperation` always carries at least one key, so the chain is never empty.
         let compared = compared.unwrap();
         comparator_block.append_operation(stable_hlo::r#return(&[compared], location)?)?;
-        let sorted =
-            block.append_operation(stable_hlo::sort(input_values, self.axis(), true, comparator, location)?)?;
+        // A stable sort keeps tied inputs in their original order.
+        let sorted = context
+            .block()
+            .append_operation(stable_hlo::sort(input_values, self.axis(), true, comparator, location)?)?;
         Ok((0..output_types.len()).map(|index| sorted.result(index).unwrap().as_ref()).collect())
     }
 }
@@ -233,9 +199,10 @@ mod tests {
     use indoc::indoc;
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Dimension, Error as CoreError, Placeholder, Shape, Sort, TopK};
-    use ryft_mlir::Location;
+    use ryft_core::{Array, Dimension, Placeholder, Shape, Sort, TopK};
+    use ryft_mlir::{Context as MlirContext, Location};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
@@ -536,18 +503,18 @@ mod tests {
     }
 
     #[test]
-    fn test_sort_operation_lower_to_mlir_without_inputs() {
+    fn test_sort_operation_lower_without_inputs() {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let mut region = context.region();
-        let mut block = region.append_block(context.block_with_no_arguments()).unwrap();
-        assert!(matches!(
-            SortOperation::new(0, SortDirection::Ascending).lower_to_mlir(&[], &[], &mut block, &context, location),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::UnsupportedOperation { message })
-                    if message == "`sort` needs at least one input",
-            ),
-        ));
+        let block = context.block_with_no_arguments();
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let error = SortOperation::new(0, SortDirection::Ascending)
+            .lower(&mut lowering_context, &[], &[], &[])
+            .unwrap_err();
+        assert_eq!(
+            error,
+            Error::from(ProgramError::UnsupportedOperation { message: "`sort` needs at least one input".to_string() }),
+        );
     }
 }

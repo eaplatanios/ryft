@@ -1707,7 +1707,7 @@ macro_rules! impl_floating_point_array_element_for_real_floating_point_types {
             <$type>::to_f32,
             |value| Ok(<$type>::from_f32(value)),
             <$type>::to_f64,
-            |value| Ok(<$type>::from_f64(value)),
+            |value| Ok(<$type>::from_f64(half_conversion_input(value))),
         );
     };
 
@@ -4104,6 +4104,10 @@ mod tests {
         assert_eq!(RealFloatingPointArrayElement::erf(6.5f64), Ok(1.0));
         assert_eq!(RealFloatingPointArrayElement::erf(-6.5f64), Ok(-1.0));
         assert_eq!(RealFloatingPointArrayElement::erf(-1.0f32), Ok(-0.8427008));
+
+        // The exact value lies just above the midpoint of two `BF16` values, by less than the mantissa bits that the
+        // narrowing conversion of the `half` crate inspects.
+        assert_eq!(RealFloatingPointArrayElement::erf(bf16::from_bits(0x3a5e))?.to_bits(), 0x3a7b);
         Ok(())
     }
 

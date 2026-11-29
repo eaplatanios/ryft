@@ -21,7 +21,7 @@ pub(super) trait AxisIndexOperationLoweringExtension {
     ///
     /// Devices are linearized row-major over the mesh axes, which is the same linearization that
     /// [`LoweringContext::mesh_axis_replica_groups`] uses for the replica groups of collectives such as
-    /// [`lower_to_all_reduce`](crate::operations::collectives::parallel_reduce::ParallelReduceOperationLoweringExtension::lower_to_all_reduce).
+    /// [`ParallelReduceOperation`](ryft_core::ParallelReduceOperation).
     /// The coordinate along the named axis is therefore `(partition_id / stride) % size`, where `stride` is the product
     /// of the mesh axis sizes after the named axis and `size` is the named axis's size. `partition_id` yields the
     /// executing device's linear id, which is converted to `u64`, and the coordinate arithmetic is emitted as scalar

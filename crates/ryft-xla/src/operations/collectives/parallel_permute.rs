@@ -1,7 +1,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, Operation, ParallelPermuteOperation};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
+use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
@@ -32,44 +32,21 @@ impl LowerableOperation for ParallelPermuteOperation {
                 operation.infer_output_types(input_types, &[])
             },
         )?;
-        self.lower_to_mlir(context, input_values[0], &mut context.block(), context.location())
-    }
-}
 
-/// Lowering of a [`ParallelPermuteOperation`] for one value.
-trait ParallelPermuteOperationLoweringExtension {
-    /// Lowers one traced `parallel_permute` to a channeled `stablehlo.collective_permute`, expanding the axis-local
-    /// `(source, target)` pairs to global device pairs across the named mesh axis's replica groups.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl ParallelPermuteOperationLoweringExtension for ParallelPermuteOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let (replica_groups, _) = lowering_context.replica_groups(self.axes(), self.axis_size(), None)?;
+        // Expand axis-local source and target pairs to global device IDs in each replica group.
+        let (replica_groups, _) = context.replica_groups(self.axes(), self.axis_size(), None)?;
         let mut source_target_pairs = Vec::with_capacity(replica_groups.len() * self.source_target_pairs().len());
         for group in &replica_groups {
             for (source, target) in self.source_target_pairs() {
                 source_target_pairs.push((group[*source], group[*target]));
             }
         }
-        let result = block.append_operation(stable_hlo::collective_permute(
-            input_value,
+        let result = context.block().append_operation(stable_hlo::collective_permute(
+            input_values[0],
             source_target_pairs.as_slice(),
-            Some(lowering_context.allocate_channel_id()),
+            Some(context.allocate_channel_id()),
             Some(stable_hlo::ChannelHandleType::DeviceToDevice),
-            location,
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }

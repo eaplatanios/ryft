@@ -4,12 +4,8 @@ use ryft_core::{
     TypeError,
 };
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, Location, LocationRef, Operation as MlirOperation, Value as MlirValue,
-    ValueRef,
-};
+use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_PAD_KIND,
@@ -64,12 +60,35 @@ impl LowerableOperation for PadOperation<Type> {
             );
         }
         if self.effects().classes().contains(EffectClass::OrderedAssertion) {
+            // The host checks each pad extent with wide arithmetic before native dimension narrowing.
             for axis in 0..output_type.rank() {
                 let input_extent = input_values[0].widen_dimension_to_i64(axis, block, location)?;
-                self.lower_extent_assertion(
-                    axis,
-                    input_extent,
-                    input_values[axis + 2],
+                let output_extent = input_values[axis + 2];
+                let predicate = lower_deliberately_false_assertion_predicate(output_extent, block, location)?;
+                let detail = format!(
+                    "{axis}:{}:{}:{}",
+                    self.edge_padding_low()[axis],
+                    self.edge_padding_high()[axis],
+                    self.interior_padding()[axis],
+                );
+                let backend_configuration = mlir_context.dictionary_attribute(&[
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                        mlir_context.string_attribute("pad"),
+                    ),
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                        mlir_context.string_attribute(ASSERT_PAD_KIND),
+                    ),
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
+                        mlir_context.string_attribute(detail.as_str()),
+                    ),
+                ]);
+                lower_assertion_custom_call(
+                    predicate,
+                    &[input_extent, output_extent],
+                    backend_configuration,
                     effect_tokens,
                     block,
                     mlir_context,
@@ -303,65 +322,6 @@ fn validate_pad_interior_padding(value: usize) -> Result<(), Error> {
     i64::try_from(value).map(|_| ()).map_err(|_| Error::SizeLimitExceeded {
         message: format!("`pad` interior amount {value} exceeds StableHLO maximum {}", i64::MAX),
     })
-}
-
-/// Lowering of the runtime checks of an array IR [`PadOperation`].
-trait PadOperationAssertionLoweringExtension {
-    /// Checks the padding of a [`PadOperation`] along `axis` against the actual `input` and `output` extents using wide
-    /// host arithmetic before native dimension narrowing.
-    fn lower_extent_assertion<'b, 'c: 'b, 't: 'c>(
-        &self,
-        axis: usize,
-        input: ValueRef<'b, 'c, 't>,
-        output: ValueRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<(), Error>;
-}
-
-impl PadOperationAssertionLoweringExtension for PadOperation<Type> {
-    #[allow(clippy::too_many_arguments)]
-    fn lower_extent_assertion<'b, 'c: 'b, 't: 'c>(
-        &self,
-        axis: usize,
-        input: ValueRef<'b, 'c, 't>,
-        output: ValueRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<(), Error> {
-        let predicate = lower_deliberately_false_assertion_predicate(output, block, location)?;
-        let detail = format!(
-            "{axis}:{}:{}:{}",
-            self.edge_padding_low()[axis],
-            self.edge_padding_high()[axis],
-            self.interior_padding()[axis],
-        );
-        let backend_configuration = mlir_context.dictionary_attribute(&[
-            mlir_context
-                .named_attribute(mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE), mlir_context.string_attribute("pad")),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                mlir_context.string_attribute(ASSERT_PAD_KIND),
-            ),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                mlir_context.string_attribute(detail.as_str()),
-            ),
-        ]);
-        lower_assertion_custom_call(
-            predicate,
-            &[input, output],
-            backend_configuration,
-            effect_tokens,
-            block,
-            mlir_context,
-            location,
-        )
-    }
 }
 
 #[cfg(test)]

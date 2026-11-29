@@ -1,10 +1,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, Operation, ParallelReduceOperation, ProgramError, ReductionKind, UnreducedKind};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Region, Value as MlirValue,
-    ValueRef,
-};
+use ryft_mlir::{Block, Operation as MlirOperation, Region, Value as MlirValue, ValueRef};
 
 use crate::arrays::host::{ReductionChange, compiled_reduction_rejection};
 use crate::operations::collectives::CollectiveLoweringExtension;
@@ -12,63 +9,56 @@ use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringConte
 
 // TODO(eaplatanios): Review this module.
 
-/// Lowering of a [`ParallelReduceOperation`] for one value.
-pub(crate) trait ParallelReduceOperationLoweringExtension {
-    /// Lowers one [`ParallelReduceOperation`] inside a `sdy.manual_computation` region to a `stablehlo.all_reduce` over
-    /// the device mesh axis the collective names.
-    ///
-    /// The replica groups are the dense global device-id groups that
-    /// [`LoweringContext::mesh_axis_replica_groups`] derives from the mesh's row-major device linearization,
-    /// or, when the collective records explicit logical participant groups, those groups expanded inside every fixed
-    /// coordinate of the mesh's other axes without reordering either the groups or their members. The emitted operation
-    /// carries a module-unique channel id with a device-to-device channel type and `use_global_device_ids`, the
-    /// standard SPMD emission for cross-partition collectives.
-    ///
-    /// Each kind combines with the single StableHLO operation of its reduction (i.e., `add` for `Sum` and `Mean`,
-    /// `multiply` for `Product`, `maximum` and `minimum` for `Max` and `Min`, and `or` and `and` for `Any` and `All`),
-    /// and a `Mean` then divides the all-reduced sum by the effective group size. Unlike the `stablehlo.reduce`
-    /// lowering, the combiner never needs a guard for an identity element because an all-reduce combines only its
-    /// participants' values, and it must stay a single operation because XLA backends implement all-reduce only for the
-    /// combiners that they recognize. Floating-point extrema therefore follow the backend's native `maximum` and
-    /// `minimum`, as `jax.lax.pmax` and `jax.lax.pmin` do, so their NaN and signed-zero behavior is backend-defined.
-    /// The combiner also takes the input element type, without the conversion to `f32` that [`ReductionKind::Sum`]
-    /// documents for narrower floating-point `reduce` inputs, so that, e.g., `bf16` gradient all-reduces keep their
-    /// communication volume. How precisely the backend then accumulates is its own choice: the CPU plugin accumulates
-    /// `bf16` sums in `f32` and the sums of the narrower formats in `f16`, in ascending order of the participants
-    /// (refer to the section on pending reductions of [`crate::arrays::host`]), so a sum of `f16` and narrower values
-    /// can differ from a `reduce` of the same values. A `LogSumExp` has no single combiner and is rejected, because the
-    /// [`ParallelReduce`](ryft_core::ParallelReduce) capability composes it from a mesh maximum and a mesh sum instead.
-    /// A sum, mean, maximum, or minimum of a data type for which the all-reduce of XLA does not compute what the data
-    /// type means (e.g., one-bit integers, which XLA adds as predicates) is rejected as well, by the rule that every
-    /// collective that reduces shares (refer to [`compiled_reduction_rejection`]), because the result would be another
-    /// number or the compilation would fail or abort the process. A collective lowered outside any manual region, or
-    /// naming an axis the innermost region does not bind as a manual mesh axis, is an error. A recorded mesh must have
-    /// the topology of the binding region's mesh and make the same axes manual (i.e., satisfy
-    /// [`LogicalMesh::has_same_manual_axes`](ryft_core::LogicalMesh::has_same_manual_axes)), so that `auto_axes` and
-    /// `explicit_axes` may retype the region's free axes, and the replica groups come from the region's mesh.
-    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+impl LowerableOperation for ParallelReduceOperation {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        output_array_type: &ArrayType,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
-}
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let _ = input_types;
+        // This plain dispatch serves nested programs (i.e., control-flow bodies, inlined composite primals, and
+        // rematerialized bodies), which can sit inside a `shard_map` manual region. The threaded
+        // `LoweringContext` resolves the collective's mesh axis there and returns an error outside manual
+        // regions. A batched axis never reaches this point, because batching consumes it into a `Reduce` when the
+        // closure is traced.
+        check_count!("input", input_values, 1, ProgramError);
+        check_count!("output", output_types, 1, ProgramError);
 
-impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
-    fn lower_to_all_reduce<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        output_array_type: &ArrayType,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        // A mesh reduction tracks manual variation, so its binding must check it. Inside a checked binding, a meshless
+        // (e.g., grouped) reduction must keep its recorded output varying along the axis, because otherwise that
+        // binding would accept an output that is typed as invariant although the devices can hold different values.
+        if let Some(boundary) = context.manual_axis_region(self.axis_name()) {
+            let axis_name = self.axis_name();
+            let operation_name = self.name();
+            if !boundary.checks_manual_variation() && self.mesh().is_some() {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "`{operation_name}` cannot use tracked mesh metadata inside an unchecked manual binding",
+                ))
+                .into());
+            }
+            if boundary.checks_manual_variation()
+                && self.mesh().is_none()
+                && output_types[0]
+                    .sharding()
+                    .is_none_or(|sharding| !sharding.varying_manual_axes().contains(axis_name))
+            {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "`{operation_name}` without tracked mesh metadata types its outputs as invariant along manual axis \
+                     `{axis_name}` inside a checked manual region",
+                ))
+                .into());
+            }
+        }
+
+        let input_value = input_values[0];
+        let output_array_type = &output_types[0];
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
         if let Some(mesh) = self.mesh()
-            && lowering_context
+            && context
                 .manual_axis_region(self.axis_name())
                 .is_some_and(|region| !mesh.has_same_manual_axes(region.mesh()))
         {
@@ -78,8 +68,10 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
             ))
             .into());
         }
+        // Expand explicit groups in member order at each fixed coordinate of the other axes. Without groups,
+        // the active manual mesh supplies row-major global device IDs for the whole axis.
         let (replica_groups, effective_axis_size) = match self.axis_index_groups() {
-            Some(axis_index_groups) => lowering_context.replica_groups(
+            Some(axis_index_groups) => context.replica_groups(
                 self.axis_name(),
                 self.axis_size().ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
@@ -90,7 +82,7 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
                 })?,
                 Some(axis_index_groups),
             )?,
-            None => lowering_context.mesh_axis_replica_groups(self.axis_name())?,
+            None => context.mesh_axis_replica_groups(self.axis_name())?,
         };
         let replica_groups: Vec<&[usize]> = replica_groups.iter().map(Vec::as_slice).collect();
 
@@ -118,6 +110,10 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
             .into());
         }
 
+        // XLA recognizes a single native combiner operation. It combines the participants directly in their
+        // element type, so it needs neither an identity guard nor a wider communication type. As with JAX's
+        // pmax and pmin, the backend determines the behavior of NaNs and signed zeros for native extrema.
+        // The CPU plugin accumulates bf16 sums in f32 and narrower sums in f16, in participant order.
         let scalar_tensor_type = (ArrayType::scalar(output_array_type.data_type())).lower(mlir_context, location)?;
         let mut computation = mlir_context.region();
         let mut combiner_block = computation
@@ -166,10 +162,11 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
             }
         };
         combiner_block.append_operation(stable_hlo::r#return(&[combined], location)?)?;
+        // The module-unique device-to-device channel and global IDs address partitions of one replica.
         let result = block.append_operation(stable_hlo::all_reduce(
             &[input_value],
             stable_hlo::ReplicaGroups::dense(replica_groups.as_slice()),
-            Some(lowering_context.allocate_channel_id()),
+            Some(context.allocate_channel_id()),
             Some(stable_hlo::ChannelHandleType::DeviceToDevice),
             true,
             computation,
@@ -177,67 +174,12 @@ impl ParallelReduceOperationLoweringExtension for ParallelReduceOperation {
         )?)?;
         let reduced = result.result(0).unwrap().as_ref();
         if self.kind() != ReductionKind::Mean {
-            return Ok(reduced);
+            return Ok(vec![reduced]);
         }
         // `Mean` is the mean over the effective participant group, so divide the all-reduced sum by the group size.
         let divisor = output_array_type.lower_f64_splat(effective_axis_size as f64, block, location)?;
         let mean = block.append_operation(stable_hlo::divide(reduced, divisor, location)?)?;
-        Ok(mean.result(0).unwrap().as_ref())
-    }
-}
-
-impl LowerableOperation for ParallelReduceOperation {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
-        // This plain dispatch serves nested programs (i.e., control-flow bodies, inlined composite primals, and
-        // rematerialized bodies), which can sit inside a `shard_map` manual region. The threaded
-        // `LoweringContext` resolves the collective's mesh axis there and returns an error outside manual
-        // regions. A batched axis never reaches this point, because batching consumes it into a `Reduce` when the
-        // closure is traced.
-        check_count!("input", input_values, 1, ProgramError);
-        check_count!("output", output_types, 1, ProgramError);
-
-        // A mesh reduction tracks manual variation, so its binding must check it. Inside a checked binding, a meshless
-        // (e.g., grouped) reduction must keep its recorded output varying along the axis, because otherwise that
-        // binding would accept an output that is typed as invariant although the devices can hold different values.
-        if let Some(boundary) = context.manual_axis_region(self.axis_name()) {
-            let axis_name = self.axis_name();
-            let operation_name = self.name();
-            if !boundary.checks_manual_variation() && self.mesh().is_some() {
-                return Err(ProgramError::MalformedProgram(format!(
-                    "`{operation_name}` cannot use tracked mesh metadata inside an unchecked manual binding",
-                ))
-                .into());
-            }
-            if boundary.checks_manual_variation()
-                && self.mesh().is_none()
-                && output_types[0]
-                    .sharding()
-                    .is_none_or(|sharding| !sharding.varying_manual_axes().contains(axis_name))
-            {
-                return Err(ProgramError::MalformedProgram(format!(
-                    "`{operation_name}` without tracked mesh metadata types its outputs as invariant along manual axis \
-                     `{axis_name}` inside a checked manual region",
-                ))
-                .into());
-            }
-        }
-
-        let result = self.lower_to_all_reduce(
-            context,
-            input_values[0],
-            &output_types[0],
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
-        Ok(vec![result])
+        Ok(vec![mean.result(0).unwrap().as_ref()])
     }
 }
 
@@ -251,7 +193,7 @@ pub(crate) mod tests {
         ParallelReduce, Placeholder, ProgramBuilder, Reduce, Shape, ShardMapBoundary, ShardMapOptions, Sharding,
         ShardingDimension, StagingContext, Typed, Value, ValueProjection, shard_map,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, Program};
 
     use crate::lowering::contexts::ProgramLoweringContext;
@@ -340,9 +282,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_parallel_reduce_operation_lower_to_all_reduce() {
+    fn test_parallel_reduce_operation_lower_emits_all_reduce_in_manual_region() {
         let mesh = test_manual_mesh("x", 2);
-        let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).unwrap();
+        let boundary = ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), Vec::new()).unwrap();
         let array_type = test_vector_type(2);
         let context = MlirContext::new();
         let location = context.unknown_location();
@@ -350,10 +292,12 @@ pub(crate) mod tests {
         let mut block = module.body().unwrap();
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
-        let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, block);
+        let mut lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, block);
         let input = array_type.lower_f64_splat(1.0, &mut block, location).unwrap();
+        let types = [array_type];
         ParallelReduceOperation::new(ReductionKind::Sum, "x".to_string())
-            .lower_to_all_reduce(&lowering_context, input, &array_type, &mut block, &context, location.as_ref())
+            .with_mesh(mesh)
+            .lower(&mut lowering_context, &[input], &types, &types)
             .unwrap();
         assert_eq!(
             module.to_string(),

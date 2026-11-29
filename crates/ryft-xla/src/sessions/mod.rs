@@ -2465,8 +2465,8 @@ impl Context for Session {
         // committed, as JAX commits the output of an eager operation on a committed array, or when the program runs on
         // more than one device (refer to `Array::commit_if`). Capture order and cache hits preserve that commitment.
         // An operation with regions also commits its outputs when a region requests a placement (refer to
-        // `InvocationMetadata::committed_outputs`), as an execution of a compiled function commits them and as JAX
-        // commits the output of a `lax.cond` whose branches place their values. The outputs of a call are committed
+        // `ProgramInvocationMetadata::committed_outputs`), as an execution of a compiled function commits them and as
+        // JAX commits the output of a `lax.cond` whose branches place their values. The outputs of a call are committed
         // exactly as its decision states (refer to `CallEagerExtension::eager_decision`), so that neither the mesh of
         // this session nor a capture commits them. The commitment of the outputs of an operation without regions
         // follows its inputs alone, even when the operation is itself a placement request (e.g., a sharding
@@ -9699,6 +9699,7 @@ pub(crate) mod tests {
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         assert!(
             lowered
+                .invocation()
                 .runtime_requirements()
                 .iter()
                 .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
@@ -9714,6 +9715,7 @@ pub(crate) mod tests {
         let restored = restored_session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
         assert!(
             restored
+                .invocation()
                 .runtime_requirements()
                 .iter()
                 .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")

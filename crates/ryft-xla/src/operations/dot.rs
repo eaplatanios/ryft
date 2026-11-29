@@ -4,7 +4,7 @@ use ryft_core::{
     DotInputPrecision, DotOperation, DotPrecision, ProgramError, RAGGED_DOT_OPERATION_NAME, RaggedDotMode,
     RaggedDotOperation, Shape,
 };
-use ryft_mlir::dialects::stable_hlo::{DotAlgorithmAttributeRef, Precision};
+use ryft_mlir::dialects::stable_hlo::Precision;
 use ryft_mlir::dialects::{chlo, stable_hlo};
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, Float8TypeRef, FloatTypeRef, LocationRef, Operation as MlirOperation,
@@ -93,7 +93,77 @@ impl LowerableOperation for DotOperation {
             DotInputPrecision::Highest => Precision::Highest,
         };
         let (left_precision, right_precision) = precision.input_precisions();
-        let algorithm = precision.lower(left_type, right_type, context.mlir_context())?;
+        // Per-input precisions need only the precision flags. Algorithms and presets also carry an attribute.
+        let mlir_context = context.mlir_context();
+        let float_type = |data_type: DataType| {
+            data_type.lower(mlir_context)?.cast::<FloatTypeRef>().ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: DOT_OPERATION_NAME.to_string(),
+                    reason: format!("the algorithm type `{data_type}` is not a floating-point type"),
+                })
+            })
+        };
+        let float8_type = |data_type: DataType| {
+            data_type.lower(mlir_context)?.cast::<Float8TypeRef>().ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: DOT_OPERATION_NAME.to_string(),
+                    reason: format!("the algorithm input type `{data_type}` is not an 8-bit floating-point type"),
+                })
+            })
+        };
+        let algorithm = match precision {
+            DotPrecision::Inputs { .. } => None,
+            DotPrecision::Algorithm(algorithm) => Some(mlir_context.stable_hlo_dot_algorithm(
+                float_type(algorithm.lhs_precision_type())?,
+                float_type(algorithm.rhs_precision_type())?,
+                float_type(algorithm.accumulation_type())?,
+                algorithm.lhs_component_count(),
+                algorithm.rhs_component_count(),
+                algorithm.primitive_operation_count(),
+                algorithm.allow_imprecise_accumulation(),
+            )?),
+            DotPrecision::Preset(preset) => {
+                // The `Any_F8` presets name the 8-bit input types and declare `f32` accumulation, as JAX does for
+                // all four. JAX allows imprecise accumulation only for the `F32` fast variant, so its `ANY` fast
+                // variant is identical to the precise one.
+                let preset = match preset {
+                    DotAlgorithmPreset::Any_F8_Any_F8_F32 => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32 {
+                        lhs_precision_type: float8_type(left_type)?,
+                        rhs_precision_type: float8_type(right_type)?,
+                    },
+                    DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation => {
+                        stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation {
+                            lhs_precision_type: float8_type(left_type)?,
+                            rhs_precision_type: float8_type(right_type)?,
+                        }
+                    }
+                    DotAlgorithmPreset::Any_F8_Any_F8_Any => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any {
+                        lhs_precision_type: float8_type(left_type)?,
+                        rhs_precision_type: float8_type(right_type)?,
+                        accumulation_type: float_type(DataType::F32)?,
+                    },
+                    DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation => {
+                        stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation {
+                            lhs_precision_type: float8_type(left_type)?,
+                            rhs_precision_type: float8_type(right_type)?,
+                            accumulation_type: float_type(DataType::F32)?,
+                        }
+                    }
+                    DotAlgorithmPreset::F16_F16_F16 => stable_hlo::DotAlgorithmPreset::F16_F16_F16,
+                    DotAlgorithmPreset::F16_F16_F32 => stable_hlo::DotAlgorithmPreset::F16_F16_F32,
+                    DotAlgorithmPreset::BF16_BF16_BF16 => stable_hlo::DotAlgorithmPreset::BF16_BF16_BF16,
+                    DotAlgorithmPreset::BF16_BF16_F32 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32,
+                    DotAlgorithmPreset::BF16_BF16_F32_X3 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X3,
+                    DotAlgorithmPreset::BF16_BF16_F32_X6 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X6,
+                    DotAlgorithmPreset::BF16_BF16_F32_X9 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X9,
+                    DotAlgorithmPreset::TF32_TF32_F32 => stable_hlo::DotAlgorithmPreset::TF32_TF32_F32,
+                    DotAlgorithmPreset::TF32_TF32_F32_X3 => stable_hlo::DotAlgorithmPreset::TF32_TF32_F32_X3,
+                    DotAlgorithmPreset::F32_F32_F32 => stable_hlo::DotAlgorithmPreset::F32_F32_F32,
+                    DotAlgorithmPreset::F64_F64_F64 => stable_hlo::DotAlgorithmPreset::F64_F64_F64,
+                };
+                mlir_context.stable_hlo_dot_algorithm_from_preset(preset)?
+            }
+        };
         let result_tensor_type = context.lower_tensor_type(&output_type.clone().with_data_type(result_type))?;
         let result = context.block().append_operation(stable_hlo::dot_general(
             inputs[0],
@@ -260,100 +330,6 @@ impl LowerableOperation for RaggedDotOperation {
             context.mlir_context(),
             context.location(),
         )?])
-    }
-}
-
-/// Lowering of a [`DotPrecision`] to a StableHLO dot algorithm.
-trait DotPrecisionLoweringExtension {
-    /// Lowers the algorithm that this precision requests to a StableHLO `algorithm` attribute for a `dot_general` whose
-    /// inputs have the computation element types `left_type` and `right_type`, which
-    /// [`DotPrecision::computation_types`] selects. Per-input precisions request no algorithm.
-    fn lower<'c, 't>(
-        self,
-        left_type: DataType,
-        right_type: DataType,
-        mlir_context: &'c MlirContext<'t>,
-    ) -> Result<Option<DotAlgorithmAttributeRef<'c, 't>>, Error>;
-}
-
-impl DotPrecisionLoweringExtension for DotPrecision {
-    fn lower<'c, 't>(
-        self,
-        left_type: DataType,
-        right_type: DataType,
-        mlir_context: &'c MlirContext<'t>,
-    ) -> Result<Option<DotAlgorithmAttributeRef<'c, 't>>, Error> {
-        let float_type = |data_type: DataType| {
-            data_type.lower(mlir_context)?.cast::<FloatTypeRef>().ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: DOT_OPERATION_NAME.to_string(),
-                    reason: format!("the algorithm type `{data_type}` is not a floating-point type"),
-                })
-            })
-        };
-        let float8_type = |data_type: DataType| {
-            data_type.lower(mlir_context)?.cast::<Float8TypeRef>().ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: DOT_OPERATION_NAME.to_string(),
-                    reason: format!("the algorithm input type `{data_type}` is not an 8-bit floating-point type"),
-                })
-            })
-        };
-        let preset = match self {
-            DotPrecision::Inputs { .. } => return Ok(None),
-            DotPrecision::Algorithm(algorithm) => {
-                return Ok(Some(mlir_context.stable_hlo_dot_algorithm(
-                    float_type(algorithm.lhs_precision_type())?,
-                    float_type(algorithm.rhs_precision_type())?,
-                    float_type(algorithm.accumulation_type())?,
-                    algorithm.lhs_component_count(),
-                    algorithm.rhs_component_count(),
-                    algorithm.primitive_operation_count(),
-                    algorithm.allow_imprecise_accumulation(),
-                )?));
-            }
-            DotPrecision::Preset(preset) => preset,
-        };
-
-        // The `Any_F8` presets name the 8-bit input types of the operation and always declare `f32` accumulation, which
-        // is what JAX emits for all four of them. The fast variants allow imprecise accumulation. JAX sets that flag
-        // only for the `F32` fast variant, which makes its `ANY` fast variant identical to the precise one.
-        let preset = match preset {
-            DotAlgorithmPreset::Any_F8_Any_F8_F32 => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32 {
-                lhs_precision_type: float8_type(left_type)?,
-                rhs_precision_type: float8_type(right_type)?,
-            },
-            DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation => {
-                stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation {
-                    lhs_precision_type: float8_type(left_type)?,
-                    rhs_precision_type: float8_type(right_type)?,
-                }
-            }
-            DotAlgorithmPreset::Any_F8_Any_F8_Any => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any {
-                lhs_precision_type: float8_type(left_type)?,
-                rhs_precision_type: float8_type(right_type)?,
-                accumulation_type: float_type(DataType::F32)?,
-            },
-            DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation => {
-                stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation {
-                    lhs_precision_type: float8_type(left_type)?,
-                    rhs_precision_type: float8_type(right_type)?,
-                    accumulation_type: float_type(DataType::F32)?,
-                }
-            }
-            DotAlgorithmPreset::F16_F16_F16 => stable_hlo::DotAlgorithmPreset::F16_F16_F16,
-            DotAlgorithmPreset::F16_F16_F32 => stable_hlo::DotAlgorithmPreset::F16_F16_F32,
-            DotAlgorithmPreset::BF16_BF16_BF16 => stable_hlo::DotAlgorithmPreset::BF16_BF16_BF16,
-            DotAlgorithmPreset::BF16_BF16_F32 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32,
-            DotAlgorithmPreset::BF16_BF16_F32_X3 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X3,
-            DotAlgorithmPreset::BF16_BF16_F32_X6 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X6,
-            DotAlgorithmPreset::BF16_BF16_F32_X9 => stable_hlo::DotAlgorithmPreset::BF16_BF16_F32_X9,
-            DotAlgorithmPreset::TF32_TF32_F32 => stable_hlo::DotAlgorithmPreset::TF32_TF32_F32,
-            DotAlgorithmPreset::TF32_TF32_F32_X3 => stable_hlo::DotAlgorithmPreset::TF32_TF32_F32_X3,
-            DotAlgorithmPreset::F32_F32_F32 => stable_hlo::DotAlgorithmPreset::F32_F32_F32,
-            DotAlgorithmPreset::F64_F64_F64 => stable_hlo::DotAlgorithmPreset::F64_F64_F64,
-        };
-        Ok(mlir_context.stable_hlo_dot_algorithm_from_preset(preset)?)
     }
 }
 

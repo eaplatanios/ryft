@@ -235,11 +235,11 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     let configuration = providers(&left, &right, false);
     let first = Session::builder().client(client).runtime_extensions(configuration.clone()).build().unwrap();
     let lowered = staged(mesh.clone(), requirements()).lower(&first).unwrap();
-    assert_eq!(lowered.lowered_program().runtime_requirements(), requirements());
+    assert_eq!(lowered.lowered_program().invocation().runtime_requirements(), requirements());
     assert_eq!(left.initialized.load(Ordering::SeqCst), 0);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 0);
     let compiled = lowered.compile(&first).unwrap();
-    assert_eq!(compiled.compiled_program().runtime_requirements(), requirements());
+    assert_eq!(compiled.compiled_program().invocation().runtime_requirements(), requirements());
     assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
 
@@ -261,7 +261,7 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
     let restored = second.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
-    assert_eq!(restored.runtime_requirements(), requirements());
+    assert_eq!(restored.invocation().runtime_requirements(), requirements());
     // Loading resolves the receiving session's providers before its first invocation.
     assert_eq!(left.initialized.load(Ordering::SeqCst), 2);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 2);

@@ -28,12 +28,12 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
-use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment};
+use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
     Array, ArrayTypeLoweringExtension, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME, Error,
     ExecutableFunction, ExportedCallOperation, LogicalMeshExtension, LoweredProgram, MlirProgram,
-    MlirProgramBoundaryMapping, OpenDimensions, Operation, Options, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME,
-    Session, ShardingExtension, StagedFunction, Type, Value,
+    MlirProgramBoundaryMapping, OpenDimensions, Operation, Options, ProgramInvocationMetadata, RuntimeRequirement,
+    SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
 };
 
 use super::ExportError;
@@ -986,7 +986,7 @@ impl Session {
             invocation.output_shardings().to_vec(),
             invocation.automatic_input_layouts().to_vec(),
             invocation.automatic_output_layouts().to_vec(),
-            lowered.open_outputs().to_vec(),
+            invocation.open_outputs().unwrap().to_vec(),
             invocation.committed_outputs().to_vec(),
             invocation.output_device_assignment(),
             shardy_partitioner,
@@ -1085,7 +1085,7 @@ impl Session {
         let mut compilation_options =
             jit_compilation_options(self.compilation_options(), mesh.devices(), exported.shardy_partitioner(), None);
         resolve_shardy_debug_options(self.client(), &mut compilation_options);
-        let invocation = InvocationMetadata::new(
+        let invocation = ProgramInvocationMetadata::new(
             compilation_options,
             exported.logical_input_types().into(),
             exported.output_types().into(),
@@ -1348,7 +1348,12 @@ mod tests {
                   func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
                         (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
                   }
                 }
             "},

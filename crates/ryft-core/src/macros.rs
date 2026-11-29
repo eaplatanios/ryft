@@ -53,6 +53,8 @@ macro_rules! check_count {
 ///   - `@boolean_or_numeric`: Accepts [`DataType::Boolean`](crate::DataType::Boolean) together with every type that
 ///     `@numeric` accepts.
 ///   - `@integer`: Accepts signed and unsigned sub-byte and primitive integer [`DataType`](crate::DataType)s.
+///   - `@boolean_or_integer`: Accepts [`DataType::Boolean`](crate::DataType::Boolean) together with every type that
+///     `@integer` accepts.
 ///   - `@float`: Accepts floating-point and complex [`DataType`](crate::DataType)s.
 ///   - `@real`: Excludes complex [`DataType`](crate::DataType)s and is intended to refine `@numeric` or `@float`.
 ///   - `@no_unreduced`: Rejects [`ArrayType`](crate::ArrayType)s carrying any unreduced mesh axes.
@@ -211,6 +213,14 @@ macro_rules! check_types {
     // This internal helper selects the integer subset independently, so it composes with every other predicate.
     (@matches_data_type $input_type:ident; @integer $($selectors:tt)*) => {
         $input_type.is_integer() && $crate::check_types!(@matches_data_type $input_type; $($selectors)*)
+    };
+
+    // This internal helper accepts Booleans together with the integer subset, which is the element domain of the
+    // operations that are logical on Booleans and bitwise on integers. It recurses so that later selectors can
+    // refine that universe.
+    (@matches_data_type $input_type:ident; @boolean_or_integer $($selectors:tt)*) => {
+        ($input_type.is_boolean() || $input_type.is_integer())
+            && $crate::check_types!(@matches_data_type $input_type; $($selectors)*)
     };
 
     // This internal helper accepts real floating-point and complex types as one float-capable universe. Keeping this

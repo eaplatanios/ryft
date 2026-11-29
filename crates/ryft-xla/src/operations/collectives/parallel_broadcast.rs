@@ -5,7 +5,7 @@ use ryft_core::{
     ValueProjection,
 };
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
+use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::operations::collectives::CollectiveLoweringExtension;
@@ -82,52 +82,24 @@ impl LowerableOperation for ParallelBroadcastOperation {
             *context.effect_tokens_mut() = *program_context.effect_tokens();
             return Ok(outputs);
         }
-        self.lower_static_to_mlir(context, input_values[0], &mut context.block(), context.location())
-    }
-}
 
-/// Lowering of a [`ParallelBroadcastOperation`] with static shapes.
-trait ParallelBroadcastOperationLoweringExtension {
-    /// Lowers one traced `parallel_broadcast` to a channeled `stablehlo.collective_broadcast`. The operation broadcasts
-    /// from the first member of every replica group, so each group of the named mesh axes is reordered to start with
-    /// its member at the source position, followed by the remaining members in axis order, as JAX's GPU lowering of
-    /// `pbroadcast` does. The channel handle and global device IDs in the groups make XLA interpret the devices as
-    /// partitions of one replica, which is how `shard_map` regions execute.
-    ///
-    /// A broadcast over a single participant is the identity and emits nothing. Otherwise, the XLA CPU backend cannot
-    /// compile `collective-broadcast` because its thunk emitter rejects the opcode, so a lowering whose target platform
-    /// is known to be the CPU fails here with a precise error, while a lowering without target information emits the
-    /// operation and leaves the rejection to XLA's compiler. JAX registers its lowering for GPUs only.
-    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl ParallelBroadcastOperationLoweringExtension for ParallelBroadcastOperation {
-    fn lower_static_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_value: ValueRef<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // A single participant already has the broadcast value. For larger groups, XLA's CPU thunk emitter rejects
+        // `collective_broadcast`. Lowering without target information leaves that check to XLA.
         if self.axis_size() == 1 {
-            return Ok(vec![input_value]);
+            return Ok(vec![input_values[0]]);
         }
-        if lowering_context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
+        if context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!("`{PARALLEL_BROADCAST_OPERATION_NAME}` is not supported by the XLA CPU backend"),
             }
             .into());
         }
-        let (replica_groups, _) = lowering_context.replica_groups(self.axes(), self.axis_size(), None)?;
+        let (replica_groups, _) = context.replica_groups(self.axes(), self.axis_size(), None)?;
         let ParallelBroadcastSource::Static(source) = self.source() else {
             unreachable!();
         };
+        // `collective_broadcast` takes the first member of each group as its source. Put the source first and keep
+        // the other members in axis order, as JAX's GPU lowering does.
         let replica_groups = replica_groups
             .iter()
             .map(|group| {
@@ -138,13 +110,14 @@ impl ParallelBroadcastOperationLoweringExtension for ParallelBroadcastOperation 
             })
             .collect::<Vec<_>>();
         let replica_groups = replica_groups.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        let result = block.append_operation(stable_hlo::collective_broadcast(
-            &[input_value],
+        // A device-to-device channel and global device IDs address partitions of a replica inside `shard_map`.
+        let result = context.block().append_operation(stable_hlo::collective_broadcast(
+            &input_values[..1],
             None,
             stable_hlo::ReplicaGroups::dense(replica_groups.as_slice()),
-            Some(lowering_context.allocate_channel_id()),
+            Some(context.allocate_channel_id()),
             Some(stable_hlo::ChannelHandleType::DeviceToDevice),
-            location,
+            context.location(),
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }

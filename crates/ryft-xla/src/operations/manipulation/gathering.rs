@@ -1,9 +1,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, ComparisonDirection, DataType, Dimension, GatherMode, GatherOperation, ReductionKind};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
-};
+use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::values::ArrayLiteralLoweringExtension;
@@ -25,58 +23,13 @@ impl LowerableOperation for GatherOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let values = self.lower_to_mlir(
-            input_values,
-            input_types,
-            output_types,
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
-        if self.output_sharding().is_none() {
-            return Ok(values);
-        }
-        check_count!("input", values, 1, ProgramError);
-        let value = context.lower_sharding_constraint(
-            output_types[0].sharding().unwrap(),
-            values[0],
-            OpenDimensions::All,
-            &mut context.block(),
-            context.location(),
-        )?;
-        Ok(vec![value])
-    }
-}
-
-/// Lowering of a [`GatherOperation`] for its values.
-trait GatherOperationLoweringExtension {
-    /// Lowers a [`GatherOperation`] with its explicit index vector axis. [`GatherMode::Fill`] masks whole out-of-bounds
-    /// windows, and [`GatherMode::Clip`] clamps against logical input sizes even when the allocation is larger.
-    /// Comparisons preserve index signedness.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl GatherOperationLoweringExtension for GatherOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 2, ProgramError);
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
         // Native gather expects integer indices, whereas the one-bit MLIR carrier denotes a predicate. Widen every
         // index family without changing its signedness and explicitly recover the numeric value of I1 (i.e., -1 or 0).
         let index_data_type = if input_types[1].data_type().is_unsigned() { DataType::U64 } else { DataType::I64 };
@@ -130,167 +83,187 @@ impl GatherOperationLoweringExtension for GatherOperation {
             location,
         )?)?;
         let result = result.result(0).unwrap().as_ref();
-        if self.mode() == &GatherMode::PromiseInBounds
+        let value = if self.mode() == &GatherMode::PromiseInBounds
             || (self.mode() == &GatherMode::Clip && input_types[0].static_shape().is_some())
         {
-            return Ok(vec![result]);
-        }
-
-        // Compute predicates on bounded storage and restore query extents afterwards. This avoids broadcasting scalar
-        // constants to dynamic tensor types without supplying their runtime sizes.
-        let comparison_type = indices_type.physical_bound_type()?;
-        let physical_output_type = output_types[0].physical_bound_type()?;
-        let indices = indices_type.lower_padded_physical_storage(
-            indices,
-            PhysicalStoragePadding::Constant(0.0),
-            block,
-            mlir_context,
-            location,
-        )?;
-
-        // Widen before comparing, because a legal input extent can exceed the range of an i8 or u8 index. In
-        // particular, converting u64 indices to i64 would incorrectly turn its largest values into negative indices or
-        // wrap a clipping operation. The bounds themselves are never negative, because type inference requires every
-        // slice size to fit the input extent, or the guaranteed minimum extent of a dynamic input axis.
-        let mut upper_bounds = Vec::with_capacity(dimensions.start_index_map().len());
-        for &axis in dimensions.start_index_map() {
-            let extent = match input_types[0].shape().dimensions()[axis] {
-                Dimension::Static(extent) => lower_index_constant(extent, block, location)?,
-                Dimension::Dynamic(_) => input_values[0].widen_dimension_to_i64(axis, block, location)?,
-            };
-            let window = lower_index_constant(self.slice_sizes()[axis], block, location)?;
-            upper_bounds.push(
-                block.append_operation(stable_hlo::subtract(extent, window, location)?)?.result(0).unwrap().as_ref(),
-            );
-        }
-        let upper_bounds = lower_i64_vector(&upper_bounds, block, location)?;
-        let upper_bounds_type = ArrayType::new_static(index_data_type, [dimensions.start_index_map().len()]);
-        let upper_bounds = block
-            .append_operation(stable_hlo::convert(
-                upper_bounds,
-                upper_bounds_type.lower(mlir_context, location)?,
-                location,
-            )?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let upper_bounds = block
-            .append_operation(stable_hlo::broadcast(
-                upper_bounds,
-                comparison_type.lower(mlir_context, location)?,
-                &[index_vector_dimension],
-                location,
-            )?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let zero = comparison_type.lower_i64_splat(0, block, location)?;
-        if self.mode() == &GatherMode::Clip {
-            // Native gather clamps against allocation capacities, which can exceed a dynamic input's logical size.
-            // Clamp explicitly before gathering, then carry query sizes from the original gather's shape computation.
-            let clipped =
-                block.append_operation(stable_hlo::maximum(indices, zero, location)?)?.result(0).unwrap().as_ref();
-            let clipped = block
-                .append_operation(stable_hlo::minimum(clipped, upper_bounds, location)?)?
-                .result(0)
-                .unwrap()
-                .as_ref();
-            // Componentwise clamping can reorder lexicographically sorted index vectors, so discard the sorting hint.
-            let clipped = block
-                .append_operation(stable_hlo::gather(
-                    input_values[0],
-                    clipped,
-                    attribute,
-                    &slice_sizes,
-                    false,
-                    location,
-                )?)?
-                .result(0)
-                .unwrap()
-                .as_ref();
-            let clipped = output_types[0].lower_padded_physical_storage(
-                clipped,
+            result
+        } else {
+            // Build predicates with static allocation types so scalar broadcasts need no runtime sizes. Restore the
+            // query extents after adjusting the gather result.
+            let comparison_type = indices_type.physical_bound_type()?;
+            let physical_output_type = output_types[0].physical_bound_type()?;
+            let indices = indices_type.lower_padded_physical_storage(
+                indices,
                 PhysicalStoragePadding::Constant(0.0),
                 block,
                 mlir_context,
                 location,
             )?;
-            let sources = (0..output_types[0].rank()).map(|axis| (result, axis)).collect::<Vec<_>>();
-            return Ok(vec![output_types[0].restore_dynamic_dimensions(
-                clipped,
-                &sources,
-                block,
-                mlir_context,
-                location,
-            )?]);
-        }
-        let upper_mask =
-            ComparisonDirection::LessThanOrEqual.lower_comparison(indices, upper_bounds, block, location)?;
-        let lower_mask = ComparisonDirection::GreaterThanOrEqual.lower_comparison(indices, zero, block, location)?;
-        let mask = block
-            .append_operation(stable_hlo::and(lower_mask, upper_mask, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let initial = ArrayType::scalar(DataType::Boolean).lower_i64_splat(1, block, location)?;
-        let reduction = build_reduce_body_region(
-            ReductionKind::All,
-            DataType::Boolean,
-            FloatExtremumForm::TotalOrder,
-            mlir_context,
-            location,
-        )?;
-        let mask = block
-            .append_operation(stable_hlo::reduce(&[mask], &[initial], &[index_vector_dimension], reduction, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let batch_axes = (0..output_types[0].rank())
-            .filter(|axis| !dimensions.offset_dimensions().contains(axis))
-            .collect::<Vec<_>>();
-        let mask_type = physical_output_type.clone().with_data_type(DataType::Boolean);
-        let mask = block
-            .append_operation(stable_hlo::broadcast(
-                mask,
-                mask_type.lower(mlir_context, location)?,
-                &batch_axes,
-                location,
-            )?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
 
-        let fill = self.options().resolved_fill_value(output_types[0].data_type())?;
-        let scalar_type = (ArrayType::scalar(output_types[0].data_type())).lower(mlir_context, location)?;
-        let fill = block
-            .append_operation(stable_hlo::constant(fill.lower_attribute(scalar_type, mlir_context)?, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let fill = block
-            .append_operation(stable_hlo::broadcast(
-                fill,
-                physical_output_type.lower(mlir_context, location)?,
-                &[],
+            // Widen before comparing, because a legal input extent can exceed the range of an i8 or u8 index. In
+            // particular, converting u64 indices to i64 would turn the largest values into negative indices or wrap
+            // a clipping operation. The bounds themselves are nonnegative because type inference requires each slice
+            // to fit the input extent, or the guaranteed minimum extent of a dynamic input axis.
+            let mut upper_bounds = Vec::with_capacity(dimensions.start_index_map().len());
+            for &axis in dimensions.start_index_map() {
+                let extent = match input_types[0].shape().dimensions()[axis] {
+                    Dimension::Static(extent) => lower_index_constant(extent, block, location)?,
+                    Dimension::Dynamic(_) => input_values[0].widen_dimension_to_i64(axis, block, location)?,
+                };
+                let window = lower_index_constant(self.slice_sizes()[axis], block, location)?;
+                upper_bounds.push(
+                    block
+                        .append_operation(stable_hlo::subtract(extent, window, location)?)?
+                        .result(0)
+                        .unwrap()
+                        .as_ref(),
+                );
+            }
+            let upper_bounds = lower_i64_vector(&upper_bounds, block, location)?;
+            let upper_bounds_type = ArrayType::new_static(index_data_type, [dimensions.start_index_map().len()]);
+            let upper_bounds = block
+                .append_operation(stable_hlo::convert(
+                    upper_bounds,
+                    upper_bounds_type.lower(mlir_context, location)?,
+                    location,
+                )?)?
+                .result(0)
+                .unwrap()
+                .as_ref();
+            let upper_bounds = block
+                .append_operation(stable_hlo::broadcast(
+                    upper_bounds,
+                    comparison_type.lower(mlir_context, location)?,
+                    &[index_vector_dimension],
+                    location,
+                )?)?
+                .result(0)
+                .unwrap()
+                .as_ref();
+            let zero = comparison_type.lower_i64_splat(0, block, location)?;
+            let adjusted = if self.mode() == &GatherMode::Clip {
+                // Native gather clamps against allocation capacities, which can exceed a dynamic input's logical size.
+                // Clamp explicitly before gathering, then carry query sizes from the original gather's result.
+                let clipped =
+                    block.append_operation(stable_hlo::maximum(indices, zero, location)?)?.result(0).unwrap().as_ref();
+                let clipped = block
+                    .append_operation(stable_hlo::minimum(clipped, upper_bounds, location)?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                // Componentwise clamping can change the lexicographic order, so discard the sorting hint.
+                let clipped = block
+                    .append_operation(stable_hlo::gather(
+                        input_values[0],
+                        clipped,
+                        attribute,
+                        &slice_sizes,
+                        false,
+                        location,
+                    )?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                output_types[0].lower_padded_physical_storage(
+                    clipped,
+                    PhysicalStoragePadding::Constant(0.0),
+                    block,
+                    mlir_context,
+                    location,
+                )?
+            } else {
+                // Fill mode masks whole windows with any out-of-bounds index.
+                let upper_mask =
+                    ComparisonDirection::LessThanOrEqual.lower_comparison(indices, upper_bounds, block, location)?;
+                let lower_mask =
+                    ComparisonDirection::GreaterThanOrEqual.lower_comparison(indices, zero, block, location)?;
+                let mask = block
+                    .append_operation(stable_hlo::and(lower_mask, upper_mask, location)?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                let initial = ArrayType::scalar(DataType::Boolean).lower_i64_splat(1, block, location)?;
+                let reduction = build_reduce_body_region(
+                    ReductionKind::All,
+                    DataType::Boolean,
+                    FloatExtremumForm::TotalOrder,
+                    mlir_context,
+                    location,
+                )?;
+                let mask = block
+                    .append_operation(stable_hlo::reduce(
+                        &[mask],
+                        &[initial],
+                        &[index_vector_dimension],
+                        reduction,
+                        location,
+                    )?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                let batch_axes = (0..output_types[0].rank())
+                    .filter(|axis| !dimensions.offset_dimensions().contains(axis))
+                    .collect::<Vec<_>>();
+                let mask_type = physical_output_type.clone().with_data_type(DataType::Boolean);
+                let mask = block
+                    .append_operation(stable_hlo::broadcast(
+                        mask,
+                        mask_type.lower(mlir_context, location)?,
+                        &batch_axes,
+                        location,
+                    )?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+
+                let fill = self.options().resolved_fill_value(output_types[0].data_type())?;
+                let scalar_type = (ArrayType::scalar(output_types[0].data_type())).lower(mlir_context, location)?;
+                let fill = block
+                    .append_operation(stable_hlo::constant(
+                        fill.lower_attribute(scalar_type, mlir_context)?,
+                        location,
+                    )?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                let fill = block
+                    .append_operation(stable_hlo::broadcast(
+                        fill,
+                        physical_output_type.lower(mlir_context, location)?,
+                        &[],
+                        location,
+                    )?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref();
+                let physical_result = output_types[0].lower_padded_physical_storage(
+                    result,
+                    PhysicalStoragePadding::Constant(0.0),
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                block
+                    .append_operation(stable_hlo::select(mask, physical_result, fill, location)?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref()
+            };
+            let sources = (0..output_types[0].rank()).map(|axis| (result, axis)).collect::<Vec<_>>();
+            output_types[0].restore_dynamic_dimensions(adjusted, &sources, block, mlir_context, location)?
+        };
+        let value = if self.output_sharding().is_some() {
+            context.lower_sharding_constraint(
+                output_types[0].sharding().unwrap(),
+                value,
+                OpenDimensions::All,
+                block,
                 location,
-            )?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let physical_result = output_types[0].lower_padded_physical_storage(
-            result,
-            PhysicalStoragePadding::Constant(0.0),
-            block,
-            mlir_context,
-            location,
-        )?;
-        let filled = block
-            .append_operation(stable_hlo::select(mask, physical_result, fill, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        let sources = (0..output_types[0].rank()).map(|axis| (result, axis)).collect::<Vec<_>>();
-        Ok(vec![output_types[0].restore_dynamic_dimensions(filled, &sources, block, mlir_context, location)?])
+            )?
+        } else {
+            value
+        };
+        Ok(vec![value])
     }
 }
 

@@ -28,62 +28,12 @@ impl LowerableOperation for ScatterOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let values = ScatterOperationLoweringExtension::lower(
-            self,
-            input_values,
-            input_types,
-            output_types,
-            context.target_platform(),
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
-        if self.output_sharding().is_none() {
-            return Ok(values);
-        }
-        check_count!("input", values, 1, ProgramError);
-        let value = context.lower_sharding_constraint(
-            output_types[0].sharding().unwrap(),
-            values[0],
-            OpenDimensions::All,
-            &mut context.block(),
-            context.location(),
-        )?;
-        Ok(vec![value])
-    }
-}
-
-/// Lowering of a [`ScatterOperation`] for its values.
-trait ScatterOperationLoweringExtension {
-    /// Lowers a [`ScatterOperation`] by clipping explicit starts or dropping complete out-of-bounds windows. Native
-    /// scatter already drops windows outside static allocation bounds, whereas dynamic input bounds require an
-    /// additional check against the logical size.
-    fn lower<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        target_platform: Option<&str>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl ScatterOperationLoweringExtension for ScatterOperation {
-    fn lower<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        target_platform: Option<&str>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 3, ProgramError);
         check_count!("input", input_types, 3, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
         let dimensions = self.dimensions();
         let window_axes = (0..input_types[0].rank())
             .filter(|axis| {
@@ -118,6 +68,8 @@ impl ScatterOperationLoweringExtension for ScatterOperation {
         if input_types[1].data_type() == DataType::I1 {
             indices = block.append_operation(stable_hlo::negate(indices, location)?)?.result(0).unwrap().as_ref();
         }
+        // Clip explicit starts in clip mode. Native scatter drops windows outside static allocation bounds, so
+        // drop mode only adjusts indices when a dynamic bound requires checking against the runtime extent.
         let adjust_indices = self.mode() == ScatterMode::Clip
             || (self.mode() == ScatterMode::Drop && input_types[0].static_shape().is_none());
         if adjust_indices && !dimensions.scatter_dimensions_to_operand_dimensions().is_empty() {
@@ -253,7 +205,7 @@ impl ScatterOperationLoweringExtension for ScatterOperation {
             dimensions.scatter_dimensions_to_operand_dimensions(),
             index_vector_dimension,
         )?;
-        if target_platform == Some("cuda")
+        let value = if context.target_platform() == Some("cuda")
             && output_types[0].data_type() == DataType::C128
             && self.kind() == ScatterReductionKind::Add
         {
@@ -290,28 +242,43 @@ impl ScatterOperationLoweringExtension for ScatterOperation {
                         .as_ref(),
                 );
             }
-            return Ok(vec![
-                block
-                    .append_operation(stable_hlo::complex(components[0], components[1], location)?)?
-                    .result(0)
-                    .unwrap()
-                    .as_ref(),
-            ]);
-        }
-        let combiner = build_scatter_combiner_region(self.kind(), output_types[0].data_type(), mlir_context, location)?;
-        // Clipping can merge formerly unique indices and change their lexicographic order, and masked sentinels
-        // likewise introduce duplicates. Do not propagate either promise through that normalization.
-        let result = block.append_operation(stable_hlo::scatter(
-            &[input_values[0]],
-            indices,
-            &[input_values[2]],
-            attribute,
-            combiner,
-            !adjust_indices && self.indices_are_sorted(),
-            !adjust_indices && self.unique_indices(),
-            location,
-        )?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+            block
+                .append_operation(stable_hlo::complex(components[0], components[1], location)?)?
+                .result(0)
+                .unwrap()
+                .as_ref()
+        } else {
+            let combiner =
+                build_scatter_combiner_region(self.kind(), output_types[0].data_type(), mlir_context, location)?;
+            // Clipping can merge formerly unique indices and change their lexicographic order, and masked sentinels
+            // likewise introduce duplicates. Do not propagate either promise through that normalization.
+            block
+                .append_operation(stable_hlo::scatter(
+                    &[input_values[0]],
+                    indices,
+                    &[input_values[2]],
+                    attribute,
+                    combiner,
+                    !adjust_indices && self.indices_are_sorted(),
+                    !adjust_indices && self.unique_indices(),
+                    location,
+                )?)?
+                .result(0)
+                .unwrap()
+                .as_ref()
+        };
+        let value = if self.output_sharding().is_some() {
+            context.lower_sharding_constraint(
+                output_types[0].sharding().unwrap(),
+                value,
+                OpenDimensions::All,
+                block,
+                location,
+            )?
+        } else {
+            value
+        };
+        Ok(vec![value])
     }
 }
 

@@ -69,11 +69,12 @@ define_elementwise_operation!(
     /// [`Operation`](crate::Operation) that computes the elementwise negation (i.e., `!input`) of one value while
     /// preserving its type metadata. This operation covers both logical (i.e., Boolean) and bitwise negation. The two
     /// semantics coincide on Boolean element types, and StableHLO's [`not`](https://openxla.org/stablehlo/spec#not)
-    /// operation likewise serves both.
+    /// operation likewise serves both. Only Boolean and integer inputs are supported.
     NotOperation,
     NOT_OPERATION_NAME,
     Not,
     not,
+    check_data_types = [@boolean_or_integer],
 );
 
 impl_differentiable_elementwise_operation!(@non_differentiable NotOperation);
@@ -159,11 +160,14 @@ define_elementwise_operation!(
     /// [`Operation`](crate::Operation) that computes the elementwise conjunction (i.e., `left & right`) of two
     /// values and typically supports broadcasting semantics for arrays. This operation covers both logical (i.e.,
     /// Boolean) and bitwise conjunction. The two semantics coincide on Boolean element types, and StableHLO's
-    /// [`and`](https://openxla.org/stablehlo/spec#and) operation likewise serves both.
+    /// [`and`](https://openxla.org/stablehlo/spec#and) operation likewise serves both. Only Boolean and integer
+    /// inputs are supported, and both inputs must have the same data type.
     AndOperation,
     AND_OPERATION_NAME,
     And,
     and,
+    infer_data_types = |input_types: &[DataType]| infer_binary_logical_data_types(AND_OPERATION_NAME, input_types),
+    check_data_types = [@boolean_or_integer],
 );
 
 impl_differentiable_elementwise_operation!(@non_differentiable AndOperation);
@@ -221,11 +225,14 @@ define_elementwise_operation!(
     /// [`Operation`](crate::Operation) that computes the elementwise disjunction (i.e., `left | right`) of two values
     /// and typically supports broadcasting semantics for arrays. This operation covers both logical (i.e., Boolean) and
     /// bitwise disjunction. The two semantics coincide on Boolean element types, and StableHLO's
-    /// [`or`](https://openxla.org/stablehlo/spec#or) operation likewise serves both.
+    /// [`or`](https://openxla.org/stablehlo/spec#or) operation likewise serves both. Only Boolean
+    /// and integer inputs are supported, and both inputs must have the same data type.
     OrOperation,
     OR_OPERATION_NAME,
     Or,
     or,
+    infer_data_types = |input_types: &[DataType]| infer_binary_logical_data_types(OR_OPERATION_NAME, input_types),
+    check_data_types = [@boolean_or_integer],
 );
 
 impl_differentiable_elementwise_operation!(@non_differentiable OrOperation);
@@ -282,12 +289,15 @@ define_elementwise_operation!(
     @binary
     /// [`Operation`](crate::Operation) that computes the elementwise exclusive disjunction (i.e., `left ^ right`) of
     /// two values and typically supports broadcasting semantics for arrays. This operation covers both logical (i.e.,
-    /// Boolean) and bitwise exclusive disjunction: the two semantics coincide on Boolean element types, and
-    /// StableHLO's [`xor`](https://openxla.org/stablehlo/spec#xor) operation likewise serves both.
+    /// Boolean) and bitwise exclusive disjunction. The two semantics coincide on Boolean element types, and
+    /// StableHLO's [`xor`](https://openxla.org/stablehlo/spec#xor) operation likewise serves both. Only Boolean
+    /// and integer inputs are supported, and both inputs must have the same data type.
     XorOperation,
     XOR_OPERATION_NAME,
     Xor,
     xor,
+    infer_data_types = |input_types: &[DataType]| infer_binary_logical_data_types(XOR_OPERATION_NAME, input_types),
+    check_data_types = [@boolean_or_integer],
 );
 
 impl_differentiable_elementwise_operation!(@non_differentiable XorOperation);
@@ -412,6 +422,19 @@ pub trait LogicalOperations<T = <Self as Capability>::Universe>: Capability + No
 
 impl<T, V: Not<T> + And<T> + Or<T> + Xor<T>> LogicalOperations<T> for V {}
 
+/// Infers the output data type of the binary logical operation named `operation`, which is the data type that both of
+/// its inputs must share. These operations do not promote their inputs, because a bitwise result depends on the width
+/// and the signedness in which each input is taken.
+fn infer_binary_logical_data_types(operation: &str, input_types: &[DataType]) -> Result<Vec<DataType>, TypeError> {
+    if input_types[0] != input_types[1] {
+        return Err(TypeError::invalid(format!(
+            "`{}` requires inputs of the same data type but got `{}` and `{}`",
+            operation, input_types[0], input_types[1],
+        )));
+    }
+    Ok(vec![input_types[0]])
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -445,10 +468,20 @@ mod tests {
         check_operation_type_inference!(
             @elementwise @unary,
             operation = NotOperation,
-            cases = [{
-                input_data_types = [DataType::Boolean],
-                output_data_types = [DataType::Boolean],
-            }],
+            cases = [
+                {
+                    input_data_types = [DataType::Boolean],
+                    output_data_types = [DataType::Boolean],
+                },
+                {
+                    input_data_types = [DataType::U4],
+                    output_data_types = [DataType::U4],
+                },
+                {
+                    input_data_types = [DataType::F32],
+                    error = "`not` does not support input data type `f32`",
+                },
+            ],
         );
     }
 
@@ -586,10 +619,28 @@ mod tests {
         check_operation_type_inference!(
             @elementwise @binary,
             operation = AndOperation,
-            cases = [{
-                input_data_types = [DataType::Boolean, DataType::Boolean],
-                output_data_types = [DataType::Boolean],
-            }],
+            cases = [
+                {
+                    input_data_types = [DataType::Boolean, DataType::Boolean],
+                    output_data_types = [DataType::Boolean],
+                },
+                {
+                    input_data_types = [DataType::I8, DataType::I8],
+                    output_data_types = [DataType::I8],
+                },
+                {
+                    input_data_types = [DataType::Boolean, DataType::I8],
+                    error = "`and` requires inputs of the same data type but got `bool` and `i8`",
+                },
+                {
+                    input_data_types = [DataType::I32, DataType::F32],
+                    error = "`and` does not support input data type `f32`",
+                },
+                {
+                    input_data_types = [DataType::C64, DataType::C64],
+                    error = "`and` does not support input data type `c64`",
+                },
+            ],
         );
     }
 
@@ -724,10 +775,28 @@ mod tests {
         check_operation_type_inference!(
             @elementwise @binary,
             operation = OrOperation,
-            cases = [{
-                input_data_types = [DataType::Boolean, DataType::Boolean],
-                output_data_types = [DataType::Boolean],
-            }],
+            cases = [
+                {
+                    input_data_types = [DataType::Boolean, DataType::Boolean],
+                    output_data_types = [DataType::Boolean],
+                },
+                {
+                    input_data_types = [DataType::I8, DataType::I8],
+                    output_data_types = [DataType::I8],
+                },
+                {
+                    input_data_types = [DataType::Boolean, DataType::I8],
+                    error = "`or` requires inputs of the same data type but got `bool` and `i8`",
+                },
+                {
+                    input_data_types = [DataType::I32, DataType::F32],
+                    error = "`or` does not support input data type `f32`",
+                },
+                {
+                    input_data_types = [DataType::C64, DataType::C64],
+                    error = "`or` does not support input data type `c64`",
+                },
+            ],
         );
     }
 
@@ -853,10 +922,28 @@ mod tests {
         check_operation_type_inference!(
             @elementwise @binary,
             operation = XorOperation,
-            cases = [{
-                input_data_types = [DataType::Boolean, DataType::Boolean],
-                output_data_types = [DataType::Boolean],
-            }],
+            cases = [
+                {
+                    input_data_types = [DataType::Boolean, DataType::Boolean],
+                    output_data_types = [DataType::Boolean],
+                },
+                {
+                    input_data_types = [DataType::I8, DataType::I8],
+                    output_data_types = [DataType::I8],
+                },
+                {
+                    input_data_types = [DataType::Boolean, DataType::I8],
+                    error = "`xor` requires inputs of the same data type but got `bool` and `i8`",
+                },
+                {
+                    input_data_types = [DataType::I32, DataType::F32],
+                    error = "`xor` does not support input data type `f32`",
+                },
+                {
+                    input_data_types = [DataType::C64, DataType::C64],
+                    error = "`xor` does not support input data type `c64`",
+                },
+            ],
         );
     }
 

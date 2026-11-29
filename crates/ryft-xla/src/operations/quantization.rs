@@ -8,8 +8,8 @@ use ryft_core::{
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
 use ryft_mlir::{
-    Attribute, Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, StringRef,
-    Type as MlirType, Value as MlirValue, ValueRef,
+    Attribute, Block, BlockRef, LocationRef, Operation as MlirOperation, StringRef, Type as MlirType,
+    Value as MlirValue, ValueRef,
 };
 
 use crate::lowering::NamedCompositionKey;
@@ -121,15 +121,55 @@ impl LowerableOperation for ScaledDotOperation {
         if let Some(permutations) =
             block_scaled_dot_custom_call_permutations(self, input_types, context.target_platform())?
         {
-            return self.lower_block_custom_call(
-                &permutations,
-                input_values,
-                input_types,
-                output_types,
+            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with
+            // zeros so they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
+            let mut operands = Vec::with_capacity(input_values.len());
+            for (index, (value, r#type)) in input_values.iter().zip(input_types).enumerate() {
+                let padding_value = if index < 2 { 0.0 } else { 1.0 };
+                let value = r#type.lower_padded_physical_storage(
+                    *value,
+                    PhysicalStoragePadding::Constant(padding_value),
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                let permutation = &permutations[index % 2];
+                if permutation.iter().enumerate().all(|(axis, source)| axis == *source) {
+                    operands.push(value);
+                    continue;
+                }
+                let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
+                operands.push(transposed.result(0).unwrap().as_ref());
+            }
+            let output_type = output_types[0].physical_bound_type()?.lower(mlir_context, location)?;
+            // XLA can use a permuted layout to make a transpose a bitcast. Declaring default layouts forces
+            // materialization so the block-scaling rewriter can hand the transposed inputs to cuDNN.
+            let default_layout = |rank: usize| (0..rank).rev().collect::<Vec<_>>();
+            let custom_call = block.append_operation(stable_hlo::custom_call(
+                operands.as_slice(),
+                "__op$block_scaled_dot",
+                false,
+                None,
+                CustomCallApiVersion::Original,
+                &[],
+                Some(CustomCallMemoryLayouts {
+                    operands: input_types.iter().map(|r#type| default_layout(r#type.rank())).collect(),
+                    results: vec![default_layout(output_types[0].rank())],
+                }),
+                &[],
+                None,
+                &[output_type],
+                location,
+            )?)?;
+            let result = custom_call.result(0).unwrap().as_ref();
+            // The result already has axis order `[batch, lhs free, rhs free]`. Restore its logical extents.
+            return Ok(vec![output_types[0].restore_dynamic_dimensions(
+                result,
+                scaled_dot_output_sources(self, input_values, input_types).as_slice(),
                 block,
                 mlir_context,
                 location,
-            );
+            )?]);
         }
         let uses_physical_boundary =
             scaled_dot_uses_cuda_physical_boundary(self, input_types, context.target_platform())?;
@@ -239,89 +279,6 @@ impl LowerableOperation for ScaledDotOperation {
             mlir_context,
             location,
         )?]);
-    }
-}
-
-/// Lowering of a [`ScaledDotOperation`] for its values.
-trait ScaledDotOperationLoweringExtension {
-    /// Lowers one scaled dot that qualifies according to [`block_scaled_dot_custom_call_permutations`] to
-    /// `stablehlo.custom_call @__op$block_scaled_dot(lhs, rhs, lhs_scale, rhs_scale)`. The inputs are first exposed as
-    /// their bounded physical carriers, because XLA's block-scaling expansion cannot propagate dynamic dimension
-    /// annotations. Elements are padded with zeros, so padded elements contribute nothing to the result, and scales are
-    /// padded with ones, which every scale type represents, whereas `f8e8m0fnu` cannot represent zero. Each element
-    /// array and its scale array are then transposed by `permutations` to the `[batch, free, contracting]` layout that
-    /// the custom call requires. XLA gives a transpose the permuted memory layout of its input, which makes it a
-    /// bitcast, but `BlockScalingRewriter` hands only inputs with the default major-to-minor layout to cuDNN. The
-    /// custom call therefore declares default input and result layouts, which makes XLA materialize every transposed
-    /// input. The custom call returns its result in the `[batch, lhs free, rhs free]` order of `dot_general`, so only
-    /// its logical dynamic extents need restoring.
-    fn lower_block_custom_call<'b, 'c: 'b, 't: 'c>(
-        &self,
-        permutations: &[Vec<usize>; 2],
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl ScaledDotOperationLoweringExtension for ScaledDotOperation {
-    fn lower_block_custom_call<'b, 'c: 'b, 't: 'c>(
-        &self,
-        permutations: &[Vec<usize>; 2],
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let mut operands = Vec::with_capacity(input_values.len());
-        for (index, (value, r#type)) in input_values.iter().zip(input_types).enumerate() {
-            let padding_value = if index < 2 { 0.0 } else { 1.0 };
-            let value = r#type.lower_padded_physical_storage(
-                *value,
-                PhysicalStoragePadding::Constant(padding_value),
-                block,
-                mlir_context,
-                location,
-            )?;
-            let permutation = &permutations[index % 2];
-            if permutation.iter().enumerate().all(|(axis, source)| axis == *source) {
-                operands.push(value);
-                continue;
-            }
-            let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
-            operands.push(transposed.result(0).unwrap().as_ref());
-        }
-        let output_type = output_types[0].physical_bound_type()?.lower(mlir_context, location)?;
-        let default_layout = |rank: usize| (0..rank).rev().collect::<Vec<_>>();
-        let custom_call = block.append_operation(stable_hlo::custom_call(
-            operands.as_slice(),
-            "__op$block_scaled_dot",
-            false,
-            None,
-            CustomCallApiVersion::Original,
-            &[],
-            Some(CustomCallMemoryLayouts {
-                operands: input_types.iter().map(|r#type| default_layout(r#type.rank())).collect(),
-                results: vec![default_layout(output_types[0].rank())],
-            }),
-            &[],
-            None,
-            &[output_type],
-            location,
-        )?)?;
-        let result = custom_call.result(0).unwrap().as_ref();
-        Ok(vec![output_types[0].restore_dynamic_dimensions(
-            result,
-            scaled_dot_output_sources(self, input_values, input_types).as_slice(),
-            block,
-            mlir_context,
-            location,
-        )?])
     }
 }
 

@@ -349,7 +349,7 @@ impl KernelAotBundle {
             .map(|value| <&ArrayType>::try_from(&value).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| Self::invalid(error.to_string()))?;
-        if !program.matches_stateless_signature(&inputs, &outputs) || program.mesh() != mesh {
+        if !program.matches_stateless_signature(&inputs, &outputs) || program.invocation().mesh() != mesh {
             return Err(Self::invalid("loaded executable boundary differs from the kernel bundle"));
         }
         Ok(LoadedKernel {
@@ -394,7 +394,8 @@ pub struct LoadedKernel {
 impl LoadedKernel {
     /// Borrows the existing session, canonical boundary, and identities for execution coordinated by the host.
     pub(crate) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &[u8]) {
-        (&self.session, self.program.invocation().input_types(), self.program.mesh(), &self.identity, &self.execution)
+        let invocation = self.program.invocation();
+        (&self.session, invocation.input_types(), invocation.mesh(), &self.identity, &self.execution)
     }
 
     /// Rejects external effects which cannot be rolled back by discarding functional outputs.

@@ -4,11 +4,10 @@ use ryft_core::{
 };
 use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Size as MlirSize,
-    Type as MlirType, Value as MlirValue, ValueRef,
+    Block, BlockRef, LocationRef, Operation as MlirOperation, Size as MlirSize, Type as MlirType, Value as MlirValue,
+    ValueRef,
 };
 
-use crate::lowering::effects::EffectTokens;
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_RESHAPE_KIND,
@@ -31,15 +30,86 @@ impl LowerableOperation for ReshapeOperation {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, 1, ProgramError);
-        self.lower_to_mlir(
-            context,
-            &input_types[0],
-            input_values,
-            output_types,
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )
+        check_count!("input", input_values, 1, ProgramError);
+        check_count!("output", output_types, 1, ProgramError);
+        let input = input_values[0];
+        let input_type = &input_types[0];
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        let result = match output_types[0].static_dimensions() {
+            // A dynamic target with the same shape as the input already has the required output type.
+            None if input_type.shape() == output_types[0].shape() => input,
+            None => {
+                // Core type inference admits a dynamic target only when it keeps the dynamic dimensions of the input in
+                // order and regroups the static dimensions between them, so every dynamic output axis corresponds in
+                // order to a dynamic input axis whose runtime size is read back, and every static output axis is a
+                // constant. The physical capacities agree as well, because the static groups keep their element counts.
+                let mut input_axes = input_type
+                    .shape()
+                    .dimensions()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, dimension)| matches!(dimension, Dimension::Dynamic(_)))
+                    .map(|(axis, _)| axis);
+                let mut extents = Vec::with_capacity(output_types[0].rank());
+                for dimension in output_types[0].shape().dimensions() {
+                    extents.push(match dimension {
+                        Dimension::Static(extent) => lower_index_constant(*extent, block, location)?,
+                        Dimension::Dynamic(_) => {
+                            let axis = input_axes.next().ok_or_else(|| {
+                                Error::Lowering(LoweringError::UnsupportedOperation {
+                                    operation: self.name().to_string(),
+                                    reason: format!(
+                                        "`reshape` from `{}` to `{}` does not preserve the dynamic dimensions in order",
+                                        input_type.shape(),
+                                        output_types[0].shape(),
+                                    ),
+                                })
+                            })?;
+                            input.widen_dimension_to_i64(axis, block, location)?
+                        }
+                    });
+                }
+                let output_bounds = output_types[0]
+                    .shape()
+                    .dimensions()
+                    .iter()
+                    .map(|dimension| match dimension {
+                        Dimension::Static(extent) => Some(*extent),
+                        Dimension::Dynamic(_) => dimension.stable_hlo_dynamic_bound(),
+                    })
+                    .collect::<Vec<_>>();
+                for bound in output_bounds.iter().flatten() {
+                    dimension_extent_to_i32(*bound)?;
+                }
+                let shape = lower_reshape_shape(&extents, block, location)?;
+                let reshape =
+                    block.append_operation(stable_hlo::dynamic_reshape(input, shape, &output_bounds, location)?)?;
+                let result = reshape.result(0).unwrap().as_ref();
+                let expected_type = output_types[0].lower(mlir_context, location)?;
+                if result.r#type()? == expected_type.as_ref() {
+                    result
+                } else {
+                    let cast = block.append_operation(tensor::cast(result, expected_type, location)?)?;
+                    cast.result(0).unwrap().as_ref()
+                }
+            }
+            Some(output_shape) => {
+                for dimension in &output_shape {
+                    dimension_extent_to_i64(*dimension)?;
+                }
+                let reshape = block.append_operation(stable_hlo::reshape(input, output_shape.as_slice(), location)?)?;
+                reshape.result(0).unwrap().as_ref()
+            }
+        };
+        let result = if self.output_sharding().is_some() {
+            let output_sharding = output_types[0].sharding().unwrap();
+            context.lower_sharding_constraint(output_sharding, result, OpenDimensions::All, block, location)?
+        } else {
+            result
+        };
+        Ok(vec![result])
     }
 }
 
@@ -110,9 +180,31 @@ impl LowerableOperation for DynamicReshapeOperation {
                 };
                 input_extents.push(extent);
             }
-            lower_reshape_element_count_assertion(
-                &input_extents,
-                output_extents,
+            let observed = input_extents.iter().chain(output_extents).copied().collect::<Vec<_>>();
+            let seed = match observed.first() {
+                Some(value) => *value,
+                None => lower_index_constant(1, block, location)?,
+            };
+            let predicate = lower_deliberately_false_assertion_predicate(seed, block, location)?;
+            let input_rank = input_extents.len().to_string();
+            let backend_configuration = mlir_context.dictionary_attribute(&[
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                    mlir_context.string_attribute("reshape"),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                    mlir_context.string_attribute(ASSERT_RESHAPE_KIND),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
+                    mlir_context.string_attribute(input_rank.as_str()),
+                ),
+            ]);
+            lower_assertion_custom_call(
+                predicate,
+                &observed,
+                backend_configuration,
                 context.effect_tokens_mut(),
                 block,
                 mlir_context,
@@ -161,115 +253,6 @@ impl LowerableOperation for DynamicReshapeOperation {
     }
 }
 
-/// Lowering of a [`ReshapeOperation`] for its values.
-trait ReshapeOperationLoweringExtension {
-    /// Lowers a [`ReshapeOperation`] after validating its unary input and single output contract. A static output
-    /// lowers to `stablehlo.reshape`. A dynamic output is either the input's own shape, which needs no operation, or a
-    /// shape that keeps the input's dynamic dimensions in order and regroups the static dimensions between them, which
-    /// lowers to `stablehlo.dynamic_reshape` with a runtime shape that reads each dynamic extent back from the input.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl ReshapeOperationLoweringExtension for ReshapeOperation {
-    #[allow(clippy::too_many_arguments)]
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        check_count!("input", input_values, 1, ProgramError);
-        check_count!("output", output_types, 1, ProgramError);
-        let input = input_values[0];
-        let result = match output_types[0].static_dimensions() {
-            // A dynamic target with the same shape as the input already has the required output type.
-            None if input_type.shape() == output_types[0].shape() => input,
-            None => {
-                // Core type inference admits a dynamic target only when it keeps the dynamic dimensions of the input in
-                // order and regroups the static dimensions between them, so every dynamic output axis corresponds in
-                // order to a dynamic input axis whose runtime size is read back, and every static output axis is a
-                // constant. The physical capacities agree as well, because the static groups keep their element counts.
-                let mut input_axes = input_type
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, dimension)| matches!(dimension, Dimension::Dynamic(_)))
-                    .map(|(axis, _)| axis);
-                let mut extents = Vec::with_capacity(output_types[0].rank());
-                for dimension in output_types[0].shape().dimensions() {
-                    extents.push(match dimension {
-                        Dimension::Static(extent) => lower_index_constant(*extent, block, location)?,
-                        Dimension::Dynamic(_) => {
-                            let axis = input_axes.next().ok_or_else(|| {
-                                Error::Lowering(LoweringError::UnsupportedOperation {
-                                    operation: self.name().to_string(),
-                                    reason: format!(
-                                        "`reshape` from `{}` to `{}` does not preserve the dynamic dimensions in order",
-                                        input_type.shape(),
-                                        output_types[0].shape(),
-                                    ),
-                                })
-                            })?;
-                            input.widen_dimension_to_i64(axis, block, location)?
-                        }
-                    });
-                }
-                let output_bounds = output_types[0]
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .map(|dimension| match dimension {
-                        Dimension::Static(extent) => Some(*extent),
-                        Dimension::Dynamic(_) => dimension.stable_hlo_dynamic_bound(),
-                    })
-                    .collect::<Vec<_>>();
-                for bound in output_bounds.iter().flatten() {
-                    dimension_extent_to_i32(*bound)?;
-                }
-                let shape = lower_reshape_shape(&extents, block, location)?;
-                let reshape =
-                    block.append_operation(stable_hlo::dynamic_reshape(input, shape, &output_bounds, location)?)?;
-                let result = reshape.result(0).unwrap().as_ref();
-                let expected_type = output_types[0].lower(mlir_context, location)?;
-                if result.r#type()? == expected_type.as_ref() {
-                    result
-                } else {
-                    let cast = block.append_operation(tensor::cast(result, expected_type, location)?)?;
-                    cast.result(0).unwrap().as_ref()
-                }
-            }
-            Some(output_shape) => {
-                for dimension in &output_shape {
-                    dimension_extent_to_i64(*dimension)?;
-                }
-                let reshape = block.append_operation(stable_hlo::reshape(input, output_shape.as_slice(), location)?)?;
-                reshape.result(0).unwrap().as_ref()
-            }
-        };
-        let result = if self.output_sharding().is_some() {
-            let output_sharding = output_types[0].sharding().unwrap();
-            lowering_context.lower_sharding_constraint(output_sharding, result, OpenDimensions::All, block, location)?
-        } else {
-            result
-        };
-        Ok(vec![result])
-    }
-}
-
 /// Packs scalar `i64` extents in axis order and narrows the vector to the `i32` shape required by XLA's
 /// dynamic reshape importer. The caller checks that the output bounds fit in `i32`.
 fn lower_reshape_shape<'b, 'c: 'b, 't: 'c>(
@@ -283,45 +266,6 @@ fn lower_reshape_shape<'b, 'c: 'b, 't: 'c>(
         context.tensor_type(context.signless_integer_type(32), &[MlirSize::Static(extents.len())], None, location)?;
     let shape = block.append_operation(stable_hlo::convert(shape, shape_type, location)?)?;
     Ok(shape.result(0)?.as_ref())
-}
-
-/// Checks equality of the input and output logical element counts without overflowing device-side arithmetic.
-fn lower_reshape_element_count_assertion<'b, 'c: 'b, 't: 'c>(
-    input_extents: &[ValueRef<'b, 'c, 't>],
-    output_extents: &[ValueRef<'b, 'c, 't>],
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    let observed = input_extents.iter().chain(output_extents).copied().collect::<Vec<_>>();
-    let seed = match observed.first() {
-        Some(value) => *value,
-        None => lower_index_constant(1, block, location)?,
-    };
-    let predicate = lower_deliberately_false_assertion_predicate(seed, block, location)?;
-    let input_rank = input_extents.len().to_string();
-    let backend_configuration = mlir_context.dictionary_attribute(&[
-        mlir_context
-            .named_attribute(mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE), mlir_context.string_attribute("reshape")),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-            mlir_context.string_attribute(ASSERT_RESHAPE_KIND),
-        ),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-            mlir_context.string_attribute(input_rank.as_str()),
-        ),
-    ]);
-    lower_assertion_custom_call(
-        predicate,
-        &observed,
-        backend_configuration,
-        effect_tokens,
-        block,
-        mlir_context,
-        location,
-    )
 }
 
 #[cfg(test)]
@@ -339,7 +283,7 @@ mod tests {
         ProgramError, Reshape, Shape, ShardMapOptions, Sharding, ShardingDimension, StagingContext, TracingContext,
         TransposeOperation, Typed, TypedProgram,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::contexts::ProgramLoweringContext;
@@ -1432,23 +1376,16 @@ mod tests {
     }
 
     #[test]
-    fn test_reshape_operation_lower_to_mlir_input_arity() {
+    fn test_reshape_operation_lower_rejects_wrong_input_count() {
         let context = MlirContext::new();
         let location = context.unknown_location();
         let module = context.module(location).unwrap();
-        let mut block = module.body().unwrap();
-        let lowering_context: LoweringContext =
+        let block = module.body().unwrap();
+        let mut lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
+        let types = [test_vector_type(4)];
         let error = ReshapeOperation::new(vec![4], vec![4])
-            .lower_to_mlir(
-                &lowering_context,
-                &test_vector_type(4),
-                &[],
-                &[test_vector_type(4)],
-                &mut block,
-                &context,
-                location.as_ref(),
-            )
+            .lower(&mut lowering_context, &[], &types, &types)
             .unwrap_err();
 
         assert!(matches!(
@@ -1461,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn test_reshape_operation_lower_to_mlir_dynamic_dimension_order() {
+    fn test_reshape_operation_lower_rejects_missing_dynamic_axis() {
         // Core type inference never pairs a static input with a dynamic target, so this lowers that pair directly.
         let input_type = test_vector_type(4);
         let output_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(5))]));
@@ -1470,25 +1407,17 @@ mod tests {
         let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
         let input = block.argument(0).unwrap().as_ref();
         let operation = ReshapeOperation::new(input_type.shape().clone(), output_type.shape().clone());
-        let lowering_context: LoweringContext =
+        let mut lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         assert!(matches!(
-            operation.lower_to_mlir(
-                &lowering_context,
-                &input_type,
-                &[input],
-                &[output_type],
-                &mut block.as_ref(),
-                &context,
-                location.as_ref(),
-            ),
+            operation.lower(&mut lowering_context, &[input], &[input_type], &[output_type]),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`reshape` from `[4]` to `[rows]` does not preserve the dynamic dimensions in order",
         ));
     }
 
     #[test]
-    fn test_lower_reshape_element_count_assertion() {
+    fn test_dynamic_reshape_operation_lower_checks_element_count() {
         let client = execution_client();
         ensure_assertion_handler_registered(client).unwrap();
         for static_output in [false, true] {
