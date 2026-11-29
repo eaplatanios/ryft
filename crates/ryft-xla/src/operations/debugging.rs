@@ -11,16 +11,15 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{BufferType, Client, Error as PjrtError};
 
-use crate::lowering::effects::EffectTokens;
-use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::sessions::effects::EffectCallbackGuard;
-use crate::{
-    Error, ExecutionError, FromPjrt, LowerableOperation, LoweringContext, ProgramLoweringOperation, RuntimeExtension,
-    RuntimeProvider, RuntimeRequirement, ValueRefExtension,
-};
-
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use ryft_pjrt::extensions::ffi::FfiStream;
+
+use crate::lowering::effects::EffectTokens;
+use crate::sessions::effects::EffectCallbackGuard;
+use crate::{
+    ArrayTypeLoweringExtension, Error, ExecutionError, FromPjrt, LowerableOperation, LoweringContext,
+    ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ValueRefExtension,
+};
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use crate::operations::assertions::copy_cuda_bytes;
@@ -149,7 +148,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         // call that consumes and produces a StableHLO token, so the effect ordering rides the scope's token chain
         // instead of the value data flow.
         check_count!("input", input_values, 1, ProgramError);
-        check_count!("input type", input_types, 1, TypeError);
+        check_count!("input", input_types, 1, ProgramError);
         context.add_runtime_requirement(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let label = self.label();
@@ -187,11 +186,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             };
             if let Some(carrier) = carrier {
                 let carrier_type = value_type.clone().with_data_type(carrier).lower(mlir_context, location)?;
-                block
-                    .append_operation(stable_hlo::convert(value, carrier_type, location)?)?
-                    .result(0)
-                    .unwrap()
-                    .as_ref()
+                block.append_operation(stable_hlo::convert(value, carrier_type, location)?)?.result(0)?.as_ref()
             } else {
                 value
             }
@@ -214,7 +209,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             &[token_type],
             location,
         )?)?;
-        effect_tokens.set(EffectClass::OrderedIo, operation.result(0).unwrap().as_ref());
+        effect_tokens.set(EffectClass::OrderedIo, operation.result(0)?.as_ref());
         Ok(vec![input_values[0]])
     }
 }
@@ -408,7 +403,8 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
     }
     let label = label.ok_or_else(|| {
         FfiError::invalid_argument(format!(
-            "missing required `{PRINT_LABEL_ATTRIBUTE}` string attribute in the `{PRINT_CUSTOM_CALL_TARGET}` custom call",
+            "missing required `{PRINT_LABEL_ATTRIBUTE}` string attribute in the `{PRINT_CUSTOM_CALL_TARGET}` custom \
+             call",
         ))
     })?;
     Ok((label, logical_type))
@@ -537,13 +533,13 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayType, BatchAxis, DataType, Device, DeviceMesh, Dimension, Layout, LogicalMesh, MeshAxis,
-        MeshAxisType, Placeholder, Print, PrintOperation, Shape, Sharding, TiledLayout, Typed, batch,
+        AddOperation, BatchAxis, Device, DeviceMesh, Dimension, Layout, LogicalMesh, MeshAxis, MeshAxisType,
+        Placeholder, Print, Shape, Sharding, ShardingDimension, TiledLayout, batch,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
-    use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program};
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+    use ryft_pjrt::{ExecutionDeviceInputs, ExecutionInput, Program};
 
     #[cfg(feature = "cuda-13")]
     use crate::Platform;
@@ -553,46 +549,88 @@ mod tests {
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, CompiledFunction, FromPjrt, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        RuntimeError, Session, compile,
+        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions,
+        RuntimeError, Session, compile, stage,
     };
 
     use super::*;
 
     /// Eagerly binds one `print` on `client` and verifies that the handler fires once with the device value and that
     /// the payload passes through unchanged.
-    fn assert_eager_bind_executes_print_effect(client: &'static Client<'static>) {
+    fn assert_eager_bind_executes_print_effect(client: &'static Client<'static>) -> Result<(), Error> {
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let values = [1.5f32, 2.5, 3.5, 4.5, 5.5, 6.5];
         let r#type = ArrayType::new_static(DataType::F32, [2, 3])
             .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new())));
-        let input = Array::from_host_buffer(&session, r#type, mesh, None, values_to_bytes(&values)).unwrap();
+        let input = Array::from_host_buffer(&session, r#type, mesh, None, values_to_bytes(&values))?;
         let input_type = input.r#type().into_owned();
 
         // Eager dispatch registers the callback and prints the matrix in logical order despite its storage layout.
-        let (output, lines) = with_captured_prints(|| {
-            let output = input.print("x").unwrap();
-            session.synchronize().unwrap();
-            output
+        let (output, lines) = with_captured_prints(|| -> Result<_, Error> {
+            let output = input.print("x")?;
+            session.synchronize()?;
+            Ok(output)
         });
+        let output = output?;
 
         assert_eq!(lines, vec!["x: [[1.5, 2.5, 3.5], [4.5, 5.5, 6.5]]"]);
         assert_eq!(output.r#type().as_ref(), &input_type);
-        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, values);
+        Ok(())
+    }
+
+    /// Compiles the StableHLO `module`, whose `@main` function takes one `tensor<2xf64>` argument, after replacing each
+    /// `__TARGET__` with [`PRINT_CUSTOM_CALL_TARGET`]. It then executes it on `[1.5, 2.5]` and returns the `f64`
+    /// elements of each output together with the captured print lines.
+    fn execute_print_module(
+        client: &'static Client<'static>,
+        module: &str,
+    ) -> (Result<Vec<Vec<f64>>, Error>, Vec<String>) {
+        let execute = || -> Result<Vec<Vec<f64>>, Error> {
+            ensure_print_handler_registered(client)?;
+            let program =
+                Program::Mlir { bytecode: module.replace("__TARGET__", PRINT_CUSTOM_CALL_TARGET).into_bytes() };
+            let executable = client.compile(&program, &test_compilation_options(client, None))?;
+            let device = executable.addressable_devices()?.remove(0);
+            let input_bytes = values_to_bytes(&[1.5f64, 2.5]);
+            let input = client.buffer(input_bytes.as_slice(), BufferType::F64, [2], None, device, None)?;
+            let inputs = [ExecutionInput { buffer: Arc::new(input), donatable: false }];
+            let inputs = ExecutionDeviceInputs { inputs: &inputs, ..Default::default() };
+            let execution = executable.execute(vec![inputs], Vec::new(), 0, None, None, None, None, &[])?;
+            let outputs = execution.block_until_ready()?.remove(0).outputs;
+            outputs
+                .iter()
+                .map(|output| Ok(values_from_bytes::<f64>(output.copy_to_host(None)?.r#await()?.as_slice())))
+                .collect()
+        };
+        with_captured_prints(execute)
+    }
+
+    /// Returns an XLA FFI buffer descriptor of `r#type` and `dimensions` over `bytes`.
+    fn ffi_buffer(r#type: FfiBufferType, bytes: &[u8], dimensions: &[i64]) -> XLA_FFI_Buffer {
+        XLA_FFI_Buffer {
+            struct_size: size_of::<XLA_FFI_Buffer>(),
+            extension_start: std::ptr::null_mut(),
+            data_type: unsafe { r#type.to_c_api() },
+            data: bytes.as_ptr().cast_mut().cast(),
+            rank: dimensions.len() as i64,
+            dimensions: dimensions.as_ptr(),
+        }
     }
 
     #[test]
-    fn test_ensure_print_handler_registered() {
+    fn test_ensure_print_handler_registered() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         // Registration is idempotent.
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
 
         // The program threads one token chain through three prints of an `f64` vector argument, an `f64` scalar
         // constant, and an `f32` vector constant.
-        let program = Program::Mlir {
-            bytecode: indoc! {r#"
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
                     %scalar = stablehlo.constant dense<3.5> : tensor<f64>
@@ -610,36 +648,11 @@ mod tests {
                     return %arg0 : tensor<2xf64>
                   }
                 }
-            "#}
-            .replace("__TARGET__", PRINT_CUSTOM_CALL_TARGET)
-            .into_bytes(),
-        };
-
-        let executable = client.compile(&program, &test_compilation_options(client, None)).unwrap();
-        let device = executable.addressable_devices().unwrap()[0].clone();
-        let input_values = [1.5f64, 2.5f64];
-        let input_bytes = values_to_bytes::<f64>(&input_values);
-
-        let ((), lines) = with_captured_prints(|| {
-            let inputs = ExecutionDeviceInputs {
-                inputs: &[ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(input_bytes.as_slice(), BufferType::F64, [2], None, device.clone(), None)
-                            .unwrap(),
-                    ),
-                    donatable: false,
-                }],
-                ..Default::default()
-            };
-            let execution = executable.execute(vec![inputs], Vec::new(), 0, None, None, None, None, &[]).unwrap();
-            let mut outputs = execution.block_until_ready().unwrap().remove(0);
-            assert_eq!(outputs.outputs.len(), 1);
-            let output_bytes = outputs.outputs.remove(0).copy_to_host(None).unwrap().r#await().unwrap();
-            assert_eq!(values_from_bytes::<f64>(output_bytes.as_slice()), input_values.to_vec());
-        });
-
+            "#},
+        );
+        assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
         assert_eq!(lines, vec!["x: [1.5, 2.5]", "scalar: 3.5", "floats: [1.0, 2.0]"]);
+        Ok(())
     }
 
     #[test]
@@ -666,32 +679,41 @@ mod tests {
     }
 
     #[test]
-    fn test_print_runtime_provider_initialize() {
+    fn test_print_runtime_provider() -> Result<(), Error> {
         let client = cpu_client(1);
         let provider = print_runtime_provider();
         let requirement = RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET);
 
         // Repeated initialization registers the same handler again, which XLA accepts.
-        provider.initialize(client, &requirement).unwrap();
-        provider.initialize(client, &requirement).unwrap();
+        provider.initialize(client, &requirement)?;
+        provider.initialize(client, &requirement)?;
 
-        let requirement = RuntimeRequirement::new(PRINT_CUSTOM_CALL_TARGET, 2).unwrap();
+        let requirement = RuntimeRequirement::new(PRINT_CUSTOM_CALL_TARGET, 2)?;
         assert!(matches!(
             provider.initialize(client, &requirement),
             Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
                 if identifier == PRINT_CUSTOM_CALL_TARGET,
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_ordered_io_runtime_provider_initialize() {
+    fn test_ordered_io_runtime_provider() -> Result<(), Error> {
         let client = cpu_client(1);
         let provider = ordered_io_runtime_provider();
-        provider.initialize(client, &RuntimeRequirement::builtin("ryft.ordered-io")).unwrap();
+        provider.initialize(client, &RuntimeRequirement::builtin("ryft.ordered-io"))?;
+
+        let requirement = RuntimeRequirement::new("ryft.ordered-io", 2)?;
+        assert!(matches!(
+            provider.initialize(client, &requirement),
+            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
+                if identifier == "ryft.ordered-io",
+        ));
+        Ok(())
     }
 
     #[test]
-    fn test_print_operation_lower() {
+    fn test_print_operation_lower() -> Result<(), Error> {
         // In a flat program with two prints, the token chain is created lazily by one zero-operand
         // `stablehlo.after_all` at the first print, the second print consumes the first print's token result, and
         // each print's data flow output is its forwarded input. The final add therefore reads `%arg0` and `%0`
@@ -699,29 +721,27 @@ mod tests {
         let array_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(array_type.clone());
-        let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-        let first = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("first"), Vec::new(), vec![input], None)
-            .unwrap()[0];
-        let second = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("second"), Vec::new(), vec![doubled], None)
-            .unwrap()[0];
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![first, second], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+        let first =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("first"), Vec::new(), vec![input], None)?[0];
+        let second =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("second"), Vec::new(), vec![doubled], None)?[0];
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![first, second], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
         let input_types = vec![array_type.clone()];
         let output_types = vec![array_type];
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types),
+        )?;
 
         assert_eq!(
             module,
@@ -738,37 +758,33 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_print_operation_lower_executable_effect_boundary() {
+    fn test_print_operation_lower_executable_effect_boundary() -> Result<(), Error> {
         for effect_class in [EffectClass::UnorderedIo, EffectClass::OrderedIo, EffectClass::DeviceOrderedIo] {
             let ordered = effect_class.is_ordered();
             let array_type = ArrayType::scalar(DataType::F32);
             let mut builder = ProgramBuilder::new();
             let input = builder.add_input(array_type.clone());
-            builder
-                .add_instruction(
-                    PrintOperation::<ArrayType>::new("value").with_effect_class(effect_class),
-                    Vec::new(),
-                    vec![input],
-                    None,
-                )
-                .unwrap();
-            let program =
-                builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![], vec![Placeholder], vec![]).unwrap();
-            let lowered = (unproject_plain_program(program))
-                .to_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&vec![array_type])
-                        .with_output_types(&Vec::<ArrayType>::new())
-                        .without_boundary_shardings()
-                        .with_target_platform(Some("cpu"))
-                        .with_reference_bindings(Vec::new(), Vec::new(), Vec::new()),
-                )
-                .unwrap();
+            builder.add_instruction(
+                PrintOperation::<ArrayType>::new("value").with_effect_class(effect_class),
+                Vec::new(),
+                vec![input],
+                None,
+            )?;
+            let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![], vec![Placeholder], vec![])?;
+            let lowered = (unproject_plain_program(program)).to_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&vec![array_type])
+                    .with_output_types(&Vec::<ArrayType>::new())
+                    .without_boundary_shardings()
+                    .with_target_platform(Some("cpu"))
+                    .with_reference_bindings(Vec::new(), Vec::new(), Vec::new()),
+            )?;
             let (stable_hlo, boundary_mapping, runtime_requirements) = lowered.into_parts();
             assert_eq!(boundary_mapping.has_ordered_io(), ordered);
             let requirements = if ordered {
@@ -815,66 +831,120 @@ mod tests {
             };
             assert_eq!(stable_hlo, expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_print_operation_lower_executes_in_order_on_cpu() {
+    fn test_print_operation_lower_executes_in_order_on_cpu() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client).unwrap();
-        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
-            vec![device],
-        )
-        .unwrap();
-        let engine = Session::builder().client(client).build().unwrap();
+        ensure_print_handler_registered(client)?;
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
 
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]))
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
+        // The traced closure cannot return errors, so a failed print panics the test.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| {
                 let x = x.print("x").unwrap();
                 (x.clone() + x).print("doubled").unwrap()
             },
             input_type.clone(),
-            &engine,
+            &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
 
         let values = [1.5f64, 2.5];
-        let source = Array::from_host_buffer(
-            &engine,
-            input_type,
-            mesh.clone(),
-            None,
-            values_to_bytes::<f64>(&values).as_slice(),
-        )
-        .unwrap();
-        let (output, lines) = with_captured_prints(|| compiled.executable().execute(&engine, source).unwrap());
+        let source = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&values).as_slice())?;
+        let (output, lines) = with_captured_prints(|| compiled.executable().execute(&session, source));
 
-        // Both prints fire in program order, and the printed values are the forwarded inputs.
+        // Both prints fire in program order, and the printed values are the forwarded inputs. The compiled function
+        // still computes its data flow output, because each print is the identity on its input.
         assert_eq!(lines, vec!["x: [1.5, 2.5]".to_string(), "doubled: [3.0, 5.0]".to_string()]);
-
-        // The compiled function still computes its data flow output, because each print is the identity on its input.
-        let device_id = client.addressable_devices().unwrap()[0].id().unwrap();
-        let output_bytes = output
-            .device_shard(device_id)
-            .unwrap()
-            .buffer()
-            .unwrap()
-            .copy_to_host(None)
-            .unwrap()
-            .r#await()
-            .unwrap();
-        assert_eq!(values_from_bytes::<f64>(output_bytes.as_slice()), vec![3.0, 5.0]);
+        assert_eq!(read_first_shard::<f64>(client, &output?), vec![3.0, 5.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_print_operation_lower_executes_eagerly() {
-        let client = execution_client();
-        assert_eager_bind_executes_print_effect(client);
+    fn test_print_operation_lower_executes_in_order_on_multiple_devices() -> Result<(), Error> {
+        let client = cpu_client(2);
+        ensure_print_handler_registered(client)?;
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build()?;
+        let input_type = ArrayType::new_static(DataType::F64, [2])
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
+        // The traced closure cannot return errors, so a failed print panics the test.
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| {
+                let x = x.print("x").unwrap();
+                (x.clone() + x).print("doubled").unwrap()
+            },
+            input_type.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )?;
+
+        let values = [1.5f64, 2.5];
+        let source = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&values).as_slice())?;
+        let (output, lines) = with_captured_prints(|| -> Result<_, Error> {
+            let output = compiled.executable().execute(&session, source)?;
+            session.synchronize()?;
+            Ok(output)
+        });
+
+        // Ordered prints outside of manual regions all run on the first device, so one order spans the devices.
+        let output = output?;
+        assert_eq!(lines, vec!["x: [1.5, 2.5]".to_string(), "doubled: [3.0, 5.0]".to_string()]);
+        assert_eq!(output.copy_to_host()?.elements::<f64>()?, vec![3.0, 5.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_print_operation_lower_executes_once_on_multiple_devices() -> Result<(), Error> {
+        let values = [1.5f64, 2.5, 3.5, 4.5];
+
+        // A print outside of manual regions observes the whole logical value, so it runs once, on the first device of
+        // the mesh, whether the devices hold copies of the value or shards of it.
+        for axes in [vec![("x", 2)], vec![("x", 2), ("y", 2)]] {
+            let client = cpu_client(axes.iter().map(|(_, size)| size).product());
+            let logical_mesh = LogicalMesh::new(
+                axes.iter()
+                    .map(|(name, size)| MeshAxis::new(*name, *size, MeshAxisType::Auto))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )?;
+            let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+            let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
+            let session = Session::builder().client(client).build()?;
+            let replicated = Sharding::replicated(logical_mesh.clone(), 1);
+            let sharded =
+                Sharding::new(logical_mesh, vec![ShardingDimension::sharded(axes.iter().map(|(name, _)| *name))])?;
+            for sharding in [replicated, sharded] {
+                for effect_class in [EffectClass::OrderedIo, EffectClass::DeviceOrderedIo, EffectClass::UnorderedIo] {
+                    let input = Array::from_host_buffer(
+                        &session,
+                        ArrayType::new_static(DataType::F64, [4]),
+                        mesh.clone(),
+                        Some(sharding.clone()),
+                        values_to_bytes(&values).as_slice(),
+                    )?;
+                    let (output, lines) = with_captured_prints(|| -> Result<_, Error> {
+                        let output = input.print_with_effect_class("x", effect_class)?;
+                        session.synchronize()?;
+                        Ok(output)
+                    });
+                    let output = output?;
+                    assert_eq!(lines, vec!["x: [1.5, 2.5, 3.5, 4.5]"], "{sharding} {effect_class}");
+                    assert_eq!(output.copy_to_host()?.elements::<f64>()?, values, "{sharding} {effect_class}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_print_operation_lower_executes_eagerly() -> Result<(), Error> {
+        assert_eager_bind_executes_print_effect(execution_client())
     }
 
     #[cfg(feature = "cuda-13")]
@@ -887,13 +957,13 @@ mod tests {
                 ..Default::default()
             })))
             .unwrap();
-        assert_eager_bind_executes_print_effect(&client);
+        assert_eager_bind_executes_print_effect(&client).unwrap();
     }
 
     #[test]
-    fn test_print_operation_lower_preserves_sub_byte_and_zero_values() {
+    fn test_print_operation_lower_preserves_sub_byte_and_zero_values() -> Result<(), Error> {
         let client = cpu_client(1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         for (data_type, bytes, expected) in [
             (DataType::I1, &[0, 1][..], "x: [0, -1]"),
@@ -905,35 +975,37 @@ mod tests {
             (DataType::Zero, &[], "x: [zero, zero]"),
         ] {
             let input = replicated_array(&session, &mesh, data_type, &[2], bytes);
-            let (output, lines) = with_captured_prints(|| {
-                let output = input.print("x").unwrap();
-                session.synchronize().unwrap();
-                output
+            let (output, lines) = with_captured_prints(|| -> Result<_, Error> {
+                let output = input.print("x")?;
+                session.synchronize()?;
+                Ok(output)
             });
+            let output = output?;
             assert_eq!(lines, vec![expected], "{data_type}");
             assert_eq!(output.data_type(), data_type);
-            assert_eq!(output.copy_to_host_bytes().unwrap().as_slice(), bytes);
+            assert_eq!(output.copy_to_host_bytes()?.as_slice(), bytes);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_print_operation_lower_executes_batched_prints_on_cpu() {
+    fn test_print_operation_lower_executes_batched_prints_on_cpu() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         let input = f64_vector(&session, &mesh, &[1.5, 2.5]);
 
         // Eager batching binds one print of the whole batch through the `@ryft.print` host callback.
         let (output, lines) = with_captured_prints(|| {
-            batch(|item| item.print("x"), input.clone(), BatchAxis::new(0), BatchAxis::new(0), None).unwrap()
+            batch(|item| item.print("x"), input.clone(), BatchAxis::new(0), BatchAxis::new(0), None)
         });
         assert_eq!(lines, vec!["x: [1.5, 2.5]".to_string()]);
-        assert_eq!(read_first_shard::<f64>(client, &output), vec![1.5, 2.5]);
+        assert_eq!(read_first_shard::<f64>(client, &output?), vec![1.5, 2.5]);
 
         // Batching under a staging parent keeps the print in the staged program, which prints the whole batch once
-        // per execution.
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        // per execution. The staged closure cannot return errors, so a failed batch panics the test.
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 let output =
                     batch(|item| item.print("x"), inputs[0].clone(), BatchAxis::new(0), BatchAxis::new(0), None);
@@ -941,53 +1013,203 @@ mod tests {
             },
             vec![input.r#type().into_owned()],
             Options::new(mesh.clone()),
-        )
-        .unwrap()
+        )?
         .into_inner();
-        let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh))?;
         assert!(lowered.stable_hlo().contains("@ryft.print"), "{}", lowered.stable_hlo());
-        let compiled = session.compile_program(&lowered).unwrap();
-        let (outputs, lines) = with_captured_prints(|| session.execute_program(&compiled, vec![input]).unwrap());
+        let compiled = session.compile_program(&lowered)?;
+        let (outputs, lines) = with_captured_prints(|| session.execute_program(&compiled, vec![input]));
+        let outputs = outputs?;
         assert_eq!(lines, vec!["x: [1.5, 2.5]".to_string()]);
         assert_eq!(outputs.len(), 1);
         assert_eq!(read_first_shard::<f64>(client, &outputs[0]), vec![1.5, 2.5]);
+        Ok(())
     }
 
     #[test]
-    fn test_read_print_buffer() {
-        let ffi_buffer = |r#type: FfiBufferType, bytes: &[u8], dimensions: &[i64]| XLA_FFI_Buffer {
-            struct_size: size_of::<XLA_FFI_Buffer>(),
-            extension_start: std::ptr::null_mut(),
-            data_type: unsafe { r#type.to_c_api() },
-            data: bytes.as_ptr().cast_mut().cast(),
-            rank: dimensions.len() as i64,
-            dimensions: dimensions.as_ptr(),
+    fn test_handle_print_call_frame() -> Result<(), Error> {
+        let client = cpu_client(1);
+
+        // A call without a value buffer has nothing to print.
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %token1 = stablehlo.custom_call @"__TARGET__"(%token0)
+                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
+                      : (!stablehlo.token) -> !stablehlo.token
+                    return %arg0 : tensor<2xf64>
+                  }
+                }
+            "#},
+        );
+        assert!(matches!(
+            outputs,
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "expected the `ryft.print` custom call to have one non-token input buffer",
+        ));
+        assert_eq!(lines, Vec::<String>::new());
+
+        // A logical type must arrive in its carrier.
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
+                      {api_version = 4 : i32, backend_config = {label = "x", logical_type = "f4e2m1fn"}, has_side_effect = true}
+                      : (tensor<2xf64>, !stablehlo.token) -> !stablehlo.token
+                    return %arg0 : tensor<2xf64>
+                  }
+                }
+            "#},
+        );
+        assert!(matches!(
+            outputs,
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "invalid `ryft.print` buffer type `f64` for logical type `f4e2m1fn`",
+        ));
+        assert_eq!(lines, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn test_decode_print_attributes() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let module = |backend_config: &str| {
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
+                      {api_version = 4 : i32, backend_config = __CONFIG__, has_side_effect = true}
+                      : (tensor<2xf64>, !stablehlo.token) -> !stablehlo.token
+                    return %arg0 : tensor<2xf64>
+                  }
+                }
+            "#}
+            .replace("__CONFIG__", backend_config)
         };
 
+        // Unrelated attributes are ignored.
+        let (outputs, lines) = execute_print_module(client, &module("{label = \"x\", other = 1 : i32}"));
+        assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
+        assert_eq!(lines, vec!["x: [1.5, 2.5]"]);
+
+        for (backend_config, expected) in [
+            ("{}", "missing required `label` string attribute in the `ryft.print` custom call"),
+            ("{label = 1 : i32}", "expected the `label` attribute of the `ryft.print` custom call to be a string"),
+            (
+                "{label = \"x\", logical_type = \"f32\"}",
+                "unsupported logical type `f32` for the `ryft.print` custom call",
+            ),
+        ] {
+            let (outputs, lines) = execute_print_module(client, &module(backend_config));
+            assert!(matches!(
+                outputs,
+                Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
+            ));
+            assert_eq!(lines, Vec::<String>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_print_buffer() -> Result<(), FfiError> {
         let dimensions = [2, 2];
         let integers = ffi_buffer(FfiBufferType::I8, &[255, 2, 3, 4], &dimensions);
-        let integers = unsafe { FfiBuffer::from_c_api(&integers) }.unwrap();
-        assert_eq!(read_print_buffer(&integers, PrintBufferMemory::Host).unwrap().to_string(), "[[-1, 2], [3, 4]]");
+        let integers = unsafe { FfiBuffer::from_c_api(&integers) }?;
+        assert_eq!(read_print_buffer(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
 
         let dimensions = [2];
         let predicates = ffi_buffer(FfiBufferType::Predicate, &[0, 1], &dimensions);
-        let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }.unwrap();
-        assert_eq!(read_print_buffer(&predicates, PrintBufferMemory::Host).unwrap().to_string(), "[false, true]");
+        let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
+        assert_eq!(read_print_buffer(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
 
         // Empty buffers may have a null data pointer and still render their outer dimensions.
         let dimensions = [2, 0];
         let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::F32, &[], &dimensions) };
-        let empty = unsafe { FfiBuffer::from_c_api(&empty) }.unwrap();
-        assert_eq!(read_print_buffer(&empty, PrintBufferMemory::Host).unwrap().to_string(), "[[], []]");
+        let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
+        assert_eq!(read_print_buffer(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
 
         // Raw sub-byte buffers lack the packing information needed to read their storage.
         let dimensions = [2];
         let packed = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::I4, &[], &dimensions) };
-        let packed = unsafe { FfiBuffer::from_c_api(&packed) }.unwrap();
+        let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
         assert!(matches!(
             read_print_buffer(&packed, PrintBufferMemory::Host),
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_print_buffer_bytes() -> Result<(), FfiError> {
+        let dimensions = [2];
+        let bytes = ffi_buffer(FfiBufferType::U8, &[7, 9], &dimensions);
+        let bytes = unsafe { FfiBuffer::from_c_api(&bytes) }?;
+        assert_eq!(read_print_buffer_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
+
+        // Only an empty buffer may have a null data pointer.
+        let null = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &dimensions) };
+        let null = unsafe { FfiBuffer::from_c_api(&null) }?;
+        assert_eq!(read_print_buffer_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
+        assert!(matches!(
+            read_print_buffer_bytes(&null, PrintBufferMemory::Host, 2),
+            Err(FfiError::Internal { message, .. })
+                if message == "encountered null data pointer for a non-empty `ryft.print` input buffer",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_value_to_outputs() -> Result<(), Error> {
+        let client = cpu_client(1);
+
+        // A result that matches the printed value receives a copy of it.
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %value, %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
+                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
+                      : (tensor<2xf64>, !stablehlo.token) -> (tensor<2xf64>, !stablehlo.token)
+                    return %value : tensor<2xf64>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
+        assert_eq!(lines, vec!["x: [1.5, 2.5]"]);
+
+        // Any other result is rejected.
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<3xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %value, %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
+                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
+                      : (tensor<2xf64>, !stablehlo.token) -> (tensor<3xf64>, !stablehlo.token)
+                    return %value : tensor<3xf64>
+                  }
+                }
+            "#},
+        );
+        let expected =
+            "expected the `ryft.print` custom call outputs to be tokens or to match the printed value buffer";
+        assert!(matches!(
+            outputs,
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
+        ));
+        assert_eq!(lines, vec!["x: [1.5, 2.5]"]);
+        Ok(())
     }
 }

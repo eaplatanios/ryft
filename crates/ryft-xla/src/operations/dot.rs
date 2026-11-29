@@ -1,29 +1,24 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, ComparisonDirection, DOT_OPERATION_NAME, DataType, DotAlgorithmPreset, DotDimensionNumbers,
-    DotInputPrecision, DotOperation, DotPrecision, ProgramError, RAGGED_DOT_OPERATION_NAME, RaggedDotMode,
-    RaggedDotOperation, Shape,
+    ArrayType, ComparisonDirection, ConvertElementTypeOperation, DOT_OPERATION_NAME, DataType, DotAlgorithmPreset,
+    DotDimensionNumbers, DotInputPrecision, DotOperation, DotPrecision, ProgramError, RAGGED_DOT_OPERATION_NAME,
+    RaggedDotMode, RaggedDotOperation, Shape,
 };
 use ryft_mlir::dialects::stable_hlo::Precision;
 use ryft_mlir::dialects::{chlo, stable_hlo};
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, Float8TypeRef, FloatTypeRef, LocationRef, Operation as MlirOperation,
-    Region, Type as MlirType, Value as MlirValue, ValueRef,
+    Region, TensorTypeRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::types::{ArrayTypeLoweringExtension, DataTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
-    RaggedDotLoweringStrategy, lower_u64_scalar_constant,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
+    LoweringContext, LoweringError, PhysicalStoragePadding, ProgramLoweringOperation, RaggedDotLoweringStrategy,
+    lower_u64_scalar_constant,
 };
 
-// TODO(eaplatanios): Review this module.
-
 impl LowerableOperation for DotOperation {
-    // Lower a dot to one `stablehlo.dot_general` that carries its per-input precisions and its algorithm. An algorithm
-    // may compute with other element types than the inputs and the output have, in which case the inputs are converted
-    // before the contraction and its result is converted after it, exactly like JAX's `_dot_general_lower`.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -31,9 +26,13 @@ impl LowerableOperation for DotOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Lower a dot to one `stablehlo.dot_general` that carries its per-input precisions and its algorithm. An
+        // algorithm may compute with other element types than the inputs and the output have, in which case the inputs
+        // are converted before the contraction and its result is converted after it.
         check_count!("input", input_values, 2, ProgramError);
         check_count!("input", input_types, 2, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+
         let precision = self.precision();
 
         // XLA's CPU compiler silently ignores the algorithm of a dot, so a CPU target accepts only the presets whose
@@ -52,6 +51,7 @@ impl LowerableOperation for DotOperation {
                         | DotAlgorithmPreset::BF16_BF16_F32_X6,
                 ),
         );
+
         if targets_cpu && !supported_on_cpu {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: DOT_OPERATION_NAME.to_string(),
@@ -62,13 +62,16 @@ impl LowerableOperation for DotOperation {
         // The precision selects the element types that the contraction computes with. Per-input precisions keep the
         // types of the operation, so they emit no conversions.
         let output_type = &output_types[0];
-        let (left_type, right_type, result_type) = precision.computation_types(
+        let (left_data_type, right_data_type, result_data_type) = precision.computation_types(
             input_types[0].data_type(),
             input_types[1].data_type(),
             output_type.data_type(),
         );
+
         let mut inputs = [input_values[0], input_values[1]];
-        for ((input, input_type), computation_type) in inputs.iter_mut().zip(input_types).zip([left_type, right_type]) {
+        for ((input, input_type), computation_type) in
+            inputs.iter_mut().zip(input_types).zip([left_data_type, right_data_type])
+        {
             if input_type.data_type() != computation_type {
                 let converted_type = context.lower_tensor_type(&input_type.clone().with_data_type(computation_type))?;
                 let converted = context.block().append_operation(stable_hlo::convert(
@@ -76,25 +79,20 @@ impl LowerableOperation for DotOperation {
                     converted_type,
                     context.location(),
                 )?)?;
-                *input = converted.result(0).unwrap().as_ref();
+                *input = converted.result(0)?.as_ref();
             }
         }
 
-        let dimension_numbers = self.dimensions();
-        let dimensions = context.mlir_context().stable_hlo_dot_dimensions(
-            dimension_numbers.lhs_batching_dimensions(),
-            dimension_numbers.rhs_batching_dimensions(),
-            dimension_numbers.lhs_contracting_dimensions(),
-            dimension_numbers.rhs_contracting_dimensions(),
-        )?;
         let lower_input_precision = |precision: DotInputPrecision| match precision {
             DotInputPrecision::Default => Precision::Default,
             DotInputPrecision::High => Precision::High,
             DotInputPrecision::Highest => Precision::Highest,
         };
+
         let (left_precision, right_precision) = precision.input_precisions();
-        // Per-input precisions need only the precision flags. Algorithms and presets also carry an attribute.
         let mlir_context = context.mlir_context();
+
+        // Per-input precisions need only the precision flags. Algorithms and presets also carry an attribute.
         let float_type = |data_type: DataType| {
             data_type.lower(mlir_context)?.cast::<FloatTypeRef>().ok_or_else(|| {
                 Error::Lowering(LoweringError::UnsupportedOperation {
@@ -103,6 +101,7 @@ impl LowerableOperation for DotOperation {
                 })
             })
         };
+
         let float8_type = |data_type: DataType| {
             data_type.lower(mlir_context)?.cast::<Float8TypeRef>().ok_or_else(|| {
                 Error::Lowering(LoweringError::UnsupportedOperation {
@@ -111,6 +110,7 @@ impl LowerableOperation for DotOperation {
                 })
             })
         };
+
         let algorithm = match precision {
             DotPrecision::Inputs { .. } => None,
             DotPrecision::Algorithm(algorithm) => Some(mlir_context.stable_hlo_dot_algorithm(
@@ -128,24 +128,24 @@ impl LowerableOperation for DotOperation {
                 // variant is identical to the precise one.
                 let preset = match preset {
                     DotAlgorithmPreset::Any_F8_Any_F8_F32 => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32 {
-                        lhs_precision_type: float8_type(left_type)?,
-                        rhs_precision_type: float8_type(right_type)?,
+                        lhs_precision_type: float8_type(left_data_type)?,
+                        rhs_precision_type: float8_type(right_data_type)?,
                     },
                     DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation => {
                         stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation {
-                            lhs_precision_type: float8_type(left_type)?,
-                            rhs_precision_type: float8_type(right_type)?,
+                            lhs_precision_type: float8_type(left_data_type)?,
+                            rhs_precision_type: float8_type(right_data_type)?,
                         }
                     }
                     DotAlgorithmPreset::Any_F8_Any_F8_Any => stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any {
-                        lhs_precision_type: float8_type(left_type)?,
-                        rhs_precision_type: float8_type(right_type)?,
+                        lhs_precision_type: float8_type(left_data_type)?,
+                        rhs_precision_type: float8_type(right_data_type)?,
                         accumulation_type: float_type(DataType::F32)?,
                     },
                     DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation => {
                         stable_hlo::DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation {
-                            lhs_precision_type: float8_type(left_type)?,
-                            rhs_precision_type: float8_type(right_type)?,
+                            lhs_precision_type: float8_type(left_data_type)?,
+                            rhs_precision_type: float8_type(right_data_type)?,
                             accumulation_type: float_type(DataType::F32)?,
                         }
                     }
@@ -164,31 +164,34 @@ impl LowerableOperation for DotOperation {
                 mlir_context.stable_hlo_dot_algorithm_from_preset(preset)?
             }
         };
-        let result_tensor_type = context.lower_tensor_type(&output_type.clone().with_data_type(result_type))?;
-        let result = context.block().append_operation(stable_hlo::dot_general(
-            inputs[0],
-            inputs[1],
-            dimensions,
-            Some((lower_input_precision(left_precision), lower_input_precision(right_precision))),
+
+        let result_type = output_type.clone().with_data_type(result_data_type);
+        let result = lower_dot_general(
+            context,
+            inputs,
+            [left_data_type, right_data_type],
+            self.dimensions(),
+            (lower_input_precision(left_precision), lower_input_precision(right_precision)),
             algorithm,
-            result_tensor_type,
-            context.location(),
-        )?)?;
-        let result = result.result(0).unwrap().as_ref();
-        if result_type == output_type.data_type() {
+            &result_type,
+        )?;
+
+        if result_type.data_type() == output_type.data_type() {
             return Ok(vec![result]);
         }
-        let output_tensor_type = context.lower_tensor_type(output_type)?;
-        let converted =
-            context
-                .block()
-                .append_operation(stable_hlo::convert(result, output_tensor_type, context.location())?)?;
-        Ok(vec![converted.result(0).unwrap().as_ref()])
+
+        // The result converts like an explicit element type conversion, which saturates real values to the range of an
+        // integer output (e.g., `2.0` becomes `0` for `i1`), where a plain `stablehlo.convert` tests for non-zero.
+        ConvertElementTypeOperation::new(output_type.data_type(), false).lower(
+            context,
+            &[result],
+            &[result_type],
+            std::slice::from_ref(output_type),
+        )
     }
 }
 
 impl LowerableOperation for RaggedDotOperation {
-    // Lower a ragged dot either to its portable masked dense decomposition or to the opt-in CHLO instruction.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -196,13 +199,15 @@ impl LowerableOperation for RaggedDotOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Lower a ragged dot either to its portable masked dense decomposition or to the opt-in CHLO instruction.
         check_count!("input", input_values, 3, ProgramError);
         check_count!("input", input_types, 3, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+
         let dimensions = self.dimensions();
         if context.ragged_dot_lowering_strategy() == RaggedDotLoweringStrategy::Instruction {
-            // JAX applies an explicit transpose of the right-hand side input only for its TPU instruction path as a
-            // backend layout workaround. Ryft emits the canonical CHLO contract and leaves target specific layout
+            // JAX applies an explicit transpose of the right-hand side input only for its TPU instruction path as
+            // a backend layout workaround. Ryft emits the canonical CHLO contract and leaves target specific layout
             // selection to legalization.
             let dot = dimensions.dot_dimensions();
             let attribute = context.mlir_context().chlo_ragged_dot_dimensions(
@@ -222,7 +227,7 @@ impl LowerableOperation for RaggedDotOperation {
                 output_types[0].lower(context.mlir_context(), context.location())?,
                 context.location(),
             )?)?;
-            return Ok(vec![result.result(0).unwrap().as_ref()]);
+            return Ok(vec![result.result(0)?.as_ref()]);
         }
 
         let left_type = &input_types[0];
@@ -230,19 +235,24 @@ impl LowerableOperation for RaggedDotOperation {
         let group_sizes_type = &input_types[2];
         let mode = dimensions.mode(left_type.rank()).map_err(ProgramError::from)?;
         if mode == RaggedDotMode::Batch {
-            return Ok(vec![lower_dense_ragged_dot(
-                input_values[0],
-                input_values[1],
+            return Ok(vec![lower_dot_general(
+                context,
+                [input_values[0], input_values[1]],
+                [left_type.data_type(), right_type.data_type()],
                 dimensions.dot_dimensions(),
+                (Precision::Default, Precision::Default),
+                None,
                 &output_types[0],
-                &mut context.block(),
-                context.mlir_context(),
-                context.location(),
             )?]);
         }
+
         let left_ragged_axis = dimensions.lhs_ragged_dimension();
         let left_prefix = dimensions.group_sizes_prefix_dimensions(left_type.rank()).map_err(ProgramError::from)?;
+
+        // Physical bound types are static, because they reject unbounded dynamic dimensions.
         let physical_ragged_extent = left_type.physical_bound_type()?.dimension(left_ragged_axis).value().unwrap();
+
+        // TODO(eaplatanios): Can we avoid the use of a label here?
         let (group_starts, group_ends) = 'group_intervals: {
             // Accumulate group intervals in u64 and cap them at the bounded ragged axis extent.
             // Materialize bounded dynamic group prefixes before the cumulative reduction.
@@ -257,17 +267,19 @@ impl LowerableOperation for RaggedDotOperation {
                     reason: "`ragged_dot` with a dynamically sized group axis".to_string(),
                 })
             })?;
+
             let group_sizes = if group_sizes_type.data_type().is_signed() {
-                // Subtracting the value from itself constructs a shape-identical zero in the source integer type. That avoids
-                // unsigned sign extension without introducing a scalar constant that would need explicit broadcasting across
-                // static or bounded dynamic metadata prefixes.
+                // Subtracting the value from itself constructs a zero of the same shape in the source integer type.
+                // That avoids unsigned sign extension without introducing a scalar constant that would need explicit
+                // broadcasting across static or bounded dynamic metadata prefixes.
                 let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
-                let zero = zero.result(0).unwrap().as_ref();
+                let zero = zero.result(0)?.as_ref();
                 let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
-                nonnegative.result(0).unwrap().as_ref()
+                nonnegative.result(0)?.as_ref()
             } else {
                 group_sizes
             };
+
             let wide_group_sizes_type = group_sizes_type.clone().with_data_type(DataType::U64);
             let wide_group_sizes_tensor_type = wide_group_sizes_type.lower(mlir_context, location)?;
             let wide_group_sizes = if group_sizes_type.data_type() == DataType::U64 {
@@ -278,8 +290,9 @@ impl LowerableOperation for RaggedDotOperation {
                     wide_group_sizes_tensor_type,
                     location,
                 )?)?;
-                converted.result(0).unwrap().as_ref()
+                converted.result(0)?.as_ref()
             };
+
             let wide_group_sizes = wide_group_sizes_type.lower_padded_physical_storage(
                 wide_group_sizes,
                 PhysicalStoragePadding::Constant(0.0),
@@ -287,18 +300,20 @@ impl LowerableOperation for RaggedDotOperation {
                 mlir_context,
                 location,
             )?;
-            let physical_ragged_extent = u64::try_from(physical_ragged_extent).unwrap();
+
+            let physical_ragged_extent = physical_ragged_extent as u64;
             if group_count == 0 {
                 break 'group_intervals (wide_group_sizes, wide_group_sizes);
             }
 
             let zero = lower_u64_scalar_constant(0, block, location)?;
             let extent = lower_u64_scalar_constant(physical_ragged_extent, block, location)?;
-            // StableHLO may reassociate a reduction, so cap every leaf first to ensure every reducer operand is at most the
-            // physical extent and the saturating reducer remains associative.
+
+            // StableHLO may reassociate a reduction, so cap every leaf first to ensure every reducer operand is at most
+            // the physical extent and the saturating reducer remains associative.
             let capped_group_sizes =
                 block.append_operation(stable_hlo::clamp(zero, wide_group_sizes, extent, location)?)?;
-            let capped_group_sizes = capped_group_sizes.result(0).unwrap().as_ref();
+            let capped_group_sizes = capped_group_sizes.result(0)?.as_ref();
             let scalar_tensor_type = ArrayType::scalar(DataType::U64).lower(mlir_context, location)?;
             let reducer_block = mlir_context.block(&[(scalar_tensor_type, location), (scalar_tensor_type, location)]);
             let mut reducer_region = mlir_context.region();
@@ -307,11 +322,11 @@ impl LowerableOperation for RaggedDotOperation {
             let right = reducer_block.argument(1)?.as_ref();
             let reducer_extent = lower_u64_scalar_constant(physical_ragged_extent, &mut reducer_block, location)?;
             let remaining = reducer_block.append_operation(stable_hlo::subtract(reducer_extent, left, location)?)?;
-            let remaining = remaining.result(0).unwrap().as_ref();
+            let remaining = remaining.result(0)?.as_ref();
             let increment = reducer_block.append_operation(stable_hlo::minimum(right, remaining, location)?)?;
-            let increment = increment.result(0).unwrap().as_ref();
+            let increment = increment.result(0)?.as_ref();
             let end = reducer_block.append_operation(stable_hlo::add(left, increment, location)?)?;
-            let end = end.result(0).unwrap().as_ref();
+            let end = end.result(0)?.as_ref();
             reducer_block.append_operation(stable_hlo::r#return(&[end], location)?)?;
 
             let rank = group_sizes_type.rank();
@@ -330,7 +345,7 @@ impl LowerableOperation for RaggedDotOperation {
                 reducer_region,
                 location,
             )?)?;
-            let group_ends = group_ends.result(0).unwrap().as_ref();
+            let group_ends = group_ends.result(0)?.as_ref();
             let mut edge_padding_low = vec![0; rank];
             edge_padding_low[group_axis] = 1;
             let mut edge_padding_high = vec![0; rank];
@@ -344,9 +359,10 @@ impl LowerableOperation for RaggedDotOperation {
                 interior_padding.as_slice(),
                 location,
             )?)?;
-            let group_starts = group_starts.result(0).unwrap().as_ref();
+            let group_starts = group_starts.result(0)?.as_ref();
             (group_starts, group_ends)
         };
+
         let left = lower_ragged_dot_expansion(
             input_values[0],
             left_type,
@@ -359,13 +375,17 @@ impl LowerableOperation for RaggedDotOperation {
             context.mlir_context(),
             context.location(),
         )?;
+
         let shift = |axes: &[usize]| axes.iter().map(|axis| axis + 1).collect::<Vec<_>>();
+
         let dot = dimensions.dot_dimensions();
         let dense_dimensions = match mode {
             RaggedDotMode::NonContracting => {
                 let mut left_contracting = shift(dot.lhs_contracting_dimensions());
                 left_contracting.push(0);
                 let mut right_contracting = dot.rhs_contracting_dimensions().to_vec();
+
+                // Type inference requires a right-hand side group dimension for non-contracting ragged dimensions.
                 right_contracting.push(dimensions.rhs_group_dimension().unwrap());
                 DotDimensionNumbers::new(
                     left_contracting,
@@ -375,6 +395,7 @@ impl LowerableOperation for RaggedDotOperation {
                 )
             }
             RaggedDotMode::Contracting => {
+                // The ragged dimension of this mode is one of the contracting dimensions.
                 let position =
                     dot.lhs_contracting_dimensions().iter().position(|axis| *axis == left_ragged_axis).unwrap();
                 let right_ragged_axis = dot.rhs_contracting_dimensions()[position];
@@ -400,33 +421,116 @@ impl LowerableOperation for RaggedDotOperation {
                 left_batching.extend(shift(dot.lhs_batching_dimensions()));
                 let mut right_batching = vec![0];
                 right_batching.extend(shift(dot.rhs_batching_dimensions()));
-                return Ok(vec![lower_dense_ragged_dot(
-                    left,
-                    right,
+                return Ok(vec![lower_dot_general(
+                    context,
+                    [left, right],
+                    [left_type.data_type(), right_type.data_type()],
                     &DotDimensionNumbers::new(
                         shift(dot.lhs_contracting_dimensions()),
                         shift(dot.rhs_contracting_dimensions()),
                         left_batching,
                         right_batching,
                     ),
+                    (Precision::Default, Precision::Default),
+                    None,
                     &output_types[0],
-                    &mut context.block(),
-                    context.mlir_context(),
-                    context.location(),
                 )?]);
             }
             RaggedDotMode::Batch => unreachable!(),
         };
-        Ok(vec![lower_dense_ragged_dot(
-            left,
-            input_values[1],
+
+        Ok(vec![lower_dot_general(
+            context,
+            [left, input_values[1]],
+            [left_type.data_type(), right_type.data_type()],
             &dense_dimensions,
+            (Precision::Default, Precision::Default),
+            None,
             &output_types[0],
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
         )?])
     }
+}
+
+/// Emits one `stablehlo.dot_general` of `inputs`, whose element types are `input_data_types`, with the result type
+/// `output_type`. Dense dots and the dense contractions of grouped dots share it. XLA contracts `i1` inputs as
+/// predicates (i.e., as the disjunction of the conjunctions of their paired elements), which is right for Boolean
+/// inputs but not for one-bit integers, whose products and sums wrap like those of every other integer type. One-bit
+/// integer contractions therefore compute in a `u8` carrier, which holds every set bit as one, and retain the low bit
+/// of each result. Because every product of two one-bit integers is zero or one, this is also right for signed inputs,
+/// whose set bit means `-1`. XLA's CPU backend also fails to compile `FP4` contractions with other result types,
+/// contractions with an `FP4` result, and `FP6` contractions with an `FP6` result, and its `FP6` results lose values
+/// that overflow. `FP4` and `FP6` inputs therefore contract at `f32`, which represents them exactly, and an `FP4` or
+/// `FP6` result is rounded once from `f32` like an explicit conversion, as the reference backend does. An `algorithm`
+/// names the element types that the contraction computes with, so its `FP4` and `FP6` inputs and result keep their
+/// types.
+fn lower_dot_general<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    mut inputs: [ValueRef<'b, 'c, 't>; 2],
+    input_data_types: [DataType; 2],
+    dimensions: &DotDimensionNumbers,
+    precision: (Precision, Precision),
+    algorithm: Option<stable_hlo::DotAlgorithmAttributeRef<'c, 't>>,
+    output_type: &ArrayType,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let has_algorithm = algorithm.is_some();
+    let carrier_data_type = |data_type: DataType| match data_type {
+        DataType::I1 | DataType::U1 => DataType::U8,
+        DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN if !has_algorithm => DataType::F32,
+        _ => data_type,
+    };
+
+    let mlir_context = context.mlir_context();
+    let location = context.location();
+    let output_data_type = output_type.data_type();
+
+    // One-bit inputs with a wider integer result already contract as integers, so only one-bit results need a carrier.
+    let one_bit_result = matches!(output_data_type, DataType::I1 | DataType::U1);
+    for (input, data_type) in inputs.iter_mut().zip(input_data_types) {
+        let carrier = carrier_data_type(data_type);
+        if carrier == data_type || (matches!(data_type, DataType::I1 | DataType::U1) && !one_bit_result) {
+            continue;
+        }
+        let input_type = input.r#type()?;
+        let tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| ProgramError::InvalidArgument {
+            message: format!("expected a ranked tensor input of a dot, got `{input_type}`"),
+        })?;
+        let dimensions = tensor_type.dimensions().collect::<Vec<_>>();
+        let carrier_type =
+            mlir_context.tensor_type(carrier.lower(mlir_context)?, &dimensions, tensor_type.encoding()?, location)?;
+        let converted = context.block().append_operation(stable_hlo::convert(*input, carrier_type, location)?)?;
+        *input = converted.result(0)?.as_ref();
+    }
+
+    let result_type = output_type.clone().with_data_type(carrier_data_type(output_data_type));
+    let dimensions = mlir_context.stable_hlo_dot_dimensions(
+        dimensions.lhs_batching_dimensions(),
+        dimensions.rhs_batching_dimensions(),
+        dimensions.lhs_contracting_dimensions(),
+        dimensions.rhs_contracting_dimensions(),
+    )?;
+
+    let result = context.block().append_operation(stable_hlo::dot_general(
+        inputs[0],
+        inputs[1],
+        dimensions,
+        Some(precision),
+        algorithm,
+        context.lower_tensor_type(&result_type)?,
+        location,
+    )?)?;
+
+    let result = result.result(0)?.as_ref();
+    if result_type.data_type() == output_data_type {
+        return Ok(result);
+    }
+
+    // Integer narrowing retains the low bit of a one-bit result and real narrowing saturates FP4 and FP6 overflow.
+    Ok(ConvertElementTypeOperation::new(output_data_type, false).lower(
+        context,
+        &[result],
+        &[result_type],
+        std::slice::from_ref(output_type),
+    )?[0])
 }
 
 /// Expands one grouped dot input into a dense group axis whose elements outside each group are masked to zero. Group
@@ -456,8 +560,9 @@ fn lower_ragged_dot_expansion<'b, 'c: 'b, 't: 'c>(
     } else {
         let transpose =
             block.append_operation(stable_hlo::transpose(input, input_permutation.as_slice(), location)?)?;
-        transpose.result(0).unwrap().as_ref()
+        transpose.result(0)?.as_ref()
     };
+
     let mut intermediate_dimensions = prefix_axes.iter().map(|axis| input_type.dimension(*axis)).collect::<Vec<_>>();
     intermediate_dimensions.push(group_count.clone());
     intermediate_dimensions.extend(remaining_axes.iter().map(|axis| input_type.dimension(*axis)));
@@ -471,7 +576,7 @@ fn lower_ragged_dot_expansion<'b, 'c: 'b, 't: 'c>(
         input_broadcast_dimensions.as_slice(),
         location,
     )?)?;
-    let input = input.result(0).unwrap().as_ref();
+    let input = input.result(0)?.as_ref();
 
     let metadata_broadcast_dimensions =
         if group_sizes_type.rank() == 1 { vec![prefix_axes.len()] } else { (0..=prefix_axes.len()).collect() };
@@ -485,23 +590,25 @@ fn lower_ragged_dot_expansion<'b, 'c: 'b, 't: 'c>(
         metadata_broadcast_dimensions.as_slice(),
         location,
     )?)?;
-    let group_starts = group_starts.result(0).unwrap().as_ref();
+    let group_starts = group_starts.result(0)?.as_ref();
     let group_ends = block.append_operation(stable_hlo::broadcast(
         group_ends,
         physical_metadata_tensor_type,
         metadata_broadcast_dimensions.as_slice(),
         location,
     )?)?;
-    let group_ends = group_ends.result(0).unwrap().as_ref();
+    let group_ends = group_ends.result(0)?.as_ref();
+
+    // The ragged axis never indexes the `group_sizes` prefix, so it is one of the remaining axes.
     let ragged_intermediate_axis =
         prefix_axes.len() + 1 + remaining_axes.iter().position(|axis| *axis == ragged_axis).unwrap();
     let indices =
         block.append_operation(stable_hlo::iota(physical_metadata_tensor_type, ragged_intermediate_axis, location)?)?;
-    let indices = indices.result(0).unwrap().as_ref();
+    let indices = indices.result(0)?.as_ref();
     let after_start = ComparisonDirection::LessThanOrEqual.lower_comparison(group_starts, indices, block, location)?;
     let before_end = ComparisonDirection::LessThan.lower_comparison(indices, group_ends, block, location)?;
     let mask = block.append_operation(stable_hlo::and(after_start, before_end, location)?)?;
-    let mask = mask.result(0).unwrap().as_ref();
+    let mask = mask.result(0)?.as_ref();
     let mask = metadata_type.with_data_type(DataType::Boolean).restore_dynamic_dimensions(
         mask,
         dimension_sources.as_slice(),
@@ -509,16 +616,18 @@ fn lower_ragged_dot_expansion<'b, 'c: 'b, 't: 'c>(
         mlir_context,
         location,
     )?;
+
     let zero = if intermediate_type.static_shape().is_some() {
         intermediate_type.lower_i64_splat(0, block, location)?
     } else {
         let false_mask = block.append_operation(stable_hlo::xor(mask, mask, location)?)?;
-        let false_mask = false_mask.result(0).unwrap().as_ref();
+        let false_mask = false_mask.result(0)?.as_ref();
         let zero = block.append_operation(stable_hlo::convert(false_mask, intermediate_tensor_type, location)?)?;
-        zero.result(0).unwrap().as_ref()
+        zero.result(0)?.as_ref()
     };
+
     let masked = block.append_operation(stable_hlo::select(mask, input, zero, location)?)?;
-    let masked = masked.result(0).unwrap().as_ref();
+    let masked = masked.result(0)?.as_ref();
 
     let labels = prefix_axes
         .iter()
@@ -527,71 +636,45 @@ fn lower_ragged_dot_expansion<'b, 'c: 'b, 't: 'c>(
         .chain(std::iter::once(None))
         .chain(remaining_axes.iter().copied().map(Some))
         .collect::<Vec<_>>();
+
+    // The labels hold the group axis and every input axis exactly once by construction.
     let final_permutation = std::iter::once(labels.iter().position(Option::is_none).unwrap())
         .chain((0..input_type.rank()).map(|axis| labels.iter().position(|label| *label == Some(axis)).unwrap()))
         .collect::<Vec<_>>();
+
     if final_permutation.iter().enumerate().all(|(axis, source)| axis == *source) {
         Ok(masked)
     } else {
         let expanded =
             block.append_operation(stable_hlo::transpose(masked, final_permutation.as_slice(), location)?)?;
-        Ok(expanded.result(0).unwrap().as_ref())
+        Ok(expanded.result(0)?.as_ref())
     }
-}
-
-/// Emits one ordinary dense dot after the grouped inputs have been expanded.
-fn lower_dense_ragged_dot<'b, 'c: 'b, 't: 'c>(
-    left: ValueRef<'b, 'c, 't>,
-    right: ValueRef<'b, 'c, 't>,
-    dimensions: &DotDimensionNumbers,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let dimensions = mlir_context.stable_hlo_dot_dimensions(
-        dimensions.lhs_batching_dimensions(),
-        dimensions.rhs_batching_dimensions(),
-        dimensions.lhs_contracting_dimensions(),
-        dimensions.rhs_contracting_dimensions(),
-    )?;
-    let dot = block.append_operation(stable_hlo::dot_general(
-        left,
-        right,
-        dimensions,
-        Some((Precision::Default, Precision::Default)),
-        None,
-        output_type.lower(mlir_context, location)?,
-        location,
-    )?)?;
-    Ok(dot.result(0).unwrap().as_ref())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{
-        Array as CoreArray, ArrayOperation, Complex, Dimension, DimensionBounds, DimensionVariable, Dot, DotAlgorithm,
-        DotDimensionNumbers, DotOperation, Einsum, EinsumOptions, EinsumPathStep, EinsumPathStrategy,
-        EinsumSpecification, MeshAxisType, Operation as CoreOperation, Placeholder,
-        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RaggedDot, RaggedDotDimensionNumbers, Sharding,
-        ShardingDimension, Typed, bf16, differentiate_at, einsum, f8e4m3fn, f8e5m2, f16,
-    };
-    use ryft_pjrt::{BufferType, Error as PjrtError, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
-    use crate::lowering::tests::{ProgramBuilder, dynamic_dimension, unproject_plain_program};
-    use crate::operations::Operation;
-    use crate::sessions::tests::{domain_mesh, two_device_mesh};
-    use crate::tests::{
-        cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
+    use ryft_core::{
+        Array as CoreArray, ArrayOperation, Complex, ConvertElementType, Dimension, DimensionBounds, DimensionVariable,
+        Dot, DotAlgorithm, Einsum, EinsumOptions, EinsumPathStep, EinsumPathStrategy, EinsumSpecification,
+        MeshAxisType, Operation as CoreOperation, Placeholder, ProgramBuilder as ArrayIrProgramBuilder,
+        ProjectedContext, RaggedDot, RaggedDotDimensionNumbers, Sharding, ShardingDimension, Typed, bf16,
+        differentiate_at, einsum, f8e4m3fn, f8e5m2, f16,
     };
+    use ryft_pjrt::{Error as PjrtError, Program as PjrtProgram};
+
+    use crate::lowering::tests::{
+        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, unproject_plain_program,
+    };
+    use crate::sessions::tests::{domain_mesh, two_device_mesh};
+    use crate::tests::{cpu_client, execution_client, replicated_array, test_compilation_options, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, ToPjrt, TracedProgram, Type, trace,
+        Array, ArrayConstant, ArrayTracer, Constant, Operation, Options, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, TracedProgram, Type, trace,
     };
 
     use super::*;
@@ -603,14 +686,16 @@ mod tests {
         right_type: ArrayType,
         target_platform: Option<&str>,
     ) -> Result<String, Error> {
-        let output_types = operation.infer_output_types(&[left_type.clone(), right_type.clone()], &[]).unwrap();
+        let output_types = operation.infer_output_types(&[left_type.clone(), right_type.clone()], &[])?;
         let mut builder = ProgramBuilder::new();
         let left = builder.add_input(left_type.clone());
         let right = builder.add_input(right_type.clone());
-        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
         let input_types = vec![left_type, right_type];
         program
@@ -638,17 +723,17 @@ mod tests {
         let left = builder.add_input(left_type);
         let right = builder.add_input(right_type);
         let group_sizes = builder.add_input(group_sizes_type);
-        let output = builder
-            .add_instruction(
-                ArrayOperation::RaggedDot(RaggedDotOperation::new(dimensions)),
-                Vec::new(),
-                vec![left, right, group_sizes],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            ArrayOperation::RaggedDot(RaggedDotOperation::new(dimensions)),
+            Vec::new(),
+            vec![left, right, group_sizes],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 3],
+            vec![Placeholder],
+        )?;
         unproject_plain_program(program).to_rendered_mlir(
             "main",
             &ProgramLoweringOptions::new().without_pruning().with_ragged_dot_lowering_strategy(strategy),
@@ -666,123 +751,50 @@ mod tests {
         )
     }
 
-    // Compiles and executes one grouped matrix decomposition on the CPU plugin.
-    fn execute_ragged_dot_decomposition_on_cpu(
-        dimensions: RaggedDotDimensionNumbers,
-        left_type: ArrayType,
-        right_type: ArrayType,
-        group_sizes_type: ArrayType,
-        left_values: &[f32],
-        right_values: &[f32],
-        group_sizes_data: &[u8],
-    ) -> Vec<f32> {
-        let module = lowered_ragged_dot_module_for(
-            dimensions,
-            left_type.clone(),
-            right_type.clone(),
-            group_sizes_type.clone(),
-            RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
-        let left_shape = left_type.static_shape().unwrap();
-        let left_dimensions = left_shape.dimensions().iter().map(|dimension| *dimension as u64).collect::<Vec<_>>();
-        let right_shape = right_type.static_shape().unwrap();
-        let right_dimensions = right_shape.dimensions().iter().map(|dimension| *dimension as u64).collect::<Vec<_>>();
-        let group_sizes_shape = group_sizes_type.static_shape().unwrap();
-        let group_sizes_dimensions =
-            group_sizes_shape.dimensions().iter().map(|dimension| *dimension as u64).collect::<Vec<_>>();
-        let client = cpu_client(1);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
-        let left = client
-            .buffer(
-                values_to_bytes(left_values).as_slice(),
-                BufferType::F32,
-                left_dimensions.as_slice(),
-                None,
-                device.clone(),
-                None,
-            )
-            .unwrap();
-        let right = client
-            .buffer(
-                values_to_bytes(right_values).as_slice(),
-                BufferType::F32,
-                right_dimensions.as_slice(),
-                None,
-                device.clone(),
-                None,
-            )
-            .unwrap();
-        let group_sizes = client
-            .buffer(
-                group_sizes_data,
-                group_sizes_type.data_type().to_pjrt(),
-                group_sizes_dimensions.as_slice(),
-                None,
-                device,
-                None,
-            )
-            .unwrap();
-        let inputs = [left, right, group_sizes]
-            .into_iter()
-            .map(|buffer| ExecutionInput { buffer: Arc::new(buffer), donatable: false })
-            .collect::<Vec<_>>();
-        let mut executions = executable
-            .execute(
-                vec![ExecutionDeviceInputs { inputs: inputs.as_slice(), ..Default::default() }],
-                Vec::new(),
-                0,
-                None,
-                Some(file!()),
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
-        let output = executions.remove(0).outputs.remove(0).copy_to_host(None).unwrap().r#await().unwrap();
-        values_from_bytes::<f32>(output.as_slice())
-    }
-
     #[test]
-    fn test_dot_operation_lower_with_accumulation_type() {
-        // A dot with an accumulation type lowers to a `stablehlo.dot_general` whose result type is the accumulation
-        // type, as XLA's `preferred_element_type` contract requires, with the operands kept at their narrow element
-        // type.
-        let input_type =
-            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(2)]));
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(input_type.clone());
-        let right = builder.add_input(input_type.clone());
-        let operation = DotOperation::new(DotDimensionNumbers::matmul()).with_accumulation_type(DataType::F32);
-        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-
+    fn test_dot_operation_lower() -> Result<(), Error> {
+        // A batched matrix multiplication lowers to one `stablehlo.dot_general` with its batching and contracting
+        // dimensions and default per-input precisions.
+        let dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
         assert_eq!(
-            module,
-            indoc! {r#"
+            lowered_dot_module(
+                DotOperation::new(dimensions.clone()),
+                ArrayType::new_static(DataType::F32, [2, 2, 3]),
+                ArrayType::new_static(DataType::F32, [2, 3, 2]),
+                None,
+            )?,
+            indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<2x2xf8E4M3FN>, %arg1: tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32> {
-                    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<2x2xf8E4M3FN>, tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
-                    return %0 : tensor<2x2xf32>
+                  func.func @main(%arg0: tensor<2x2x3xf32>, %arg1: tensor<2x3x2xf32>) -> tensor<2x2x2xf32> {
+                    %0 = stablehlo.dot_general %arg0, %arg1, batching_dims = [0] x [0], contracting_dims = [2] x [1], \
+                    precision = [DEFAULT, DEFAULT] : (tensor<2x2x3xf32>, tensor<2x3x2xf32>) -> tensor<2x2x2xf32>
+                    return %0 : tensor<2x2x2xf32>
                   }
                 }
-            "#},
+            "},
         );
+
+        // Every product and sum below is exact, so both backends agree bit for bit.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let left_values = (0..12).map(|value| (value % 5) as f32 - 2.0).collect::<Vec<_>>();
+        let right_values = (0..12).map(|value| (value % 3) as f32 - 1.0).collect::<Vec<_>>();
+        let reference_left = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [2, 2, 3]), &left_values)?;
+        let reference_right = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [2, 3, 2]), &right_values)?;
+        let reference_product = reference_left.dot(&reference_right, &dimensions)?;
+        let left = replicated_array(&session, &mesh, DataType::F32, &[2, 2, 3], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[2, 3, 2], &values_to_bytes(&right_values));
+        let product = left.dot(&right, &dimensions)?;
+        assert_eq!(product.r#type().shape(), reference_product.r#type().shape());
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_proven_dynamic_dimensions() {
+    fn test_dot_operation_lower_with_proven_dynamic_dimensions() -> Result<(), Error> {
         // A dynamic dimension whose bounds admit one extent contracts with the static dimension of that extent.
-        let proven = DimensionVariable::new("proven", DimensionBounds::new(2, Some(3)).unwrap());
+        let proven = DimensionVariable::new("proven", DimensionBounds::new(2, Some(3))?);
         let left_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(proven)]));
         let right_type = ArrayType::new_static(DataType::F32, [2, 2]);
@@ -790,12 +802,14 @@ mod tests {
         let left = builder.add_input(left_type.clone());
         let right = builder.add_input(right_type.clone());
         let operation = DotOperation::new(DotDimensionNumbers::matmul());
-        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -808,94 +822,157 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_accumulation_type_matches_reference_backend() {
+    fn test_dot_operation_lower_with_dynamic_batching_dimensions() -> Result<(), Error> {
+        // A bounded dynamic batching dimension contracts only its live batch items and keeps its runtime extent, even
+        // when the padded batch items of the allocations hold garbage.
+        let batch = dynamic_dimension("batch", Some(4));
+        let dimensions = DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]);
+        let mut builder = ProgramBuilder::new();
+        let left =
+            builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![batch.clone(), 1.into(), 2.into()])));
+        let right = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![batch, 2.into(), 1.into()])));
+        let output = builder.add_instruction(DotOperation::new(dimensions), Vec::new(), vec![left, right], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
+        let outputs = execute_mixed_program(
+            cpu_client(1),
+            &unproject_plain_program(program),
+            &[
+                MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 99.0, 99.0], vec![3, 1, 2]),
+                MixedValue::Array(vec![5.0, 6.0, 7.0, 8.0, -99.0, -99.0], vec![3, 2, 1]),
+            ],
+            &[2, 2],
+        )?;
+        assert_eq!(outputs, [MixedValue::Array(vec![17.0, 53.0], vec![2, 1, 1]), MixedValue::Dimension(2)]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_dot_operation_lower_with_accumulation_type() -> Result<(), Error> {
+        // A dot with an accumulation type lowers to a `stablehlo.dot_general` whose result type is the accumulation
+        // type, as XLA's `preferred_element_type` contract requires, with the operands kept at their narrow element
+        // type.
+        let input_type =
+            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(2)]));
+        let mut builder = ProgramBuilder::new();
+        let left = builder.add_input(input_type.clone());
+        let right = builder.add_input(input_type.clone());
+        let operation = DotOperation::new(DotDimensionNumbers::matmul()).with_accumulation_type(DataType::F32);
+        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
+        let program = unproject_plain_program(program);
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+
+        assert_eq!(
+            module,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2x2xf8E4M3FN>, %arg1: tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32> {
+                    %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<2x2xf8E4M3FN>, tensor<2x2xf8E4M3FN>) -> tensor<2x2xf32>
+                    return %0 : tensor<2x2xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_dot_operation_lower_with_accumulation_type_matches_reference_backend() -> Result<(), Error> {
         // The inputs stay `f8e4m3fn` on device and the contraction accumulates at `f32`. Every value is exactly
         // representable in `f8e4m3fn` and every product and sum is exact in `f32`, so both backends are exact.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);
         let reference_left = CoreArray::from_elements(
             input_type.clone(),
-            &[0.5f64, 1.0, 1.5, 2.0].map(|value| f8e4m3fn::from_f64(value).unwrap()),
-        )
-        .unwrap();
+            &[0.5f64, 1.0, 1.5, 2.0].into_iter().map(f8e4m3fn::from_f64).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let reference_right = CoreArray::from_elements(
             input_type,
-            &[1f64, 0.5, 0.5, 1.0].map(|value| f8e4m3fn::from_f64(value).unwrap()),
-        )
-        .unwrap();
+            &[1f64, 0.5, 0.5, 1.0].into_iter().map(f8e4m3fn::from_f64).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let left = replicated_array(&session, &mesh, DataType::F8E4M3FN, &[2, 2], &reference_left.logical_bytes());
         let right = replicated_array(&session, &mesh, DataType::F8E4M3FN, &[2, 2], &reference_right.logical_bytes());
 
-        let product = left.dot_with_accumulation_type(&right, &DotDimensionNumbers::matmul(), DataType::F32).unwrap();
-        let reference_product = reference_left
-            .dot_with_accumulation_type(&reference_right, &DotDimensionNumbers::matmul(), DataType::F32)
-            .unwrap();
+        let product = left.dot_with_accumulation_type(&right, &DotDimensionNumbers::matmul(), DataType::F32)?;
+        let reference_product = reference_left.dot_with_accumulation_type(
+            &reference_right,
+            &DotDimensionNumbers::matmul(),
+            DataType::F32,
+        )?;
         assert_eq!(
             product.r#type().into_owned(),
             ArrayType::new_static(DataType::F32, [2, 2])
-                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
-                .unwrap(),
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))?,
         );
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[1f32, 1.25, 2.5, 2.75]));
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[1f32, 1.25, 2.5, 2.75]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_narrower_accumulation_type_matches_reference_backend() {
+    fn test_dot_operation_lower_with_narrower_accumulation_type_matches_reference_backend() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
         // The three terms `2⁻¹²` sum to three quarters of the distance from `1` to the next `f16` value, so a sum
         // that accumulates at `f32` and rounds once is `1 + 2⁻¹⁰`.
-        let reference_left =
-            CoreArray::vector(vec![1.0f32, 0.000_244_140_63, 0.000_244_140_63, 0.000_244_140_63]).unwrap();
-        let reference_right = CoreArray::vector(vec![1.0f32; 4]).unwrap();
+        let reference_left = CoreArray::vector(vec![1.0f32, 0.000_244_140_63, 0.000_244_140_63, 0.000_244_140_63])?;
+        let reference_right = CoreArray::vector(vec![1.0f32; 4])?;
         let left = replicated_array(&session, &mesh, DataType::F32, &[4], &reference_left.logical_bytes());
         let right = replicated_array(&session, &mesh, DataType::F32, &[4], &reference_right.logical_bytes());
         let dimensions = DotDimensionNumbers::inner_product();
-        let product = left.dot_with_accumulation_type(&right, &dimensions, DataType::F16).unwrap();
+        let product = left.dot_with_accumulation_type(&right, &dimensions, DataType::F16)?;
         let reference_product =
-            reference_left.dot_with_accumulation_type(&reference_right, &dimensions, DataType::F16).unwrap();
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[f16::from_f32(1.000_976_6)]));
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+            reference_left.dot_with_accumulation_type(&reference_right, &dimensions, DataType::F16)?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[f16::from_f32(1.000_976_6)]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_distinct_f8_inputs_matches_reference_backend() {
+    fn test_dot_operation_lower_with_distinct_f8_inputs_matches_reference_backend() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
         // Two distinct 8-bit input types stay as they are on device and the contraction accumulates at the requested
         // type. Every value is exactly representable, so `[0.5, 1.0] · [2.0, 4.0] = 5` on both backends.
         let reference_left = CoreArray::from_elements(
             ArrayType::new_static(DataType::F8E4M3FN, [2]),
-            &[0.5f64, 1.0].map(|value| f8e4m3fn::from_f64(value).unwrap()),
-        )
-        .unwrap();
+            &[0.5f64, 1.0].into_iter().map(f8e4m3fn::from_f64).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let reference_right = CoreArray::from_elements(
             ArrayType::new_static(DataType::F8E5M2, [2]),
-            &[2.0f64, 4.0].map(|value| f8e5m2::from_f64(value).unwrap()),
-        )
-        .unwrap();
+            &[2.0f64, 4.0].into_iter().map(f8e5m2::from_f64).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let left = replicated_array(&session, &mesh, DataType::F8E4M3FN, &[2], &reference_left.logical_bytes());
         let right = replicated_array(&session, &mesh, DataType::F8E5M2, &[2], &reference_right.logical_bytes());
         let dimensions = DotDimensionNumbers::inner_product();
-        let product = left.dot_with_accumulation_type(&right, &dimensions, DataType::BF16).unwrap();
+        let product = left.dot_with_accumulation_type(&right, &dimensions, DataType::BF16)?;
         let reference_product =
-            reference_left.dot_with_accumulation_type(&reference_right, &dimensions, DataType::BF16).unwrap();
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[bf16::from_f32(5.0)]));
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+            reference_left.dot_with_accumulation_type(&reference_right, &dimensions, DataType::BF16)?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[bf16::from_f32(5.0)]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_precision() {
+    fn test_dot_operation_lower_with_precision() -> Result<(), Error> {
         // Per-input precisions lower to the `precision_config` of the contraction without any conversions.
         let f32_type = ArrayType::new_static(DataType::F32, [2, 2]);
         assert_eq!(
@@ -904,8 +981,7 @@ mod tests {
                 f32_type.clone(),
                 f32_type.clone(),
                 None,
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
@@ -926,8 +1002,7 @@ mod tests {
                 f64_type.clone(),
                 f64_type,
                 None,
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x2xf64>, %arg1: tensor<2x2xf64>) -> tensor<2x2xf64> {
@@ -955,8 +1030,7 @@ mod tests {
                 ArrayType::new_static(DataType::F8E4M3FN, [2, 2]),
                 ArrayType::new_static(DataType::F8E5M2, [2, 2]),
                 None,
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x2xf8E4M3FN>, %arg1: tensor<2x2xf8E5M2>) -> tensor<2x2xbf16> {
@@ -981,8 +1055,7 @@ mod tests {
                 f32_type.clone(),
                 f32_type.clone(),
                 None,
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
@@ -1006,8 +1079,7 @@ mod tests {
                 f32_type.clone(),
                 f32_type.clone(),
                 Some("cuda"),
-            )
-            .unwrap(),
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>) -> tensor<2x2xf32> {
@@ -1037,49 +1109,65 @@ mod tests {
                 if diagnostic == "dot algorithm not known to be supported on any hardware: {lhs:'f16', rhs:'bf16', \
                     accum:'f32', lhs_components:2, rhs_components:3, primitive_ops:1, imprecise:0}",
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_with_precision_matches_reference_backend() {
+    fn test_dot_operation_lower_with_precision_matches_reference_backend() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
         // The `bf16` preset rounds its `f64` inputs to `bf16`, where `1 + 2⁻¹⁰` becomes `1`, accumulates at `f32`,
         // and converts the result to the `f64` output type. Every remaining value is exact, so both backends are.
-        let reference_left = CoreArray::vector(vec![1.0009765625f64, 2.0]).unwrap();
-        let reference_right = CoreArray::vector(vec![1.0f64, 1.0]).unwrap();
+        let reference_left = CoreArray::vector(vec![1.0009765625f64, 2.0])?;
+        let reference_right = CoreArray::vector(vec![1.0f64, 1.0])?;
         let left = replicated_array(&session, &mesh, DataType::F64, &[2], &reference_left.logical_bytes());
         let right = replicated_array(&session, &mesh, DataType::F64, &[2], &reference_right.logical_bytes());
         let dimensions = DotDimensionNumbers::inner_product();
-        let product = left.dot_with_precision(&right, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into()).unwrap();
-        let reference_product = reference_left
-            .dot_with_precision(&reference_right, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into())
-            .unwrap();
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[3.0f64]));
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+        let product = left.dot_with_precision(&right, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into())?;
+        let reference_product = reference_left.dot_with_precision(
+            &reference_right,
+            &dimensions,
+            DotAlgorithmPreset::BF16_BF16_F32.into(),
+        )?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[3.0f64]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
 
         // The same preset also rounds inputs that are stored as `f32`, where the tie `33685504` rounds to `2²⁵` at
         // `bf16`. XLA does that on GPUs for every contraction. Its CPU backend ignores the algorithm of contractions
         // over more than one pair of elements, so a single pair is contracted here.
-        let reference_stored = CoreArray::vector(vec![33685504.0f32]).unwrap();
-        let reference_unit = CoreArray::vector(vec![1.0f32]).unwrap();
+        let reference_stored = CoreArray::vector(vec![33685504.0f32])?;
+        let reference_unit = CoreArray::vector(vec![1.0f32])?;
         let stored = replicated_array(&session, &mesh, DataType::F32, &[1], &reference_stored.logical_bytes());
         let unit = replicated_array(&session, &mesh, DataType::F32, &[1], &reference_unit.logical_bytes());
-        let product = stored.dot_with_precision(&unit, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into()).unwrap();
-        let reference_product = reference_stored
-            .dot_with_precision(&reference_unit, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into())
-            .unwrap();
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[33554432.0f32]));
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+        let product = stored.dot_with_precision(&unit, &dimensions, DotAlgorithmPreset::BF16_BF16_F32.into())?;
+        let reference_product = reference_stored.dot_with_precision(
+            &reference_unit,
+            &dimensions,
+            DotAlgorithmPreset::BF16_BF16_F32.into(),
+        )?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[33554432.0f32]));
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
 
         // Per-input precisions are hints that the CPU backend ignores.
-        let product = left.dot_with_precision(&right, &dimensions, DotInputPrecision::Highest.into()).unwrap();
-        assert_eq!(product.copy_to_host_bytes().unwrap(), values_to_bytes(&[3.0009765625f64]));
+        let product = left.dot_with_precision(&right, &dimensions, DotInputPrecision::Highest.into())?;
+        assert_eq!(product.copy_to_host_bytes()?, values_to_bytes(&[3.0009765625f64]));
+
+        // A preset converts its result like an explicit conversion, which saturates `(-1) · (-1) + (-1) · (-1) = 2` to
+        // `0` at `i1`, where a plain `stablehlo.convert` would test it for non-zero.
+        let reference_bits = CoreArray::vector(vec![-1f32, -1.0])?.convert_element_type(DataType::I1)?;
+        let bits = replicated_array(&session, &mesh, DataType::I1, &[2], &reference_bits.logical_bytes());
+        let precision = DotPrecision::from(DotAlgorithmPreset::F32_F32_F32);
+        let product = bits.dot_with_precision(&bits, &dimensions, precision)?;
+        let reference_product = reference_bits.dot_with_precision(&reference_bits, &dimensions, precision)?;
+        assert_eq!(reference_product, CoreArray::scalar(0f32)?.convert_element_type(DataType::I1)?);
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_dot_operation_lower_rejects_unsupported_algorithms_on_cpu() {
+    fn test_dot_operation_lower_rejects_unsupported_algorithms_on_cpu() -> Result<(), Error> {
         let f32_type = ArrayType::new_static(DataType::F32, [2, 2]);
         let f8_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);
 
@@ -1093,7 +1181,7 @@ mod tests {
             DotAlgorithmPreset::BF16_BF16_F32_X6,
         ] {
             let operation = DotOperation::matmul().with_precision(preset);
-            lowered_dot_module(operation, f32_type.clone(), f32_type.clone(), Some("cpu")).unwrap();
+            lowered_dot_module(operation, f32_type.clone(), f32_type.clone(), Some("cpu"))?;
         }
         for preset in [
             DotAlgorithmPreset::F16_F16_F32,
@@ -1139,12 +1227,13 @@ mod tests {
                     && reason == format!("the algorithm `{algorithm}` is not supported on CPU"),
         ));
         let operation = DotOperation::matmul().with_precision(DotInputPrecision::Highest);
-        lowered_dot_module(operation, f32_type.clone(), f32_type, Some("cpu")).unwrap();
+        lowered_dot_module(operation, f32_type.clone(), f32_type, Some("cpu"))?;
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower() {
-        let decomposition = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Decomposition).unwrap();
+    fn test_ragged_dot_operation_lower() -> Result<(), Error> {
+        let decomposition = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Decomposition)?;
         assert_eq!(
             decomposition,
             indoc! {"
@@ -1190,7 +1279,7 @@ mod tests {
             "},
         );
 
-        let instruction = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Instruction).unwrap();
+        let instruction = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Instruction)?;
         assert_eq!(
             instruction,
             indoc! {"
@@ -1217,8 +1306,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [5, 1]),
             ArrayType::new_static(DataType::I32, [3]),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             contracting,
             indoc! {"
@@ -1281,8 +1369,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [5, 1]),
             ArrayType::new_static(DataType::I32, [3]),
             RaggedDotLoweringStrategy::Instruction,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             contracting_instruction,
             indoc! {"
@@ -1309,8 +1396,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [5, 2, 1]),
             ArrayType::new_static(DataType::I32, [3]),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             batch,
             indoc! {"
@@ -1331,8 +1417,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [5, 2, 1]),
             ArrayType::new_static(DataType::I32, [3]),
             RaggedDotLoweringStrategy::Instruction,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             batch_instruction,
             indoc! {"
@@ -1358,8 +1443,7 @@ mod tests {
             ArrayType::new_static(DataType::C64, [3, 2, 1]),
             ArrayType::new_static(DataType::I32, [3]),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             complex,
             indoc! {"
@@ -1408,13 +1492,40 @@ mod tests {
                 }
             "},
         );
+
+        let prefix = lowered_ragged_dot_module_for(
+            RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0)),
+            ArrayType::new_static(DataType::F32, [2, 3, 1]),
+            ArrayType::new_static(DataType::F32, [2, 2, 1, 1]),
+            ArrayType::new_static(DataType::I32, [2, 2]),
+            RaggedDotLoweringStrategy::Instruction,
+        )?;
+        assert_eq!(
+            prefix,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2x3x1xf32>, \
+                  %arg1: tensor<2x2x1x1xf32>, %arg2: tensor<2x2xi32>) -> tensor<2x3x1xf32> {
+                    %0 = \"chlo.ragged_dot\"(%arg0, %arg1, %arg2) \
+                    <{precision_config = [#chlo<precision DEFAULT>, #chlo<precision DEFAULT>], \
+                    ragged_dot_dimension_numbers = \
+                    #chlo.ragged_dot<lhs_batching_dimensions = [0], rhs_batching_dimensions = [1], \
+                    lhs_contracting_dimensions = [2], rhs_contracting_dimensions = [2], \
+                    lhs_ragged_dimensions = [1], rhs_group_dimensions = [0]>}> : \
+                    (tensor<2x3x1xf32>, tensor<2x2x1x1xf32>, tensor<2x2xi32>) -> tensor<2x3x1xf32>
+                    return %0 : tensor<2x3x1xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_strategy() {
+    fn test_ragged_dot_operation_lower_strategy() -> Result<(), Error> {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         let left_type = ArrayType::new_static(DataType::F32, [5, 2]);
         let right_type = ArrayType::new_static(DataType::F32, [3, 2, 1]);
         let group_sizes_type = ArrayType::new_static(DataType::I32, [3]);
@@ -1422,22 +1533,19 @@ mod tests {
         let left = builder.add_input(Type::Array(left_type));
         let right = builder.add_input(Type::Array(right_type));
         let group_sizes = builder.add_input(Type::Array(group_sizes_type));
-        let output = builder
-            .add_instruction(
-                RaggedDotOperation::new(RaggedDotDimensionNumbers::matmul()),
-                Vec::new(),
-                vec![left, right, group_sizes],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            RaggedDotOperation::new(RaggedDotDimensionNumbers::matmul()),
+            Vec::new(),
+            vec![left, right, group_sizes],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])?;
         let decomposition_options = Options::new(mesh.clone());
         let instruction_options =
             Options::new(mesh).with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
-        let decomposition = session.lower_program(&program, 0, &decomposition_options).unwrap();
-        let instruction = session.lower_program(&program, 0, &instruction_options).unwrap();
+        let decomposition = session.lower_program(&program, 0, &decomposition_options)?;
+        let instruction = session.lower_program(&program, 0, &instruction_options)?;
 
         assert!(decomposition.stable_hlo().contains("stablehlo.dot_general"));
         assert!(!decomposition.stable_hlo().contains("chlo.ragged_dot"));
@@ -1462,105 +1570,12 @@ mod tests {
         assert_eq!(options_by_representation.len(), 2);
         assert_eq!(options_by_representation.get(&decomposition_options), Some(&"decomposition"));
         assert_eq!(options_by_representation.get(&instruction_options), Some(&"instruction"));
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_preserves_prefix_shaped_group_sizes() {
-        let dimensions =
-            RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0));
-        let module = lowered_ragged_dot_module_for(
-            dimensions.clone(),
-            ArrayType::new_static(DataType::F32, [2, 3, 1]),
-            ArrayType::new_static(DataType::F32, [2, 2, 1, 1]),
-            ArrayType::new_static(DataType::I32, [2, 2]),
-            RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
-
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<2x3x1xf32>, \
-                  %arg1: tensor<2x2x1x1xf32>, %arg2: tensor<2x2xi32>) -> tensor<2x3x1xf32> {
-                    %0 = stablehlo.subtract %arg2, %arg2 : tensor<2x2xi32>
-                    %1 = stablehlo.maximum %arg2, %0 : tensor<2x2xi32>
-                    %2 = stablehlo.convert %1 : (tensor<2x2xi32>) -> tensor<2x2xui64>
-                    %c = stablehlo.constant dense<0> : tensor<ui64>
-                    %c_0 = stablehlo.constant dense<3> : tensor<ui64>
-                    %3 = stablehlo.clamp %c, %2, %c_0 : \
-                    (tensor<ui64>, tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
-                    %4 = \"stablehlo.reduce_window\"(%3, %c) \
-                    <{padding = dense<[[0, 0], [1, 0]]> : tensor<2x2xi64>, \
-                    window_dimensions = array<i64: 1, 2>}> ({
-                    ^bb0(%arg3: tensor<ui64>, %arg4: tensor<ui64>):
-                      %c_1 = stablehlo.constant dense<3> : tensor<ui64>
-                      %17 = stablehlo.subtract %c_1, %arg3 : tensor<ui64>
-                      %18 = stablehlo.minimum %arg4, %17 : tensor<ui64>
-                      %19 = stablehlo.add %arg3, %18 : tensor<ui64>
-                      stablehlo.return %19 : tensor<ui64>
-                    }) : (tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
-                    %5 = stablehlo.pad %4, %c, low = [0, 1], high = [0, -1], interior = [0, 0] : \
-                    (tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
-                    %6 = stablehlo.broadcast_in_dim %arg0, dims = [0, 2, 3] : \
-                    (tensor<2x3x1xf32>) -> tensor<2x2x3x1xf32>
-                    %7 = stablehlo.broadcast_in_dim %5, dims = [0, 1] : \
-                    (tensor<2x2xui64>) -> tensor<2x2x3x1xui64>
-                    %8 = stablehlo.broadcast_in_dim %4, dims = [0, 1] : \
-                    (tensor<2x2xui64>) -> tensor<2x2x3x1xui64>
-                    %9 = stablehlo.iota dim = 2 : tensor<2x2x3x1xui64>
-                    %10 = stablehlo.compare LE, %7, %9, UNSIGNED : \
-                    (tensor<2x2x3x1xui64>, tensor<2x2x3x1xui64>) -> tensor<2x2x3x1xi1>
-                    %11 = stablehlo.compare LT, %9, %8, UNSIGNED : \
-                    (tensor<2x2x3x1xui64>, tensor<2x2x3x1xui64>) -> tensor<2x2x3x1xi1>
-                    %12 = stablehlo.and %10, %11 : tensor<2x2x3x1xi1>
-                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-                    %13 = stablehlo.broadcast_in_dim %cst, dims = [] : \
-                    (tensor<f32>) -> tensor<2x2x3x1xf32>
-                    %14 = stablehlo.select %12, %6, %13 : \
-                    tensor<2x2x3x1xi1>, tensor<2x2x3x1xf32>
-                    %15 = stablehlo.transpose %14, dims = [1, 0, 2, 3] : \
-                    (tensor<2x2x3x1xf32>) -> tensor<2x2x3x1xf32>
-                    %16 = stablehlo.dot_general %15, %arg1, batching_dims = [1] x [1], \
-                    contracting_dims = [3, 0] x [2, 0], precision = [DEFAULT, DEFAULT] : \
-                    (tensor<2x2x3x1xf32>, tensor<2x2x1x1xf32>) -> tensor<2x3x1xf32>
-                    return %16 : tensor<2x3x1xf32>
-                  }
-                }
-            "},
-        );
-
-        let module = lowered_ragged_dot_module_for(
-            dimensions,
-            ArrayType::new_static(DataType::F32, [2, 3, 1]),
-            ArrayType::new_static(DataType::F32, [2, 2, 1, 1]),
-            ArrayType::new_static(DataType::I32, [2, 2]),
-            RaggedDotLoweringStrategy::Instruction,
-        )
-        .unwrap();
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<2x3x1xf32>, \
-                  %arg1: tensor<2x2x1x1xf32>, %arg2: tensor<2x2xi32>) -> tensor<2x3x1xf32> {
-                    %0 = \"chlo.ragged_dot\"(%arg0, %arg1, %arg2) \
-                    <{precision_config = [#chlo<precision DEFAULT>, #chlo<precision DEFAULT>], \
-                    ragged_dot_dimension_numbers = \
-                    #chlo.ragged_dot<lhs_batching_dimensions = [0], rhs_batching_dimensions = [1], \
-                    lhs_contracting_dimensions = [2], rhs_contracting_dimensions = [2], \
-                    lhs_ragged_dimensions = [1], rhs_group_dimensions = [0]>}> : \
-                    (tensor<2x3x1xf32>, tensor<2x2x1x1xf32>, tensor<2x2xi32>) -> tensor<2x3x1xf32>
-                    return %0 : tensor<2x3x1xf32>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_ragged_dot_operation_lower_instruction_is_unsupported_on_cpu() {
-        let module = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Instruction).unwrap();
+    fn test_ragged_dot_operation_lower_instruction_is_unsupported_on_cpu() -> Result<(), Error> {
+        let module = lowered_ragged_dot_module(RaggedDotLoweringStrategy::Instruction)?;
         let client = cpu_client(1);
         assert!(matches!(
             client.compile(
@@ -1572,71 +1587,53 @@ mod tests {
                     == "HLO opcode `ragged-dot` is not supported by XLA:CPU ThunkEmitter. Standalone elemental and \
                         reduction operations must be wrapped into fusions by FusionWrapper.",
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_executes_on_cpu() {
-        let left_values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        let right_values = [10.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
+    fn test_ragged_dot_operation_lower_matches_reference_backend() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The groups of a non-contracting ragged dot select consecutive rows of the left-hand side for each matrix of
+        // the right-hand side, and rows past the last group produce zeros.
+        let left_values = [1f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let right_values = [10f32, 1.0, 2.0, 3.0, 4.0, 5.0];
         let group_sizes_values = [1i32, 0, 3];
-        let left = CoreArray::matrix(5, 2, left_values.to_vec()).unwrap();
-        let right =
-            CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, [3, 2, 1]), &right_values).unwrap();
-        let eager = left
-            .ragged_dot(
-                &right,
-                &CoreArray::vector(group_sizes_values.to_vec()).unwrap(),
-                &RaggedDotDimensionNumbers::matmul(),
-            )
-            .unwrap();
-        let expected = eager.to_f64s().into_iter().map(|value| value as f32).collect::<Vec<_>>();
-        assert_eq!(expected, vec![12.0, 32.0, 50.0, 68.0, 0.0]);
-        let group_sizes_data = values_to_bytes(&group_sizes_values);
-        assert_eq!(
-            execute_ragged_dot_decomposition_on_cpu(
-                RaggedDotDimensionNumbers::matmul(),
-                ArrayType::new_static(DataType::F32, [5, 2]),
-                ArrayType::new_static(DataType::F32, [3, 2, 1]),
-                ArrayType::new_static(DataType::I32, [3]),
-                &left_values,
-                &right_values,
-                group_sizes_data.as_slice(),
-            ),
-            expected,
-        );
-    }
+        let reference_left = CoreArray::matrix(5, 2, left_values.to_vec())?;
+        let reference_right = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [3, 2, 1]), &right_values)?;
+        let reference_group_sizes = CoreArray::vector(group_sizes_values.to_vec())?;
+        let dimensions = RaggedDotDimensionNumbers::matmul();
+        let reference_output = reference_left.ragged_dot(&reference_right, &reference_group_sizes, &dimensions)?;
+        assert_eq!(reference_output.elements::<f32>()?, [12f32, 32.0, 50.0, 68.0, 0.0]);
+        let left = replicated_array(&session, &mesh, DataType::F32, &[5, 2], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[3, 2, 1], &values_to_bytes(&right_values));
+        let group_sizes = replicated_array(&session, &mesh, DataType::I32, &[3], &values_to_bytes(&group_sizes_values));
+        let output = left.ragged_dot(&right, &group_sizes, &dimensions)?;
+        assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes());
 
-    #[test]
-    fn test_ragged_dot_operation_lower_contracting_decomposition_executes_on_cpu() {
+        // The groups of a contracting ragged dot split the contracted axis, and each group produces one output matrix.
+        let right_values = [10f32, 20.0, 30.0, 40.0, 50.0];
+        let group_sizes_values = [2i32, 0, 3];
+        let reference_left = CoreArray::matrix(2, 5, left_values.to_vec())?;
+        let reference_right = CoreArray::matrix(5, 1, right_values.to_vec())?;
+        let reference_group_sizes = CoreArray::vector(group_sizes_values.to_vec())?;
         let dimensions =
             RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()), 1, None);
-        let left_values = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        let right_values = [10.0f32, 20.0, 30.0, 40.0, 50.0];
-        let group_sizes_values = [2i32, 0, 3];
-        let left = CoreArray::matrix(2, 5, left_values.to_vec()).unwrap();
-        let right = CoreArray::matrix(5, 1, right_values.to_vec()).unwrap();
-        let eager = left
-            .ragged_dot(&right, &CoreArray::vector(group_sizes_values.to_vec()).unwrap(), &dimensions)
-            .unwrap();
-        let expected = eager.to_f64s().into_iter().map(|value| value as f32).collect::<Vec<_>>();
-        assert_eq!(expected, vec![50.0, 200.0, 0.0, 0.0, 500.0, 1_100.0]);
-        let group_sizes_data = values_to_bytes(&group_sizes_values);
-        assert_eq!(
-            execute_ragged_dot_decomposition_on_cpu(
-                dimensions,
-                ArrayType::new_static(DataType::F32, [2, 5]),
-                ArrayType::new_static(DataType::F32, [5, 1]),
-                ArrayType::new_static(DataType::I32, [3]),
-                &left_values,
-                &right_values,
-                group_sizes_data.as_slice(),
-            ),
-            expected,
-        );
+        let reference_output = reference_left.ragged_dot(&reference_right, &reference_group_sizes, &dimensions)?;
+        assert_eq!(reference_output.elements::<f32>()?, [50f32, 200.0, 0.0, 0.0, 500.0, 1_100.0]);
+        let left = replicated_array(&session, &mesh, DataType::F32, &[2, 5], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[5, 1], &values_to_bytes(&right_values));
+        let group_sizes = replicated_array(&session, &mesh, DataType::I32, &[3], &values_to_bytes(&group_sizes_values));
+        let output = left.ragged_dot(&right, &group_sizes, &dimensions)?;
+        assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_clamps_signed_group_sizes_with_dynamic_prefix() {
+    fn test_ragged_dot_operation_lower_decomposition_clamps_signed_group_sizes_in_dynamic_prefix() -> Result<(), Error>
+    {
         let batch = dynamic_dimension("batch", Some(4));
         let dimensions =
             RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0));
@@ -1646,8 +1643,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![2.into(), batch.clone(), 1.into(), 1.into()])),
             ArrayType::new(DataType::I32, Shape::new(vec![batch, 2.into()])),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(
             module,
@@ -1725,30 +1721,30 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_clamps_negative_group_sizes_before_widening_on_cpu() {
-        let left_values = [1.0f32, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0];
-        let right_values = [2.0f32, 0.0, 3.0, 0.0, 5.0, 0.0];
-        let group_sizes_values = [1i32, -1, 2];
-        let group_sizes_data = values_to_bytes(&group_sizes_values);
-        assert_eq!(
-            execute_ragged_dot_decomposition_on_cpu(
-                RaggedDotDimensionNumbers::matmul(),
-                ArrayType::new_static(DataType::F32, [4, 2]),
-                ArrayType::new_static(DataType::F32, [3, 2, 1]),
-                ArrayType::new_static(DataType::I32, [3]),
-                &left_values,
-                &right_values,
-                group_sizes_data.as_slice(),
-            ),
-            vec![2.0, 10.0, 15.0, 0.0],
-        );
+    fn test_ragged_dot_operation_lower_decomposition_clamps_negative_group_sizes_before_widening() -> Result<(), Error>
+    {
+        // A negative group size describes an empty group, where widening it to `u64` directly would describe a huge
+        // one. The reference backend rejects negative group sizes instead, so the expected output is spelled out.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let left_values = [1f32, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0];
+        let right_values = [2f32, 0.0, 3.0, 0.0, 5.0, 0.0];
+        let left = replicated_array(&session, &mesh, DataType::F32, &[4, 2], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[3, 2, 1], &values_to_bytes(&right_values));
+        let group_sizes = replicated_array(&session, &mesh, DataType::I32, &[3], &values_to_bytes(&[1i32, -1, 2]));
+        let output = left.ragged_dot(&right, &group_sizes, &RaggedDotDimensionNumbers::matmul())?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, [2f32, 10.0, 15.0, 0.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_broadcasts_shared_group_sizes_across_dynamic_prefix() {
+    fn test_ragged_dot_operation_lower_decomposition_broadcasts_shared_group_sizes_across_dynamic_prefix()
+    -> Result<(), Error> {
         let batch = dynamic_dimension("batch", Some(4));
         let dimensions =
             RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0));
@@ -1758,8 +1754,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![2.into(), batch, 1.into(), 1.into()])),
             ArrayType::new_static(DataType::I32, [2]),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(
             module,
@@ -1822,105 +1817,61 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_executes_prefix_below_dynamic_bound() {
+    fn test_ragged_dot_operation_lower_decomposition_executes_prefix_below_dynamic_bound() -> Result<(), Error> {
         let batch = dynamic_dimension("batch", Some(4));
         let dimensions =
             RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0));
-        let module = lowered_ragged_dot_module_for(
-            dimensions,
-            ArrayType::new(DataType::F32, Shape::new(vec![batch.clone(), 3.into(), 1.into()])),
-            ArrayType::new(DataType::F32, Shape::new(vec![2.into(), batch.clone(), 1.into(), 1.into()])),
-            ArrayType::new(DataType::I32, Shape::new(vec![batch, 2.into()])),
-            RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
-        let client = cpu_client(1);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
-        // The physical buffers deliberately carry garbage rather than zeros in every slot beyond the live prefix of the
-        // bounded dynamic batch axis. Each batch position computes independently, so the asserted live prefix can
-        // only stay correct if the lowering itself confines the padded positions, rather than relying on the caller
-        // zeroing them.
-        let inputs = [
-            client
-                .buffer(
-                    values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]).as_slice(),
-                    BufferType::F32,
-                    [3, 3, 1],
-                    None,
-                    device.clone(),
-                    None,
-                )
-                .unwrap(),
-            client
-                .buffer(
-                    values_to_bytes(&[10.0f32, 2.0, -9.0, 20.0, 3.0, -11.0]).as_slice(),
-                    BufferType::F32,
-                    [2, 3, 1, 1],
-                    None,
-                    device.clone(),
-                    None,
-                )
-                .unwrap(),
-            client
-                .buffer(
-                    values_to_bytes(&[1i32, 2, 2, 1, 5, 7]).as_slice(),
-                    BufferType::I32,
-                    [3, 2],
-                    None,
-                    device.clone(),
-                    None,
-                )
-                .unwrap(),
-        ];
-        // Each array's dynamic batch dimension has a separate scalar input at the production executable boundary.
-        let batch_size = Arc::new(
-            client.buffer(values_to_bytes(&[2i32]).as_slice(), BufferType::I32, [], None, device, None).unwrap(),
+        let mut builder = ProgramBuilder::new();
+        let left =
+            builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![batch.clone(), 3.into(), 1.into()])));
+        let right = builder
+            .add_input(ArrayType::new(DataType::F64, Shape::new(vec![2.into(), batch.clone(), 1.into(), 1.into()])));
+        let group_sizes = builder.add_input(ArrayType::new(DataType::I32, Shape::new(vec![batch, 2.into()])));
+        let output = builder.add_instruction(
+            ArrayOperation::RaggedDot(RaggedDotOperation::new(dimensions)),
+            Vec::new(),
+            vec![left, right, group_sizes],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 3],
+            vec![Placeholder],
+        )?;
+
+        // The allocations deliberately carry garbage rather than zeros in every slot beyond the live prefix of the
+        // bounded dynamic batch axis. Each batch position computes independently, so the live prefix can only stay
+        // correct if the lowering itself confines the padded positions, rather than relying on the caller zeroing them.
+        let outputs = execute_mixed_program(
+            cpu_client(1),
+            &unproject_plain_program(program),
+            &[
+                MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0], vec![3, 3, 1]),
+                MixedValue::Array(vec![10.0, 2.0, -9.0, 20.0, 3.0, -11.0], vec![2, 3, 1, 1]),
+                MixedValue::Integers(vec![1, 2, 2, 1, 5, 7], vec![3, 2]),
+            ],
+            &[2, 2, 2],
+        )?;
+        assert_eq!(
+            outputs,
+            [MixedValue::Array(vec![10.0, 40.0, 60.0, 8.0, 10.0, 18.0], vec![2, 3, 1]), MixedValue::Dimension(2)],
         );
-        let inputs = inputs
-            .into_iter()
-            .map(Arc::new)
-            .chain([batch_size.clone(), batch_size.clone(), batch_size])
-            .map(|buffer| ExecutionInput { buffer, donatable: false })
-            .collect::<Vec<_>>();
-        let mut executions = executable
-            .execute(
-                vec![ExecutionDeviceInputs { inputs: inputs.as_slice(), ..Default::default() }],
-                Vec::new(),
-                0,
-                None,
-                Some(file!()),
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
-        let outputs = executions.remove(0).outputs;
-        assert_eq!(outputs.len(), 2);
-        let extent = outputs[1].copy_to_host(None).unwrap().r#await().unwrap();
-        assert_eq!(values_from_bytes::<i64>(extent.as_slice()), vec![2]);
-        let output = outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
-        let output = values_from_bytes::<f32>(output.as_slice());
-        assert_eq!(&output[..6], &[10.0, 40.0, 60.0, 8.0, 10.0, 18.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_widens_narrow_group_metadata_and_iota() {
+    fn test_ragged_dot_operation_lower_decomposition_widens_narrow_group_metadata_and_iota() -> Result<(), Error> {
         let module = lowered_ragged_dot_module_for(
             RaggedDotDimensionNumbers::matmul(),
             ArrayType::new_static(DataType::F32, [5, 2]),
             ArrayType::new_static(DataType::F32, [2, 2, 1]),
             ArrayType::new_static(DataType::U2, [2]),
             RaggedDotLoweringStrategy::Decomposition,
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(
             module,
@@ -1964,48 +1915,223 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_ragged_dot_operation_lower_decomposition_saturates_overflowing_group_intervals_on_cpu() {
-        let left_values = [1.0f32, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0];
-        let right_values = [2.0f32, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0];
+    fn test_ragged_dot_operation_lower_decomposition_saturates_overflowing_group_intervals() -> Result<(), Error> {
+        // The first group covers every row, so the group intervals saturate at the row count instead of wrapping.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let left_values = [1f32, 0.0, 2.0, 0.0, 3.0, 0.0, 4.0, 0.0];
+        let right_values = [2f32, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0];
         let group_sizes_values = [u64::MAX, u64::MAX, 2, 1];
-        let left = CoreArray::matrix(4, 2, left_values.to_vec()).unwrap();
-        let right =
-            CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, [4, 2, 1]), &right_values).unwrap();
-        let eager = left
-            .ragged_dot(
-                &right,
-                &CoreArray::vector(group_sizes_values.to_vec()).unwrap(),
-                &RaggedDotDimensionNumbers::matmul(),
-            )
-            .unwrap();
-        let expected = eager.to_f64s().into_iter().map(|value| value as f32).collect::<Vec<_>>();
-        assert_eq!(expected, vec![2.0, 4.0, 6.0, 8.0]);
-        let group_sizes_data = values_to_bytes(&group_sizes_values);
-        assert_eq!(
-            execute_ragged_dot_decomposition_on_cpu(
-                RaggedDotDimensionNumbers::matmul(),
-                ArrayType::new_static(DataType::F32, [4, 2]),
-                ArrayType::new_static(DataType::F32, [4, 2, 1]),
-                ArrayType::new_static(DataType::U64, [4]),
-                &left_values,
-                &right_values,
-                group_sizes_data.as_slice(),
-            ),
-            expected,
-        );
+        let reference_left = CoreArray::matrix(4, 2, left_values.to_vec())?;
+        let reference_right = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [4, 2, 1]), &right_values)?;
+        let reference_group_sizes = CoreArray::vector(group_sizes_values.to_vec())?;
+        let dimensions = RaggedDotDimensionNumbers::matmul();
+        let reference_output = reference_left.ragged_dot(&reference_right, &reference_group_sizes, &dimensions)?;
+        assert_eq!(reference_output.elements::<f32>()?, [2f32, 4.0, 6.0, 8.0]);
+        let left = replicated_array(&session, &mesh, DataType::F32, &[4, 2], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[4, 2, 1], &values_to_bytes(&right_values));
+        let group_sizes = replicated_array(&session, &mesh, DataType::U64, &[4], &values_to_bytes(&group_sizes_values));
+        let output = left.ragged_dot(&right, &group_sizes, &dimensions)?;
+        assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_einsum_matches_reference_backend() {
+    fn test_lower_dot_general() -> Result<(), Error> {
+        // A contraction of one-bit integers computes in a `u8` carrier and keeps the low bit of each result, because
+        // XLA would contract their shared `i1` carrier as predicates.
+        assert_eq!(
+            lowered_dot_module(
+                DotOperation::new(DotDimensionNumbers::inner_product()),
+                ArrayType::new_static(DataType::U1, [2]),
+                ArrayType::new_static(DataType::U1, [2]),
+                None,
+            )?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2xi1>, %arg1: tensor<2xi1>) -> tensor<i1> {
+                    %0 = stablehlo.convert %arg0 : (tensor<2xi1>) -> tensor<2xui8>
+                    %1 = stablehlo.convert %arg1 : (tensor<2xi1>) -> tensor<2xui8>
+                    %2 = stablehlo.dot_general %0, %1, contracting_dims = [0] x [0], \
+                    precision = [DEFAULT, DEFAULT] : (tensor<2xui8>, tensor<2xui8>) -> tensor<ui8>
+                    %3 = stablehlo.convert %2 : tensor<ui8>
+                    %c = stablehlo.constant dense<1> : tensor<ui8>
+                    %4 = stablehlo.and %3, %c : tensor<ui8>
+                    %5 = stablehlo.convert %4 : (tensor<ui8>) -> tensor<i1>
+                    return %5 : tensor<i1>
+                  }
+                }
+            "},
+        );
+
+        // The products and sums of one-bit integers wrap, so two set pairs sum to zero, unlike for Boolean inputs.
+        // Every product of two signed one-bit integers is `0` or `(-1) · (-1) = 1`, so they wrap alike. Dense and
+        // grouped dots share this contraction.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let dimensions = DotDimensionNumbers::matmul();
+        let group_sizes_values = [1i32, 1];
+        let reference_group_sizes = CoreArray::vector(group_sizes_values.to_vec())?;
+        let group_sizes = replicated_array(&session, &mesh, DataType::I32, &[2], &values_to_bytes(&group_sizes_values));
+        for data_type in [DataType::Boolean, DataType::I1, DataType::U1] {
+            // Signed one-bit integers hold `0` and `-1`.
+            let set = if data_type == DataType::I1 { -1f32 } else { 1f32 };
+            let bits = |values: [f32; 4]| {
+                CoreArray::matrix(2, 2, values.map(|value| value * set).to_vec())?.convert_element_type(data_type)
+            };
+            let reference_left = bits([1.0, 1.0, 1.0, 0.0])?;
+            let reference_right = bits([1.0, 0.0, 1.0, 1.0])?;
+            let left = replicated_array(&session, &mesh, data_type, &[2, 2], &reference_left.logical_bytes());
+            let right = replicated_array(&session, &mesh, data_type, &[2, 2], &reference_right.logical_bytes());
+            let reference_product = reference_left.dot(&reference_right, &dimensions)?;
+            let expected = if data_type == DataType::Boolean { [1.0, 1.0, 1.0, 0.0] } else { [0.0, 1.0, 1.0, 0.0] };
+            assert_eq!(reference_product, bits(expected)?);
+            assert_eq!(left.dot(&right, &dimensions)?.copy_to_host_bytes()?, reference_product.logical_bytes());
+            if data_type == DataType::Boolean {
+                // Grouped dots accept numeric inputs only.
+                continue;
+            }
+
+            let reference_right = CoreArray::from_elements(ArrayType::new_static(DataType::F32, [2, 2, 2]), &[set; 8])?
+                .convert_element_type(data_type)?;
+            let right = replicated_array(&session, &mesh, data_type, &[2, 2, 2], &reference_right.logical_bytes());
+            let reference_product = reference_left.ragged_dot(
+                &reference_right,
+                &reference_group_sizes,
+                &RaggedDotDimensionNumbers::matmul(),
+            )?;
+            assert_eq!(reference_product, bits([0.0, 0.0, 1.0, 1.0])?);
+            let product = left.ragged_dot(&right, &group_sizes, &RaggedDotDimensionNumbers::matmul())?;
+            assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_dot_general_with_fp4_and_fp6() -> Result<(), Error> {
+        // FP4 and FP6 inputs contract at `f32`, which XLA compiles where it rejects some of those contractions, and an
+        // FP4 or FP6 result rounds once from `f32`, saturating values that overflow (e.g., `13` becomes `7.5` for
+        // `f6e2m3fn` and `7` becomes `6` for `f4e2m1fn`) where XLA would produce zero.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let dimensions = DotDimensionNumbers::inner_product();
+        let cases = [
+            (DataType::F6E2M3FN, None, vec![3f32, 2.0, 1.5], vec![2f32, 0.5, 4.0]),
+            (DataType::F6E3M2FN, None, vec![1f32, 0.5, 0.0], vec![2f32, 4.0, 1.0]),
+            (DataType::F4E2M1FN, Some(DataType::F32), vec![3f32, 2.0, 1.5], vec![2f32, 0.5, 4.0]),
+            (DataType::F32, Some(DataType::F4E2M1FN), vec![3f32, 2.0, 0.0], vec![2f32, 0.5, 1.0]),
+            (DataType::F32, Some(DataType::F6E3M2FN), vec![3f32, 2.0, 0.0], vec![2f32, 0.5, 1.0]),
+        ];
+        for (data_type, accumulation_type, left_values, right_values) in cases {
+            let reference_left = CoreArray::vector(left_values)?.convert_element_type(data_type)?;
+            let reference_right = CoreArray::vector(right_values)?.convert_element_type(data_type)?;
+            let left = replicated_array(&session, &mesh, data_type, &[3], &reference_left.logical_bytes());
+            let right = replicated_array(&session, &mesh, data_type, &[3], &reference_right.logical_bytes());
+            let reference_product = reference_left.dot_with_configuration(
+                &reference_right,
+                &dimensions,
+                DotPrecision::default(),
+                accumulation_type,
+                None,
+            )?;
+            let product =
+                left.dot_with_configuration(&right, &dimensions, DotPrecision::default(), accumulation_type, None)?;
+            assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes(), "{data_type}");
+        }
+        assert_eq!(
+            CoreArray::vector(vec![3f32, 2.0, 1.5])?.convert_element_type(DataType::F6E2M3FN)?.dot(
+                &CoreArray::vector(vec![2f32, 0.5, 4.0])?.convert_element_type(DataType::F6E2M3FN)?,
+                &dimensions,
+            )?,
+            CoreArray::scalar(7.5f32)?.convert_element_type(DataType::F6E2M3FN)?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_ragged_dot_expansion() -> Result<(), Error> {
+        // Group sizes with a prefix expand along a group axis that follows the prefix axes, so that every broadcast
+        // stays monotonic, and a final transpose moves the group axis to the front.
+        let dimensions =
+            RaggedDotDimensionNumbers::new(DotDimensionNumbers::new(vec![2], vec![2], vec![0], vec![1]), 1, Some(0));
+        let module = lowered_ragged_dot_module_for(
+            dimensions.clone(),
+            ArrayType::new_static(DataType::F32, [2, 3, 1]),
+            ArrayType::new_static(DataType::F32, [2, 2, 1, 1]),
+            ArrayType::new_static(DataType::I32, [2, 2]),
+            RaggedDotLoweringStrategy::Decomposition,
+        )?;
+
+        assert_eq!(
+            module,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2x3x1xf32>, \
+                  %arg1: tensor<2x2x1x1xf32>, %arg2: tensor<2x2xi32>) -> tensor<2x3x1xf32> {
+                    %0 = stablehlo.subtract %arg2, %arg2 : tensor<2x2xi32>
+                    %1 = stablehlo.maximum %arg2, %0 : tensor<2x2xi32>
+                    %2 = stablehlo.convert %1 : (tensor<2x2xi32>) -> tensor<2x2xui64>
+                    %c = stablehlo.constant dense<0> : tensor<ui64>
+                    %c_0 = stablehlo.constant dense<3> : tensor<ui64>
+                    %3 = stablehlo.clamp %c, %2, %c_0 : \
+                    (tensor<ui64>, tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
+                    %4 = \"stablehlo.reduce_window\"(%3, %c) \
+                    <{padding = dense<[[0, 0], [1, 0]]> : tensor<2x2xi64>, \
+                    window_dimensions = array<i64: 1, 2>}> ({
+                    ^bb0(%arg3: tensor<ui64>, %arg4: tensor<ui64>):
+                      %c_1 = stablehlo.constant dense<3> : tensor<ui64>
+                      %17 = stablehlo.subtract %c_1, %arg3 : tensor<ui64>
+                      %18 = stablehlo.minimum %arg4, %17 : tensor<ui64>
+                      %19 = stablehlo.add %arg3, %18 : tensor<ui64>
+                      stablehlo.return %19 : tensor<ui64>
+                    }) : (tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
+                    %5 = stablehlo.pad %4, %c, low = [0, 1], high = [0, -1], interior = [0, 0] : \
+                    (tensor<2x2xui64>, tensor<ui64>) -> tensor<2x2xui64>
+                    %6 = stablehlo.broadcast_in_dim %arg0, dims = [0, 2, 3] : \
+                    (tensor<2x3x1xf32>) -> tensor<2x2x3x1xf32>
+                    %7 = stablehlo.broadcast_in_dim %5, dims = [0, 1] : \
+                    (tensor<2x2xui64>) -> tensor<2x2x3x1xui64>
+                    %8 = stablehlo.broadcast_in_dim %4, dims = [0, 1] : \
+                    (tensor<2x2xui64>) -> tensor<2x2x3x1xui64>
+                    %9 = stablehlo.iota dim = 2 : tensor<2x2x3x1xui64>
+                    %10 = stablehlo.compare LE, %7, %9, UNSIGNED : \
+                    (tensor<2x2x3x1xui64>, tensor<2x2x3x1xui64>) -> tensor<2x2x3x1xi1>
+                    %11 = stablehlo.compare LT, %9, %8, UNSIGNED : \
+                    (tensor<2x2x3x1xui64>, tensor<2x2x3x1xui64>) -> tensor<2x2x3x1xi1>
+                    %12 = stablehlo.and %10, %11 : tensor<2x2x3x1xi1>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %13 = stablehlo.broadcast_in_dim %cst, dims = [] : \
+                    (tensor<f32>) -> tensor<2x2x3x1xf32>
+                    %14 = stablehlo.select %12, %6, %13 : \
+                    tensor<2x2x3x1xi1>, tensor<2x2x3x1xf32>
+                    %15 = stablehlo.transpose %14, dims = [1, 0, 2, 3] : \
+                    (tensor<2x2x3x1xf32>) -> tensor<2x2x3x1xf32>
+                    %16 = stablehlo.dot_general %15, %arg1, batching_dims = [1] x [1], \
+                    contracting_dims = [3, 0] x [2, 0], precision = [DEFAULT, DEFAULT] : \
+                    (tensor<2x2x3x1xf32>, tensor<2x2x1x1xf32>) -> tensor<2x3x1xf32>
+                    return %16 : tensor<2x3x1xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_einsum_matches_reference_backend() -> Result<(), Error> {
         // An einsum is staged as dots, sums, diagonals, squeezes, and transposes, which lower and execute like the
         // reference backend. Every input holds small integers, so all results are exact on both backends. Elements
         // are compared as values, because a dot without contracting dimensions keeps the sign of a zero product on
         // XLA, while the reference kernel adds every product to a positive zero.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let cases: &[(&str, &[&[usize]])] = &[
             ("ij,jk->ik", &[&[2, 3], &[3, 4]]),
@@ -2025,19 +2151,14 @@ mod tests {
             for (index, shape) in shapes.iter().enumerate() {
                 let count = shape.iter().product::<usize>();
                 let values = (0..count).map(|value| ((value * (index + 2)) % 7) as f32 - 3.0).collect::<Vec<_>>();
-                reference_inputs.push(
-                    CoreArray::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), &values).unwrap(),
-                );
+                reference_inputs
+                    .push(CoreArray::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), &values)?);
                 inputs.push(replicated_array(&session, &mesh, DataType::F32, shape, &values_to_bytes(&values)));
             }
-            let output = Einsum::einsum(subscripts, inputs.iter()).unwrap();
-            let reference_output = CoreArray::einsum(subscripts, reference_inputs.iter()).unwrap();
+            let output = Einsum::einsum(subscripts, inputs.iter())?;
+            let reference_output = CoreArray::einsum(subscripts, reference_inputs.iter())?;
             assert_eq!(output.r#type().shape(), reference_output.r#type().shape(), "{subscripts}");
-            assert_eq!(
-                output.copy_to_host().unwrap().elements::<f32>().unwrap(),
-                reference_output.elements::<f32>().unwrap(),
-                "{subscripts}",
-            );
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, reference_output.elements::<f32>()?, "{subscripts}");
         }
 
         // An einsum of one input that ends with no sum reshards its output to a requested sharding.
@@ -2045,31 +2166,31 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::F32, &[2, 3], &values_to_bytes(&values));
         let output_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 2);
         let options = EinsumOptions::new().with_output_sharding(output_sharding.clone());
-        let output = Einsum::einsum_with_options(&"ij->ji".parse().unwrap(), [&input], &options).unwrap();
+        let output = Einsum::einsum_with_options(&"ij->ji".parse()?, [&input], &options)?;
         assert_eq!(output.r#type().sharding(), Some(&output_sharding));
-        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, [0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
 
         // The options select the path, the precision, and the accumulation type of the staged contractions.
         let values = [3.0f32, 0.5, 2.0, 4.0].map(bf16::from_f32);
-        let reference = CoreArray::matrix(2, 2, values.to_vec()).unwrap();
+        let reference = CoreArray::matrix(2, 2, values.to_vec())?;
         let input = replicated_array(&session, &mesh, DataType::BF16, &[2, 2], &reference.logical_bytes());
-        let specification = "ij,jk,kl->il".parse::<EinsumSpecification>().unwrap();
+        let specification = "ij,jk,kl->il".parse::<EinsumSpecification>()?;
         let options = EinsumOptions::new()
             .with_path_strategy(EinsumPathStrategy::Unoptimized)
             .with_precision(DotAlgorithmPreset::BF16_BF16_F32)
             .with_accumulation_type(DataType::F32);
-        let output = Einsum::einsum_with_options(&specification, [&input, &input, &input], &options).unwrap();
+        let output = Einsum::einsum_with_options(&specification, [&input, &input, &input], &options)?;
         let reference_output =
-            CoreArray::einsum_with_options(&specification, [&reference, &reference, &reference], &options).unwrap();
+            CoreArray::einsum_with_options(&specification, [&reference, &reference, &reference], &options)?;
         assert_eq!(reference_output.r#type().data_type(), DataType::F32);
-        assert_eq!(output.copy_to_host_bytes().unwrap(), reference_output.logical_bytes());
+        assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes());
 
         // Boolean and complex inputs, accumulation types of another kind than the inputs, algorithms over integers,
         // reductions in a path, and the dynamic programming search agree with the reference backend as well. Every
         // result is exact and no contraction is an outer product of signed zeros, so bytes are compared.
-        let booleans = CoreArray::matrix(2, 2, vec![false, true, true, true]).unwrap();
-        let fractions = CoreArray::matrix(2, 2, vec![1.5f32, 2.5, 0.5, 0.5]).unwrap();
-        let integers = CoreArray::matrix(2, 2, vec![1u8, 2, 3, 4]).unwrap();
+        let booleans = CoreArray::matrix(2, 2, vec![false, true, true, true])?;
+        let fractions = CoreArray::matrix(2, 2, vec![1.5f32, 2.5, 0.5, 0.5])?;
+        let integers = CoreArray::matrix(2, 2, vec![1u8, 2, 3, 4])?;
         let counted = EinsumOptions::new().with_accumulation_type(DataType::I32);
         let reduced = EinsumPathStrategy::Explicit(vec![
             EinsumPathStep::Reduction(0),
@@ -2078,9 +2199,9 @@ mod tests {
         ]);
         let complex = [(1.5f32, 0.5f32), (2.5, 0.25), (0.5, -1.0), (2.0, 0.0)];
         let complex = complex.map(|(real, imaginary)| Complex::new(real, imaginary));
-        let complex = CoreArray::matrix(2, 2, complex.to_vec()).unwrap();
+        let complex = CoreArray::matrix(2, 2, complex.to_vec())?;
         let narrow = [1.0078125f32, 1.4140625, 0.5, 2.0].map(bf16::from_f32);
-        let narrow = CoreArray::matrix(2, 2, narrow.to_vec()).unwrap();
+        let narrow = CoreArray::matrix(2, 2, narrow.to_vec())?;
         let truncated = EinsumOptions::new()
             .with_accumulation_type(DataType::I32)
             .with_precision(DotAlgorithmPreset::F32_F32_F32);
@@ -2116,114 +2237,106 @@ mod tests {
         // Inputs of different element types are promoted before they are contracted.
         let lhs = replicated_array(&session, &mesh, DataType::U8, &[2, 2], &integers.logical_bytes());
         let rhs = replicated_array(&session, &mesh, DataType::F32, &[2, 2], &fractions.logical_bytes());
-        let output = Einsum::einsum("ij,jk->ik", [&lhs, &rhs]).unwrap();
-        let reference_output = CoreArray::einsum("ij,jk->ik", [&integers, &fractions]).unwrap();
+        let output = Einsum::einsum("ij,jk->ik", [&lhs, &rhs])?;
+        let reference_output = CoreArray::einsum("ij,jk->ik", [&integers, &fractions])?;
         assert_eq!(reference_output.r#type().data_type(), DataType::F32);
-        assert_eq!(output.copy_to_host_bytes().unwrap(), reference_output.logical_bytes());
+        assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes());
 
         // An algorithm contracts its inputs as they are and converts its result to an accumulation type of any kind.
         // The `i16` inputs below are exact at `f32`, while `2049` rounds to `2048` at `f16`, so converting them to
         // the accumulation type first would produce zero. JAX computes one as well.
-        let wide = CoreArray::vector(vec![2049i16, -2048]).unwrap();
-        let ones = CoreArray::vector(vec![1i16, 1]).unwrap();
+        let wide = CoreArray::vector(vec![2049i16, -2048])?;
+        let ones = CoreArray::vector(vec![1i16, 1])?;
         let lhs = replicated_array(&session, &mesh, DataType::I16, &[2], &wide.logical_bytes());
         let rhs = replicated_array(&session, &mesh, DataType::I16, &[2], &ones.logical_bytes());
-        let specification = "i,i->".parse::<EinsumSpecification>().unwrap();
+        let specification = "i,i->".parse::<EinsumSpecification>()?;
         let expected = [
-            CoreArray::scalar(f16::from_f32(1.0)).unwrap(),
-            CoreArray::scalar(1i8).unwrap(),
-            CoreArray::scalar(Complex::new(1.0f32, 0.0)).unwrap(),
-            CoreArray::scalar(true).unwrap(),
+            CoreArray::scalar(f16::from_f32(1.0))?,
+            CoreArray::scalar(1i8)?,
+            CoreArray::scalar(Complex::new(1.0f32, 0.0))?,
+            CoreArray::scalar(true)?,
         ];
         for expected in expected {
             let accumulation_type = expected.r#type().data_type();
             let options = EinsumOptions::new()
                 .with_precision(DotAlgorithmPreset::F32_F32_F32)
                 .with_accumulation_type(accumulation_type);
-            let output = Einsum::einsum_with_options(&specification, [&lhs, &rhs], &options).unwrap();
+            let output = Einsum::einsum_with_options(&specification, [&lhs, &rhs], &options)?;
             assert_eq!(output.r#type().data_type(), accumulation_type);
-            assert_eq!(output.copy_to_host_bytes().unwrap(), expected.logical_bytes(), "{accumulation_type}");
+            assert_eq!(output.copy_to_host_bytes()?, expected.logical_bytes(), "{accumulation_type}");
             assert_eq!(CoreArray::einsum_with_options(&specification, [&wide, &ones], &options), Ok(expected));
         }
 
         // Inputs of different element types are rounded like the algorithm rounds them before they meet at a common
         // type. The `i32` input below rounds to `33816576` at `bf16`, where a direct conversion to `f32` would keep
         // `33685504`.
-        let wide = CoreArray::vector(vec![33685505i32]).unwrap();
-        let unit = CoreArray::vector(vec![1.0f32]).unwrap();
+        let wide = CoreArray::vector(vec![33685505i32])?;
+        let unit = CoreArray::vector(vec![1.0f32])?;
         let lhs = replicated_array(&session, &mesh, DataType::I32, &[1], &wide.logical_bytes());
         let rhs = replicated_array(&session, &mesh, DataType::F32, &[1], &unit.logical_bytes());
         let options = EinsumOptions::new()
             .with_precision(DotAlgorithmPreset::BF16_BF16_F32)
             .with_accumulation_type(DataType::F32);
-        let expected = CoreArray::scalar(33816576.0f32).unwrap();
-        let output = Einsum::einsum_with_options(&specification, [&lhs, &rhs], &options).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), expected.logical_bytes());
-        let output = Einsum::einsum_with_options(&specification, [&rhs, &lhs], &options).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), expected.logical_bytes());
+        let expected = CoreArray::scalar(33816576.0f32)?;
+        let output = Einsum::einsum_with_options(&specification, [&lhs, &rhs], &options)?;
+        assert_eq!(output.copy_to_host_bytes()?, expected.logical_bytes());
+        let output = Einsum::einsum_with_options(&specification, [&rhs, &lhs], &options)?;
+        assert_eq!(output.copy_to_host_bytes()?, expected.logical_bytes());
         assert_eq!(CoreArray::einsum_with_options(&specification, [&wide, &unit], &options), Ok(expected));
 
         for (subscripts, reference, options) in cases {
             let input =
                 replicated_array(&session, &mesh, reference.r#type().data_type(), &[2, 2], &reference.logical_bytes());
-            let specification = subscripts.parse::<EinsumSpecification>().unwrap();
+            let specification = subscripts.parse::<EinsumSpecification>()?;
             let count = specification.inputs().len();
-            let output = Einsum::einsum_with_options(&specification, vec![&input; count], &options).unwrap();
-            let reference_output =
-                CoreArray::einsum_with_options(&specification, vec![reference; count], &options).unwrap();
+            let output = Einsum::einsum_with_options(&specification, vec![&input; count], &options)?;
+            let reference_output = CoreArray::einsum_with_options(&specification, vec![reference; count], &options)?;
             assert_eq!(output.r#type().data_type(), reference_output.r#type().data_type(), "{subscripts}");
-            assert_eq!(
-                output.copy_to_host_bytes().unwrap(),
-                reference_output.logical_bytes(),
-                "{subscripts} {options:?}"
-            );
+            assert_eq!(output.copy_to_host_bytes()?, reference_output.logical_bytes(), "{subscripts} {options:?}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_einsum_output_sharding_matches_reference_backend() {
+    fn test_einsum_output_sharding_matches_reference_backend() -> Result<(), Error> {
         // An einsum of more than one step with a requested output sharding runs inside a switch of the explicit mesh
         // axes to auto axes, like in JAX. The contracted axes of the first two inputs below are sharded alike over
         // two devices, which explicit placement of their contraction rejects as ambiguous.
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
         let sharding = |dimensions: Vec<ShardingDimension>| Sharding::new(mesh.logical_mesh().clone(), dimensions);
         let shardings = [
-            sharding(vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap(),
-            sharding(vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated]).unwrap(),
-            sharding(vec![ShardingDimension::Replicated; 2]).unwrap(),
+            sharding(vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])])?,
+            sharding(vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated])?,
+            sharding(vec![ShardingDimension::Replicated; 2])?,
         ];
         let mut inputs = Vec::new();
         let mut reference_inputs = Vec::new();
         for (index, sharding) in shardings.iter().enumerate() {
             let values = (0..16).map(|value| ((value * (index + 2)) % 7) as f32 - 3.0).collect::<Vec<_>>();
             let r#type = ArrayType::new_static(DataType::F32, [4, 4]);
-            reference_inputs.push(CoreArray::from_elements(r#type.clone(), &values).unwrap());
-            let r#type = r#type.with_sharding(sharding.clone()).unwrap();
-            inputs.push(
-                Array::from_host_buffer(&session, r#type, mesh.clone(), None, &values_to_bytes(&values)).unwrap(),
-            );
+            reference_inputs.push(CoreArray::from_elements(r#type.clone(), &values)?);
+            let r#type = r#type.with_sharding(sharding.clone())?;
+            inputs.push(Array::from_host_buffer(&session, r#type, mesh.clone(), None, &values_to_bytes(&values))?);
         }
-        let specification = "ij,jk,kl->il".parse::<EinsumSpecification>().unwrap();
+        let specification = "ij,jk,kl->il".parse::<EinsumSpecification>()?;
         let options = EinsumOptions::new()
             .with_path_strategy(EinsumPathStrategy::Unoptimized)
             .with_output_sharding(shardings[2].clone());
-        let output = Einsum::einsum_with_options(&specification, inputs.iter(), &options).unwrap();
-        let reference_output = CoreArray::einsum("ij,jk,kl->il", reference_inputs.iter()).unwrap();
+        let output = Einsum::einsum_with_options(&specification, inputs.iter(), &options)?;
+        let reference_output = CoreArray::einsum("ij,jk,kl->il", reference_inputs.iter())?;
         assert_eq!(output.r#type().sharding(), Some(&shardings[2]));
-        assert_eq!(
-            output.copy_to_host().unwrap().elements::<f32>().unwrap(),
-            reference_output.elements::<f32>().unwrap(),
-        );
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, reference_output.elements::<f32>()?);
+        Ok(())
     }
 
     #[test]
-    fn test_einsum_composite_matches_reference_backend() {
+    fn test_einsum_composite_matches_reference_backend() -> Result<(), Error> {
         // An einsum function with multiple steps executes each call as one eager dispatch of its whole body, where
         // the capability dispatches every step separately. Both agree with the reference backend.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let shapes: [&[usize]; 3] = [&[2, 3], &[3, 4], &[4, 2]];
         let mut inputs = Vec::new();
@@ -2232,64 +2345,54 @@ mod tests {
             let count = shape.iter().product::<usize>();
             let values = (0..count).map(|value| ((value * (index + 2)) % 7) as f32 - 3.0).collect::<Vec<_>>();
             reference_inputs
-                .push(CoreArray::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), &values).unwrap());
+                .push(CoreArray::from_elements(ArrayType::new_static(DataType::F32, shape.to_vec()), &values)?);
             inputs.push(replicated_array(&session, &mesh, DataType::F32, shape, &values_to_bytes(&values)));
         }
-        let function = einsum::<ProjectedContext<Session, ArrayType>>("ij,jk,kl->il").unwrap();
-        let reference_output = CoreArray::einsum("ij,jk,kl->il", reference_inputs.iter()).unwrap();
+        let function = einsum::<ProjectedContext<Session, ArrayType>>("ij,jk,kl->il")?;
+        let reference_output = CoreArray::einsum("ij,jk,kl->il", reference_inputs.iter())?;
         let dispatches = || {
             let statistics = session.eager_dispatch_statistics();
             (statistics.misses, statistics.hits)
         };
 
-        let first = function.call(inputs.clone()).unwrap();
+        let first = function.call(inputs.clone())?;
         assert_eq!(dispatches(), (1, 0));
-        let second = function.call(inputs.clone()).unwrap();
+        let second = function.call(inputs.clone())?;
         assert_eq!(dispatches(), (1, 1));
         for output in [first, second] {
             assert_eq!(output.r#type().shape(), reference_output.r#type().shape());
-            assert_eq!(
-                output.copy_to_host().unwrap().elements::<f32>().unwrap(),
-                reference_output.elements::<f32>().unwrap(),
-            );
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, reference_output.elements::<f32>()?);
         }
-        let inline = Einsum::einsum("ij,jk,kl->il", inputs.iter()).unwrap();
+        let inline = Einsum::einsum("ij,jk,kl->il", inputs.iter())?;
         assert_eq!(dispatches(), (3, 1));
-        assert_eq!(
-            inline.copy_to_host().unwrap().elements::<f32>().unwrap(),
-            reference_output.elements::<f32>().unwrap(),
-        );
+        assert_eq!(inline.copy_to_host()?.elements::<f32>()?, reference_output.elements::<f32>()?);
 
         // The derived rules differentiate the body of the call.
         let gradient = differentiate_at(inputs[0].clone())
             .with_captures((inputs[1].clone(), inputs[2].clone()))
-            .gradient(|left, (middle, right)| function.call(vec![left, middle, right])?.einsum_with("il->", []))
-            .unwrap();
+            .gradient(|left, (middle, right)| function.call(vec![left, middle, right])?.einsum_with("il->", []))?;
         let reference_gradient = differentiate_at(reference_inputs[0].clone())
             .with_captures((reference_inputs[1].clone(), reference_inputs[2].clone()))
-            .gradient(|left, (middle, right)| Einsum::einsum("ij,jk,kl->", [&left, &middle, &right]))
-            .unwrap();
-        assert_eq!(
-            gradient.copy_to_host().unwrap().elements::<f32>().unwrap(),
-            reference_gradient.elements::<f32>().unwrap(),
-        );
+            .gradient(|left, (middle, right)| Einsum::einsum("ij,jk,kl->", [&left, &middle, &right]))?;
+        assert_eq!(gradient.copy_to_host()?.elements::<f32>()?, reference_gradient.elements::<f32>()?);
+        Ok(())
     }
 
     #[test]
-    fn test_einsum_composite_lowering_shares_one_function() {
+    fn test_einsum_composite_lowering_shares_one_function() -> Result<(), Error> {
         // Calls of one einsum function with equal input types lower to calls of one shared function, which holds the
         // decomposition once.
-        let function = einsum::<ProjectedContext<Session, ArrayType>>("ij,jk,kl->il").unwrap();
+        let function = einsum::<ProjectedContext<Session, ArrayType>>("ij,jk,kl->il")?;
         let traced: TracedProgram<Vec<ArrayType>, ArrayType> = trace(
             move |inputs: Vec<ArrayTracer>| {
+                // The traced closure is infallible, so a failed call can only panic.
                 let first = function.call(inputs.clone()).unwrap();
                 function.call(vec![first, inputs[1].clone(), inputs[2].clone()]).unwrap()
             },
             vec![ArrayType::new_static(DataType::F32, [2, 2]); 3],
-        )
-        .unwrap();
+        )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func private @ryft.einsum.v1(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>, %arg2: tensor<2x2xf32>) -> tensor<2x2xf32> {
@@ -2305,5 +2408,6 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 }
