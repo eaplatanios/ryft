@@ -34,7 +34,8 @@ use crate::lowering::operations::ProgramLoweringOperation;
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{
     LogicalMeshExtension, OpenDimensions, SHARDY_MESH_SYMBOL_NAME, ShardingExtension,
-    validate_declared_pending_reduction, validate_partial_completion, validate_pending_reduction_change,
+    lower_host_callbacks_on_first_device, validate_declared_pending_reduction, validate_partial_completion,
+    validate_pending_reduction_change,
 };
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
@@ -1062,8 +1063,10 @@ where
     // The module declares the mesh that the lowered shardings refer to, which is recorded as they are lowered
     // (refer to `ProgramLoweringContext::require_mesh`). The signature shardings are recorded first, so that the
     // module mesh keeps their axis types.
+    let mut is_partitioned = false;
     for sharding in logical_input_shardings.iter().chain(output_shardings).flatten() {
         module_context.require_mesh(sharding.mesh())?;
+        is_partitioned |= supports_shardy && sharding.mesh().device_count() > 1;
     }
 
     // The module holds its private functions ahead of the entry function, in the order in which they were registered
@@ -1203,6 +1206,12 @@ where
     let mesh = module_context.mesh();
     if let Some(mesh) = &mesh {
         module_block.insert_operation(mesh.lower(location)?, 0)?;
+
+        // A module whose boundary is placed on several devices is partitioned, and the partitioner must know where
+        // each host callback runs. A module without boundary shardings runs whole on each device instead.
+        if is_partitioned {
+            lower_host_callbacks_on_first_device(module_block, mesh)?;
+        }
     }
 
     // On a single device each sharding holds the whole value, so a target without Shardy can drop its mesh and

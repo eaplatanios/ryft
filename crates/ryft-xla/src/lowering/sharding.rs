@@ -1,6 +1,10 @@
 use ryft_core::{DataType, LogicalMesh, MeshAxisType, ProgramError, Sharding, ShardingDimension, UnreducedKind};
-use ryft_mlir::dialects::shardy;
-use ryft_mlir::{Block, BlockRef, Location, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
+use ryft_mlir::dialects::stable_hlo::CustomCallOperation;
+use ryft_mlir::dialects::{shardy, stable_hlo};
+use ryft_mlir::{
+    Block, BlockRef, Location, LocationRef, OpRef, Operation as MlirOperation, Region, Size as MlirSize, TensorTypeRef,
+    Type as MlirType, Value as MlirValue, ValueRef,
+};
 
 use crate::Error;
 use crate::arrays::host::{
@@ -8,6 +12,8 @@ use crate::arrays::host::{
     partial_completion_rejection,
 };
 use crate::lowering::LoweringError;
+use crate::operations::assertions::ASSERT_CUSTOM_CALL_TARGET;
+use crate::operations::debugging::PRINT_CUSTOM_CALL_TARGET;
 
 /// Canonical symbol name used for emitted Shardy [`LogicalMesh`] declarations and references.
 pub const SHARDY_MESH_SYMBOL_NAME: &str = "mesh";
@@ -417,6 +423,185 @@ pub(super) fn validate_pending_reduction_change<'a, I: IntoIterator<Item = &'a S
     }))
 }
 
+/// Rewrites every host callback in `block`, and in the blocks nested in its operations, so that it runs once,
+/// on the first device of `mesh`, which is the mesh of the module. A host callback is a `stablehlo.custom_call` to
+/// [`PRINT_CUSTOM_CALL_TARGET`] or to [`ASSERT_CUSTOM_CALL_TARGET`], which has side effects and whose only result is
+/// a token. Outside of manual computations such a callback observes whole logical values, so in a module that is
+/// partitioned over several devices it must run once, on a device that holds those values. XLA's partitioner rejects
+/// a custom call with side effects whose device it does not know, and its Shardy pipeline discards the sharding of
+/// every custom call other than the Python callbacks of JAX, so a callback cannot be pinned to a device with a sharding
+/// like JAX pins its own. Each callback therefore moves into a manual computation over every axis of `mesh`. That
+/// computation receives the operands of the callback replicated, which completes their pending reductions and gathers
+/// their shards, and one shard of an `iota` over the devices, which is the index of the device that runs it, and it
+/// runs the callback only where that index is zero. The callbacks in the body of a manual computation are left as they
+/// are. They run on every device when the computation binds every axis of `mesh`.
+pub(crate) fn lower_host_callbacks_on_first_device<'b, 'c: 'b, 't: 'c>(
+    mut block: BlockRef<'b, 'c, 't>,
+    mesh: &LogicalMesh,
+) -> Result<(), Error> {
+    let context = block.context();
+    let token_type = context.stable_hlo_token_type()?;
+    let index_element_type = context.signless_integer_type(64);
+    let mesh_reference = context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME);
+    let axis_names = mesh.axes().iter().map(|axis| axis.name()).collect::<Vec<_>>();
+    let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+    for (index, operation) in operations.iter().enumerate() {
+        let name = operation.name();
+        if name.as_str() == Ok("sdy.manual_computation") {
+            continue;
+        }
+
+        // The cast does not check the name of the operation.
+        let custom_call = (name.as_str() == Ok("stablehlo.custom_call"))
+            .then(|| unsafe { operation.cast::<stable_hlo::CustomCallOperationRef>() })
+            .flatten();
+        let is_host_callback = match custom_call {
+            Some(custom_call) => {
+                let target = custom_call.custom_call_target_name()?;
+                [PRINT_CUSTOM_CALL_TARGET, ASSERT_CUSTOM_CALL_TARGET].map(Ok).contains(&target.as_str())
+                    && operation.result_count() == 1
+                    && operation.result_type(0)?.cast::<stable_hlo::TokenTypeRef>().is_some()
+            }
+            None => false,
+        };
+
+        // A callback is never the last operation of its block, which is the terminator of the block.
+        if !is_host_callback || index + 1 == operations.len() {
+            for region in operation.regions() {
+                for nested_block in region?.blocks()? {
+                    lower_host_callbacks_on_first_device(nested_block?, mesh)?;
+                }
+            }
+            continue;
+        }
+
+        let location = operation.location()?;
+        let callback_token = operation.result(0)?.as_ref();
+        let mut inputs = operation.operand_values().collect::<Result<Vec<_>, _>>()?;
+        let operand_types = inputs.iter().map(|operand| operand.r#type()).collect::<Result<Vec<_>, _>>()?;
+
+        // The devices split an `iota` over them along every axis of the mesh, so each one receives its own index.
+        let indices_type =
+            context.tensor_type(index_element_type, &[MlirSize::Static(mesh.device_count())], None, location)?;
+        let index_type = context.tensor_type(index_element_type, &[MlirSize::Static(1)], None, location)?;
+        let indices = stable_hlo::iota(indices_type, 0, location)?;
+        inputs.push(indices.result(0)?.as_ref());
+
+        // Tokens have no dimensions, and every dimension of the other operands is replicated.
+        let mut input_shardings = operand_types
+            .iter()
+            .map(|operand_type| {
+                let rank = operand_type.cast::<TensorTypeRef>().map_or(0, |operand_type| operand_type.rank());
+                let dimensions = (0..rank)
+                    .map(|_| context.shardy_dimension_sharding([], true, None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                context.shardy_tensor_sharding(
+                    mesh_reference,
+                    dimensions.as_slice(),
+                    &[],
+                    &[],
+                    shardy::ReductionOperation::Sum,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let axes = axis_names
+            .iter()
+            .map(|axis_name| context.shardy_axis_ref(axis_name, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        input_shardings.push(context.shardy_tensor_sharding(
+            mesh_reference,
+            &[context.shardy_dimension_sharding(axes, true, None)?],
+            &[],
+            &[],
+            shardy::ReductionOperation::Sum,
+        )?);
+        let input_shardings = context.shardy_tensor_sharding_per_value(&input_shardings)?;
+        let output_sharding =
+            context.shardy_tensor_sharding(mesh_reference, &[], &[], &[], shardy::ReductionOperation::Sum)?;
+        let output_shardings = context.shardy_tensor_sharding_per_value(&[output_sharding])?;
+        let manual_axes = context.shardy_manual_axes(axis_names.as_slice())?;
+
+        // Build the replacement before touching the original callback, whose token can still have uses.
+        let mut body_region = context.region();
+        let body_argument_types = operand_types
+            .iter()
+            .copied()
+            .chain([index_type.as_ref()])
+            .map(|argument_type| (argument_type, location))
+            .collect::<Vec<_>>();
+        let mut body = body_region.append_block(context.block(&body_argument_types))?;
+        let arguments = (0..operand_types.len())
+            .map(|index| body.argument(index).map(|argument| argument.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let zero = context.dense_i64_elements_attribute(index_type, &[0])?;
+        let zero = body.append_operation(stable_hlo::constant(zero, location)?)?.result(0)?.as_ref();
+        let is_first_device = body.append_operation(stable_hlo::compare(
+            body.argument(operand_types.len())?.as_ref(),
+            zero,
+            stable_hlo::ComparisonDirection::Equal,
+            stable_hlo::ComparisonType::Signed,
+            location,
+        )?)?;
+        let is_first_device = body
+            .append_operation(stable_hlo::reshape(is_first_device.result(0)?.as_ref(), &[], location)?)?
+            .result(0)?
+            .as_ref();
+
+        let mut callback_region = context.region();
+        let mut callback_block = callback_region.append_block(context.block_with_no_arguments())?;
+
+        // SAFETY: The regionless custom call's original operands stay alive while the clone is prepared.
+        let mut local_callback = unsafe { operation.clone_detached()? };
+
+        // SAFETY: The body arguments dominate the callback in the branch nested within the body.
+        if !unsafe { local_callback.replace_operands(arguments.as_slice()) } {
+            return Err(ryft_mlir::Error::internal("expected one body argument per callback operand").into());
+        }
+
+        let token = callback_block.append_operation(local_callback)?.result(0)?.as_ref();
+        callback_block.append_operation(stable_hlo::r#return(&[token], location)?)?;
+
+        // The other devices pass the tokens of the callback on, so that its result depends on them everywhere.
+        let mut skip_region = context.region();
+        let mut skip_block = skip_region.append_block(context.block_with_no_arguments())?;
+        let tokens = arguments
+            .iter()
+            .zip(&operand_types)
+            .filter(|(_, operand_type)| operand_type.cast::<stable_hlo::TokenTypeRef>().is_some())
+            .map(|(argument, _)| *argument)
+            .collect::<Vec<_>>();
+        let token = skip_block.append_operation(stable_hlo::after_all(tokens.as_slice(), location)?)?;
+        skip_block.append_operation(stable_hlo::r#return(&[token.result(0)?.as_ref()], location)?)?;
+
+        let token = body
+            .append_operation(stable_hlo::r#if(is_first_device, callback_region, skip_region, location)?)?
+            .result(0)?
+            .as_ref();
+        body.append_operation(shardy::r#return(&[token], location)?)?;
+        let manual_computation = shardy::manual_computation(
+            inputs.as_slice(),
+            &[token_type],
+            input_shardings,
+            output_shardings,
+            manual_axes,
+            body_region,
+            location,
+        )?;
+
+        block.insert_operation_before(indices, Some(*operation))?;
+        let manual_computation = block.insert_operation_before(manual_computation, Some(*operation))?;
+        callback_token.replace_uses(manual_computation.result(0)?.as_ref());
+
+        // SAFETY: All uses of the original callback's only result now refer to the manual computation.
+        let (_, removed_callback) = unsafe { block.remove_operation(*operation)? };
+        if removed_callback.is_none() {
+            return Err(ryft_mlir::Error::internal("expected a host callback to be in the block that lists it").into());
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::rc::Rc;
@@ -430,7 +615,7 @@ pub(crate) mod tests {
         DeviceMesh, Dimension, Max, MeshAxis, Placeholder, ProgramBuilder, Real, Reduce, ScanOptions, Shape,
         ValueProjection, WhileOptions, scan, r#while,
     };
-    use ryft_mlir::Context as MlirContext;
+    use ryft_mlir::{Context as MlirContext, DialectHandle};
     use ryft_pjrt::BufferType;
 
     use crate::lowering::tests::{
@@ -1787,5 +1972,95 @@ pub(crate) mod tests {
                  (e.g., `f32`)",
             )),
         );
+    }
+
+    #[test]
+    fn test_lower_host_callbacks_on_first_device() -> Result<(), Error> {
+        let context = MlirContext::new();
+        context.load_dialect(DialectHandle::func()?)?;
+        context.load_dialect(DialectHandle::stable_hlo()?)?;
+        context.load_dialect(DialectHandle::shardy()?)?;
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Auto)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
+
+        // The callbacks of the function and of the branch move into manual computations that run them on the first
+        // of the four devices. The callback in the manual computation and the other custom call with side effects
+        // stay where they are.
+        let module = context.parse_module(indoc! {r#"
+            module {
+              sdy.mesh @mesh = <["x"=2, "y"=2]>
+              func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<i1>) -> tensor<4xf32> {
+                %0 = stablehlo.after_all : !stablehlo.token
+                %1 = stablehlo.custom_call @ryft.print(%arg0, %0) {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true} : (tensor<4xf32>, !stablehlo.token) -> !stablehlo.token
+                %2 = stablehlo.custom_call @other(%arg0) {api_version = 4 : i32, backend_config = {}, has_side_effect = true} : (tensor<4xf32>) -> tensor<4xf32>
+                %3 = sdy.manual_computation(%arg0, %1) in_shardings=[<@mesh, [{"x"}]>, <@mesh, []>] out_shardings=[<@mesh, []>] manual_axes={"x", "y"} (%arg2: tensor<2xf32>, %arg3: !stablehlo.token) {
+                  %4 = stablehlo.custom_call @ryft.print(%arg2, %arg3) {api_version = 4 : i32, backend_config = {label = "shard"}, has_side_effect = true} : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+                  sdy.return %4 : !stablehlo.token
+                } : (tensor<4xf32>, !stablehlo.token) -> !stablehlo.token
+                %5 = "stablehlo.if"(%arg1) ({
+                  %6 = stablehlo.custom_call @ryft.assert(%arg1, %3) {api_version = 4 : i32, backend_config = {kind = "generic"}, has_side_effect = true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                  stablehlo.return %6 : !stablehlo.token
+                }, {
+                  stablehlo.return %3 : !stablehlo.token
+                }) : (tensor<i1>) -> !stablehlo.token
+                return %2 : tensor<4xf32>
+              }
+            }
+        "#})?;
+        lower_host_callbacks_on_first_device(module.body()?, &mesh)?;
+        assert!(module.verify()?);
+        assert_eq!(
+            module.to_string(),
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2, "y"=2]>
+                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<i1>) -> tensor<4xf32> {
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1 = stablehlo.iota dim = 0 : tensor<4xi64>
+                    %2 = sdy.manual_computation(%arg0, %0, %1) in_shardings=[<@mesh, [{}]>, <@mesh, []>, <@mesh, [{"x", "y"}]>] out_shardings=[<@mesh, []>] manual_axes={"x", "y"} (%arg2: tensor<4xf32>, %arg3: !stablehlo.token, %arg4: tensor<1xi64>) {
+                      %c = stablehlo.constant dense<0> : tensor<1xi64>
+                      %6 = stablehlo.compare EQ, %arg4, %c, SIGNED : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>
+                      %7 = stablehlo.reshape %6 : (tensor<1xi1>) -> tensor<i1>
+                      %8 = "stablehlo.if"(%7) ({
+                        %9 = stablehlo.custom_call @ryft.print(%arg2, %arg3) {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true} : (tensor<4xf32>, !stablehlo.token) -> !stablehlo.token
+                        stablehlo.return %9 : !stablehlo.token
+                      }, {
+                        %9 = stablehlo.after_all %arg3 : !stablehlo.token
+                        stablehlo.return %9 : !stablehlo.token
+                      }) : (tensor<i1>) -> !stablehlo.token
+                      sdy.return %8 : !stablehlo.token
+                    } : (tensor<4xf32>, !stablehlo.token, tensor<4xi64>) -> !stablehlo.token
+                    %3 = stablehlo.custom_call @other(%arg0) {api_version = 4 : i32, backend_config = {}, has_side_effect = true} : (tensor<4xf32>) -> tensor<4xf32>
+                    %4 = sdy.manual_computation(%arg0, %2) in_shardings=[<@mesh, [{"x"}]>, <@mesh, []>] out_shardings=[<@mesh, []>] manual_axes={"x", "y"} (%arg2: tensor<2xf32>, %arg3: !stablehlo.token) {
+                      %6 = stablehlo.custom_call @ryft.print(%arg2, %arg3) {api_version = 4 : i32, backend_config = {label = "shard"}, has_side_effect = true} : (tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+                      sdy.return %6 : !stablehlo.token
+                    } : (tensor<4xf32>, !stablehlo.token) -> !stablehlo.token
+                    %5 = "stablehlo.if"(%arg1) ({
+                      %6 = stablehlo.iota dim = 0 : tensor<4xi64>
+                      %7 = sdy.manual_computation(%arg1, %4, %6) in_shardings=[<@mesh, []>, <@mesh, []>, <@mesh, [{"x", "y"}]>] out_shardings=[<@mesh, []>] manual_axes={"x", "y"} (%arg2: tensor<i1>, %arg3: !stablehlo.token, %arg4: tensor<1xi64>) {
+                        %c = stablehlo.constant dense<0> : tensor<1xi64>
+                        %8 = stablehlo.compare EQ, %arg4, %c, SIGNED : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>
+                        %9 = stablehlo.reshape %8 : (tensor<1xi1>) -> tensor<i1>
+                        %10 = "stablehlo.if"(%9) ({
+                          %11 = stablehlo.custom_call @ryft.assert(%arg2, %arg3) {api_version = 4 : i32, backend_config = {kind = "generic"}, has_side_effect = true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                          stablehlo.return %11 : !stablehlo.token
+                        }, {
+                          %11 = stablehlo.after_all %arg3 : !stablehlo.token
+                          stablehlo.return %11 : !stablehlo.token
+                        }) : (tensor<i1>) -> !stablehlo.token
+                        sdy.return %10 : !stablehlo.token
+                      } : (tensor<i1>, !stablehlo.token, tensor<4xi64>) -> !stablehlo.token
+                      stablehlo.return %7 : !stablehlo.token
+                    }, {
+                      stablehlo.return %4 : !stablehlo.token
+                    }) : (tensor<i1>) -> !stablehlo.token
+                    return %3 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
     }
 }

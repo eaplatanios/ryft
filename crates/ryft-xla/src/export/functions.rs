@@ -2100,9 +2100,8 @@ mod tests {
 
     #[test]
     fn test_session_load_exported_function_with_ordered_effects_on_several_devices() {
-        // Ordered effects that are not per device on several devices fail in the XLA compilation of the compiled
-        // function, which cannot shard the side effect, and a loaded function fails in the same place, because loading
-        // compiles the same module after the same checks.
+        // Ordered effects that are not per device run on the first of the devices that the compiled function is
+        // partitioned across, and a loaded function runs them there too, because loading compiles the same module.
         let client = cpu_client(4);
         ensure_print_handler_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 4);
@@ -2116,15 +2115,24 @@ mod tests {
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
-        assert!(matches!(
-            session.compile_staged_function(staged).map(|_| ()),
-            Err(Error::Pjrt(error)) if error.to_string().contains("Side-effect HLO must have sharding"),
-        ));
-        assert!(matches!(
-            session
-                .load_exported_function::<ArrayType, ArrayType>(&exported, &mesh, &Placeholder, Placeholder)
-                .map(|_| ()),
-            Err(Error::Pjrt(error)) if error.to_string().contains("Side-effect HLO must have sharding"),
-        ));
+        let compiled = session.compile_staged_function(staged).unwrap();
+        let loaded: ExecutableFunction<ArrayType, ArrayType> =
+            session.load_exported_function(&exported, &mesh, &Placeholder, Placeholder).unwrap();
+        let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        let (outputs, lines) = with_captured_prints(|| {
+            let outputs = [
+                compiled.executable().execute(&session, input.clone()).unwrap(),
+                loaded.execute(&session, input).unwrap(),
+            ];
+            session.synchronize().unwrap();
+            outputs
+        });
+        assert_eq!(lines, vec!["input: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]".to_string(); 2]);
+        for output in outputs {
+            assert_eq!(
+                output.copy_to_host().unwrap().elements::<f32>().unwrap(),
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+            );
+        }
     }
 }

@@ -107,7 +107,8 @@ pub enum ExecutionError {
     #[error("ordered I/O requires a fixed fully addressable single-process device assignment")]
     UnsupportedEffectDeviceAssignment,
 
-    /// Multi-device ordered I/O was declared without the required device ordering contract.
+    /// Ordered I/O that is not per device was about to run on several devices that each execute the whole program,
+    /// which cannot provide one order across them.
     #[error("multi-device ordered I/O requires every ordered occurrence to declare `DeviceOrderedIo`")]
     MissingDeviceOrderedEffect,
 
@@ -1448,7 +1449,19 @@ impl Session {
             if !self.target()?.is_fully_addressable_single_process_mesh(program.invocation().mesh()) {
                 return Err(ExecutionError::UnsupportedEffectDeviceAssignment.into());
             }
-            if addressable_device_count > 1 && !program.invocation().boundary_mapping().has_device_ordered_io() {
+            // A program that is partitioned across its devices runs every `OrderedIo` effect on the first of them
+            // (refer to `lower_host_callbacks_on_first_device`), so one order spans the devices. Devices that each run
+            // a replica of the program provide an order only per device.
+            let is_partitioned = program
+                .invocation()
+                .compilation_options()
+                .executable_build_options
+                .as_ref()
+                .is_some_and(|options| options.use_shardy_partitioner);
+            if addressable_device_count > 1
+                && !is_partitioned
+                && !program.invocation().boundary_mapping().has_device_ordered_io()
+            {
                 return Err(ExecutionError::MissingDeviceOrderedEffect.into());
             }
         }

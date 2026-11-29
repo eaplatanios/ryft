@@ -3744,6 +3744,60 @@ mod tests {
         assert!(error.to_string().contains("only supports ranked tensors with a static shape"), "{error}");
     }
 
+    #[test]
+    fn test_session_execute_program_rejects_ordered_io_on_the_replica_path() -> Result<(), Error> {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5))?);
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let value_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // The dynamic interior of this program selects the replica path, on which every device runs the whole
+        // program and so prints the value itself.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let size = builder.add_input(size_type.clone().into());
+        let value = builder.add_input(value_type.clone().into());
+        let value =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![value], None)?[0];
+        let dimension =
+            builder.add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![size], None)?[0];
+        let broadcast = builder.add_instruction(
+            DynamicBroadcastOperation::new(Vec::new()),
+            Vec::new(),
+            vec![value, dimension],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            ReduceOperation::new(vec![0], ReductionKind::Sum),
+            Vec::new(),
+            vec![broadcast],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        assert!(
+            lowered
+                .invocation()
+                .compilation_options()
+                .executable_build_options
+                .as_ref()
+                .is_some_and(|options| options.replica_count == 2 && !options.use_shardy_partitioner),
+        );
+        let compiled = session.compile_program(&lowered)?;
+
+        // Replicas cannot order a print across the devices, so only prints that are ordered per device may run.
+        let size = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 3i64.to_ne_bytes().as_slice())?;
+        let value =
+            Array::from_host_buffer(&session, value_type, mesh, None, values_to_bytes::<f32>(&[2.0]).as_slice())?;
+        assert!(matches!(
+            session.execute_program(&compiled, vec![size, value]),
+            Err(Error::Execution(ExecutionError::MissingDeviceOrderedEffect)),
+        ));
+        Ok(())
+    }
+
     #[cfg(feature = "mps")]
     #[test]
     fn test_session_lower_program_omits_shardy_for_the_mps_plugin() {

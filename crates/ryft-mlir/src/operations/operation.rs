@@ -45,13 +45,15 @@ macro_rules! mlir_operation_builtin_attribute {
         /// can be found or if it is not of the appropriate type, then this function returns an [`Error`].
         fn $method_name<N: AsRef<str>>(&self, name: N) -> Result<$attribute_type, Error> {
             let name = name.as_ref();
-            self.attribute(name)?.and_then(|attribute| attribute.cast::<$attribute_type>()).ok_or_else(|| {
-                Error::invalid_argument(format!(
-                    "missing or invalid `{}` attribute in `{}`",
-                    name,
-                    self.name().as_str().unwrap_or("<unknown>"),
-                ))
-            })
+            self.attribute(name)?
+                .and_then(|attribute| attribute.cast::<$attribute_type>())
+                .ok_or_else(|| {
+                    Error::invalid_argument(format!(
+                        "missing or invalid `{}` attribute in `{}`",
+                        name,
+                        self.name().as_str().unwrap_or("<unknown>"),
+                    ))
+                })
         }
     };
 }
@@ -1272,6 +1274,21 @@ pub struct OperationRef<'o, 'c: 'o, 't: 'c> {
     owner: PhantomData<&'o ()>,
 }
 
+impl<'o, 'c: 'o, 't: 'c> OperationRef<'o, 'c, 't> {
+    /// Clones this operation into a [`DetachedOperation`], so a rewrite can prepare a replacement while the original
+    /// operation stays in its block. References to values and blocks outside the original operation are retained.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep any values and blocks referenced by the clone alive until their references are replaced
+    /// or the clone is destroyed. If the clone is inserted into another block, those references must be valid there.
+    #[inline]
+    pub unsafe fn clone_detached(&self) -> Result<DetachedOperation<'c, 't>, Error> {
+        let _guard = self.context.borrow_mut();
+        unsafe { DetachedOperation::from_c_api(mlirOperationClone(self.handle), self.context) }
+    }
+}
+
 impl<'r, 'o: 'r, 'c: 'o, 't: 'c> Operation<'r, 'c, 't> for OperationRef<'o, 'c, 't> {
     unsafe fn from_c_api(handle: MlirOperation, context: &'c Context<'t>) -> Result<Self, Error> {
         if handle.ptr.is_null() {
@@ -2170,6 +2187,25 @@ mod tests {
         // Cloned operations should have the same name, attributes, etc.
         assert_eq!(op_0.name(), op_1.name());
         assert_eq!(op_0.attribute("key").unwrap().unwrap(), op_1.attribute("key").unwrap().unwrap());
+    }
+
+    #[test]
+    fn test_operation_ref_clone_detached() {
+        let context = Context::new();
+        context.allow_unregistered_dialects();
+        let location = context.unknown_location();
+        let mut block = context.block(&[(context.signless_integer_type(32), location)]);
+        let operand = block.argument(0).unwrap().as_ref();
+        let operation = OperationBuilder::new("test.op", location).add_operand(operand).unwrap().build().unwrap();
+        let original = block.append_operation(operation).unwrap();
+
+        // SAFETY: The block owns the operand and outlives the detached clone.
+        let detached = unsafe { original.clone_detached() }.unwrap();
+        assert_ne!(detached, original);
+        assert_eq!(detached.name(), original.name());
+        assert_eq!(detached.operand_value(0).unwrap(), operand);
+        assert_eq!(detached.parent_block().unwrap(), None);
+        assert_eq!(original.parent_block().unwrap(), Some(block.as_ref()));
     }
 
     #[test]
