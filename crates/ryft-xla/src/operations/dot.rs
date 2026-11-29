@@ -252,60 +252,54 @@ impl LowerableOperation for RaggedDotOperation {
         // Physical bound types are static, because they reject unbounded dynamic dimensions.
         let physical_ragged_extent = left_type.physical_bound_type()?.dimension(left_ragged_axis).value().unwrap();
 
-        // TODO(eaplatanios): Can we avoid the use of a label here?
-        let (group_starts, group_ends) = 'group_intervals: {
-            // Accumulate group intervals in u64 and cap them at the bounded ragged axis extent.
-            // Materialize bounded dynamic group prefixes before the cumulative reduction.
-            let group_sizes = input_values[2];
-            let block = &mut context.block();
-            let mlir_context = context.mlir_context();
-            let location = context.location();
-            let group_axis = group_sizes_type.rank() - 1;
-            let group_count = group_sizes_type.dimension(group_axis).value().ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: RAGGED_DOT_OPERATION_NAME.to_string(),
-                    reason: "`ragged_dot` with a dynamically sized group axis".to_string(),
-                })
-            })?;
+        // Accumulate group sizes into half-open intervals capped at the physical ragged extent. Clamp negative
+        // sizes to zero and materialize bounded dynamic prefixes before the cumulative reduction.
+        let group_sizes = input_values[2];
+        let block = &mut context.block();
+        let location = context.location();
+        let physical_ragged_extent = physical_ragged_extent as u64;
+        let mlir_context = block.context();
+        let group_axis = group_sizes_type.rank() - 1;
+        let group_count = group_sizes_type.dimension(group_axis).value().ok_or_else(|| {
+            Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: RAGGED_DOT_OPERATION_NAME.to_string(),
+                reason: "`ragged_dot` with a dynamically sized group axis".to_string(),
+            })
+        })?;
 
-            let group_sizes = if group_sizes_type.data_type().is_signed() {
-                // Subtracting the value from itself constructs a zero of the same shape in the source integer type.
-                // That avoids unsigned sign extension without introducing a scalar constant that would need explicit
-                // broadcasting across static or bounded dynamic metadata prefixes.
-                let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
-                let zero = zero.result(0)?.as_ref();
-                let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
-                nonnegative.result(0)?.as_ref()
-            } else {
-                group_sizes
-            };
+        let group_sizes = if group_sizes_type.data_type().is_signed() {
+            // Subtracting the value from itself constructs a zero of the same shape in the source integer type.
+            // That avoids unsigned sign extension without introducing a scalar constant that would need explicit
+            // broadcasting across static or bounded dynamic metadata prefixes.
+            let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
+            let zero = zero.result(0)?.as_ref();
+            let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
+            nonnegative.result(0)?.as_ref()
+        } else {
+            group_sizes
+        };
 
-            let wide_group_sizes_type = group_sizes_type.clone().with_data_type(DataType::U64);
-            let wide_group_sizes_tensor_type = wide_group_sizes_type.lower(mlir_context, location)?;
-            let wide_group_sizes = if group_sizes_type.data_type() == DataType::U64 {
-                group_sizes
-            } else {
-                let converted = block.append_operation(stable_hlo::convert(
-                    group_sizes,
-                    wide_group_sizes_tensor_type,
-                    location,
-                )?)?;
-                converted.result(0)?.as_ref()
-            };
+        let wide_group_sizes_type = group_sizes_type.clone().with_data_type(DataType::U64);
+        let wide_group_sizes_tensor_type = wide_group_sizes_type.lower(mlir_context, location)?;
+        let wide_group_sizes = if group_sizes_type.data_type() == DataType::U64 {
+            group_sizes
+        } else {
+            let converted =
+                block.append_operation(stable_hlo::convert(group_sizes, wide_group_sizes_tensor_type, location)?)?;
+            converted.result(0)?.as_ref()
+        };
 
-            let wide_group_sizes = wide_group_sizes_type.lower_padded_physical_storage(
-                wide_group_sizes,
-                PhysicalStoragePadding::Constant(0.0),
-                block,
-                mlir_context,
-                location,
-            )?;
+        let wide_group_sizes = wide_group_sizes_type.lower_padded_physical_storage(
+            wide_group_sizes,
+            PhysicalStoragePadding::Constant(0.0),
+            block,
+            mlir_context,
+            location,
+        )?;
 
-            let physical_ragged_extent = physical_ragged_extent as u64;
-            if group_count == 0 {
-                break 'group_intervals (wide_group_sizes, wide_group_sizes);
-            }
-
+        let (group_starts, group_ends) = if group_count == 0 {
+            (wide_group_sizes, wide_group_sizes)
+        } else {
             let zero = lower_u64_scalar_constant(0, block, location)?;
             let extent = lower_u64_scalar_constant(physical_ragged_extent, block, location)?;
 
