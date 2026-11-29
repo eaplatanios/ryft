@@ -10041,8 +10041,8 @@ mod tests {
             completion(
                 "f8e8m0fnu",
                 "sum",
-                "the arithmetic of XLA for `f8e8m0fnu` values, in any compiled program, is not that of the host \
-                 readback that defines the value (e.g., `2^-127 + 2^-127` gives NaN in XLA)",
+                "native XLA summation of `f8e8m0fnu` values can give NaN for `2^-127 + 2^-127`, \
+                 whose host sum is `2^-126`",
                 complete,
             ),
         );

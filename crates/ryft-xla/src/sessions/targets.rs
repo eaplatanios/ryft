@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use ryft_core::{Device, DeviceId, DeviceMesh};
 use ryft_pjrt::{Client, Value as PjrtValue, Version as PjrtVersion};
 
+use crate::compilation::keys::COMPILER_IDENTITY;
+use crate::compilation::options::PERSISTENT_KEY_EXCLUDED_XLA_FLAGS;
 use crate::{CompilationError, Error, FromPjrt};
 
 /// Snapshot of the platform, plugin, and devices used for compilation and execution by a [`Session`](crate::Session).
@@ -228,6 +230,101 @@ impl TargetDevice {
     }
 }
 
+/// Identity of the target and of the compiler that a program is lowered and compiled for. An executable is reused
+/// only for a lowering with the same identity, and a persisted executable is loaded only by a session with it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct TargetIdentity {
+    /// PJRT platform name of the client.
+    platform_name: String,
+
+    /// PJRT platform version of the client.
+    platform_version: String,
+
+    /// PJRT device kinds of the mesh devices, in mesh order.
+    device_kinds: Vec<String>,
+
+    /// Exact Ryft, OpenXLA, and JAX build identity.
+    compiler_identity: String,
+
+    /// Canonical XLA flags of the process. Refer to [`Self::canonical_xla_flags`] for more information.
+    xla_flags: String,
+}
+
+impl TargetIdentity {
+    /// Captures the identity of `target`, of this build, and of this process for a program on `mesh`.
+    #[inline]
+    pub(crate) fn new(target: &Target, mesh: &DeviceMesh) -> Result<Self, Error> {
+        Ok(Self {
+            platform_name: target.platform_name().to_string(),
+            platform_version: target.platform_version().to_string(),
+            device_kinds: target.mesh_device_kinds(mesh)?,
+            compiler_identity: COMPILER_IDENTITY.as_str().to_string(),
+            xla_flags: Self::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
+        })
+    }
+
+    /// Returns the PJRT platform name of the client.
+    #[inline]
+    pub(crate) fn platform_name(&self) -> &str {
+        &self.platform_name
+    }
+
+    /// Returns the PJRT platform version of the client.
+    #[inline]
+    pub(crate) fn platform_version(&self) -> &str {
+        &self.platform_version
+    }
+
+    /// Returns the PJRT device kinds of the mesh devices, in mesh order.
+    #[inline]
+    pub(crate) fn device_kinds(&self) -> &[String] {
+        &self.device_kinds
+    }
+
+    /// Returns the exact Ryft, OpenXLA, and JAX build identity.
+    #[inline]
+    pub(crate) fn compiler_identity(&self) -> &str {
+        &self.compiler_identity
+    }
+
+    /// Returns the canonical XLA flags of the process. Refer to [`Self::canonical_xla_flags`] for more information.
+    #[inline]
+    pub(crate) fn xla_flags(&self) -> &str {
+        &self.xla_flags
+    }
+
+    /// Returns the canonical form of the raw `XLA_FLAGS` value `xla_flags`, which compilation keys and the
+    /// loading of persisted executables compare. The flags are split on whitespace and sorted, and the flags in
+    /// [`PERSISTENT_KEY_EXCLUDED_XLA_FLAGS`] are dropped, which only write diagnostics, name local paths, or set the
+    /// device count of the host platform, which the device mesh already covers, so they do not change generated code.
+    /// A flag is matched by its name before any `=`, without its leading `--`, as JAX matches the flags that it
+    /// excludes from its persistent cache keys in
+    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py).
+    /// The remaining flags are joined with single spaces.
+    pub(crate) fn canonical_xla_flags(xla_flags: &str) -> String {
+        let mut flags = xla_flags
+            .split_whitespace()
+            .filter(|flag| {
+                let name = flag.split_once('=').map_or(*flag, |(name, _)| name);
+                !name.strip_prefix("--").is_some_and(|name| PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name))
+            })
+            .collect::<Vec<_>>();
+        flags.sort_unstable();
+        flags.join(" ")
+    }
+
+    /// Returns whether an executable for this platform depends on the positions of its devices in the mesh rather
+    /// than on which devices of the same kinds they are, which is the case for the `cpu`, `cuda`, and `rocm` platforms.
+    /// Their PJRT clients apply the device assignment of the compilation options passed to deserialization, so an
+    /// executable that was compiled for some devices loads for others. Persistent compilation keys then identify
+    /// devices by position, as JAX strips the device assignment from its GPU keys in
+    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py), and loading binds
+    /// a persisted executable to the devices of the requesting program. Other platforms keep device identifiers.
+    pub(crate) fn identifies_devices_by_position(&self) -> bool {
+        ["cpu", "cuda", "rocm"].iter().any(|platform| self.platform_name.eq_ignore_ascii_case(platform))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -235,7 +332,7 @@ mod tests {
     use ryft_core::{FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NegOperation, Placeholder, ProgramBuilder};
 
     use crate::sessions::tests::{domain_mesh, replicated_vector_type};
-    use crate::tests::cpu_client;
+    use crate::tests::{cpu_client, execution_client};
     use crate::{Constant, Operation, Options, Session, Type};
 
     use super::*;
@@ -305,10 +402,11 @@ mod tests {
             .to_vec();
         let program: FlatProgram<Session> = builder.build(output, vec![Placeholder], vec![Placeholder]).unwrap();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
-        assert_eq!(lowered.platform_name(), target.platform_name());
-        assert_eq!(lowered.platform_version(), target.platform_version());
+        let identity = lowered.identity().unwrap();
+        assert_eq!(identity.platform_name(), target.platform_name());
+        assert_eq!(identity.platform_version(), target.platform_version());
         let device_kinds = devices.iter().map(|device| device.kind().unwrap().into_owned()).collect::<Vec<_>>();
-        assert_eq!(lowered.device_kinds(), device_kinds.as_slice());
+        assert_eq!(identity.device_kinds(), device_kinds.as_slice());
     }
 
     #[test]
@@ -360,5 +458,65 @@ mod tests {
         assert_eq!(target.device(9).map(TargetDevice::device), Some(Device::new(9, 1)));
         assert_eq!(target.device(9).map(TargetDevice::is_addressable), Some(false));
         assert!(target.device(8).is_none());
+    }
+
+    #[test]
+    fn test_target_identity_new() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let target = session.target().unwrap();
+        let identity = TargetIdentity::new(target, &mesh).unwrap();
+        assert_eq!(identity.platform_name(), target.platform_name());
+        assert_eq!(identity.platform_version(), target.platform_version());
+        assert_eq!(identity.device_kinds(), target.mesh_device_kinds(&mesh).unwrap());
+        assert_eq!(identity.compiler_identity(), COMPILER_IDENTITY.as_str());
+        assert_eq!(
+            identity.xla_flags(),
+            TargetIdentity::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
+        );
+        assert_eq!(identity, TargetIdentity::new(target, &mesh).unwrap());
+    }
+
+    #[test]
+    fn test_target_identity_canonical_xla_flags() {
+        // Flags are sorted, whitespace is normalized, and the flags that do not change generated code are dropped
+        // whatever their values, including those given without a value.
+        assert_eq!(TargetIdentity::canonical_xla_flags(""), "");
+        assert_eq!(
+            TargetIdentity::canonical_xla_flags(
+                "  --xla_gpu_autotune_level=0 --xla_dump_to=/tmp/dumps\n\t--xla_cpu_enable_fast_math=true \
+                 --xla_dump_hlo_as_text --xla_force_host_platform_device_count=8 --xla_gpu_cuda_data_dir=/opt/cuda",
+            ),
+            "--xla_cpu_enable_fast_math=true --xla_gpu_autotune_level=0",
+        );
+
+        // Only exact names are dropped, so a flag whose name merely starts with an excluded name is kept, and so is an
+        // excluded name that is not given as a `--` flag.
+        assert_eq!(
+            TargetIdentity::canonical_xla_flags("--xla_dump_to_other=1 xla_dump_to=/tmp"),
+            "--xla_dump_to_other=1 xla_dump_to=/tmp",
+        );
+    }
+
+    #[test]
+    fn test_target_identity_identifies_devices_by_position() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let identity = TargetIdentity::new(session.target().unwrap(), &mesh).unwrap();
+        let on_platform = |platform_name: &str| {
+            let mut identity = serde_json::to_value(&identity).unwrap();
+            identity["platform_name"] = serde_json::json!(platform_name);
+            serde_json::from_value::<TargetIdentity>(identity).unwrap()
+        };
+
+        // Executables on CPUs and GPUs depend only on the positions of their devices, while those of other platforms
+        // stay tied to their devices. Platform names are compared without regard to case.
+        assert!(identity.identifies_devices_by_position());
+        assert!(on_platform("cuda").identifies_devices_by_position());
+        assert!(on_platform("ROCM").identifies_devices_by_position());
+        assert!(!on_platform("tpu").identifies_devices_by_position());
+        assert!(!on_platform("metal").identifies_devices_by_position());
     }
 }

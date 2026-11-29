@@ -1383,11 +1383,10 @@ impl CollectiveReduction {
 ///     point values, it aborts the process when it introduces a pending sum of six-bit floating point values and
 ///     crashes it for complex values, and the CPU plugin has no maximum or minimum reduction of complex values, which
 ///     fails when the program runs.
-///   - **Different Numbers:** The arithmetic of XLA for [`DataType::F8E8M0FNU`] values, in any compiled program and not
-///     only in collectives, differs from that of [`ryft_core::Array`] that the host readback uses (e.g., `x + x` and
-///     `x * x` give NaN for `x = 2^-127`, which `ml_dtypes` also gives for the product), so the sum collective is
-///     rejected, because placements compare with that readback. Products are not pending reductions and are not
-///     guarded.
+///   - **Exponent-Only Sums:** Native XLA addition of two [`DataType::F8E8M0FNU`] values of `2^-127` produces
+///     NaN on CPU. The host readback using [`ryft_core::Array`] gives `2^-126`, so the sum collective is rejected.
+///     Native multiplication can likewise produce NaN for their product, as in `ml_dtypes`. Products are outside
+///     the pending-reduction contract. Elementwise addition and multiplication widen the inputs first.
 ///   - **NaN Values:** The maxima and minima of every floating point format with NaN values drop them.
 ///     [`DataType::F4E2M1FN`] has none, so its maxima and minima differ only in the sign of a zero result
 ///     (the collective returns the first of two zeros), which the contract allows, so they are exact.
@@ -1421,8 +1420,7 @@ pub(crate) fn collective_reduction(data_type: DataType, change: ReductionChange)
         (DataType::I2 | DataType::U2, ReductionChange::Complete(_)) => Unsupported(two_bit),
         (DataType::F6E2M3FN | DataType::F6E3M2FN, ReductionChange::Complete(_)) => Unsupported(six_bit),
         (DataType::F8E8M0FNU, ReductionChange::Complete(UnreducedKind::Sum)) => DifferentNumber(
-            "the arithmetic of XLA for `f8e8m0fnu` values, in any compiled program, is not that of the host readback \
-             that defines the value (e.g., `2^-127 + 2^-127` gives NaN in XLA)",
+            "native XLA summation of `f8e8m0fnu` values can give NaN for `2^-127 + 2^-127`, whose host sum is `2^-126`",
         ),
         (DataType::C64 | DataType::C128, ReductionChange::Complete(kind)) if extremum(kind) => {
             Unsupported("XLA has no maximum or minimum reduction of complex values")

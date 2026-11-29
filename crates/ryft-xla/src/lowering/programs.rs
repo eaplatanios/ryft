@@ -47,6 +47,7 @@ use crate::{
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
+#[derive(Clone, Debug)]
 pub struct MlirProgram {
     /// Textual StableHLO/Shardy module of this [`MlirProgram`].
     stable_hlo: String,
@@ -78,7 +79,7 @@ impl MlirProgram {
     /// `runtime_requirements`, its module `mesh`, the target `platforms` that it was lowered for, the flags of the
     /// public inputs whose donations it cannot use, and the `digest` of its rendering without debug information.
     #[inline]
-    fn new(
+    pub(crate) fn new(
         stable_hlo: String,
         boundary_mapping: MlirProgramBoundaryMapping,
         runtime_requirements: Arc<[RuntimeRequirement]>,
@@ -88,6 +89,15 @@ impl MlirProgram {
         digest: [u8; 32],
     ) -> Self {
         Self { stable_hlo, boundary_mapping, runtime_requirements, mesh, platforms, unusable_donations, digest }
+    }
+
+    /// Returns this program with `stable_hlo` in place of its module and with the digest of `stable_hlo` itself, for
+    /// tests that compile a module which lowering itself would never produce.
+    #[cfg(test)]
+    pub(crate) fn with_stable_hlo(mut self, stable_hlo: String) -> Self {
+        self.digest = Sha256::digest(stable_hlo.as_bytes()).into();
+        self.stable_hlo = stable_hlo;
+        self
     }
 
     /// Returns the rendered StableHLO module of this [`MlirProgram`].
@@ -102,8 +112,14 @@ impl MlirProgram {
         &self.boundary_mapping
     }
 
-    /// Returns the module mesh that every sharding and `shard_map` boundary of the module refers to, or `None` when the
-    /// module declares no mesh. Compilation checks it against the topology of the device mesh that it targets.
+    /// Returns the canonical runtime contracts required by emitted calls and synthesized checks.
+    #[inline]
+    pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
+        &self.runtime_requirements
+    }
+
+    /// Returns the module mesh that every sharding and `shard_map` boundary of the module refers to, or `None` when
+    /// the module declares no mesh. Compilation checks it against the topology of the device mesh that it targets.
     #[inline]
     pub fn mesh(&self) -> Option<&LogicalMesh> {
         self.mesh.as_ref()
@@ -118,14 +134,11 @@ impl MlirProgram {
         &self.platforms
     }
 
-    /// Returns, for each public input, whether it is donated but the executable cannot reuse its buffers, or an empty
-    /// slice when no public input is donated. A donation cannot be used when its input has no executable input (e.g.,
-    /// because the program never reads it or because it is a static array of the zero data type), when the input is
-    /// an external reference state, and when no output can share its buffers (i.e., when the input has a dynamic shape
-    /// or is not in device memory, when no output that no other input is paired with matches its type and sharding or
-    /// the types of its shards, or when every such output is open on a mesh of more than one device). Such a donation
-    /// is ignored rather than rejected, which is what JAX warns about for a donated argument without a matching
-    /// output.
+    /// Returns, for each public input, whether lowering ignored its requested donation, or an empty slice when no
+    /// public input was donated. Only static device arrays with an executable input slot can be donated. External
+    /// reference states and inputs with no compatible output are excluded. When an available output with the same
+    /// element type, global shape, layout, and memory has open placement across several devices, lowering offers
+    /// the input to XLA, which decides whether to reuse its buffer after sharding.
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
         &self.unusable_donations
@@ -1506,16 +1519,12 @@ impl ProgramLoweringOptions {
     /// session checks the supported memory, sharding, and dynamic shape classes beforehand.
     ///
     /// `donated_inputs` flags the public inputs whose buffers the caller gives up to every execution (i.e., one flag
-    /// per public input, or none at all). Each donated input is paired with an output that it can share its buffers
-    /// with and the pair is recorded as the same kind of alias, as JAX does for the donated arguments of a `jit`
-    /// function. An output can share the buffers of an input when both are static device arrays of the identical type
-    /// and sharding, or, for an input without such an output, when both have shardings under which every device holds
-    /// shards of the same type (e.g., a donated input with a pending sum and an output that completes it, as in the
-    /// compiled reshard of a donated array), and in both cases only when the output is not open on a mesh of more than
-    /// one device, because the compiler could then place it differently than the input. Without such an alias the
-    /// outputs of every execution are written to new buffers, which is correct but forces backends that cache launch
-    /// state per buffer address (e.g., the command buffers of the XLA GPU backend) to rebuild that state for every
-    /// execution of a program that updates its inputs in a loop.
+    /// per public input, or none at all). Lowering first pairs static device arrays of identical type and sharding,
+    /// then pairs arrays whose shards have the same type on each device (e.g., a donated input with a pending sum and
+    /// an output that completes it). Both passes require a known output placement. When only a compatible open output
+    /// remains on a multi-device mesh, the input receives `jax.buffer_donor` so XLA can choose reuse after sharding.
+    /// Reuse also lets backends that cache launch state per buffer address (e.g., XLA GPU command buffers) retain
+    /// that state across executions of a program that updates its inputs in a loop.
     ///
     /// `unread_inputs` flags the public inputs that the executable does not take (i.e., one flag per public
     /// input, or none at all). Compilation flags the public inputs that the program never reads (refer to
@@ -1721,19 +1730,18 @@ pub(crate) struct ProgramBoundary {
     /// Types of the executable's array results, including hidden extent scalars.
     executable_output_types: Vec<ArrayType>,
 
-    /// Maps each executable input index to the output index with which it may share buffers.
-    aliases: HashMap<usize, usize>,
+    /// Buffer reuse hints keyed by executable input index.
+    aliases: HashMap<usize, InputAlias>,
 
-    /// Whether each public input is donated without an executable input that [`Self::aliases`] pairs with an output,
-    /// or empty when no public input is donated.
+    /// Whether lowering ignored each public input's requested donation, or empty when no public input is donated.
     unusable_donations: Vec<bool>,
 }
 
 impl ProgramBoundary {
-    /// Returns a map from executable input indices to the output indices with which they may share buffers. The aliases
-    /// of `reference_states` are validated and paired first. Each donated input then gets an output that no earlier
-    /// input is paired with. The type and sharding slices are in logical boundary order, with the first
-    /// `capture_count` input entries describing captures.
+    /// Returns the buffer reuse hint for each eligible executable input. Reference states get their prescribed outputs
+    /// first. Donated inputs prefer a compatible output with known placement. A remaining input with a compatible open
+    /// output is offered to XLA. The types and shardings are in logical boundary order, with `capture_count` captures
+    /// before the public inputs.
     ///
     /// # Errors
     ///
@@ -1751,7 +1759,14 @@ impl ProgramBoundary {
         output_types: &[ArrayType],
         input_shardings: &[Option<Sharding>],
         output_shardings: &[Option<Sharding>],
-    ) -> Result<HashMap<usize, usize>, Error> {
+    ) -> Result<HashMap<usize, InputAlias>, Error> {
+        /// Priority order for matching a donated input with an available output.
+        enum DonationMatch {
+            SameSharding,
+            SameShardShape,
+            OpenOutput,
+        }
+
         let mut aliases = HashMap::with_capacity(reference_states.len());
         let mut state_inputs = HashSet::with_capacity(reference_states.len());
         let mut aliased_outputs = HashSet::with_capacity(reference_states.len());
@@ -1847,7 +1862,7 @@ impl ProgramBoundary {
 
                 // Distinct logical inputs, which `state_inputs` enforces above, map to distinct executable slots,
                 // so this insertion can never displace an earlier alias.
-                aliases.insert(executable_input_index, executable_output_index);
+                aliases.insert(executable_input_index, InputAlias::Output(executable_output_index));
             }
         }
 
@@ -1858,12 +1873,20 @@ impl ProgramBoundary {
             }));
         }
 
-        // Each donated input is paired with the first output that can share its buffers and that no earlier input was
-        // paired with. The pairs are the same hints as the reference state aliases above, so an input that finds no
-        // output simply stays unpaired. Every donated input is first paired with an output of its own type and
-        // sharding, and only an input that finds none is then paired with an output whose shards have the types
-        // of its shards, so that the second pass only adds pairs to inputs that the first one leaves unpaired.
-        for same_sharding in [true, false] {
+        // All boundary shardings share one mesh topology, including when individual slots have no annotation.
+        let has_open_outputs = open_outputs.contains(&true)
+            && input_shardings
+                .iter()
+                .chain(output_shardings)
+                .flatten()
+                .next()
+                .is_some_and(|sharding| sharding.mesh().device_count() > 1);
+
+        // Finish each pass for all inputs so that a weaker match cannot claim another input's preferred output.
+        let passes = [DonationMatch::SameSharding, DonationMatch::SameShardShape]
+            .into_iter()
+            .chain(has_open_outputs.then_some(DonationMatch::OpenOutput));
+        for pass in passes {
             for (input_index, _) in donated_inputs.iter().enumerate().filter(|(_, donated)| **donated) {
                 let logical_input_index = capture_count + input_index;
                 let input_type = &input_types[logical_input_index];
@@ -1880,24 +1903,28 @@ impl ProgramBoundary {
                 }
 
                 let input_sharding = &input_shardings[logical_input_index];
-
-                // TODO(eaplatanios): Mark a donated input whose only candidate outputs are open on several devices
-                //  with `jax.buffer_donor`, as JAX does, so that XLA can decide whether to reuse its buffer, instead of
-                //  reporting the donation as unusable.
-                // The compiler places an open output itself, and only on a single device is that placement certain to
-                // be the placement of the input.
-                let has_single_device = input_sharding.as_ref().is_none_or(|sharding| {
-                    sharding.mesh().axes().iter().map(|axis| axis.size()).product::<usize>() == 1
-                });
-
                 let executable_output_index =
                     output_types.iter().enumerate().find_map(|(logical_output_index, output_type)| {
                         let executable_output_index = boundary_mapping.output_mapping()[logical_output_index]?;
-                        let is_open = open_outputs.get(logical_output_index).copied().unwrap_or(false);
                         let output_sharding = &output_shardings[logical_output_index];
-                        let shares_buffers = match same_sharding {
-                            true => output_type == input_type && output_sharding == input_sharding,
-                            false => {
+                        let compiler_placed = has_open_outputs && open_outputs[logical_output_index];
+                        if compiler_placed != matches!(pass, DonationMatch::OpenOutput)
+                            || aliased_outputs.contains(&executable_output_index)
+                        {
+                            return None;
+                        }
+
+                        let same_storage_type = || {
+                            input_type.data_type() == output_type.data_type()
+                                && input_type.shape() == output_type.shape()
+                                && input_type.layout() == output_type.layout()
+                                && input_type.memory() == output_type.memory()
+                        };
+                        let shares_buffers = match pass {
+                            DonationMatch::SameSharding => {
+                                output_type == input_type && output_sharding == input_sharding
+                            }
+                            DonationMatch::SameShardShape => {
                                 // Every device must hold shards of the same type of the input and of the output,
                                 // although the two shardings may differ (e.g., when the output completes a pending sum
                                 // of the input along a mesh axis, or splits a dimension along another axis of the same
@@ -1934,23 +1961,30 @@ impl ProgramBoundary {
                                         .collect::<Option<Vec<_>>>()
                                 };
 
-                                let without_sharding = |r#type: &ArrayType| r#type.clone().with_sharding(None).ok();
-                                input_sharding.mesh() == output_sharding.mesh()
-                                    && without_sharding(input_type) == without_sharding(output_type)
+                                same_storage_type()
+                                    && input_sharding.mesh() == output_sharding.mesh()
                                     && shard_extents(input_sharding)
                                         .is_some_and(|extents| Some(extents) == shard_extents(output_sharding))
                             }
+                            DonationMatch::OpenOutput => {
+                                // XLA decides whether the local shard shapes allow reuse once it places
+                                // the open output.
+                                same_storage_type()
+                            }
                         };
 
-                        (shares_buffers
-                            && (has_single_device || !is_open)
-                            && !aliased_outputs.contains(&executable_output_index))
-                        .then_some(executable_output_index)
+                        shares_buffers.then_some(executable_output_index)
                     });
 
                 if let Some(executable_output_index) = executable_output_index {
-                    aliased_outputs.insert(executable_output_index);
-                    aliases.insert(executable_input_index, executable_output_index);
+                    let alias = if matches!(pass, DonationMatch::OpenOutput) {
+                        InputAlias::BufferDonor
+                    } else {
+                        aliased_outputs.insert(executable_output_index);
+                        InputAlias::Output(executable_output_index)
+                    };
+
+                    aliases.insert(executable_input_index, alias);
                 }
             }
         }
@@ -1960,7 +1994,7 @@ impl ProgramBoundary {
 
     /// Returns the MLIR types and attributes of the entry function arguments and results in executable order.
     /// `input_shardings` and `output_shardings` follow logical boundary order, with captures first on the input side.
-    /// The attributes declare the sharding, memory kind, layout, and aliased output of each value.
+    /// The attributes declare sharding, memory kind, layout, and buffer reuse hints.
     ///
     /// # Errors
     ///
@@ -2063,13 +2097,17 @@ impl ProgramBoundary {
                     );
                 }
 
-                if let Some(output_index) = aliases.get(&index) {
-                    attributes.insert(
-                        "tf.aliasing_output".into(),
-                        mlir_context
-                            .integer_attribute(mlir_context.signless_integer_type(64), *output_index as i64)
-                            .as_ref(),
-                    );
+                if let Some(alias) = aliases.get(&index) {
+                    let (name, attribute) = match alias {
+                        InputAlias::Output(index) => (
+                            "tf.aliasing_output",
+                            mlir_context
+                                .integer_attribute(mlir_context.signless_integer_type(64), *index as i64)
+                                .as_ref(),
+                        ),
+                        InputAlias::BufferDonor => ("jax.buffer_donor", mlir_context.boolean_attribute(true).as_ref()),
+                    };
+                    attributes.insert(name.into(), attribute);
                 }
 
                 if let Some(array_type) = executable_input_types.get(index)
@@ -2362,6 +2400,16 @@ impl ProgramBoundary {
 
         Ok(())
     }
+}
+
+/// Buffer reuse hint attached to an executable input.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum InputAlias {
+    /// The input may share its buffer with the executable output at this index.
+    Output(usize),
+
+    /// XLA may select an output after it has determined shard placement.
+    BufferDonor,
 }
 
 /// Distinct session constants bound by a lowered program's entry function. Each group preserves the order in which
@@ -3071,8 +3119,8 @@ where
             output_shardings,
         )?;
 
-        // A donated input whose buffers no output reuses (e.g., one that has no executable input) has a donation that
-        // cannot be used. Reference states are never donated, even though they may alias their final states.
+        // Both a known alias and an offer to XLA count as usable. Reference states are never donated, even when
+        // they alias their final states.
         let unusable_donations = if donated_inputs.contains(&true) {
             donated_inputs
                 .iter()
@@ -5242,7 +5290,7 @@ mod tests {
             lower(Some(&shardings(2)), &[true, false, false], &[true, true, false])
                 .unwrap()
                 .unusable_donations(),
-            &[true, false, false],
+            &[false, false, false],
         );
 
         // An input that finds no output of its own sharding is paired with an output under which every device holds
@@ -5291,9 +5339,52 @@ mod tests {
             ],
         );
 
+        // The only open output has two elements. The first input has four, and neither closed output has shards
+        // of the right size for it.
+        let input_shardings = [split(&["x"]), replicated.clone(), replicated.clone()];
+        let output_shardings = [replicated.clone(), replicated.clone(), replicated];
+        let lowered =
+            lower_with(Some((&input_shardings, &output_shardings)), &[true, false, false], &[false, false, true])
+                .unwrap();
+        assert_eq!(lowered.unusable_donations(), &[true, false, false]);
+        assert!(!lowered.stable_hlo().contains("jax.buffer_donor"));
+
         assert_eq!(
             lower(None, &[true], &[]).err(),
             Some(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 3, actual_count: 1 })),
+        );
+    }
+
+    #[test]
+    fn test_program_to_mlir_prefers_known_alias_to_open_output_donation() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let split = |axis: &str| Sharding::new(mesh.clone(), vec![ShardingDimension::sharded([axis])]).unwrap();
+        let program = trace(
+            |(x, y): (ArrayTracer, ArrayTracer)| (x.clone() + x, y.clone() + y),
+            (test_vector_type(4), test_vector_type(4)),
+        )
+        .unwrap();
+        // Both inputs can use the second output since x and y split it into shards of equal size. The first input
+        // gets that known alias. The first output replicates x but leaves y open, so XLA can still split it on y
+        // and reuse the second input's buffer.
+        let options = ProgramLoweringOptions::new()
+            .with_exact_input_shardings(vec![Some(split("x")); 2])
+            .with_exact_output_shardings(vec![Some(Sharding::replicated(mesh.clone(), 1)), Some(split("y"))])
+            .with_open_outputs(vec![true, false])
+            .with_reference_bindings(Vec::new(), vec![true, true], Vec::new());
+        let lowered = program.to_mlir("main", &options).unwrap();
+        assert_eq!(lowered.unusable_donations(), &[false, false]);
+        let (_, signature) = lowered.stable_hlo().split_once("func.func @main(").unwrap();
+        assert_eq!(
+            signature.split_once(") -> ").unwrap().0,
+            concat!(
+                "%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>, tf.aliasing_output = 1 : i64}, ",
+                "%arg1: tensor<4xf32> {jax.buffer_donor = true, sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}",
+            ),
         );
     }
 
@@ -7177,9 +7268,9 @@ mod tests {
         // Each donated input is paired with the first output of its type that no earlier input was paired with, and
         // the capture is never paired.
         assert_eq!(aliases(&[]), Ok(HashMap::new()));
-        assert_eq!(aliases(&[true, false]), Ok(HashMap::from([(1, 1)])));
-        assert_eq!(aliases(&[false, true]), Ok(HashMap::from([(2, 1)])));
-        assert_eq!(aliases(&[true, true]), Ok(HashMap::from([(1, 1), (2, 2)])));
+        assert_eq!(aliases(&[true, false]), Ok(HashMap::from([(1, InputAlias::Output(1))])));
+        assert_eq!(aliases(&[false, true]), Ok(HashMap::from([(2, InputAlias::Output(1))])));
+        assert_eq!(aliases(&[true, true]), Ok(HashMap::from([(1, InputAlias::Output(1)), (2, InputAlias::Output(2))])));
 
         // The donation flags must cover the public inputs exactly.
         assert_eq!(
@@ -7848,7 +7939,7 @@ mod tests {
         // output of its type, and the unread static input has no executable slot.
         let entry = boundary(&[None, None], &[None]).unwrap();
         assert_eq!(entry.function_name, "main");
-        assert_eq!(entry.aliases, HashMap::from([(0, 0)]));
+        assert_eq!(entry.aliases, HashMap::from([(0, InputAlias::Output(0))]));
         assert_eq!(entry.logical_input_types, input_types);
         assert_eq!(entry.executable_input_types, vec![vector_type.clone()]);
 

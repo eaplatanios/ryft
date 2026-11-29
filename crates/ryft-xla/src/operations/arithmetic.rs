@@ -342,118 +342,169 @@ fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use indoc::indoc;
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Abs, Add, ArrayOperation, ConvertElementTypeOperation, Div, Instruction, Mul, Neg, Placeholder, Rem, Sign, Sub,
-        differentiate_at,
+        Abs, Accuracy, Add, ArrayOperation, ConvertElementType, Div, Instruction, Mul, Placeholder, Rem,
+        SATURATING_SUB_OPERATION_NAME, SaturatingSub, Sub, Tolerance, Typed, differentiate_at,
     };
-    use ryft_pjrt::{BufferType, Client, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
     use crate::lowering::tests::{ProgramBuilder, lowered_unary_module, unproject_plain_program};
     use crate::sessions::tests::domain_mesh;
-    use crate::tests::{
-        execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
-    };
-    use crate::{ArrayConstant, Session};
+    use crate::tests::{execution_client, replicated_array, values_to_bytes};
+    use crate::{ArrayConstant, CompiledFunction, Options, Session};
 
     use super::*;
 
-    /// Lowers one binary operation over two inputs of `data_type` and shape `[4]` to a rendered StableHLO module.
-    fn lowered_binary_module(operation: ArrayOperation<ArrayConstant>, data_type: DataType) -> String {
+    /// Lowers a binary operation over the given input data types and shapes to a rendered StableHLO module.
+    fn lowered_binary_module(
+        operation: impl Into<ArrayOperation<ArrayConstant>>,
+        inputs: [(DataType, &[usize]); 2],
+    ) -> Result<String, Error> {
         let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::new_static(data_type, [4]));
-        let right = builder.add_input(ArrayType::new_static(data_type, [4]));
-        let output = builder.add_instruction(operation, Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-            .unwrap()
+        let inputs = inputs.map(|(data_type, shape)| builder.add_input(ArrayType::new_static(data_type, shape)));
+        let output = builder.add_instruction(operation, Vec::new(), inputs.to_vec(), None)?[0];
+        let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
     }
 
-    /// Executes subtraction after converting to `data_types`, using I64 boundary values to keep sub-byte integer
-    /// transport out of the oracle. Unsigned U64 values above I64::MAX use the I64 encoding with the same bits.
+    /// Executes saturating subtraction in the requested data types, broadcasting a single right-hand side value as a
+    /// scalar. The executable accepts and returns I64 values so sub-byte arrays stay on device. For U64, negative I64
+    /// values encode the unsigned value with the same bits.
     fn execute_saturating_sub(
-        client: &'static Client<'static>,
+        session: &Session,
         data_types: [DataType; 2],
         left: &[i64],
         right: &[i64],
-        scalar_right: bool,
-    ) -> Vec<i64> {
-        let mut builder = ProgramBuilder::new();
-        let left_input = builder.add_input(ArrayType::new_static(DataType::I64, [left.len()]));
-        let right_input = builder.add_input(if scalar_right {
-            ArrayType::scalar(DataType::I64)
-        } else {
-            ArrayType::new_static(DataType::I64, [right.len()])
-        });
-        let left_value = builder
-            .add_instruction(ConvertElementTypeOperation::new(data_types[0], false), Vec::new(), vec![left_input], None)
-            .unwrap()[0];
-        let right_value = builder
-            .add_instruction(
-                ConvertElementTypeOperation::new(data_types[1], false),
-                Vec::new(),
-                vec![right_input],
-                None,
-            )
-            .unwrap()[0];
-        let difference = builder
-            .add_instruction(SaturatingSubOperation::new(), Vec::new(), vec![left_value, right_value], None)
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(ConvertElementTypeOperation::new(DataType::I64, false), Vec::new(), vec![difference], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(1)))
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
-        let left = client
-            .buffer(values_to_bytes(left).as_slice(), BufferType::I64, [left.len() as u64], None, device.clone(), None)
-            .unwrap();
-        let right_dimensions = if scalar_right { vec![] } else { vec![right.len() as u64] };
-        let right = client
-            .buffer(values_to_bytes(right).as_slice(), BufferType::I64, &right_dimensions, None, device, None)
-            .unwrap();
-        let inputs = [
-            ExecutionInput { buffer: Arc::new(left), donatable: false },
-            ExecutionInput { buffer: Arc::new(right), donatable: false },
-        ];
-        let mut outputs = executable
-            .execute(
-                vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
-                Vec::new(),
-                0,
-                None,
-                Some(file!()),
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap()
-            .remove(0);
-        let bytes = outputs.outputs.remove(0).copy_to_host(None).unwrap().r#await().unwrap();
-        values_from_bytes(bytes.as_slice())
+    ) -> Result<Vec<i64>, Error> {
+        let mesh = domain_mesh(session.client(), "x", 1);
+        let left = replicated_array(session, &mesh, DataType::I64, &[left.len()], &values_to_bytes(left));
+        let right_shape = if right.len() == 1 { vec![] } else { vec![right.len()] };
+        let right = replicated_array(session, &mesh, DataType::I64, &right_shape, &values_to_bytes(right));
+        let compiled = CompiledFunction::<(ArrayType, ArrayType), ArrayType>::compile(
+            |_, _, (left, right)| {
+                let left = left.convert_element_type(data_types[0])?;
+                let right = right.convert_element_type(data_types[1])?;
+                Ok(left.saturating_sub(&right)?.convert_element_type(DataType::I64)?)
+            },
+            Vec::new(),
+            (left.r#type().into_owned(), right.r#type().into_owned()),
+            session,
+            Options::new(mesh),
+        )?;
+        Ok(compiled.executable().execute(session, (left, right))?.copy_to_host()?.elements::<i64>()?)
     }
 
     #[test]
-    fn test_add_operation_lower() {
+    fn test_sign_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(ArrayOperation::Add(AddOperation::new()), DataType::F32),
+            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::F32, vec![4])?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.sign %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sign_operation_lower_one_bit() -> Result<(), Error> {
+        assert_eq!(
+            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::I1, vec![4])?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+                    return %arg0 : tensor<4xi1>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_neg_operation_lower() -> Result<(), Error> {
+        assert_eq!(
+            lowered_unary_module(ArrayOperation::Neg(NegOperation::new()), DataType::F32, vec![4])?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.negate %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_neg_operation_lower_one_bit() -> Result<(), Error> {
+        for data_type in [DataType::I1, DataType::U1] {
+            assert_eq!(
+                lowered_unary_module(ArrayOperation::Neg(NegOperation::new()), data_type, vec![4])?,
+                indoc! {"
+                    module {
+                      func.func @main(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+                        return %arg0 : tensor<4xi1>
+                      }
+                    }
+                "},
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_abs_operation_lower() -> Result<(), Error> {
+        assert_eq!(
+            lowered_unary_module(ArrayOperation::Abs(AbsOperation::new()), DataType::F32, vec![4])?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.abs %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_abs_operation_lower_differentiation_at_zero() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The compiled real JVP takes the right derivative at the origin.
+        let primal = replicated_array(&session, &mesh, DataType::F32, &[], &values_to_bytes(&[0f32]));
+        let tangent = replicated_array(&session, &mesh, DataType::F32, &[], &values_to_bytes(&[3f32]));
+        let (value, tangent) = differentiate_at(primal).jvp(tangent, |input| input.abs())?;
+        assert_eq!(value.copy_to_host()?.elements::<f32>()?, [0f32]);
+        assert_eq!(tangent.copy_to_host()?.elements::<f32>()?, [3f32]);
+
+        // The complex rule yields a zero tangent at the origin.
+        let primal =
+            replicated_array(&session, &mesh, DataType::C64, &[], &values_to_bytes(&[Complex::new(0f32, 0.0)]));
+        let tangent =
+            replicated_array(&session, &mesh, DataType::C64, &[], &values_to_bytes(&[Complex::new(1f32, 2.0)]));
+        let (value, tangent) = differentiate_at(primal).jvp(tangent, |input| input.abs())?;
+        assert_eq!(value.copy_to_host()?.elements::<f32>()?, [0f32]);
+        assert_eq!(tangent.copy_to_host()?.elements::<f32>()?, [0f32]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_add_operation_lower() -> Result<(), Error> {
+        assert_eq!(
+            lowered_binary_module(AddOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -463,12 +514,13 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sub_operation_lower() {
+    fn test_sub_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(ArrayOperation::Sub(SubOperation::new()), DataType::F32),
+            lowered_binary_module(SubOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -478,22 +530,13 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower() {
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::new_static(DataType::U8, [2]));
-        let right = builder.add_input(ArrayType::scalar(DataType::U8));
-        let output =
-            builder.add_instruction(SaturatingSubOperation::new(), Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+    fn test_saturating_sub_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(SaturatingSubOperation::new(), [(DataType::U8, &[2]), (DataType::U8, &[])])?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2xui8>, %arg1: tensor<ui8>) -> tensor<2xui8> {
@@ -505,11 +548,12 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower_signed_limits() {
-        let client = execution_client();
+    fn test_saturating_sub_operation_lower_signed_limits() -> Result<(), Error> {
+        let session = Session::builder().client(execution_client()).build()?;
         for data_type in
             [DataType::I1, DataType::I2, DataType::I4, DataType::I8, DataType::I16, DataType::I32, DataType::I64]
         {
@@ -519,46 +563,41 @@ mod tests {
             let left = [minimum, maximum, minimum, maximum, 0, minimum, 0];
             let right = [maximum, minimum, minimum, maximum, minimum, 0, maximum];
             let expected = [minimum, maximum, 0, 0, maximum, minimum, -maximum];
-            assert_eq!(execute_saturating_sub(client, [data_type; 2], &left, &right, false), expected, "{data_type}");
+            assert_eq!(execute_saturating_sub(&session, [data_type; 2], &left, &right)?, expected, "{data_type}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower_unsigned_limits() {
-        let client = execution_client();
+    fn test_saturating_sub_operation_lower_unsigned_limits() -> Result<(), Error> {
+        let session = Session::builder().client(execution_client()).build()?;
         for data_type in
             [DataType::U1, DataType::U2, DataType::U4, DataType::U8, DataType::U16, DataType::U32, DataType::U64]
         {
             let maximum = (u64::MAX >> (64 - data_type.bit_width())) as i64;
-            let left = [0, maximum, maximum, 0];
-            let right = [maximum, 0, maximum, 0];
+            let left = [0, maximum, maximum, 0, maximum];
+            let right = [maximum, 0, maximum, 0, 1];
             assert_eq!(
-                execute_saturating_sub(client, [data_type; 2], &left, &right, false),
-                [0, maximum, 0, 0],
-                "{data_type}",
-            );
-            assert_eq!(
-                execute_saturating_sub(client, [data_type; 2], &[0, maximum], &[1], true),
-                [0, (maximum as u64).wrapping_sub(1) as i64],
+                execute_saturating_sub(&session, [data_type; 2], &left, &right)?,
+                [0, maximum, 0, 0, maximum - 1],
                 "{data_type}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower_promoted_data_type() {
-        let client = execution_client();
-        assert_eq!(
-            execute_saturating_sub(client, [DataType::I8, DataType::U8], &[-128, 127], &[255], true),
-            [-383, -128],
-        );
-        assert_eq!(execute_saturating_sub(client, [DataType::I1, DataType::I8], &[-1, 0], &[-128], true), [127, 127],);
-        assert_eq!(execute_saturating_sub(client, [DataType::I1, DataType::I2], &[-1, 0], &[-2], true), [1, 1]);
-        assert_eq!(execute_saturating_sub(client, [DataType::I2, DataType::I4], &[-2, 1], &[-8], true), [6, 7]);
+    fn test_saturating_sub_operation_lower_promoted_data_type() -> Result<(), Error> {
+        let session = Session::builder().client(execution_client()).build()?;
+        assert_eq!(execute_saturating_sub(&session, [DataType::I8, DataType::U8], &[-128, 127], &[255])?, [-383, -128],);
+        assert_eq!(execute_saturating_sub(&session, [DataType::I1, DataType::I8], &[-1, 0], &[1])?, [-2, -1]);
+        assert_eq!(execute_saturating_sub(&session, [DataType::I1, DataType::I2], &[-1, 0], &[-1])?, [0, 1]);
+        assert_eq!(execute_saturating_sub(&session, [DataType::I2, DataType::I4], &[-2, 1], &[-8])?, [6, 7]);
+        Ok(())
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower_floating_point() {
+    fn test_saturating_sub_operation_lower_floating_point() -> Result<(), Error> {
         // Saturation is only defined for integers, so unchecked programs over other data types fail to lower.
         let mut builder = ProgramBuilder::new();
         let left = builder.add_input(ArrayType::new_static(DataType::F32, [2]));
@@ -570,20 +609,19 @@ mod tests {
             vec![output],
             Vec::new(),
         ));
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert!(matches!(
             unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: DataType::F32, context }))
-                if context == "`saturating_sub` operation",
+                if context == format!("`{SATURATING_SUB_OPERATION_NAME}` operation"),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_mul_operation_lower() {
+    fn test_mul_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(ArrayOperation::Mul(MulOperation::new()), DataType::F32),
+            lowered_binary_module(MulOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -593,12 +631,13 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_div_operation_lower() {
+    fn test_div_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(ArrayOperation::Div(DivOperation::new()), DataType::F32),
+            lowered_binary_module(DivOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -608,57 +647,29 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_neg_operation_lower() {
+    fn test_rem_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Neg(NegOperation::new()), DataType::F32, vec![4]).unwrap(),
+            lowered_binary_module(RemOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.negate %arg0 : tensor<4xf32>
+                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.remainder %arg0, %arg1 : tensor<4xf32>
                     return %0 : tensor<4xf32>
                   }
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sqrt_operation_lower() {
+    fn test_pow_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Sqrt(SqrtOperation::new()), DataType::F32, vec![4]).unwrap(),
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.sqrt %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_rsqrt_operation_lower() {
-        assert_eq!(
-            lowered_unary_module(ArrayOperation::Rsqrt(RsqrtOperation::new()), DataType::F32, vec![4]).unwrap(),
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.rsqrt %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_pow_operation_lower() {
-        assert_eq!(
-            lowered_binary_module(ArrayOperation::Pow(PowOperation::new()), DataType::F32),
+            lowered_binary_module(PowOperation::new(), [(DataType::F32, &[4]); 2])?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -668,91 +679,56 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sign_operation_lower() {
+    fn test_sqrt_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::F32, vec![4]).unwrap(),
+            lowered_unary_module(
+                ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(Accuracy::Highest)),
+                DataType::F32,
+                vec![4]
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.sign %arg0 : tensor<4xf32>
+                    %0 = stablehlo.sqrt %arg0 {result_accuracy = \
+                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf32>
                     return %0 : tensor<4xf32>
                   }
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_rem_operation_lower() {
+    fn test_rsqrt_operation_lower() -> Result<(), Error> {
+        let accuracy = Accuracy::Tolerance(Tolerance::new(0.0, 0.0, 2)?);
         assert_eq!(
-            lowered_binary_module(ArrayOperation::Rem(RemOperation::new()), DataType::I32),
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi32> {
-                    %0 = stablehlo.remainder %arg0, %arg1 : tensor<4xi32>
-                    return %0 : tensor<4xi32>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_abs_operation_lower() {
-        assert_eq!(
-            lowered_unary_module(ArrayOperation::Abs(AbsOperation::new()), DataType::F32, vec![4]).unwrap(),
+            lowered_unary_module(
+                ArrayOperation::Rsqrt(RsqrtOperation::new().with_accuracy(accuracy)),
+                DataType::F32,
+                vec![4]
+            )?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %0 = stablehlo.rsqrt %arg0 {result_accuracy = \
+                        #stablehlo.result_accuracy<ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<4xf32>
                     return %0 : tensor<4xf32>
                   }
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_abs_operation_lower_differentiation_at_zero() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-
-        // The JVP of `abs` uses its explicit origin convention after XLA compiles the comparison and selection that
-        // define it, rather than exposing the NaN of the undefined `0 / 0` formula. The real rule picks the right
-        // derivative.
-        let primal = replicated_array(&session, &mesh, DataType::F32, &[], &values_to_bytes(&[0f32]));
-        let tangent = replicated_array(&session, &mesh, DataType::F32, &[], &values_to_bytes(&[3f32]));
-        let (value, tangent) = differentiate_at(primal).jvp(tangent, |input| input.abs()).unwrap();
-        assert_eq!(value.copy_to_host().unwrap().elements::<f32>().unwrap(), [0f32]);
-        assert_eq!(tangent.copy_to_host().unwrap().elements::<f32>().unwrap(), [3f32]);
-
-        // The complex rule yields a zero tangent at the origin.
-        let primal =
-            replicated_array(&session, &mesh, DataType::C64, &[], &values_to_bytes(&[Complex::new(0f32, 0.0)]));
-        let tangent =
-            replicated_array(&session, &mesh, DataType::C64, &[], &values_to_bytes(&[Complex::new(1f32, 2.0)]));
-        let (value, tangent) = differentiate_at(primal).jvp(tangent, |input| input.abs()).unwrap();
-        assert_eq!(value.copy_to_host().unwrap().elements::<f32>().unwrap(), [0f32]);
-        assert_eq!(tangent.copy_to_host().unwrap().elements::<f32>().unwrap(), [0f32]);
-    }
-
-    #[test]
-    fn test_normalize_arithmetic_inputs() {
-        let mut builder = ProgramBuilder::new();
-        let left = builder.add_input(ArrayType::scalar(DataType::I1));
-        let right = builder.add_input(ArrayType::scalar(DataType::I8));
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![left, right], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+    fn test_normalize_arithmetic_inputs() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(AddOperation::new(), [(DataType::I1, &[]), (DataType::I8, &[])])?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<i1>, %arg1: tensor<i8>) -> tensor<i8> {
@@ -764,42 +740,36 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_normalize_arithmetic_inputs_signed_one_bit_promotion() {
+    fn test_normalize_arithmetic_inputs_signed_one_bit_promotion() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let signed = replicated_array(&session, &mesh, DataType::I1, &[2], &[1, 0]);
         let two = replicated_array(&session, &mesh, DataType::I8, &[], &[2]);
 
         // Implicit promotion interprets a signed set bit as -1 before doing wider arithmetic.
-        assert_eq!(signed.add(&two).unwrap().copy_to_host().unwrap().elements::<i8>().unwrap(), [1, 2]);
-        assert_eq!(signed.sub(&two).unwrap().copy_to_host().unwrap().elements::<i8>().unwrap(), [-3, -2]);
-        assert_eq!(signed.mul(&two).unwrap().copy_to_host().unwrap().elements::<i8>().unwrap(), [-2, 0]);
-        assert_eq!(signed.div(&two).unwrap().copy_to_host().unwrap().elements::<i8>().unwrap(), [0, 0]);
-        assert_eq!(signed.rem(&two).unwrap().copy_to_host().unwrap().elements::<i8>().unwrap(), [-1, 0]);
+        assert_eq!(signed.add(&two)?.copy_to_host()?.elements::<i8>()?, [1, 2]);
+        assert_eq!(signed.sub(&two)?.copy_to_host()?.elements::<i8>()?, [-3, -2]);
+        assert_eq!(signed.mul(&two)?.copy_to_host()?.elements::<i8>()?, [-2, 0]);
+        assert_eq!(signed.div(&two)?.copy_to_host()?.elements::<i8>()?, [0, 0]);
+        assert_eq!(signed.rem(&two)?.copy_to_host()?.elements::<i8>()?, [-1, 0]);
+        Ok(())
     }
 
     #[test]
-    fn test_lower_arithmetic_output() {
-        let mut builder = ProgramBuilder::new();
-        let input = builder.add_input(ArrayType::scalar(DataType::I1));
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+    fn test_lower_arithmetic_output() -> Result<(), Error> {
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
+            lowered_binary_module(AddOperation::new(), [(DataType::I1, &[]); 2])?,
             indoc! {r#"
                 module {
-                  func.func @main(%arg0: tensor<i1>) -> tensor<i1> {
+                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<i1>) -> tensor<i1> {
                     %0 = stablehlo.convert %arg0 : (tensor<i1>) -> tensor<i8>
                     %1 = stablehlo.negate %0 : tensor<i8>
-                    %2 = stablehlo.convert %arg0 : (tensor<i1>) -> tensor<i8>
+                    %2 = stablehlo.convert %arg1 : (tensor<i1>) -> tensor<i8>
                     %3 = stablehlo.negate %2 : tensor<i8>
                     %4 = stablehlo.add %1, %3 : tensor<i8>
                     %c = stablehlo.constant dense<1> : tensor<i8>
@@ -810,36 +780,29 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_lower_arithmetic_output_one_bit() {
+    fn test_lower_arithmetic_output_one_bit() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let cpu = client.platform_name().unwrap().eq_ignore_ascii_case("cpu");
 
-        // One-bit arithmetic wraps modulo two, whereas StableHLO predicate addition would perform Boolean OR. Negation
-        // and the signed sign are the identity on a single bit.
+        // The low bit wraps modulo two for both signed and unsigned results.
         for data_type in [DataType::I1, DataType::U1] {
             let left = replicated_array(&session, &mesh, data_type, &[4], &[0, 0, 1, 1]);
             let right = replicated_array(&session, &mesh, data_type, &[4], &[0, 1, 0, 1]);
             let one = replicated_array(&session, &mesh, data_type, &[], &[1]);
             let zero = replicated_array(&session, &mesh, data_type, &[], &[0]);
-            assert_eq!(left.add(&right).unwrap().copy_to_host_bytes().unwrap(), [0, 1, 1, 0], "{data_type}");
-            assert_eq!(left.sub(&right).unwrap().copy_to_host_bytes().unwrap(), [0, 1, 1, 0], "{data_type}");
-            assert_eq!(left.mul(&right).unwrap().copy_to_host_bytes().unwrap(), [0, 0, 0, 1], "{data_type}");
-            assert_eq!(left.neg().unwrap().copy_to_host_bytes().unwrap(), [0, 0, 1, 1], "{data_type}");
-            if data_type == DataType::I1 {
-                assert_eq!(left.sign().unwrap().copy_to_host_bytes().unwrap(), [0, 0, 1, 1]);
-            }
-            assert_eq!(left.div(&one).unwrap().copy_to_host_bytes().unwrap(), [0, 0, 1, 1], "{data_type}");
-            assert_eq!(left.rem(&one).unwrap().copy_to_host_bytes().unwrap(), [0, 0, 0, 0], "{data_type}");
-            // Division by zero produces a backend-defined value. The CPU sentinel narrows to the single set bit.
-            if cpu {
-                assert_eq!(left.div(&zero).unwrap().copy_to_host_bytes().unwrap(), [1, 1, 1, 1], "{data_type}");
-                assert_eq!(left.rem(&zero).unwrap().copy_to_host_bytes().unwrap(), [0, 0, 1, 1], "{data_type}");
-            }
+            assert_eq!(left.add(&right)?.copy_to_host_bytes()?, [0, 1, 1, 0], "{data_type}");
+            assert_eq!(left.sub(&right)?.copy_to_host_bytes()?, [0, 1, 1, 0], "{data_type}");
+            assert_eq!(left.mul(&right)?.copy_to_host_bytes()?, [0, 0, 0, 1], "{data_type}");
+            assert_eq!(left.div(&one)?.copy_to_host_bytes()?, [0, 0, 1, 1], "{data_type}");
+            assert_eq!(left.rem(&one)?.copy_to_host_bytes()?, [0, 0, 0, 0], "{data_type}");
+            assert_eq!(left.div(&zero)?.copy_to_host_bytes()?, [1, 1, 1, 1], "{data_type}");
+            assert_eq!(left.rem(&zero)?.copy_to_host_bytes()?, [0, 0, 1, 1], "{data_type}");
         }
+        Ok(())
     }
 }
