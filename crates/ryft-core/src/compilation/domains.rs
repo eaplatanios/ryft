@@ -42,6 +42,48 @@ impl<V: Value> DispatchInputs<'_, V> {
     }
 }
 
+/// One way in which a requested [`CompilationDomain::DispatchKey`] differs from a retained one, as reported by
+/// [`CompilationDomain::dispatch_key_differences`]. A [`CompiledFunctionDispatcher`] maps the flat input index of
+/// a difference to the path of that input in the structure of its function inputs when it explains a specialization
+/// miss using [`DispatchMissExplanation`](crate::DispatchMissExplanation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchKeyDifference {
+    /// Flat index of the input that the difference concerns, or [`None`] for a difference that concerns no single
+    /// input (e.g., a different dispatch policy).
+    input: Option<usize>,
+
+    /// Human-readable description of the difference, written as a clause that reads on its own (e.g., "the type is
+    /// `f32[3]` now and `f32[2]` before"). Explanations render the input path after it.
+    description: String,
+}
+
+impl DispatchKeyDifference {
+    /// Creates a new [`DispatchKeyDifference`].
+    ///
+    /// # Parameters
+    ///
+    ///   - `input`: Flat index of the input that the difference concerns, or [`None`] for a difference that concerns
+    ///     no single input.
+    ///   - `description`: Human-readable description of the difference, written as a clause that reads on its own
+    ///     (e.g., "the type is `f32[3]` now and `f32[2]` before").
+    #[inline]
+    pub fn new(input: Option<usize>, description: impl Into<String>) -> Self {
+        Self { input, description: description.into() }
+    }
+
+    /// Returns the flat index of the input that this difference concerns, if any.
+    #[inline]
+    pub fn input(&self) -> Option<usize> {
+        self.input
+    }
+
+    /// Returns the human-readable description of this difference.
+    #[inline]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+}
+
 /// [`CompilationDomain`]s are [`Domain`]s that support lowering, compiling, and executing staged programs.
 /// Compilation is deliberately split into four phases:
 ///
@@ -102,6 +144,17 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
         inputs: DispatchInputs<'_, Self::Value>,
         options: &Self::Options,
     ) -> Result<(Self::DispatchKey, Arc<[Self::Type]>, Option<Self::Options>), Self::Error>;
+
+    /// Returns the ways in which the requested dispatch `key` differs from a `retained` one, which a
+    /// [`CompiledFunctionDispatcher`] reports when it explains a specialization miss to the reporter installed via
+    /// [`CompiledFunctionDispatcher::with_miss_reporter`]. The dispatcher calls this function only on such misses,
+    /// so it costs nothing on dispatch hits. The differences are diagnostics and need not be exhaustive. The default
+    /// returns no differences, in which case the explanation only states that the dispatch keys differ.
+    #[inline]
+    fn dispatch_key_differences(key: &Self::DispatchKey, retained: &Self::DispatchKey) -> Vec<DispatchKeyDifference> {
+        let _ = (key, retained);
+        Vec::new()
+    }
 
     /// Returns the [`CapturePlacement`] of the function that staging with `options` compiles, which replaces that of
     /// the scope that the function is staged in and seeds its trace and every trace nested in it (e.g., the body of a
@@ -307,16 +360,32 @@ pub trait CompilationCacheDomain: CompilationDomain {
         Ok(None)
     }
 
-    /// Deserializes a persistent cache or artifact exchange payload. Returns `Ok(Some(program))` on success or
-    /// `Ok(None)` when deserialization is unavailable for this backend instance or the payload is incompatible with the
-    /// current backend, compiler, or target. An incompatible payload is a cache miss rather than a decoding failure.
+    /// Deserializes a persistent cache or artifact exchange payload for the requesting `program`. Returns
+    /// `Ok(Some(compiled))` on success or `Ok(None)` when deserialization is unavailable for this backend instance or
+    /// the payload is incompatible with the current backend, compiler, or target, or with `program`. An incompatible
+    /// payload is a cache miss rather than a decoding failure.
+    ///
+    /// The payload was found under the [`Self::persistent_cache_key`] of `program`, which may leave out properties
+    /// that do not change generated code (e.g., which devices of the same kinds the program runs on). The domain binds
+    /// the restored program to those properties of `program`, after checking that everything else that the payload
+    /// records agrees with `program`, so that a restored program never serves a request that needs another one.
+    /// [`Self::reuse_cached_program`] then validates the result like any other cached program.
+    ///
+    /// # Parameters
+    ///
+    ///   - `program`: Lowered program that requests the payload.
+    ///   - `bytes`: Payload that [`Self::serialize_program`] produced.
     ///
     /// # Errors
     ///
     /// Returns an error for malformed payloads or failures while restoring an otherwise compatible compiled program.
     #[inline]
-    fn deserialize_program(&self, bytes: &[u8]) -> Result<Option<Self::CompiledProgram>, Self::Error> {
-        let _ = bytes;
+    fn deserialize_program(
+        &self,
+        program: &Self::LoweredProgram,
+        bytes: &[u8],
+    ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
+        let _ = (program, bytes);
         Ok(None)
     }
 }

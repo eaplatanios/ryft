@@ -189,12 +189,13 @@ pub use caching::{
 };
 pub use domains::{
     AnalyzableCompilationDomain, CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs,
-    StatefulCompilationDomain, jit, jit_with_options, jit_with_options_and_capacity, stage,
+    DispatchKeyDifference, StatefulCompilationDomain, jit, jit_with_options, jit_with_options_and_capacity, stage,
 };
 pub use exchange::{CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy};
 pub use functions::{
-    CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatcherStatistics, ExecutableFunction,
-    LoweredFunction, StagedFunction, StagedProgram, StatefulExecution,
+    CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatchCacheKind, DispatchMissExplanation,
+    DispatchMissReason, DispatcherStatistics, ExecutableFunction, LoweredFunction, StagedFunction, StagedProgram,
+    StatefulExecution,
 };
 
 #[cfg(test)]
@@ -208,7 +209,8 @@ mod tests {
     use crate::captures::CaptureReference;
     use crate::compilation::caching::CompilationCache;
     use crate::compilation::domains::{
-        CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs, StatefulCompilationDomain,
+        CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs, DispatchKeyDifference,
+        StatefulCompilationDomain,
     };
     use crate::compilation::functions::{CompiledFunction, StagedProgram, StatefulExecution};
     use crate::contexts::Domain;
@@ -302,7 +304,8 @@ mod tests {
 
     /// Compilation domain over [`Array`] values. It compiles through a [`CompilationCache`], so equivalent lowered
     /// programs compile once, and it executes programs by interpreting every instruction as a negation after checking
-    /// that the runtime inputs refine the declared input types. Clones share their cache and compilation counter.
+    /// that the runtime inputs refine the declared input types. Its dispatch keys are the input types, whose
+    /// differences it describes per input. Clones share their cache and compilation counter.
     #[derive(Clone)]
     pub(super) struct TestDomain {
         /// Compilation cache shared by every clone of this domain.
@@ -347,6 +350,23 @@ mod tests {
                 Arc::make_mut(&mut input_types).fill(input_type.clone());
             }
             Ok((Arc::clone(&input_types), input_types, None))
+        }
+
+        fn dispatch_key_differences(
+            key: &Self::DispatchKey,
+            retained: &Self::DispatchKey,
+        ) -> Vec<DispatchKeyDifference> {
+            key.iter()
+                .zip(retained.iter())
+                .enumerate()
+                .filter(|(_, (requested, retained))| requested != retained)
+                .map(|(index, (requested, retained))| {
+                    DispatchKeyDifference::new(
+                        Some(index),
+                        format!("the type is `{requested}` now and `{retained}` before"),
+                    )
+                })
+                .collect()
         }
 
         fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {
