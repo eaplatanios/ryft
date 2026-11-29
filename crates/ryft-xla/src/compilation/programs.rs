@@ -117,46 +117,21 @@ impl LoweredProgram {
         self.program.digest()
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Returns the effective types of the flattened public outputs, including leaves of zero size erased from the
-    /// executable ABI but excluding the hidden final state output suffix appended by reference discharge.
-    #[inline]
-    pub fn output_types(&self) -> &[ArrayType] {
-        self.invocation.output_types()
-    }
-
-    /// Returns the runtime contracts that the invoking session must provide before compilation or execution.
-    #[inline]
-    pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
-        self.invocation.runtime_requirements()
-    }
-
-    /// Returns the device mesh this lowering targets.
-    #[inline]
-    pub fn mesh(&self) -> &DeviceMesh {
-        self.invocation.mesh()
-    }
-
-    /// Returns the effective PJRT compilation options that this program is compiled with.
-    #[inline]
-    pub fn compilation_options(&self) -> &CompilationOptions {
-        self.invocation.compilation_options()
-    }
-
-    /// Returns the default donation flag of each public input.
-    #[inline]
-    pub fn donation_flags(&self) -> &[bool] {
-        self.invocation.donation_flags()
-    }
-
     /// Returns, for each public input, whether lowering ignored its requested donation, or an empty slice when no
     /// public input was donated. Both an explicit alias and a buffer offered to XLA for compiler-chosen sharding or
     /// layout count as usable. Refer to [`MlirProgram::unusable_donations`] for eligibility and to
-    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused) for how unused inputs retain an executable slot.
+    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused) for how unused inputs retain
+    /// an executable slot.
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
         self.program.unusable_donations()
+    }
+
+    /// Returns the [`InvocationMetadata`] of this [`LoweredProgram`], including the public output types, runtime
+    /// requirements, target mesh, compilation options, and public input donation flags.
+    #[inline]
+    pub fn invocation(&self) -> &InvocationMetadata {
+        &self.invocation
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -164,7 +139,7 @@ impl LoweredProgram {
     /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
     /// data type) has the sharding of its declared type, or replication when its type records none.
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
-        let invocation = &self.invocation;
+        let invocation = self.invocation();
         invocation.input_shardings().split_off(invocation.capture_count())
     }
 
@@ -173,10 +148,10 @@ impl LoweredProgram {
     /// program reports the placement that the compiler chose for such an output (refer to
     /// [`CompiledProgram::output_shardings`]).
     pub fn output_shardings(&self) -> Vec<Option<Sharding>> {
-        let invocation = &self.invocation;
+        let invocation = self.invocation();
         invocation.output_shardings()[..invocation.output_count()]
             .iter()
-            .zip(self.open_outputs())
+            .zip(invocation.open_outputs().unwrap())
             .map(|(sharding, is_open)| (!is_open).then(|| sharding.clone()))
             .collect()
     }
@@ -187,21 +162,8 @@ impl LoweredProgram {
         &self.session_constants
     }
 
-    /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
-    /// placement over them, as JAX does for outputs without `out_shardings`.
-    #[inline]
-    pub(crate) fn open_outputs(&self) -> &[bool] {
-        self.invocation.open_outputs().unwrap()
-    }
-
-    /// Returns the invocation contract of this lowering, which its compiled program retains.
-    #[inline]
-    pub(crate) fn invocation(&self) -> &InvocationMetadata {
-        &self.invocation
-    }
-
-    /// Returns the identity of the target and of the compiler that this program was lowered for, or [`None`] for a
-    /// program that is lowered for a device of another process.
+    /// Returns the identity of the target and of the compiler that this program was lowered for, or [`None`]
+    /// for a program that is lowered for a device of another process.
     #[inline]
     pub(crate) fn target_identity(&self) -> Option<&TargetIdentity> {
         self.target_identity.as_deref()
@@ -229,24 +191,28 @@ impl LoweredProgram {
 impl TypedProgram for LoweredProgram {
     type Type = Type;
 
-    // Core reads the public logical signature in the type universe of the domain, which excludes the hidden
-    // final state output suffix appended by reference discharge, like the inherent `output_types` function.
+    #[inline]
     fn input_count(&self) -> usize {
-        self.invocation.input_types.len()
+        self.invocation().input_types().len()
     }
 
+    #[inline]
     fn input_types(&self) -> Cow<'_, [Type]> {
-        Cow::Owned(self.invocation.input_types.iter().cloned().map(Into::into).collect())
+        Cow::Owned(self.invocation().input_types().iter().cloned().map(Into::into).collect())
     }
 
+    #[inline]
     fn output_count(&self) -> usize {
-        self.invocation.output_count
+        self.invocation().output_count()
     }
 
+    #[inline]
     fn output_types(&self) -> Cow<'_, [Type]> {
-        Cow::Owned(self.output_types().iter().cloned().map(Into::into).collect())
+        Cow::Owned(self.invocation().output_types().iter().cloned().map(Into::into).collect())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Loaded PJRT executable plus the metadata required to invoke it safely.
 ///
@@ -310,7 +276,7 @@ impl CompiledProgram {
         program.required_identity()?;
         Self::from_loaded_executable(
             executable,
-            InvocationMetadata { output_shardings, open_outputs: None, ..program.invocation.clone() },
+            InvocationMetadata { output_shardings, open_outputs: None, ..program.invocation().clone() },
             Arc::clone(program.target_identity.as_ref().unwrap()),
             Some(compilation_duration),
         )
@@ -340,7 +306,7 @@ impl CompiledProgram {
     /// identities can differ across lowerings of the same executable, and output assignment belongs to each request.
     /// When both already agree, returns the same shared program.
     pub(super) fn rebound_to(mut program: Arc<Self>, lowered: &LoweredProgram) -> Arc<Self> {
-        let lowered = &lowered.invocation;
+        let lowered = lowered.invocation();
         let compiled = &program.invocation;
         let same_inputs =
             Arc::ptr_eq(&compiled.input_types, &lowered.input_types) || compiled.input_types == lowered.input_types;
@@ -412,6 +378,13 @@ impl CompiledProgram {
         &self.executable
     }
 
+    /// Returns the [`InvocationMetadata`] of this [`CompiledProgram`], including its declared output types and the
+    /// shardings chosen by the executable. Use [`Self::output_types`] for output types with resolved layouts.
+    #[inline]
+    pub fn invocation(&self) -> &InvocationMetadata {
+        &self.invocation
+    }
+
     /// Returns the types of the flattened public outputs, including erased zero-space leaves. Each output that
     /// requested an automatic layout and has an executable buffer records the layout selected for that buffer.
     #[inline]
@@ -423,24 +396,6 @@ impl CompiledProgram {
     #[inline]
     pub(crate) fn all_output_types(&self) -> &[ArrayType] {
         self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation.all_output_types())
-    }
-
-    /// Returns the runtime contracts resolved against the invoking session on every call.
-    #[inline]
-    pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
-        self.invocation.runtime_requirements()
-    }
-
-    /// Returns the mesh the compiled program runs against.
-    #[inline]
-    pub fn mesh(&self) -> &DeviceMesh {
-        self.invocation.mesh()
-    }
-
-    /// Returns the effective PJRT compilation options that this program was compiled with.
-    #[inline]
-    pub fn compilation_options(&self) -> &CompilationOptions {
-        self.invocation.compilation_options()
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -457,18 +412,6 @@ impl CompiledProgram {
     #[inline]
     pub fn output_shardings(&self) -> &[Sharding] {
         &self.invocation.output_shardings()[..self.invocation.output_count()]
-    }
-
-    /// Returns whether the executable requires the host runtime assertion handler.
-    #[inline]
-    pub fn requires_assertion_handler(&self) -> bool {
-        self.invocation.boundary_mapping().requires_assertion_handler()
-    }
-
-    /// Returns the invocation contract of this program, with the output shardings that its executable resolved.
-    #[inline]
-    pub(crate) fn invocation(&self) -> &InvocationMetadata {
-        &self.invocation
     }
 
     /// Returns the identity of the target and of the compiler that this program was compiled for.
@@ -547,7 +490,7 @@ impl TypedProgram for CompiledProgram {
 /// A compiled artifact can also be loaded independently of its source, so StableHLO text and live constant bindings
 /// belong only to the lowering.
 #[derive(Clone, Debug)]
-pub(crate) struct InvocationMetadata {
+pub struct InvocationMetadata {
     /// Effective PJRT compilation options, including SPMD partition count.
     compilation_options: CompilationOptions,
 
@@ -693,7 +636,7 @@ impl InvocationMetadata {
 
     /// Returns the effective PJRT compilation options of the program.
     #[inline]
-    pub(crate) fn compilation_options(&self) -> &CompilationOptions {
+    pub fn compilation_options(&self) -> &CompilationOptions {
         &self.compilation_options
     }
 
@@ -703,10 +646,11 @@ impl InvocationMetadata {
         &self.input_types
     }
 
-    /// Returns the types of the flattened public outputs, including leaves of zero size erased from the executable
-    /// ABI but excluding the hidden final state output suffix appended by reference discharge.
+    /// Returns the declared types of the flattened public outputs, including leaves of zero size erased from the
+    /// executable ABI and excluding the hidden final state outputs appended by reference discharge. After compilation,
+    /// [`CompiledProgram::output_types`] reports the layouts the executable chose for automatic layout requests.
     #[inline]
-    pub(crate) fn output_types(&self) -> &[ArrayType] {
+    pub fn output_types(&self) -> &[ArrayType] {
         &self.output_types[..self.output_count]
     }
 
@@ -740,19 +684,19 @@ impl InvocationMetadata {
 
     /// Returns the mapping between the logical boundary of the program and the slots of its executable.
     #[inline]
-    pub(crate) fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
+    pub fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
         &self.boundary_mapping
     }
 
     /// Returns the runtime contracts that the invoking session must provide before compilation or execution.
     #[inline]
-    pub(crate) fn runtime_requirements(&self) -> &[RuntimeRequirement] {
+    pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
         &self.runtime_requirements
     }
 
     /// Returns the default donation flag of each public input.
     #[inline]
-    pub(crate) fn donation_flags(&self) -> &[bool] {
+    pub fn donation_flags(&self) -> &[bool] {
         &self.donation_flags
     }
 
@@ -823,7 +767,7 @@ impl InvocationMetadata {
 
     /// Returns the device mesh that the program is compiled for and executes on.
     #[inline]
-    pub(crate) fn mesh(&self) -> &DeviceMesh {
+    pub fn mesh(&self) -> &DeviceMesh {
         &self.mesh
     }
 
