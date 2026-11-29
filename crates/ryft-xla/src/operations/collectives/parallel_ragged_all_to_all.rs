@@ -174,7 +174,7 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
     /// The custom call therefore still writes disjoint regions while duplicate sends accumulate in the reduction. The
     /// native call has no batch dimensions, so the batch items of an operation with
     /// [`batch_dimension_count`](ParallelRaggedAllToAllOperation::batch_dimension_count) are first flattened into one
-    /// exchange (refer to [`ParallelRaggedAllToAllOperationLoweringExtension::lower_batched`] for more information).
+    /// exchange and reshapes the result back to the batched output.
     fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         lowering_context: &LoweringContext<'_, '_, '_, O>,
@@ -1449,26 +1449,28 @@ mod tests {
         let operand_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(rows)]));
         let metadata_type = ArrayType::new_static(DataType::I32, [2, 2]);
+        let input_types = [
+            operand_type,
+            ArrayType::new_static(DataType::F32, [2, 4]),
+            metadata_type.clone(),
+            metadata_type.clone(),
+            metadata_type.clone(),
+            metadata_type,
+        ];
         let mlir_context = MlirContext::new();
         let location = mlir_context.unknown_location();
-        let module = mlir_context.module(location).unwrap();
-        let mut block = module.body().unwrap();
-        // Only arity is checked on the incoming values before the input types are validated.
-        let input = ArrayType::scalar(DataType::F32).lower_f64_splat(0.0, &mut block, location.as_ref()).unwrap();
+        let argument_types =
+            input_types.each_ref().map(|r#type| (r#type.lower(&mlir_context, location).unwrap(), location));
+        let block = mlir_context.block(&argument_types);
+        let inputs = std::array::from_fn::<_, 6, _>(|index| block.argument(index).unwrap().as_ref());
+        let mut block = block.as_ref();
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         assert!(matches!(
             operation.lower_to_mlir(
                 &lowering_context,
-                &[input; 6],
-                &[
-                    operand_type,
-                    ArrayType::new_static(DataType::F32, [2, 4]),
-                    metadata_type.clone(),
-                    metadata_type.clone(),
-                    metadata_type.clone(),
-                    metadata_type,
-                ],
+                &inputs,
+                &input_types,
                 &mut block,
                 &mlir_context,
                 location.as_ref(),

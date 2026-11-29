@@ -1080,8 +1080,9 @@ mod tests {
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
         let operation = CumulativeOperation::new(0, CumulativeKind::LogSumExp);
         let types = [output_type];
-        operation.lower(&mut lowering_context, &[value], &types, &types)?;
+        let results = operation.lower(&mut lowering_context, &[value], &types, &types)?;
         let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(results, vec![operations.last().unwrap().result(0)?.as_ref()]);
         assert_eq!(
             operations
                 .iter()

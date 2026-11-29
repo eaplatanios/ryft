@@ -4625,7 +4625,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bitcast_to_mlir() {
+    fn test_convert_element_type_operation_lower_bitcast() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
@@ -4644,7 +4644,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bitcast_to_mlir_one_bit() {
+    fn test_convert_element_type_operation_lower_bitcast_one_bit() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
@@ -4665,7 +4665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bitcast_to_mlir_fp6() {
+    fn test_convert_element_type_operation_lower_bitcast_fp6() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
@@ -4701,7 +4701,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bitcast_to_mlir_unbounded_dimensions() {
+    fn test_convert_element_type_operation_lower_bitcast_unbounded_dimensions() {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("size", None)]));
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type.clone());

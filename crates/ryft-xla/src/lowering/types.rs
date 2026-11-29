@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, DataType, Dimension, DimensionError, Memory, ProgramError, Shape};
+use ryft_core::{ArrayType, DataType, Dimension, DimensionError, Layout, Memory, ProgramError, Shape};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::CustomCallApiVersion;
 use ryft_mlir::{
@@ -280,6 +282,20 @@ pub trait ArrayTypeLoweringExtension {
         location: LocationRef<'c, 't>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error>;
 
+    /// Constrains the layout of a statically shaped physical buffer to the layout of this type, before its runtime
+    /// dimensions are attached. A type without a layout leaves `value` unconstrained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::UnsupportedOperation`] for a strided layout, for a tiled layout with tiles, and for a
+    /// layout whose axes are not a permutation of the axes of this type.
+    fn lower_layout_constraint<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
+
     /// Restores the dynamic dimensions of this type on a value of its [`ArrayTypeExtension::physical_bound_type`].
     /// Each entry in `sources` identifies the value and axis that define the corresponding output dimension.
     fn restore_dynamic_dimensions<'b, 'c: 'b, 't: 'c>(
@@ -450,6 +466,60 @@ impl ArrayTypeLoweringExtension for ArrayType {
         Ok(masked.result(0)?.as_ref())
     }
 
+    fn lower_layout_constraint<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let Some(layout) = self.layout() else {
+            return Ok(value);
+        };
+
+        let Layout::Tiled(tiled) = layout else {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: "layout constraint".to_string(),
+                reason: format!("strided output layout `{layout}`"),
+            }));
+        };
+
+        if !tiled.tiles().is_empty() {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: "layout constraint".to_string(),
+                reason: format!("tiled output layout `{layout}`"),
+            }));
+        }
+
+        let axes = tiled.minor_to_major();
+        if axes.len() != self.rank()
+            || axes.iter().any(|axis| *axis >= self.rank())
+            || axes.iter().collect::<HashSet<_>>().len() != self.rank()
+        {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: "layout constraint".to_string(),
+                reason: format!("invalid output layout `{layout}` for type `{self}`"),
+            }));
+        }
+
+        // XLA recognizes this custom call as a physical layout constraint. Apply it to the allocation's static shape,
+        // because runtime extents are attached afterward, so the call needs no separate dynamic result shape arguments.
+        let constrained = block.append_operation(stable_hlo::custom_call(
+            &[value],
+            "LayoutConstraint",
+            false,
+            None,
+            stable_hlo::CustomCallApiVersion::Original,
+            &[],
+            Some(stable_hlo::CustomCallMemoryLayouts { operands: vec![axes.to_vec()], results: vec![axes.to_vec()] }),
+            &[],
+            None,
+            &[value.r#type()?],
+            location,
+        )?)?;
+
+        Ok(constrained.result(0)?.as_ref())
+    }
+
     fn restore_dynamic_dimensions<'b, 'c: 'b, 't: 'c>(
         &self,
         mut value: ValueRef<'b, 'c, 't>,
@@ -602,9 +672,13 @@ impl SplatValue {
 
 #[cfg(test)]
 mod tests {
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{DimensionBounds, DimensionType, Error as CoreError, ReferenceType};
+    use ryft_core::{
+        DimensionBounds, DimensionType, Error as CoreError, ReferenceType, StridedLayout, Tile, TileDimension,
+        TiledLayout,
+    };
 
     use crate::lowering::tests::{dynamic_dimension, test_vector_type};
 
@@ -978,6 +1052,56 @@ mod tests {
                  tensor<3xi1>, tensor<3xf32>",
             ],
         );
+    }
+
+    #[test]
+    fn test_array_type_lower_layout_constraint() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let array_type = ArrayType::new_static(DataType::F32, [2, 3]);
+        let module = context.module(location)?;
+        let mut block = module.body()?;
+        let input = array_type.lower_f64_splat(1.0, &mut block, location)?;
+
+        // A type without a layout leaves its value unconstrained.
+        assert_eq!(array_type.lower_layout_constraint(input, &mut block, location)?, input);
+        let column_major_type = array_type.clone().with_layout(Some(TiledLayout::new(vec![0, 1], Vec::new()).into()));
+        column_major_type.lower_layout_constraint(input, &mut block, location)?;
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+                  %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2x3xf32>
+                  %1 = stablehlo.custom_call @LayoutConstraint(%0) {operand_layouts = [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : (tensor<2x3xf32>) -> tensor<2x3xf32>
+                }
+            "},
+        );
+
+        // Only untiled permutations of the axes are expressible, so strided, tiled, and repeated axis layouts are
+        // rejected.
+        let strided_type = array_type.clone().with_layout(Some(StridedLayout::new(vec![12, 4]).into()));
+        assert!(matches!(
+            strided_type.lower_layout_constraint(input, &mut block, location),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "layout constraint" && reason == "strided output layout `strided{12,4}`",
+        ));
+        let tiled_type = array_type
+            .clone()
+            .with_layout(Some(TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(2)])]).into()));
+        assert!(matches!(
+            tiled_type.lower_layout_constraint(input, &mut block, location),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "layout constraint" && reason == "tiled output layout `tiled{1,0:T(2)}`",
+        ));
+        let invalid_permutation_type = array_type.with_layout(Some(TiledLayout::new(vec![0, 0], Vec::new()).into()));
+        assert!(matches!(
+            invalid_permutation_type.lower_layout_constraint(input, &mut block, location),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "layout constraint"
+                    && reason == "invalid output layout `tiled{0,0}` for type `f32[2, 3][layout=tiled{0,0}]`",
+        ));
+        Ok(())
     }
 
     #[test]

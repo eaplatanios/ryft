@@ -592,13 +592,14 @@ mod tests {
         Sharding, ShardingDimension, StaticShape, StridedLayout, Tile, TileDimension, TiledLayout, Typed, TypedProgram,
         batch, differentiate_at, shard_map,
     };
-    use ryft_mlir::{DialectHandle, Operation as MlirOperation, Value as MlirValue, WalkOrder, WalkResult};
+    use ryft_mlir::{DialectHandle, Location, Operation as MlirOperation, Value as MlirValue, WalkOrder, WalkResult};
     use ryft_pjrt::extensions::ffi::{
         FfiAttribute, FfiAttributes, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler,
         FfiHandlerTraits, FfiInput, FfiOutput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
     };
     use ryft_pjrt::{BufferType, Program};
 
+    use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
         MixedValue, ProgramBuilder, execute_mixed_program, static_sharded_array_type, test_matrix_type,
         unproject_plain_program,
@@ -2065,18 +2066,33 @@ mod tests {
     }
 
     #[test]
-    fn test_array_type_lower_custom_call_layout() {
+    fn test_custom_call_operation_lower_result_layouts() {
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location();
+        let module = mlir_context.module(location).unwrap();
+        let block = module.body().unwrap();
+        let mut context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
+
         // A type without a layout takes the default row-major layout, and a dense tiled layout keeps its own order.
-        assert_eq!(test_matrix_type(2, 3).lower_custom_call_layout().unwrap(), vec![1, 0]);
         let column_major_type =
             test_matrix_type(2, 3).with_layout(Some(TiledLayout::new(vec![0, 1], Vec::new()).into()));
-        assert_eq!(column_major_type.lower_custom_call_layout().unwrap(), vec![0, 1]);
+        let output_types = [test_matrix_type(2, 3), column_major_type];
+        CustomCallOperation::new("ryft.test.layouts", output_types.to_vec())
+            .lower(&mut context, &[], &[], &output_types)
+            .unwrap();
+        let call = block.operations().unwrap().next().unwrap().unwrap();
+        assert_eq!(
+            call.array_attribute("result_layouts").unwrap().to_string(),
+            "[dense<[1, 0]> : tensor<2xindex>, dense<[0, 1]> : tensor<2xindex>]",
+        );
 
         // StableHLO's custom call layouts are permutations, so they cannot repeat an axis or describe tiles.
         let invalid_permutation_type =
             test_matrix_type(2, 3).with_layout(Some(TiledLayout::new(vec![0, 0], Vec::new()).into()));
         assert!(matches!(
-            invalid_permutation_type.lower_custom_call_layout(),
+            CustomCallOperation::new("ryft.test.layouts", vec![invalid_permutation_type.clone()])
+                .lower(&mut context, &[], &[], &[invalid_permutation_type]),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`custom_call` with invalid array layout `tiled{0,0}` for rank-2 type \
                    `f32[2, 3][layout=tiled{0,0}]`",
@@ -2084,7 +2100,8 @@ mod tests {
         let tiled_type = test_matrix_type(2, 3)
             .with_layout(Some(TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(2)])]).into()));
         assert!(matches!(
-            tiled_type.lower_custom_call_layout(),
+            CustomCallOperation::new("ryft.test.layouts", vec![tiled_type.clone()])
+                .lower(&mut context, &[], &[], &[tiled_type]),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`custom_call` with tiled array layout `tiled{1,0:T(2)}`",
         ));

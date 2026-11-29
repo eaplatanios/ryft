@@ -112,12 +112,11 @@ pub(crate) fn build_reduce_body_region<'c, 't>(
 pub(crate) trait ReductionKindLoweringExtension {
     /// Lowers an [`ArrayOperation::Reduce`](ryft_core::ArrayOperation::Reduce) dispatch using the reduction kind's
     /// scalar combiner and identity. [`ReductionKind::Mean`] divides a sum by the reduced element count, while
-    /// [`ReductionKind::LogSumExp`] uses the guarded expansion shifted by the maximum in [`lower_log_sum_exp`].
+    /// [`ReductionKind::LogSumExp`] uses a guarded expansion shifted by the maximum.
     /// Floating-point extrema, including the maximum of that expansion, use the provided [`FloatExtremumForm`]. Callers
     /// that lower for a target obtain it from [`FloatExtremumForm::for_combiner`], and it has no effect on the other
     /// kinds. The [`FloatExtremumForm::TotalOrder`] extrema of the floating-point types that have [`TotalOrderKeys`]
-    /// reduce those keys instead of comparing in the combiner, as [`lower_total_order_extremum_reduce`]
-    /// describes.
+    /// reduce those keys with a single integer minimum or maximum so XLA can distribute the combiner.
     fn lower<'b, 'c: 'b, 't: 'c>(
         self,
         axes: &[usize],
@@ -461,7 +460,56 @@ pub(crate) fn build_reduction_identity_constant<'b, 'c: 'b, 't: 'c>(
         let complex = block.append_operation(stable_hlo::complex(real_value, imaginary_value, location)?)?;
         return Ok(complex.result(0).unwrap().as_ref());
     }
-    let attribute = build_reduction_identity_attribute(kind, element_type, scalar_tensor_type, mlir_context)?;
+    let attribute = if let Some((minimum, maximum)) = float_reduction_identity_bounds(element_type) {
+        let identity = match kind {
+            ReductionKind::Sum | ReductionKind::Mean if element_type != DataType::F8E8M0FNU => 0.0,
+            ReductionKind::Product => 1.0,
+            ReductionKind::Max => minimum,
+            ReductionKind::Min => maximum,
+            ReductionKind::Sum
+            | ReductionKind::Mean
+            | ReductionKind::LogSumExp
+            | ReductionKind::Any
+            | ReductionKind::All => {
+                return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                    data_type: element_type,
+                    context: format!("{kind} reduction identity"),
+                }));
+            }
+        };
+        element_type.lower_f64_splat_attribute(scalar_tensor_type, identity, mlir_context)?
+    } else if let Some((minimum, maximum)) = integer_reduction_identity_bounds(element_type) {
+        let identity = match kind {
+            ReductionKind::Sum | ReductionKind::Mean => 0,
+            ReductionKind::Product => 1,
+            ReductionKind::Max => minimum,
+            ReductionKind::Min => maximum,
+            ReductionKind::LogSumExp | ReductionKind::Any | ReductionKind::All => {
+                return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                    data_type: element_type,
+                    context: format!("{kind} reduction identity"),
+                }));
+            }
+        };
+        element_type.lower_i64_splat_attribute(scalar_tensor_type, identity, mlir_context)?
+    } else {
+        match (kind, element_type) {
+            (ReductionKind::Any | ReductionKind::Max, DataType::Boolean) => mlir_context
+                .dense_bool_elements_attribute(scalar_tensor_type, &[false])?
+                .cast::<DenseElementsAttributeRef>()
+                .unwrap(),
+            (ReductionKind::All | ReductionKind::Min, DataType::Boolean) => mlir_context
+                .dense_bool_elements_attribute(scalar_tensor_type, &[true])?
+                .cast::<DenseElementsAttributeRef>()
+                .unwrap(),
+            _ => {
+                return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                    data_type: element_type,
+                    context: format!("{kind} reduction identity"),
+                }));
+            }
+        }
+    };
     let result = block.append_operation(stable_hlo::constant(attribute, location)?)?;
     Ok(result.result(0).unwrap().as_ref())
 }
@@ -607,67 +655,6 @@ impl TotalOrderKeys {
     }
 }
 
-/// Builds a dense elements attribute holding the identity element of the given reduction kind at the given element
-/// type. `Sum` and `Mean` use zero, `Product` uses one, and `Max` and `Min` use the bounds returned by
-/// [`float_reduction_identity_bounds`] at float element types and the bounds returned by
-/// [`integer_reduction_identity_bounds`] at integer element types. Boolean `Any`/`Max` use `false`, while Boolean
-/// `All`/`Min` use `true`. Every other combination fails with [`LoweringError::UnsupportedDataType`].
-fn build_reduction_identity_attribute<'c, 't>(
-    kind: ReductionKind,
-    element_type: DataType,
-    tensor_type: TensorTypeRef<'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-) -> Result<DenseElementsAttributeRef<'c, 't>, Error> {
-    if let Some((minimum, maximum)) = float_reduction_identity_bounds(element_type) {
-        let identity = match kind {
-            ReductionKind::Sum | ReductionKind::Mean if element_type != DataType::F8E8M0FNU => 0.0,
-            ReductionKind::Product => 1.0,
-            ReductionKind::Max => minimum,
-            ReductionKind::Min => maximum,
-            ReductionKind::Sum
-            | ReductionKind::Mean
-            | ReductionKind::LogSumExp
-            | ReductionKind::Any
-            | ReductionKind::All => {
-                return Err(Error::Lowering(LoweringError::UnsupportedDataType {
-                    data_type: element_type,
-                    context: format!("{kind} reduction identity"),
-                }));
-            }
-        };
-        return element_type.lower_f64_splat_attribute(tensor_type, identity, mlir_context);
-    }
-    if let Some((minimum, maximum)) = integer_reduction_identity_bounds(element_type) {
-        let identity = match kind {
-            ReductionKind::Sum | ReductionKind::Mean => 0,
-            ReductionKind::Product => 1,
-            ReductionKind::Max => minimum,
-            ReductionKind::Min => maximum,
-            ReductionKind::LogSumExp | ReductionKind::Any | ReductionKind::All => {
-                return Err(Error::Lowering(LoweringError::UnsupportedDataType {
-                    data_type: element_type,
-                    context: format!("{kind} reduction identity"),
-                }));
-            }
-        };
-        return element_type.lower_i64_splat_attribute(tensor_type, identity, mlir_context);
-    }
-    match (kind, element_type) {
-        (ReductionKind::Any | ReductionKind::Max, DataType::Boolean) => Ok(mlir_context
-            .dense_bool_elements_attribute(tensor_type, &[false])?
-            .cast::<DenseElementsAttributeRef>()
-            .unwrap()),
-        (ReductionKind::All | ReductionKind::Min, DataType::Boolean) => Ok(mlir_context
-            .dense_bool_elements_attribute(tensor_type, &[true])?
-            .cast::<DenseElementsAttributeRef>()
-            .unwrap()),
-        _ => Err(Error::Lowering(LoweringError::UnsupportedDataType {
-            data_type: element_type,
-            context: format!("{kind} reduction identity"),
-        })),
-    }
-}
-
 /// Returns the `(maximum identity, minimum identity)` pair for the given floating-point data type. Formats with
 /// infinities use `(-inf, +inf)`, finite signed formats use their finite bounds, and [`DataType::F8E8M0FNU`] uses its
 /// smallest and largest positive powers of two. Returns `None` for non-floating-point data types.
@@ -732,9 +719,8 @@ fn has_distributable_combiner(kind: ReductionKind, element_type: DataType, form:
 /// Lowers an [`ArgMaxOperation`] when `maximize` is `true`, or an [`ArgMinOperation`] otherwise, along `axis` to a
 /// variadic `stablehlo.reduce` over the input and a `stablehlo.iota` of its indices along `axis`, returning the reduced
 /// indices. The reduction starts from the extremum identity of the input data type (i.e., the lowest value for
-/// `argmax` and the highest one for `argmin`) paired with index zero. Its comparator, which
-/// [`build_index_reduction_body_region`] builds, is commutative and associative, so that the result does not depend on
-/// the order in which XLA combines elements. Narrow floating-point inputs compare in `f32`, into which they convert
+/// `argmax` and the highest one for `argmin`) paired with index zero. Its comparator is commutative and associative,
+/// so that the result does not depend on the order in which XLA combines elements. Narrow floating-point inputs compare in `f32`, into which they convert
 /// exactly, including their NaNs and signed zeros. Signed one-bit inputs and indices use a signed byte carrier, because
 /// StableHLO treats `i1` as a predicate.
 ///
@@ -782,7 +768,8 @@ fn lower_index_reduction<'b, 'c: 'b, 't: 'c>(
         build_reduction_identity_constant(identity_kind, value_data_type, block, mlir_context, location)?;
     let scalar_index_type = ArrayType::scalar(index_data_type);
     let index_identity = scalar_index_type.lower_i64_splat(0, block, location)?;
-    // Reduce index/value pairs together so the combiner can break ties by index.
+    // NaNs outrank ordered values, while ties between NaNs or equivalent values pick the lower index.
+    // This gives the same first index even if XLA reorders the comparisons.
     let body = {
         let value_tensor_type = ArrayType::scalar(value_data_type).lower(mlir_context, location)?;
         let index_tensor_type = ArrayType::scalar(index_data_type).lower(mlir_context, location)?;

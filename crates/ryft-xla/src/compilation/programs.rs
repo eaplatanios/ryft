@@ -14,7 +14,7 @@ use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
 use crate::compilation::keys::canonical_boundary_types;
 use crate::compilation::options::FeedbackDirectedProfile;
-use crate::execution::{ExecutionPlan, validate_input_reduction};
+use crate::execution::{ProgramExecutionPlan, validate_input_reduction};
 use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
@@ -34,7 +34,7 @@ pub struct LoweredProgram {
     program: Arc<MlirProgram>,
 
     /// Invocation contract prior to native compilation.
-    invocation: ProgramInvocationMetadata,
+    invocation_metadata: ProgramInvocationMetadata,
 
     /// Binding for each session constant of the program in hidden input order, following the staged capture table.
     session_constants: Arc<[SessionConstantBinding]>,
@@ -51,17 +51,17 @@ impl LoweredProgram {
     #[inline]
     pub(crate) fn new(
         program: MlirProgram,
-        invocation: ProgramInvocationMetadata,
+        invocation_metadata: ProgramInvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
     ) -> Self {
-        Self { program: Arc::new(program), invocation, session_constants, target_identity: None }
+        Self { program: Arc::new(program), invocation_metadata, session_constants, target_identity: None }
     }
 
     /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
     /// that force a compilation mode which lowering would not select.
     #[inline]
     pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.invocation.compilation_options = compilation_options;
+        self.invocation_metadata.compilation_options = compilation_options;
         self
     }
 
@@ -71,12 +71,12 @@ impl LoweredProgram {
     /// the baseline executable.
     #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
-        self.invocation
+        self.invocation_metadata
             .compilation_options
             .executable_build_options
             .get_or_insert_with(ExecutableCompilationOptions::default)
             .fdo_profile = profile.bytes().to_vec();
-        self.invocation.compilation_options.profile_version = profile.version();
+        self.invocation_metadata.compilation_options.profile_version = profile.version();
         self
     }
 
@@ -89,7 +89,7 @@ impl LoweredProgram {
     /// program.
     #[inline]
     pub fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
-        self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
+        self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation_metadata.mesh())?));
         Ok(self)
     }
 
@@ -131,7 +131,7 @@ impl LoweredProgram {
     /// requirements, target mesh, compilation options, and public input donation flags.
     #[inline]
     pub fn invocation(&self) -> &ProgramInvocationMetadata {
-        &self.invocation
+        &self.invocation_metadata
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -229,24 +229,24 @@ pub struct CompiledProgram {
     executable: Arc<LoadedExecutable<'static>>,
 
     /// Invocation contract with output shardings resolved by the executable.
-    invocation: ProgramInvocationMetadata,
+    invocation_metadata: ProgramInvocationMetadata,
 
     /// Logical output types with the layouts chosen by this executable, including hidden outputs. Present only
     /// when an executable output requested an automatic layout.
     resolved_output_types: Option<Arc<[ArrayType]>>,
 
     /// Identity of the target and of the compiler that this program was compiled for.
-    identity: Arc<TargetIdentity>,
+    target_identity: Arc<TargetIdentity>,
 
     /// Wall-clock duration of the PJRT compilation request, if retained by the artifact.
     compilation_duration: Option<Duration>,
 
     /// Shared lazy analysis result, retaining both successful queries and their original failures.
-    analysis: Arc<OnceLock<Result<CompilationAnalysis, Error>>>,
+    compilation_analysis: Arc<OnceLock<Result<CompilationAnalysis, Error>>>,
 
     /// Execution metadata that does not depend on runtime values, computed once when the program is compiled or
     /// loaded.
-    plan: Arc<ExecutionPlan>,
+    execution_plan: Arc<ProgramExecutionPlan>,
 }
 
 impl CompiledProgram {
@@ -283,19 +283,19 @@ impl CompiledProgram {
     /// layouts from its physical ABI. The invocation retains the declared types for serialization and cache matching.
     pub(super) fn from_loaded_executable(
         executable: LoadedExecutable<'static>,
-        invocation: ProgramInvocationMetadata,
-        identity: Arc<TargetIdentity>,
+        invocation_metadata: ProgramInvocationMetadata,
+        target_identity: Arc<TargetIdentity>,
         compilation_duration: Option<Duration>,
     ) -> Result<Self, Error> {
-        let (plan, resolved_output_types) = ExecutionPlan::new(&executable, &invocation)?;
+        let (execution_plan, resolved_output_types) = ProgramExecutionPlan::new(&executable, &invocation_metadata)?;
         Ok(Self {
             executable: Arc::new(executable),
-            invocation,
+            invocation_metadata,
             resolved_output_types,
-            identity,
+            target_identity,
             compilation_duration,
-            analysis: Arc::new(OnceLock::new()),
-            plan: Arc::new(plan),
+            compilation_analysis: Arc::new(OnceLock::new()),
+            execution_plan: Arc::new(execution_plan),
         })
     }
 
@@ -304,7 +304,7 @@ impl CompiledProgram {
     /// When both already agree, returns the same shared program.
     pub(super) fn rebound_to(mut program: Arc<Self>, lowered: &LoweredProgram) -> Arc<Self> {
         let lowered = lowered.invocation();
-        let compiled = &program.invocation;
+        let compiled = &program.invocation_metadata;
         let same_inputs =
             Arc::ptr_eq(&compiled.input_types, &lowered.input_types) || compiled.input_types == lowered.input_types;
         let same_outputs =
@@ -320,7 +320,7 @@ impl CompiledProgram {
                     .map(|(declared, actual)| declared.clone().with_layout(actual.layout().cloned()))
                     .collect();
             }
-            let compiled = &mut program.invocation;
+            let compiled = &mut program.invocation_metadata;
             compiled.input_types = Arc::clone(&lowered.input_types);
             compiled.output_types = Arc::clone(&lowered.output_types);
             compiled.reference_states = Arc::clone(&lowered.reference_states);
@@ -343,13 +343,13 @@ impl CompiledProgram {
     pub(crate) fn with_platform_index(mut self, session: &Session, platform_index: i32) -> Result<Self, Error> {
         let incompatible =
             |reason: &str| Error::Compilation(CompilationError::IncompatibleExecutable { reason: reason.into() });
-        if self.invocation.boundary_mapping.platform_index_input_index().is_none() {
+        if self.invocation_metadata.boundary_mapping.platform_index_input_index().is_none() {
             return Err(incompatible("the executable takes no platform index"));
         }
-        let plan = Arc::into_inner(self.plan).ok_or_else(|| {
+        let plan = Arc::into_inner(self.execution_plan).ok_or_else(|| {
             incompatible("the execution plan of a shared compiled program cannot take a platform index")
         })?;
-        self.plan = Arc::new(plan.with_platform_index(session.client(), platform_index)?);
+        self.execution_plan = Arc::new(plan.with_platform_index(session.client(), platform_index)?);
         Ok(self)
     }
 
@@ -357,7 +357,7 @@ impl CompiledProgram {
     /// of execution admission that need no kernel compiler.
     #[cfg(test)]
     pub(crate) fn with_kernel_execution_facts(mut self, kernel_execution_facts: Option<Vec<u8>>) -> Self {
-        self.invocation.kernel_execution_facts = kernel_execution_facts;
+        self.invocation_metadata.kernel_execution_facts = kernel_execution_facts;
         self
     }
 
@@ -365,7 +365,7 @@ impl CompiledProgram {
     /// admission against a changed topology.
     #[cfg(test)]
     pub(crate) fn with_mesh(mut self, mesh: DeviceMesh) -> Self {
-        self.invocation.mesh = mesh;
+        self.invocation_metadata.mesh = mesh;
         self
     }
 
@@ -379,20 +379,20 @@ impl CompiledProgram {
     /// and the shardings chosen by the executable. Use [`Self::output_types`] for output types with resolved layouts.
     #[inline]
     pub fn invocation(&self) -> &ProgramInvocationMetadata {
-        &self.invocation
+        &self.invocation_metadata
     }
 
     /// Returns the types of the flattened public outputs, including erased zero-space leaves. Each output that
     /// requested an automatic layout and has an executable buffer records the layout selected for that buffer.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
-        &self.all_output_types()[..self.invocation.output_count()]
+        &self.all_output_types()[..self.invocation_metadata.output_count()]
     }
 
     /// Returns the resolved logical output types, including hidden final reference states.
     #[inline]
     pub(crate) fn all_output_types(&self) -> &[ArrayType] {
-        self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation.all_output_types())
+        self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation_metadata.all_output_types())
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -400,7 +400,7 @@ impl CompiledProgram {
     /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
     /// data type) has the sharding of its declared type, or replication when its type records none.
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
-        self.invocation.input_shardings().split_off(self.invocation.capture_count())
+        self.invocation_metadata.input_shardings().split_off(self.invocation_metadata.capture_count())
     }
 
     /// Returns the placement of each public output over all mesh axes, including the auto mesh axes that output types
@@ -408,19 +408,19 @@ impl CompiledProgram {
     /// final reference states are excluded.
     #[inline]
     pub fn output_shardings(&self) -> &[Sharding] {
-        &self.invocation.output_shardings()[..self.invocation.output_count()]
+        &self.invocation_metadata.output_shardings()[..self.invocation_metadata.output_count()]
     }
 
     /// Returns the identity of the target and of the compiler that this program was compiled for.
     #[inline]
-    pub(crate) fn identity(&self) -> &TargetIdentity {
-        &self.identity
+    pub(crate) fn target_identity(&self) -> &TargetIdentity {
+        &self.target_identity
     }
 
     /// Returns the execution metadata that was derived once when this program was compiled or loaded.
     #[inline]
-    pub(crate) fn plan(&self) -> &ExecutionPlan {
-        &self.plan
+    pub(crate) fn execution_plan(&self) -> &ProgramExecutionPlan {
+        &self.execution_plan
     }
 
     /// Returns the wall-clock duration of the PJRT compilation request, if retained by the artifact.
@@ -431,8 +431,8 @@ impl CompiledProgram {
 
     /// Returns the shared lazy analysis result, retaining both successful queries and their original failures.
     #[inline]
-    pub(super) fn analysis(&self) -> &Arc<OnceLock<Result<CompilationAnalysis, Error>>> {
-        &self.analysis
+    pub(super) fn compilation_analysis(&self) -> &Arc<OnceLock<Result<CompilationAnalysis, Error>>> {
+        &self.compilation_analysis
     }
 
     /// Returns the backend's optimized program only when explicitly requested.
@@ -443,7 +443,7 @@ impl CompiledProgram {
     /// Returns whether this executable requires a stateful reference invocation boundary.
     #[inline]
     pub(crate) fn requires_stateful_call(&self) -> bool {
-        !self.invocation.reference_states.is_empty()
+        !self.invocation_metadata.reference_states.is_empty()
     }
 
     /// Returns whether this executable has no captures, needs no stateful call, and has a public boundary that matches
@@ -451,9 +451,9 @@ impl CompiledProgram {
     pub(crate) fn matches_stateless_signature(&self, inputs: &[ArrayType], outputs: &[ArrayType]) -> bool {
         // An independently loaded executable recreates its dimension variables, and `ArrayType` equality compares
         // their identities, so boundaries that are not equal are compared through their canonical encoding.
-        let input_types = self.invocation.input_types.as_ref();
-        let output_types = self.invocation.output_types();
-        self.invocation.capture_count == 0
+        let input_types = self.invocation_metadata.input_types.as_ref();
+        let output_types = self.invocation_metadata.output_types();
+        self.invocation_metadata.capture_count == 0
             && !self.requires_stateful_call()
             && ((input_types == inputs && output_types == outputs)
                 || canonical_boundary_types(input_types, output_types) == canonical_boundary_types(inputs, outputs))
@@ -466,15 +466,15 @@ impl TypedProgram for CompiledProgram {
     // Core reads the public logical signature in the type universe of the domain, which excludes the hidden
     // final state output suffix appended by reference discharge, like the inherent `output_types` function.
     fn input_count(&self) -> usize {
-        self.invocation.input_types.len()
+        self.invocation_metadata.input_types.len()
     }
 
     fn input_types(&self) -> Cow<'_, [Type]> {
-        Cow::Owned(self.invocation.input_types.iter().cloned().map(Into::into).collect())
+        Cow::Owned(self.invocation_metadata.input_types.iter().cloned().map(Into::into).collect())
     }
 
     fn output_count(&self) -> usize {
-        self.invocation.output_count
+        self.invocation_metadata.output_count
     }
 
     fn output_types(&self) -> Cow<'_, [Type]> {
@@ -1001,7 +1001,7 @@ pub(crate) struct RemoteEagerProgram {
 impl RemoteEagerProgram {
     /// Builds a description using the same invocation contract that the owner compiles.
     pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
-        let program = &lowered.invocation;
+        let program = lowered.invocation();
         let boundary_mapping = &program.boundary_mapping;
         let output_types = &program.output_types[..program.output_count];
         if boundary_mapping.has_effects() || output_types.iter().any(|r#type| r#type.static_shape().is_none()) {

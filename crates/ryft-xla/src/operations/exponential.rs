@@ -64,13 +64,65 @@ impl LowerableOperation for ExpM1Operation<ArrayType> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
         let output_type = &output_types[0];
         if output_type.data_type().is_complex() {
-            return Ok(vec![lower_complex_exp_m1(
-                input,
-                output_type,
-                self.accuracy().lower(),
-                &mut context.block(),
-                context.location(),
-            )?]);
+            // Computes the complex exponential minus one with a real component that resists cancellation near zero.
+            let accuracy = self.accuracy().lower();
+            let block = &mut context.block();
+            let location = context.location();
+            let exponential = lower_complex_exp(input, output_type, accuracy, block, location)?;
+            let exponential_real =
+                block.append_operation(stable_hlo::real(exponential, location)?)?.result(0)?.as_ref();
+            let imaginary = block.append_operation(stable_hlo::imag(exponential, location)?)?.result(0)?.as_ref();
+            let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
+            let phase = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
+            let part_type = complex_component_type(output_type);
+
+            let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
+
+            let zero = splat(0.0)?;
+            let half = splat(0.5)?;
+            let one = splat(1.0)?;
+            let two = splat(2.0)?;
+            let tiny = splat(2f64.powi(if part_type.data_type() == DataType::F32 { -76 } else { -538 }))?;
+
+            // `exp(a) cos(b) - 1 = expm1(a) cos(b) - 2 sin²(b/2)`. This retains the small real correction even when
+            // `cos(b)` rounds to one. Away from zero the exponential already has the correct component scaling.
+            let expm1 = block
+                .append_operation(stable_hlo::exponential_minus_one(real, accuracy, location)?)?
+                .result(0)?
+                .as_ref();
+            let cosine = block.append_operation(stable_hlo::cosine(phase, accuracy, location)?)?.result(0)?.as_ref();
+            let half_phase = block.append_operation(stable_hlo::multiply(phase, half, location)?)?.result(0)?.as_ref();
+            let sine = block.append_operation(stable_hlo::sine(half_phase, accuracy, location)?)?.result(0)?.as_ref();
+            let sine_squared = block.append_operation(stable_hlo::multiply(sine, sine, location)?)?.result(0)?.as_ref();
+            let correction =
+                block.append_operation(stable_hlo::multiply(two, sine_squared, location)?)?.result(0)?.as_ref();
+            let product = block.append_operation(stable_hlo::multiply(expm1, cosine, location)?)?.result(0)?.as_ref();
+            let small =
+                block.append_operation(stable_hlo::subtract(product, correction, location)?)?.result(0)?.as_ref();
+            let ordinary =
+                block.append_operation(stable_hlo::subtract(exponential_real, one, location)?)?.result(0)?.as_ref();
+            let magnitude = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
+            let near_zero = ComparisonDirection::LessThanOrEqual.lower_comparison(magnitude, half, block, location)?;
+            let result = block
+                .append_operation(stable_hlo::select(near_zero, small, ordinary, location)?)?
+                .result(0)?
+                .as_ref();
+
+            // On the real axis the scalar primitive also avoids rounding `exp(real)` before subtracting one.
+            let real_axis = ComparisonDirection::Equal.lower_comparison(phase, zero, block, location)?;
+            let result =
+                block.append_operation(stable_hlo::select(real_axis, expm1, result, location)?)?.result(0)?.as_ref();
+            let result = block.append_operation(stable_hlo::complex(result, imaginary, location)?)?.result(0)?.as_ref();
+
+            // Here `|exp(z) - 1 - z| ≤ |z|² exp(|z|) / 2` is less than half the smallest subnormal. Returning `z` keeps
+            // the bits of both components, even if arithmetic on them would flush to zero.
+            let abs_phase = block.append_operation(stable_hlo::abs(phase, location)?)?.result(0)?.as_ref();
+            let largest =
+                block.append_operation(stable_hlo::maximum(magnitude, abs_phase, location)?)?.result(0)?.as_ref();
+            let linear = ComparisonDirection::LessThanOrEqual.lower_comparison(largest, tiny, block, location)?;
+            return Ok(vec![
+                block.append_operation(stable_hlo::select(linear, input, result, location)?)?.result(0)?.as_ref(),
+            ]);
         }
 
         // `BF16` `exp_m1` retains tiny inputs in `F32`, and its negative tail rounds to -1.
@@ -97,13 +149,55 @@ impl LowerableOperation for LogOperation<ArrayType> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
         let output_type = &output_types[0];
         if output_type.data_type().is_complex() {
-            return Ok(vec![lower_complex_log(
-                input,
-                output_type,
-                self.accuracy().lower(),
-                &mut context.block(),
-                context.location(),
-            )?]);
+            // Lowers the principal complex logarithm. When the larger coordinate magnitude is at least one half, the
+            // `log1p` of its displacement from one retains near-unit perturbations and avoids overflow of a large norm.
+            let accuracy = self.accuracy().lower();
+            let block = &mut context.block();
+            let location = context.location();
+            let (logarithm, [abs_real, abs_imaginary, largest]) =
+                lower_scaled_complex_log(input, output_type, accuracy, block, location)?;
+            let magnitude = block.append_operation(stable_hlo::real(logarithm, location)?)?.result(0)?.as_ref();
+            let angle = block.append_operation(stable_hlo::imag(logarithm, location)?)?.result(0)?.as_ref();
+            let part_type = complex_component_type(output_type);
+            let mut splat = |value| lower_float_splat_like(value, largest, &part_type, block, location);
+            let one = splat(1.0)?;
+            let half = splat(0.5)?;
+            let infinity = splat(f64::INFINITY)?;
+            let smallest =
+                block.append_operation(stable_hlo::minimum(abs_real, abs_imaginary, location)?)?.result(0)?.as_ref();
+            let delta = block.append_operation(stable_hlo::subtract(largest, one, location)?)?.result(0)?.as_ref();
+            let relative = block.append_operation(stable_hlo::complex(delta, smallest, location)?)?.result(0)?.as_ref();
+            let relative =
+                block.append_operation(stable_hlo::log_plus_one(relative, accuracy, location)?)?.result(0)?.as_ref();
+            let relative_magnitude = block.append_operation(stable_hlo::real(relative, location)?)?.result(0)?.as_ref();
+            let use_relative =
+                ComparisonDirection::GreaterThanOrEqual.lower_comparison(largest, half, block, location)?;
+            let magnitude = block
+                .append_operation(stable_hlo::select(use_relative, relative_magnitude, magnitude, location)?)?
+                .result(0)?
+                .as_ref();
+
+            // The modulus is infinite even when the other component is NaN. The phase keeps its native NaN
+            // in that case.
+            let undefined_phase = ComparisonDirection::NotEqual.lower_comparison(angle, angle, block, location)?;
+            let magnitude = block
+                .append_operation(stable_hlo::select(undefined_phase, angle, magnitude, location)?)?
+                .result(0)?
+                .as_ref();
+            let real_infinite = ComparisonDirection::Equal.lower_comparison(abs_real, infinity, block, location)?;
+            let imaginary_infinite =
+                ComparisonDirection::Equal.lower_comparison(abs_imaginary, infinity, block, location)?;
+            let infinite = block
+                .append_operation(stable_hlo::or(real_infinite, imaginary_infinite, location)?)?
+                .result(0)?
+                .as_ref();
+            let magnitude = block
+                .append_operation(stable_hlo::select(infinite, infinity, magnitude, location)?)?
+                .result(0)?
+                .as_ref();
+            return Ok(vec![
+                block.append_operation(stable_hlo::complex(magnitude, angle, location)?)?.result(0)?.as_ref(),
+            ]);
         }
 
         if matches!(output_type.data_type(), DataType::F32 | DataType::F64) {
@@ -134,13 +228,74 @@ impl LowerableOperation for Ln1pOperation<ArrayType> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
         let output_type = &output_types[0];
         if output_type.data_type().is_complex() {
-            return Ok(vec![lower_complex_ln_1p(
-                input,
-                output_type,
-                self.accuracy().lower(),
-                &mut context.block(),
-                context.location(),
-            )?]);
+            // Lowers the principal complex logarithm of one plus the input. The native `log1p` retains small
+            // perturbations of the unit circle. Near its branch point, take the logarithm of the shifted coordinates
+            // to avoid squaring a tiny distance to `-1` before taking its logarithm.
+            let accuracy = self.accuracy().lower();
+            let block = &mut context.block();
+            let location = context.location();
+            let part_type = complex_component_type(output_type);
+            let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
+            let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
+            let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
+            let one = splat(1.0)?;
+            let half = splat(0.5)?;
+            let minimum = splat(if part_type.data_type() == DataType::F32 {
+                f64::from(f32::MIN_POSITIVE)
+            } else {
+                f64::MIN_POSITIVE
+            })?;
+            let nan = splat(f64::NAN)?;
+            let negative_zero = splat(-0.0)?;
+            let shifted_real = block.append_operation(stable_hlo::add(real, one, location)?)?.result(0)?.as_ref();
+            let shifted =
+                block.append_operation(stable_hlo::complex(shifted_real, imaginary, location)?)?.result(0)?.as_ref();
+            let (branch_log, [_, abs_imaginary, distance]) =
+                lower_scaled_complex_log(shifted, output_type, accuracy, block, location)?;
+            let native =
+                block.append_operation(stable_hlo::log_plus_one(input, accuracy, location)?)?.result(0)?.as_ref();
+            let abs_real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
+            let branch = ComparisonDirection::LessThan.lower_comparison(distance, half, block, location)?;
+            let result = block
+                .append_operation(stable_hlo::select(branch, branch_log, native, location)?)?
+                .result(0)?
+                .as_ref();
+
+            // For subnormal coordinates the quadratic terms round to zero. The log norm at a purely imaginary
+            // displacement rounds to positive zero. Match the exact bits of negative zero to preserve subnormal
+            // real parts.
+            let largest =
+                block.append_operation(stable_hlo::maximum(abs_real, abs_imaginary, location)?)?.result(0)?.as_ref();
+            let tiny = ComparisonDirection::LessThan.lower_comparison(largest, minimum, block, location)?;
+            let bits_data_type = if part_type.data_type() == DataType::F32 { DataType::U32 } else { DataType::U64 };
+            let bits_tensor = part_type.with_data_type(bits_data_type).lower(block.context(), location)?;
+            let mut bits = |value| -> Result<_, Error> {
+                Ok(block
+                    .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
+                    .result(0)?
+                    .as_ref())
+            };
+            let real_bits = bits(real)?;
+            let negative_zero_bits = bits(negative_zero)?;
+            let negative_zero_real =
+                ComparisonDirection::Equal.lower_comparison(real_bits, negative_zero_bits, block, location)?;
+            let tiny_real = block
+                .append_operation(stable_hlo::select(negative_zero_real, abs_real, real, location)?)?
+                .result(0)?
+                .as_ref();
+            let tiny_value =
+                block.append_operation(stable_hlo::complex(tiny_real, imaginary, location)?)?.result(0)?.as_ref();
+            let result =
+                block.append_operation(stable_hlo::select(tiny, tiny_value, result, location)?)?.result(0)?.as_ref();
+            let real_nan = ComparisonDirection::NotEqual.lower_comparison(real, real, block, location)?;
+            let imaginary_nan =
+                ComparisonDirection::NotEqual.lower_comparison(imaginary, imaginary, block, location)?;
+            let has_nan =
+                block.append_operation(stable_hlo::or(real_nan, imaginary_nan, location)?)?.result(0)?.as_ref();
+            let nan = block.append_operation(stable_hlo::complex(nan, nan, location)?)?.result(0)?.as_ref();
+            return Ok(vec![
+                block.append_operation(stable_hlo::select(has_nan, nan, result, location)?)?.result(0)?.as_ref(),
+            ]);
         }
 
         if matches!(output_type.data_type(), DataType::F32 | DataType::F64) {
@@ -206,7 +361,95 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
         let block = &mut context.block();
         let accuracy = self.accuracy().lower();
         if data_type.is_complex() {
-            return Ok(vec![lower_complex_logistic(input, output_type, accuracy, block, location)?]);
+            // Use (1 - t)² + 4t cos²(y/2), with t = exp(-|x|), as the squared denominator.
+            // This preserves the distance to a pole even when cos(y) rounds to minus one.
+            let part_type = complex_component_type(output_type);
+            let x = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
+            let y = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
+            let zero = lower_float_splat_like(0.0, x, &part_type, block, location)?;
+            let half = lower_float_splat_like(0.5, x, &part_type, block, location)?;
+            let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(x, zero, block, location)?;
+            let absolute = block.append_operation(stable_hlo::abs(x, location)?)?.result(0)?.as_ref();
+            let negative = block.append_operation(stable_hlo::negate(absolute, location)?)?.result(0)?.as_ref();
+            let t = lower_real_exponential(negative, &part_type, accuracy, block, location)?;
+            let exp_m1 = block
+                .append_operation(stable_hlo::exponential_minus_one(negative, accuracy, location)?)?
+                .result(0)?
+                .as_ref();
+            let one_minus_t = block.append_operation(stable_hlo::negate(exp_m1, location)?)?.result(0)?.as_ref();
+            let half_y = block.append_operation(stable_hlo::multiply(y, half, location)?)?.result(0)?.as_ref();
+            let cos_half = block.append_operation(stable_hlo::cosine(half_y, accuracy, location)?)?.result(0)?.as_ref();
+            let twice_cos_half =
+                block.append_operation(stable_hlo::add(cos_half, cos_half, location)?)?.result(0)?.as_ref();
+            let phase = block
+                .append_operation(stable_hlo::multiply(twice_cos_half, cos_half, location)?)?
+                .result(0)?
+                .as_ref();
+            let weighted_phase = block.append_operation(stable_hlo::multiply(t, phase, location)?)?.result(0)?.as_ref();
+            let twice_phase = block
+                .append_operation(stable_hlo::add(weighted_phase, weighted_phase, location)?)?
+                .result(0)?
+                .as_ref();
+            let square = block
+                .append_operation(stable_hlo::multiply(one_minus_t, one_minus_t, location)?)?
+                .result(0)?
+                .as_ref();
+            let denominator =
+                block.append_operation(stable_hlo::add(square, twice_phase, location)?)?.result(0)?.as_ref();
+
+            // For `x >= 0` the real numerator is `1 + t cos(y) = (1 - t) + 2t cos²(y/2)`. For `x < 0` it is
+            // `t(t + cos(y))`. Near a pole, evaluate `t + cos(y)` as `2 cos²(y/2) - (1 - t)` to retain both
+            // small terms.
+            let positive =
+                block.append_operation(stable_hlo::add(one_minus_t, weighted_phase, location)?)?.result(0)?.as_ref();
+            let cosine = block.append_operation(stable_hlo::cosine(y, accuracy, location)?)?.result(0)?.as_ref();
+            let minus_half = block.append_operation(stable_hlo::negate(half, location)?)?.result(0)?.as_ref();
+            let near_pole = ComparisonDirection::LessThan.lower_comparison(cosine, minus_half, block, location)?;
+            let direct = block.append_operation(stable_hlo::add(t, cosine, location)?)?.result(0)?.as_ref();
+            let corrected =
+                block.append_operation(stable_hlo::subtract(phase, one_minus_t, location)?)?.result(0)?.as_ref();
+            let factor = block
+                .append_operation(stable_hlo::select(near_pole, corrected, direct, location)?)?
+                .result(0)?
+                .as_ref();
+            let negative = block.append_operation(stable_hlo::multiply(t, factor, location)?)?.result(0)?.as_ref();
+            let real = block
+                .append_operation(stable_hlo::select(nonnegative, positive, negative, location)?)?
+                .result(0)?
+                .as_ref();
+            let sine = block.append_operation(stable_hlo::sine(y, accuracy, location)?)?.result(0)?.as_ref();
+            let imaginary = block.append_operation(stable_hlo::multiply(t, sine, location)?)?.result(0)?.as_ref();
+            let real = block.append_operation(stable_hlo::divide(real, denominator, location)?)?.result(0)?.as_ref();
+            let imaginary =
+                block.append_operation(stable_hlo::divide(imaginary, denominator, location)?)?.result(0)?.as_ref();
+            let result = block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref();
+
+            // On the real axis, once `1 + t` rounds to one the quotient is exactly its numerator. Return the amplitude
+            // directly so the complex arithmetic cannot flush its subnormal bits. Total-order equality on `|y|`
+            // distinguishes an exact zero from a subnormal phase, and copying `y` retains the sign of either zero.
+            let one = lower_float_splat_like(1.0, x, &part_type, block, location)?;
+            let one_plus_t = block.append_operation(stable_hlo::add(one, t, location)?)?.result(0)?.as_ref();
+            let unit = ComparisonDirection::Equal.lower_comparison(one_plus_t, one, block, location)?;
+            let abs_y = block.append_operation(stable_hlo::abs(y, location)?)?.result(0)?.as_ref();
+            let on_axis = block
+                .append_operation(stable_hlo::compare(
+                    abs_y,
+                    zero,
+                    stable_hlo::ComparisonDirection::Equal,
+                    stable_hlo::ComparisonType::TotalOrder,
+                    location,
+                )?)?
+                .result(0)?
+                .as_ref();
+            let tail = block.append_operation(stable_hlo::and(unit, on_axis, location)?)?.result(0)?.as_ref();
+            let real = block.append_operation(stable_hlo::select(nonnegative, one, t, location)?)?.result(0)?.as_ref();
+            let axis_result = block.append_operation(stable_hlo::complex(real, y, location)?)?.result(0)?.as_ref();
+            return Ok(vec![
+                block
+                    .append_operation(stable_hlo::select(tail, axis_result, result, location)?)?
+                    .result(0)?
+                    .as_ref(),
+            ]);
         }
 
         // Widen narrow inputs for the entire sigmoid. `BF16` needs the `F64` exponent range here so an `F32`
@@ -450,63 +693,6 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     Ok(block.append_operation(stable_hlo::complex(real_output, imaginary, location)?)?.result(0)?.as_ref())
 }
 
-/// Computes the complex exponential minus one with a real component that resists cancellation near zero.
-fn lower_complex_exp_m1<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    accuracy: Accuracy,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let exponential = lower_complex_exp(input, output_type, accuracy, block, location)?;
-    let exponential_real = block.append_operation(stable_hlo::real(exponential, location)?)?.result(0)?.as_ref();
-    let imaginary = block.append_operation(stable_hlo::imag(exponential, location)?)?.result(0)?.as_ref();
-    let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
-    let phase = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let part_type = complex_component_type(output_type);
-
-    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
-
-    let zero = splat(0.0)?;
-    let half = splat(0.5)?;
-    let one = splat(1.0)?;
-    let two = splat(2.0)?;
-    let tiny = splat(2f64.powi(if part_type.data_type() == DataType::F32 { -76 } else { -538 }))?;
-
-    // `exp(a) cos(b) - 1 = expm1(a) cos(b) - 2 sin²(b/2)`. This retains the small real correction even when `cos(b)`
-    // rounds to one. Away from zero the exponential already has the correct component scaling.
-    let expm1 = block
-        .append_operation(stable_hlo::exponential_minus_one(real, accuracy, location)?)?
-        .result(0)?
-        .as_ref();
-    let cosine = block.append_operation(stable_hlo::cosine(phase, accuracy, location)?)?.result(0)?.as_ref();
-    let half_phase = block.append_operation(stable_hlo::multiply(phase, half, location)?)?.result(0)?.as_ref();
-    let sine = block.append_operation(stable_hlo::sine(half_phase, accuracy, location)?)?.result(0)?.as_ref();
-    let sine_squared = block.append_operation(stable_hlo::multiply(sine, sine, location)?)?.result(0)?.as_ref();
-    let correction = block.append_operation(stable_hlo::multiply(two, sine_squared, location)?)?.result(0)?.as_ref();
-    let product = block.append_operation(stable_hlo::multiply(expm1, cosine, location)?)?.result(0)?.as_ref();
-    let small = block.append_operation(stable_hlo::subtract(product, correction, location)?)?.result(0)?.as_ref();
-    let ordinary = block.append_operation(stable_hlo::subtract(exponential_real, one, location)?)?.result(0)?.as_ref();
-    let magnitude = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
-    let near_zero = ComparisonDirection::LessThanOrEqual.lower_comparison(magnitude, half, block, location)?;
-    let result = block
-        .append_operation(stable_hlo::select(near_zero, small, ordinary, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // On the real axis the scalar primitive also avoids rounding `exp(real)` before subtracting one.
-    let real_axis = ComparisonDirection::Equal.lower_comparison(phase, zero, block, location)?;
-    let result = block.append_operation(stable_hlo::select(real_axis, expm1, result, location)?)?.result(0)?.as_ref();
-    let result = block.append_operation(stable_hlo::complex(result, imaginary, location)?)?.result(0)?.as_ref();
-
-    // Here `|exp(z) - 1 - z| ≤ |z|² exp(|z|) / 2` is less than half the smallest subnormal. Returning `z` keeps the
-    // bits of both components, even if arithmetic on them would flush to zero.
-    let abs_phase = block.append_operation(stable_hlo::abs(phase, location)?)?.result(0)?.as_ref();
-    let largest = block.append_operation(stable_hlo::maximum(magnitude, abs_phase, location)?)?.result(0)?.as_ref();
-    let linear = ComparisonDirection::LessThanOrEqual.lower_comparison(largest, tiny, block, location)?;
-    Ok(block.append_operation(stable_hlo::select(linear, input, result, location)?)?.result(0)?.as_ref())
-}
-
 /// Evaluates `log` or `log1p` on an `F32` or `F64` tensor, including when XLA flushes subnormal arithmetic inputs.
 fn lower_real_logarithm<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
@@ -555,54 +741,6 @@ fn lower_real_logarithm<'b, 'c: 'b, 't: 'c>(
         .append_operation(stable_hlo::select(small, corrected, logarithm, location)?)?
         .result(0)?
         .as_ref())
-}
-
-/// Lowers the principal complex logarithm. When the larger coordinate magnitude is at least one half, the `log1p` of
-/// its displacement from one retains near-unit perturbations and avoids overflow of a large norm.
-fn lower_complex_log<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    accuracy: Accuracy,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (logarithm, [abs_real, abs_imaginary, largest]) =
-        lower_scaled_complex_log(input, output_type, accuracy, block, location)?;
-    let magnitude = block.append_operation(stable_hlo::real(logarithm, location)?)?.result(0)?.as_ref();
-    let angle = block.append_operation(stable_hlo::imag(logarithm, location)?)?.result(0)?.as_ref();
-    let part_type = complex_component_type(output_type);
-    let mut splat = |value| lower_float_splat_like(value, largest, &part_type, block, location);
-    let one = splat(1.0)?;
-    let half = splat(0.5)?;
-    let infinity = splat(f64::INFINITY)?;
-    let smallest = block.append_operation(stable_hlo::minimum(abs_real, abs_imaginary, location)?)?.result(0)?.as_ref();
-    let delta = block.append_operation(stable_hlo::subtract(largest, one, location)?)?.result(0)?.as_ref();
-    let relative = block.append_operation(stable_hlo::complex(delta, smallest, location)?)?.result(0)?.as_ref();
-    let relative = block.append_operation(stable_hlo::log_plus_one(relative, accuracy, location)?)?.result(0)?.as_ref();
-    let relative_magnitude = block.append_operation(stable_hlo::real(relative, location)?)?.result(0)?.as_ref();
-    let use_relative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(largest, half, block, location)?;
-    let magnitude = block
-        .append_operation(stable_hlo::select(use_relative, relative_magnitude, magnitude, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // The modulus is infinite even when the other component is NaN. The phase keeps its native NaN in that case.
-    let undefined_phase = ComparisonDirection::NotEqual.lower_comparison(angle, angle, block, location)?;
-    let magnitude = block
-        .append_operation(stable_hlo::select(undefined_phase, angle, magnitude, location)?)?
-        .result(0)?
-        .as_ref();
-    let real_infinite = ComparisonDirection::Equal.lower_comparison(abs_real, infinity, block, location)?;
-    let imaginary_infinite = ComparisonDirection::Equal.lower_comparison(abs_imaginary, infinity, block, location)?;
-    let infinite = block
-        .append_operation(stable_hlo::or(real_infinite, imaginary_infinite, location)?)?
-        .result(0)?
-        .as_ref();
-    let magnitude = block
-        .append_operation(stable_hlo::select(infinite, infinity, magnitude, location)?)?
-        .result(0)?
-        .as_ref();
-    Ok(block.append_operation(stable_hlo::complex(magnitude, angle, location)?)?.result(0)?.as_ref())
 }
 
 /// Normalizes subnormal coordinates before the principal logarithm so the phase and magnitude survive backends that
@@ -690,67 +828,6 @@ fn lower_scaled_complex_log<'b, 'c: 'b, 't: 'c>(
     Ok((logarithm, [abs_real, abs_imaginary, largest]))
 }
 
-/// Lowers the principal complex logarithm of one plus the input. The native `log1p` retains small perturbations of the
-/// unit circle. Near its branch point, take the logarithm of the shifted coordinates to avoid squaring a tiny distance
-/// to `-1` before taking its logarithm.
-fn lower_complex_ln_1p<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    accuracy: Accuracy,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let part_type = complex_component_type(output_type);
-    let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
-    let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
-    let one = splat(1.0)?;
-    let half = splat(0.5)?;
-    let minimum =
-        splat(if part_type.data_type() == DataType::F32 { f64::from(f32::MIN_POSITIVE) } else { f64::MIN_POSITIVE })?;
-    let nan = splat(f64::NAN)?;
-    let negative_zero = splat(-0.0)?;
-    let shifted_real = block.append_operation(stable_hlo::add(real, one, location)?)?.result(0)?.as_ref();
-    let shifted = block.append_operation(stable_hlo::complex(shifted_real, imaginary, location)?)?.result(0)?.as_ref();
-    let (branch_log, [_, abs_imaginary, distance]) =
-        lower_scaled_complex_log(shifted, output_type, accuracy, block, location)?;
-    let native = block.append_operation(stable_hlo::log_plus_one(input, accuracy, location)?)?.result(0)?.as_ref();
-    let abs_real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
-    let branch = ComparisonDirection::LessThan.lower_comparison(distance, half, block, location)?;
-    let result = block
-        .append_operation(stable_hlo::select(branch, branch_log, native, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // For subnormal coordinates the quadratic terms round to zero. The log norm at a purely imaginary displacement
-    // rounds to positive zero. Match the exact bits of negative zero to preserve subnormal real parts.
-    let largest = block.append_operation(stable_hlo::maximum(abs_real, abs_imaginary, location)?)?.result(0)?.as_ref();
-    let tiny = ComparisonDirection::LessThan.lower_comparison(largest, minimum, block, location)?;
-    let bits_data_type = if part_type.data_type() == DataType::F32 { DataType::U32 } else { DataType::U64 };
-    let bits_tensor = part_type.with_data_type(bits_data_type).lower(block.context(), location)?;
-    let mut bits = |value| -> Result<_, Error> {
-        Ok(block
-            .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
-            .result(0)?
-            .as_ref())
-    };
-    let real_bits = bits(real)?;
-    let negative_zero_bits = bits(negative_zero)?;
-    let negative_zero_real =
-        ComparisonDirection::Equal.lower_comparison(real_bits, negative_zero_bits, block, location)?;
-    let tiny_real = block
-        .append_operation(stable_hlo::select(negative_zero_real, abs_real, real, location)?)?
-        .result(0)?
-        .as_ref();
-    let tiny_value = block.append_operation(stable_hlo::complex(tiny_real, imaginary, location)?)?.result(0)?.as_ref();
-    let result = block.append_operation(stable_hlo::select(tiny, tiny_value, result, location)?)?.result(0)?.as_ref();
-    let real_nan = ComparisonDirection::NotEqual.lower_comparison(real, real, block, location)?;
-    let imaginary_nan = ComparisonDirection::NotEqual.lower_comparison(imaginary, imaginary, block, location)?;
-    let has_nan = block.append_operation(stable_hlo::or(real_nan, imaginary_nan, location)?)?.result(0)?.as_ref();
-    let nan = block.append_operation(stable_hlo::complex(nan, nan, location)?)?.result(0)?.as_ref();
-    Ok(block.append_operation(stable_hlo::select(has_nan, nan, result, location)?)?.result(0)?.as_ref())
-}
-
 /// Computes the logarithm of the sum of exponentials for two operands of the same tensor type. The elementwise
 /// operation normalizes its operands before calling this helper, and the cumulative log-sum-exp reducer calls it with
 /// scalar block arguments. The real formula factors out the larger value and uses the plain sum when the difference is
@@ -765,7 +842,182 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let data_type = output_type.data_type();
     if data_type.is_complex() {
-        return lower_complex_log_add_exp(left, right, output_type, block, location);
+        // Subtract a common real shift to control overflow. Factoring the relative phase retains the magnitude and
+        // angle of nearly cancelling terms.
+        let part_type = complex_component_type(output_type);
+        let left_real = block.append_operation(stable_hlo::real(left, location)?)?.result(0)?.as_ref();
+        let left_imaginary = block.append_operation(stable_hlo::imag(left, location)?)?.result(0)?.as_ref();
+        let right_real = block.append_operation(stable_hlo::real(right, location)?)?.result(0)?.as_ref();
+        let right_imaginary = block.append_operation(stable_hlo::imag(right, location)?)?.result(0)?.as_ref();
+
+        // Complementary selections retain both operands even when a component is NaN.
+        let greater = ComparisonDirection::GreaterThan.lower_comparison(left_real, right_real, block, location)?;
+        let equal = ComparisonDirection::Equal.lower_comparison(left_real, right_real, block, location)?;
+        let greater_phase =
+            ComparisonDirection::GreaterThan.lower_comparison(left_imaginary, right_imaginary, block, location)?;
+        let left_larger = block
+            .append_operation(stable_hlo::select(equal, greater_phase, greater, location)?)?
+            .result(0)?
+            .as_ref();
+        let larger_real = block
+            .append_operation(stable_hlo::select(left_larger, left_real, right_real, location)?)?
+            .result(0)?
+            .as_ref();
+        let smaller_real = block
+            .append_operation(stable_hlo::select(left_larger, right_real, left_real, location)?)?
+            .result(0)?
+            .as_ref();
+        let larger_imaginary = block
+            .append_operation(stable_hlo::select(left_larger, left_imaginary, right_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+        let smaller_imaginary = block
+            .append_operation(stable_hlo::select(left_larger, right_imaginary, left_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+
+        // Represent half the relative phase as an error-free sum. Halving first prevents overflow, while `FastTwoSum`
+        // recovers the small phase lost when the two magnitudes differ. This also resolves nearly opposite phases
+        // without subtracting separately rounded sine and cosine products.
+        let mut constant = |value| lower_float_splat_like(value, larger_real, &part_type, block, location);
+        let half = constant(0.5)?;
+        let zero = constant(0.0)?;
+        let one = constant(1.0)?;
+        let a = block
+            .append_operation(stable_hlo::multiply(smaller_imaginary, half, location)?)?
+            .result(0)?
+            .as_ref();
+        let b = block.append_operation(stable_hlo::multiply(larger_imaginary, half, location)?)?.result(0)?.as_ref();
+        let b = block.append_operation(stable_hlo::negate(b, location)?)?.result(0)?.as_ref();
+        let abs_a = block.append_operation(stable_hlo::abs(a, location)?)?.result(0)?.as_ref();
+        let abs_b = block.append_operation(stable_hlo::abs(b, location)?)?.result(0)?.as_ref();
+        let a_larger = ComparisonDirection::GreaterThanOrEqual.lower_comparison(abs_a, abs_b, block, location)?;
+        let big = block.append_operation(stable_hlo::select(a_larger, a, b, location)?)?.result(0)?.as_ref();
+        let small = block.append_operation(stable_hlo::select(a_larger, b, a, location)?)?.result(0)?.as_ref();
+        let high = block.append_operation(stable_hlo::add(big, small, location)?)?.result(0)?.as_ref();
+        let rounded_small = block.append_operation(stable_hlo::subtract(high, big, location)?)?.result(0)?.as_ref();
+        let low = block.append_operation(stable_hlo::subtract(small, rounded_small, location)?)?.result(0)?.as_ref();
+
+        // Reduce each part of the compensated difference at its full angle, retaining small sines near π and small
+        // cosines near π/2. If doubling overflows, reduce the half angle and square its rotation instead.
+        let twice_high = block.append_operation(stable_hlo::add(high, high, location)?)?.result(0)?.as_ref();
+        let twice_low = block.append_operation(stable_hlo::add(low, low, location)?)?.result(0)?.as_ref();
+        let finite = block.append_operation(stable_hlo::is_finite(twice_high, location)?)?.result(0)?.as_ref();
+        let high = block.append_operation(stable_hlo::select(finite, twice_high, high, location)?)?.result(0)?.as_ref();
+        let low = block.append_operation(stable_hlo::select(finite, twice_low, low, location)?)?.result(0)?.as_ref();
+        let mut cis = |angle| -> Result<_, Error> {
+            let phase = block.append_operation(stable_hlo::complex(zero, angle, location)?)?.result(0)?.as_ref();
+            Ok(block
+                .append_operation(stable_hlo::exponential(phase, Accuracy::Default, location)?)?
+                .result(0)?
+                .as_ref())
+        };
+        let high_rotation = cis(high)?;
+        let low_rotation = cis(low)?;
+        let rotation = cis(larger_imaginary)?;
+        let relative = block
+            .append_operation(stable_hlo::multiply(high_rotation, low_rotation, location)?)?
+            .result(0)?
+            .as_ref();
+        let doubled = block.append_operation(stable_hlo::multiply(relative, relative, location)?)?.result(0)?.as_ref();
+        let phase = block
+            .append_operation(stable_hlo::select(finite, relative, doubled, location)?)?
+            .result(0)?
+            .as_ref();
+        let cosine = block.append_operation(stable_hlo::real(phase, location)?)?.result(0)?.as_ref();
+        let sine = block.append_operation(stable_hlo::imag(phase, location)?)?.result(0)?.as_ref();
+        let difference = block
+            .append_operation(stable_hlo::subtract(smaller_real, larger_real, location)?)?
+            .result(0)?
+            .as_ref();
+        let amplitude = lower_real_exponential(difference, &part_type, Accuracy::Default, block, location)?;
+        let ratio_real =
+            block.append_operation(stable_hlo::multiply(amplitude, cosine, location)?)?.result(0)?.as_ref();
+        let ratio_imaginary =
+            block.append_operation(stable_hlo::multiply(amplitude, sine, location)?)?.result(0)?.as_ref();
+        let ratio = block
+            .append_operation(stable_hlo::complex(ratio_real, ratio_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+
+        // Near cancellation, `1 + r cos(d) = -expm1(log r) + r sin²(d)/(1 - cos(d))`, whose denominator
+        // is at least `1.5`.
+        let divisor = block.append_operation(stable_hlo::subtract(one, cosine, location)?)?.result(0)?.as_ref();
+        let residual = block.append_operation(stable_hlo::divide(sine, divisor, location)?)?.result(0)?.as_ref();
+        let residual = block
+            .append_operation(stable_hlo::multiply(ratio_imaginary, residual, location)?)?
+            .result(0)?
+            .as_ref();
+        let amplitude_minus_one = block
+            .append_operation(stable_hlo::exponential_minus_one(difference, Accuracy::Default, location)?)?
+            .result(0)?
+            .as_ref();
+        let unit_real = block
+            .append_operation(stable_hlo::subtract(residual, amplitude_minus_one, location)?)?
+            .result(0)?
+            .as_ref();
+        let unit = block
+            .append_operation(stable_hlo::complex(unit_real, ratio_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+        let minus_half = block.append_operation(stable_hlo::negate(half, location)?)?.result(0)?.as_ref();
+        let cancelling = ComparisonDirection::LessThan.lower_comparison(ratio_real, minus_half, block, location)?;
+
+        // Outside the cancellation arm, `1 + ratio` has real part at least `1/2`. The native `log1p` is accurate here.
+        // If the amplitude is at most twice the smallest normal, all quadratic terms underflow in the component type.
+        let minimum =
+            if part_type.data_type() == DataType::F32 { f64::from(f32::MIN_POSITIVE) } else { f64::MIN_POSITIVE };
+        let tiny = lower_float_splat_like(2.0 * minimum, amplitude, &part_type, block, location)?;
+        let tiny = ComparisonDirection::LessThanOrEqual.lower_comparison(amplitude, tiny, block, location)?;
+        let native = block
+            .append_operation(stable_hlo::log_plus_one(ratio, Accuracy::Default, location)?)?
+            .result(0)?
+            .as_ref();
+        let regular = block.append_operation(stable_hlo::select(tiny, ratio, native, location)?)?.result(0)?.as_ref();
+        let cancelled =
+            block.append_operation(stable_hlo::log(unit, Accuracy::Default, location)?)?.result(0)?.as_ref();
+        let correction = block
+            .append_operation(stable_hlo::select(cancelling, cancelled, regular, location)?)?
+            .result(0)?
+            .as_ref();
+        let correction_real = block.append_operation(stable_hlo::real(correction, location)?)?.result(0)?.as_ref();
+        let correction_imaginary = block.append_operation(stable_hlo::imag(correction, location)?)?.result(0)?.as_ref();
+        let equal_phase =
+            ComparisonDirection::Equal.lower_comparison(larger_imaginary, smaller_imaginary, block, location)?;
+        let real = lower_log_add_exp_shift(
+            larger_real,
+            amplitude,
+            correction_real,
+            Some(equal_phase),
+            &part_type,
+            block,
+            location,
+        )?;
+        let imaginary = block
+            .append_operation(stable_hlo::add(larger_imaginary, correction_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+
+        // Rotate the scaled sum back to the original frame only when its phase leaves the principal branch.
+        let ordinary_real = block.append_operation(stable_hlo::add(ratio_real, one, location)?)?.result(0)?.as_ref();
+        let ordinary = block
+            .append_operation(stable_hlo::complex(ordinary_real, ratio_imaginary, location)?)?
+            .result(0)?
+            .as_ref();
+        let scaled_sum = block
+            .append_operation(stable_hlo::select(cancelling, unit, ordinary, location)?)?
+            .result(0)?
+            .as_ref();
+        let rotated =
+            block.append_operation(stable_hlo::multiply(rotation, scaled_sum, location)?)?.result(0)?.as_ref();
+        let rotated_real = block.append_operation(stable_hlo::real(rotated, location)?)?.result(0)?.as_ref();
+        let rotated_imaginary = block.append_operation(stable_hlo::imag(rotated, location)?)?.result(0)?.as_ref();
+        let reduced = block
+            .append_operation(stable_hlo::atan2(rotated_imaginary, rotated_real, location)?)?
+            .result(0)?
+            .as_ref();
+        let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
+        return Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref());
     }
 
     let output_tensor_type = output_type.lower(mlir_context, location)?;
@@ -942,275 +1194,6 @@ fn lower_log_add_exp_shift<'b, 'c: 'b, 't: 'c>(
         small
     };
     Ok(block.append_operation(stable_hlo::select(small, restored, simple, location)?)?.result(0)?.as_ref())
-}
-
-/// Evaluates the principal logarithm of the sum of two complex exponentials. A common real shift controls overflow,
-/// and factoring the relative phase retains the magnitude and angle of nearly cancelling terms.
-fn lower_complex_log_add_exp<'b, 'c: 'b, 't: 'c>(
-    left: ValueRef<'b, 'c, 't>,
-    right: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let part_type = complex_component_type(output_type);
-    let left_real = block.append_operation(stable_hlo::real(left, location)?)?.result(0)?.as_ref();
-    let left_imaginary = block.append_operation(stable_hlo::imag(left, location)?)?.result(0)?.as_ref();
-    let right_real = block.append_operation(stable_hlo::real(right, location)?)?.result(0)?.as_ref();
-    let right_imaginary = block.append_operation(stable_hlo::imag(right, location)?)?.result(0)?.as_ref();
-
-    // Complementary selections retain both operands even when a component is NaN.
-    let greater = ComparisonDirection::GreaterThan.lower_comparison(left_real, right_real, block, location)?;
-    let equal = ComparisonDirection::Equal.lower_comparison(left_real, right_real, block, location)?;
-    let greater_phase =
-        ComparisonDirection::GreaterThan.lower_comparison(left_imaginary, right_imaginary, block, location)?;
-    let left_larger = block
-        .append_operation(stable_hlo::select(equal, greater_phase, greater, location)?)?
-        .result(0)?
-        .as_ref();
-    let larger_real = block
-        .append_operation(stable_hlo::select(left_larger, left_real, right_real, location)?)?
-        .result(0)?
-        .as_ref();
-    let smaller_real = block
-        .append_operation(stable_hlo::select(left_larger, right_real, left_real, location)?)?
-        .result(0)?
-        .as_ref();
-    let larger_imaginary = block
-        .append_operation(stable_hlo::select(left_larger, left_imaginary, right_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-    let smaller_imaginary = block
-        .append_operation(stable_hlo::select(left_larger, right_imaginary, left_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // Represent half the relative phase as an error-free sum. Halving first prevents overflow, while `FastTwoSum`
-    // recovers the small phase lost when the two magnitudes differ. This also resolves nearly opposite phases
-    // without subtracting separately rounded sine and cosine products.
-    let mut constant = |value| lower_float_splat_like(value, larger_real, &part_type, block, location);
-    let half = constant(0.5)?;
-    let zero = constant(0.0)?;
-    let one = constant(1.0)?;
-    let a = block
-        .append_operation(stable_hlo::multiply(smaller_imaginary, half, location)?)?
-        .result(0)?
-        .as_ref();
-    let b = block.append_operation(stable_hlo::multiply(larger_imaginary, half, location)?)?.result(0)?.as_ref();
-    let b = block.append_operation(stable_hlo::negate(b, location)?)?.result(0)?.as_ref();
-    let abs_a = block.append_operation(stable_hlo::abs(a, location)?)?.result(0)?.as_ref();
-    let abs_b = block.append_operation(stable_hlo::abs(b, location)?)?.result(0)?.as_ref();
-    let a_larger = ComparisonDirection::GreaterThanOrEqual.lower_comparison(abs_a, abs_b, block, location)?;
-    let big = block.append_operation(stable_hlo::select(a_larger, a, b, location)?)?.result(0)?.as_ref();
-    let small = block.append_operation(stable_hlo::select(a_larger, b, a, location)?)?.result(0)?.as_ref();
-    let high = block.append_operation(stable_hlo::add(big, small, location)?)?.result(0)?.as_ref();
-    let rounded_small = block.append_operation(stable_hlo::subtract(high, big, location)?)?.result(0)?.as_ref();
-    let low = block.append_operation(stable_hlo::subtract(small, rounded_small, location)?)?.result(0)?.as_ref();
-
-    // Reduce each part of the compensated difference at its full angle, retaining small sines near π and small cosines
-    // near π/2. If doubling overflows, reduce the half angle and square its rotation instead.
-    let twice_high = block.append_operation(stable_hlo::add(high, high, location)?)?.result(0)?.as_ref();
-    let twice_low = block.append_operation(stable_hlo::add(low, low, location)?)?.result(0)?.as_ref();
-    let finite = block.append_operation(stable_hlo::is_finite(twice_high, location)?)?.result(0)?.as_ref();
-    let high = block.append_operation(stable_hlo::select(finite, twice_high, high, location)?)?.result(0)?.as_ref();
-    let low = block.append_operation(stable_hlo::select(finite, twice_low, low, location)?)?.result(0)?.as_ref();
-    let mut cis = |angle| -> Result<_, Error> {
-        let phase = block.append_operation(stable_hlo::complex(zero, angle, location)?)?.result(0)?.as_ref();
-        Ok(block
-            .append_operation(stable_hlo::exponential(phase, Accuracy::Default, location)?)?
-            .result(0)?
-            .as_ref())
-    };
-    let high_rotation = cis(high)?;
-    let low_rotation = cis(low)?;
-    let rotation = cis(larger_imaginary)?;
-    let relative = block
-        .append_operation(stable_hlo::multiply(high_rotation, low_rotation, location)?)?
-        .result(0)?
-        .as_ref();
-    let doubled = block.append_operation(stable_hlo::multiply(relative, relative, location)?)?.result(0)?.as_ref();
-    let phase = block
-        .append_operation(stable_hlo::select(finite, relative, doubled, location)?)?
-        .result(0)?
-        .as_ref();
-    let cosine = block.append_operation(stable_hlo::real(phase, location)?)?.result(0)?.as_ref();
-    let sine = block.append_operation(stable_hlo::imag(phase, location)?)?.result(0)?.as_ref();
-    let difference = block
-        .append_operation(stable_hlo::subtract(smaller_real, larger_real, location)?)?
-        .result(0)?
-        .as_ref();
-    let amplitude = lower_real_exponential(difference, &part_type, Accuracy::Default, block, location)?;
-    let ratio_real = block.append_operation(stable_hlo::multiply(amplitude, cosine, location)?)?.result(0)?.as_ref();
-    let ratio_imaginary = block.append_operation(stable_hlo::multiply(amplitude, sine, location)?)?.result(0)?.as_ref();
-    let ratio = block
-        .append_operation(stable_hlo::complex(ratio_real, ratio_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // Near cancellation, `1 + r cos(d) = -expm1(log r) + r sin²(d)/(1 - cos(d))`, whose denominator is at least `1.5`.
-    let divisor = block.append_operation(stable_hlo::subtract(one, cosine, location)?)?.result(0)?.as_ref();
-    let residual = block.append_operation(stable_hlo::divide(sine, divisor, location)?)?.result(0)?.as_ref();
-    let residual = block
-        .append_operation(stable_hlo::multiply(ratio_imaginary, residual, location)?)?
-        .result(0)?
-        .as_ref();
-    let amplitude_minus_one = block
-        .append_operation(stable_hlo::exponential_minus_one(difference, Accuracy::Default, location)?)?
-        .result(0)?
-        .as_ref();
-    let unit_real = block
-        .append_operation(stable_hlo::subtract(residual, amplitude_minus_one, location)?)?
-        .result(0)?
-        .as_ref();
-    let unit = block
-        .append_operation(stable_hlo::complex(unit_real, ratio_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-    let minus_half = block.append_operation(stable_hlo::negate(half, location)?)?.result(0)?.as_ref();
-    let cancelling = ComparisonDirection::LessThan.lower_comparison(ratio_real, minus_half, block, location)?;
-
-    // Outside the cancellation arm, `1 + ratio` has real part at least `1/2`. The native `log1p` is accurate here.
-    // If the amplitude is at most twice the smallest normal, all quadratic terms underflow in the component type.
-    let minimum = if part_type.data_type() == DataType::F32 { f64::from(f32::MIN_POSITIVE) } else { f64::MIN_POSITIVE };
-    let tiny = lower_float_splat_like(2.0 * minimum, amplitude, &part_type, block, location)?;
-    let tiny = ComparisonDirection::LessThanOrEqual.lower_comparison(amplitude, tiny, block, location)?;
-    let native = block
-        .append_operation(stable_hlo::log_plus_one(ratio, Accuracy::Default, location)?)?
-        .result(0)?
-        .as_ref();
-    let regular = block.append_operation(stable_hlo::select(tiny, ratio, native, location)?)?.result(0)?.as_ref();
-    let cancelled = block.append_operation(stable_hlo::log(unit, Accuracy::Default, location)?)?.result(0)?.as_ref();
-    let correction = block
-        .append_operation(stable_hlo::select(cancelling, cancelled, regular, location)?)?
-        .result(0)?
-        .as_ref();
-    let correction_real = block.append_operation(stable_hlo::real(correction, location)?)?.result(0)?.as_ref();
-    let correction_imaginary = block.append_operation(stable_hlo::imag(correction, location)?)?.result(0)?.as_ref();
-    let equal_phase =
-        ComparisonDirection::Equal.lower_comparison(larger_imaginary, smaller_imaginary, block, location)?;
-    let real = lower_log_add_exp_shift(
-        larger_real,
-        amplitude,
-        correction_real,
-        Some(equal_phase),
-        &part_type,
-        block,
-        location,
-    )?;
-    let imaginary = block
-        .append_operation(stable_hlo::add(larger_imaginary, correction_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-
-    // Rotate the scaled sum back to the original frame only when its phase leaves the principal branch.
-    let ordinary_real = block.append_operation(stable_hlo::add(ratio_real, one, location)?)?.result(0)?.as_ref();
-    let ordinary = block
-        .append_operation(stable_hlo::complex(ordinary_real, ratio_imaginary, location)?)?
-        .result(0)?
-        .as_ref();
-    let scaled_sum = block
-        .append_operation(stable_hlo::select(cancelling, unit, ordinary, location)?)?
-        .result(0)?
-        .as_ref();
-    let rotated = block.append_operation(stable_hlo::multiply(rotation, scaled_sum, location)?)?.result(0)?.as_ref();
-    let rotated_real = block.append_operation(stable_hlo::real(rotated, location)?)?.result(0)?.as_ref();
-    let rotated_imaginary = block.append_operation(stable_hlo::imag(rotated, location)?)?.result(0)?.as_ref();
-    let reduced = block
-        .append_operation(stable_hlo::atan2(rotated_imaginary, rotated_real, location)?)?
-        .result(0)?
-        .as_ref();
-    let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
-    Ok(block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref())
-}
-
-/// Evaluates the complex sigmoid of `x + i y`. For `t = exp(-|x|)`, its squared denominator is
-/// `(1 - t)² + 4t cos²(y/2)`. This preserves the distance to a pole even when `cos(y)` rounds to minus one.
-fn lower_complex_logistic<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    accuracy: Accuracy,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let part_type = complex_component_type(output_type);
-    let x = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
-    let y = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let zero = lower_float_splat_like(0.0, x, &part_type, block, location)?;
-    let half = lower_float_splat_like(0.5, x, &part_type, block, location)?;
-    let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(x, zero, block, location)?;
-    let absolute = block.append_operation(stable_hlo::abs(x, location)?)?.result(0)?.as_ref();
-    let negative = block.append_operation(stable_hlo::negate(absolute, location)?)?.result(0)?.as_ref();
-    let t = lower_real_exponential(negative, &part_type, accuracy, block, location)?;
-    let exp_m1 = block
-        .append_operation(stable_hlo::exponential_minus_one(negative, accuracy, location)?)?
-        .result(0)?
-        .as_ref();
-    let one_minus_t = block.append_operation(stable_hlo::negate(exp_m1, location)?)?.result(0)?.as_ref();
-    let half_y = block.append_operation(stable_hlo::multiply(y, half, location)?)?.result(0)?.as_ref();
-    let cos_half = block.append_operation(stable_hlo::cosine(half_y, accuracy, location)?)?.result(0)?.as_ref();
-    let twice_cos_half = block.append_operation(stable_hlo::add(cos_half, cos_half, location)?)?.result(0)?.as_ref();
-    let phase = block
-        .append_operation(stable_hlo::multiply(twice_cos_half, cos_half, location)?)?
-        .result(0)?
-        .as_ref();
-    let weighted_phase = block.append_operation(stable_hlo::multiply(t, phase, location)?)?.result(0)?.as_ref();
-    let twice_phase = block
-        .append_operation(stable_hlo::add(weighted_phase, weighted_phase, location)?)?
-        .result(0)?
-        .as_ref();
-    let square = block
-        .append_operation(stable_hlo::multiply(one_minus_t, one_minus_t, location)?)?
-        .result(0)?
-        .as_ref();
-    let denominator = block.append_operation(stable_hlo::add(square, twice_phase, location)?)?.result(0)?.as_ref();
-
-    // For `x >= 0` the real numerator is `1 + t cos(y) = (1 - t) + 2t cos²(y/2)`. For `x < 0` it is `t(t + cos(y))`.
-    // Near a pole, evaluate `t + cos(y)` as `2 cos²(y/2) - (1 - t)` to retain both small terms.
-    let positive = block.append_operation(stable_hlo::add(one_minus_t, weighted_phase, location)?)?.result(0)?.as_ref();
-    let cosine = block.append_operation(stable_hlo::cosine(y, accuracy, location)?)?.result(0)?.as_ref();
-    let minus_half = block.append_operation(stable_hlo::negate(half, location)?)?.result(0)?.as_ref();
-    let near_pole = ComparisonDirection::LessThan.lower_comparison(cosine, minus_half, block, location)?;
-    let direct = block.append_operation(stable_hlo::add(t, cosine, location)?)?.result(0)?.as_ref();
-    let corrected = block.append_operation(stable_hlo::subtract(phase, one_minus_t, location)?)?.result(0)?.as_ref();
-    let factor = block
-        .append_operation(stable_hlo::select(near_pole, corrected, direct, location)?)?
-        .result(0)?
-        .as_ref();
-    let negative = block.append_operation(stable_hlo::multiply(t, factor, location)?)?.result(0)?.as_ref();
-    let real = block
-        .append_operation(stable_hlo::select(nonnegative, positive, negative, location)?)?
-        .result(0)?
-        .as_ref();
-    let sine = block.append_operation(stable_hlo::sine(y, accuracy, location)?)?.result(0)?.as_ref();
-    let imaginary = block.append_operation(stable_hlo::multiply(t, sine, location)?)?.result(0)?.as_ref();
-    let real = block.append_operation(stable_hlo::divide(real, denominator, location)?)?.result(0)?.as_ref();
-    let imaginary = block.append_operation(stable_hlo::divide(imaginary, denominator, location)?)?.result(0)?.as_ref();
-    let result = block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref();
-
-    // On the real axis, once `1 + t` rounds to one the quotient is exactly its numerator. Return the amplitude directly
-    // so the complex arithmetic cannot flush its subnormal bits. Total-order equality on `|y|` distinguishes an exact
-    // zero from a subnormal phase, and copying `y` retains the sign of either zero.
-    let one = lower_float_splat_like(1.0, x, &part_type, block, location)?;
-    let one_plus_t = block.append_operation(stable_hlo::add(one, t, location)?)?.result(0)?.as_ref();
-    let unit = ComparisonDirection::Equal.lower_comparison(one_plus_t, one, block, location)?;
-    let abs_y = block.append_operation(stable_hlo::abs(y, location)?)?.result(0)?.as_ref();
-    let on_axis = block
-        .append_operation(stable_hlo::compare(
-            abs_y,
-            zero,
-            stable_hlo::ComparisonDirection::Equal,
-            stable_hlo::ComparisonType::TotalOrder,
-            location,
-        )?)?
-        .result(0)?
-        .as_ref();
-    let tail = block.append_operation(stable_hlo::and(unit, on_axis, location)?)?.result(0)?.as_ref();
-    let real = block.append_operation(stable_hlo::select(nonnegative, one, t, location)?)?.result(0)?.as_ref();
-    let axis_result = block.append_operation(stable_hlo::complex(real, y, location)?)?.result(0)?.as_ref();
-    Ok(block
-        .append_operation(stable_hlo::select(tail, axis_result, result, location)?)?
-        .result(0)?
-        .as_ref())
 }
 
 #[cfg(test)]
@@ -1755,7 +1738,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_exp_m1() -> Result<(), Error> {
+    fn test_exp_m1_operation_lower_complex() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -1806,7 +1789,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_exp_m1_dynamic_shape() -> Result<(), Error> {
+    fn test_exp_m1_operation_lower_complex_dynamic_shape() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
         let real = builder.add_input(ArrayType::new(DataType::F64, shape.clone()));
@@ -1843,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_log() -> Result<(), Error> {
+    fn test_log_operation_lower_complex() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -1914,7 +1897,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_ln_1p() -> Result<(), Error> {
+    fn test_ln_1p_operation_lower_complex() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -2032,7 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_log_add_exp() -> Result<(), Error> {
+    fn test_log_add_exp_operation_lower_complex() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -2114,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_log_add_exp_real_axis() -> Result<(), Error> {
+    fn test_log_add_exp_operation_lower_complex_real_axis() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -2142,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_log_add_exp_dynamic_shape() -> Result<(), Error> {
+    fn test_log_add_exp_operation_lower_complex_dynamic_shape() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
         let real = builder.add_input(ArrayType::new(DataType::F64, shape.clone()));
@@ -2163,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_logistic() -> Result<(), Error> {
+    fn test_logistic_operation_lower_complex() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -2188,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_logistic_real_axis_tail() -> Result<(), Error> {
+    fn test_logistic_operation_lower_complex_real_axis_tail() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -2207,7 +2190,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_complex_logistic_saturated() -> Result<(), Error> {
+    fn test_logistic_operation_lower_complex_saturated() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);

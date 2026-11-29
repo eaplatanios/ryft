@@ -51,7 +51,6 @@ use ryft_mlir::{
 
 use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
 use crate::{
     ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,

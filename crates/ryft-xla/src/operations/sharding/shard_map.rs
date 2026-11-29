@@ -6,9 +6,7 @@ use ryft_core::{
     ShardingDimension, Typed, TypedProgram,
 };
 use ryft_mlir::dialects::shardy;
-use ryft_mlir::dialects::shardy::{
-    DimensionShardingAttributeRef, TensorShardingAttributeRef, TensorShardingPerValueAttributeRef,
-};
+use ryft_mlir::dialects::shardy::TensorShardingPerValueAttributeRef;
 use ryft_mlir::{
     Block, Context as MlirContext, Operation as MlirOperation, Region, Type as MlirType, Value as MlirValue, ValueRef,
 };
@@ -245,9 +243,8 @@ impl LowerableOperation for ShardMapOperation {
 }
 
 /// Builds the typed Shardy per-value tensor sharding attribute of a `sdy.manual_computation` boundary (i.e., its
-/// `in_shardings` or `out_shardings`), with one tensor sharding per entry of `shardings` (refer to
-/// [`manual_computation_tensor_sharding`]). Axes in `enclosing_manual_axes` are already bound by enclosing manual
-/// regions and are excluded.
+/// `in_shardings` or `out_shardings`), with one tensor sharding per entry of `shardings`. Axes in
+/// `enclosing_manual_axes` are already bound by enclosing manual regions and are excluded.
 fn shardy_tensor_sharding_per_value<'c, 't>(
     shardings: &[Sharding],
     manual_axes: &[String],
@@ -256,94 +253,76 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
 ) -> Result<TensorShardingPerValueAttributeRef<'c, 't>, Error> {
     let shardings = shardings
         .iter()
-        .map(|sharding| manual_computation_tensor_sharding(sharding, manual_axes, enclosing_manual_axes, mlir_context))
+        .map(|sharding| -> Result<_, Error> {
+            // Enclosing regions already bind their axes, so leave them out of the replicated axes here.
+            let mesh_symbol_reference = mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME);
+            // A dimension stays open when its sharding is unconstrained, a free axis shards it, or some free axis is
+            // unused. Axes already bound in an outer manual region are unavailable.
+            let manual_axis_names = manual_axes.iter().map(String::as_str).collect::<HashSet<_>>();
+            let free_axis_names = sharding
+                .mesh()
+                .axes()
+                .iter()
+                .filter_map(|axis| {
+                    (!manual_axis_names.contains(axis.name())
+                        && !enclosing_manual_axes.iter().any(|name| name == axis.name()))
+                    .then_some(axis.name())
+                })
+                .collect::<HashSet<_>>();
+            let mut used_axes = HashSet::new();
+            for partition_dimension in sharding.dimensions() {
+                if let ShardingDimension::Sharded(axis_names) = partition_dimension {
+                    used_axes.extend(axis_names.iter().map(String::as_str));
+                }
+            }
+            used_axes.extend(sharding.unreduced_axes().iter().map(String::as_str));
+            used_axes.extend(sharding.reduced_axes().iter().map(String::as_str));
+            let has_unused_free_axes = free_axis_names.iter().any(|axis_name| !used_axes.contains(axis_name));
+
+            let dimension_shardings = sharding
+                .dimensions()
+                .iter()
+                .map(|partition_dimension| match partition_dimension {
+                    ShardingDimension::Replicated => {
+                        mlir_context.shardy_dimension_sharding([], !has_unused_free_axes, None)
+                    }
+                    ShardingDimension::Sharded(axis_names) => {
+                        let axes = axis_names
+                            .iter()
+                            .map(|axis_name| mlir_context.shardy_axis_ref(axis_name.as_str(), None))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let contains_free_axis =
+                            axis_names.iter().any(|axis_name| free_axis_names.contains(axis_name.as_str()));
+                        mlir_context.shardy_dimension_sharding(
+                            axes,
+                            !(contains_free_axis || has_unused_free_axes),
+                            None,
+                        )
+                    }
+                    ShardingDimension::Unconstrained => mlir_context.shardy_dimension_sharding([], false, None),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let replicated_axis_names = sharding.replicated_axes();
+            let replicated_axes = replicated_axis_names
+                .iter()
+                .filter(|axis_name| !enclosing_manual_axes.iter().any(|axis| axis.as_str() == **axis_name))
+                .map(|axis_name| mlir_context.shardy_axis_ref(*axis_name, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            let unreduced_axes = sharding
+                .unreduced_axes()
+                .iter()
+                .map(|axis_name| mlir_context.shardy_axis_ref(axis_name.as_str(), None))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(mlir_context.shardy_tensor_sharding(
+                mesh_symbol_reference,
+                dimension_shardings.as_slice(),
+                replicated_axes.as_slice(),
+                unreduced_axes.as_slice(),
+                sharding.unreduced_kind().lower(),
+            )?)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(mlir_context.shardy_tensor_sharding_per_value(shardings.as_slice())?)
-}
-
-/// Builds the typed Shardy tensor sharding of one `sdy.manual_computation` boundary value placed by `sharding`. The
-/// axes of enclosing manual regions are omitted from the replicated axes, because they are already bound outside this
-/// manual computation, and the dimension shardings are built by [`manual_computation_dimension_shardings`]. `sharding`
-/// must not name such an axis in its dimension shardings or reduction state, which [`lower_manual_computation`] rejects
-/// with [`ShardMapError::ShardingNamesEnclosingManualAxis`] before building these attributes.
-fn manual_computation_tensor_sharding<'c, 't>(
-    sharding: &Sharding,
-    manual_axes: &[String],
-    enclosing_manual_axes: &[String],
-    mlir_context: &'c MlirContext<'t>,
-) -> Result<TensorShardingAttributeRef<'c, 't>, Error> {
-    let mesh_symbol_reference = mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME);
-    let dimension_shardings =
-        manual_computation_dimension_shardings(sharding, manual_axes, enclosing_manual_axes, mlir_context)?;
-    let replicated_axis_names = sharding.replicated_axes();
-    let replicated_axes = replicated_axis_names
-        .iter()
-        .filter(|axis_name| !enclosing_manual_axes.iter().any(|axis| axis.as_str() == **axis_name))
-        .map(|axis_name| mlir_context.shardy_axis_ref(*axis_name, None))
-        .collect::<Result<Vec<_>, _>>()?;
-    let unreduced_axes = sharding
-        .unreduced_axes()
-        .iter()
-        .map(|axis_name| mlir_context.shardy_axis_ref(axis_name.as_str(), None))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(mlir_context.shardy_tensor_sharding(
-        mesh_symbol_reference,
-        dimension_shardings.as_slice(),
-        replicated_axes.as_slice(),
-        unreduced_axes.as_slice(),
-        sharding.unreduced_kind().lower(),
-    )?)
-}
-
-/// Builds the typed Shardy dimension shardings of one `sdy.manual_computation` boundary value placed by `sharding`. A
-/// free axis is a mesh axis that is neither an active manual axis nor bound by an enclosing manual region. A dimension
-/// is open (i.e., the compiler may further shard it along free axes) when it is unconstrained, when it is sharded over
-/// a free axis, or when `sharding` leaves some free axis unused, and it is closed otherwise. `sharding` must not shard
-/// a dimension along an axis of an enclosing manual region (refer to [`manual_computation_tensor_sharding`]).
-fn manual_computation_dimension_shardings<'c, 't>(
-    sharding: &Sharding,
-    manual_axes: &[String],
-    enclosing_manual_axes: &[String],
-    mlir_context: &'c MlirContext<'t>,
-) -> Result<Vec<DimensionShardingAttributeRef<'c, 't>>, Error> {
-    let manual_axis_names = manual_axes.iter().map(String::as_str).collect::<HashSet<_>>();
-    let free_axis_names = sharding
-        .mesh()
-        .axes()
-        .iter()
-        .filter_map(|axis| {
-            (!manual_axis_names.contains(axis.name()) && !enclosing_manual_axes.iter().any(|name| name == axis.name()))
-                .then_some(axis.name())
-        })
-        .collect::<HashSet<_>>();
-    let mut used_axes = HashSet::new();
-    for partition_dimension in sharding.dimensions() {
-        if let ShardingDimension::Sharded(axis_names) = partition_dimension {
-            used_axes.extend(axis_names.iter().map(String::as_str));
-        }
-    }
-    used_axes.extend(sharding.unreduced_axes().iter().map(String::as_str));
-    used_axes.extend(sharding.reduced_axes().iter().map(String::as_str));
-    let has_unused_free_axes = free_axis_names.iter().any(|axis_name| !used_axes.contains(axis_name));
-
-    sharding
-        .dimensions()
-        .iter()
-        .map(|partition_dimension| match partition_dimension {
-            ShardingDimension::Replicated => mlir_context.shardy_dimension_sharding([], !has_unused_free_axes, None),
-            ShardingDimension::Sharded(axis_names) => {
-                let axes = axis_names
-                    .iter()
-                    .map(|axis_name| mlir_context.shardy_axis_ref(axis_name.as_str(), None))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let contains_free_axis =
-                    axis_names.iter().any(|axis_name| free_axis_names.contains(axis_name.as_str()));
-                mlir_context.shardy_dimension_sharding(axes, !(contains_free_axis || has_unused_free_axes), None)
-            }
-            ShardingDimension::Unconstrained => mlir_context.shardy_dimension_sharding([], false, None),
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Error::from)
 }
 
 #[cfg(test)]
