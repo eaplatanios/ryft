@@ -268,6 +268,7 @@ use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, Adaptive
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
+use crate::lowering::rules::LoweringRules;
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
 /// Array IR tracer retained by the experimental stateful XLA program.
@@ -2322,9 +2323,10 @@ mod tests {
         Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let program = function.source_program().to_program_with_lifted_captures().unwrap();
-        let regions = program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
+        let regions = program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
         let session_constants =
-            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)).into_inputs();
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin()))
+                .into_inputs();
         (function.source_program().captures().len(), session_constants.len())
     }
 

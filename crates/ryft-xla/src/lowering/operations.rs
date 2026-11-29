@@ -4,7 +4,7 @@ use ryft_core::{
 use ryft_mlir::ValueRef;
 
 use crate::lowering::contexts::LoweringContext;
-use crate::operations::composites::NamedCompositeImplementation;
+use crate::lowering::rules::{CompositeReplacement, LoweringRules};
 use crate::{Error, Type};
 
 /// Operations that can be lowered to StableHLO for XLA compilation. In [`Self::lower`], `Self` is the operation being
@@ -87,6 +87,7 @@ pub trait ProgramLoweringOperation:
     fn omits_regions(
         &self,
         target_platform: Option<&str>,
+        rules: &LoweringRules,
         boundary_types: impl FnOnce() -> (Vec<Type>, Vec<Type>),
     ) -> bool {
         if self.projected_payload::<ScanOperation<Type>>().is_some_and(ScanOperation::has_zero_iterations) {
@@ -97,8 +98,13 @@ pub trait ProgramLoweringOperation:
             return false;
         };
 
+        // A call that requires an implementation that is unavailable for it counts as replaced, because the lowering of
+        // the call reports that error instead of lowering its body.
         let (input_types, output_types) = boundary_types();
-        NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform).is_some()
+        !matches!(
+            rules.named_composite_replacement(key, &input_types, &output_types, target_platform),
+            Ok(CompositeReplacement::None),
+        )
     }
 }
 
@@ -220,7 +226,15 @@ mod tests {
     fn test_program_lowering_operation_omits_regions() {
         // A scan can decide whether it emits its body from the iteration count alone.
         let boundary_types = || panic!("a scan queried its boundary types");
-        assert!(Operation::<Constant>::Scan(ScanOperation::new(1, 0)).omits_regions(None, boundary_types));
-        assert!(!Operation::<Constant>::Scan(ScanOperation::new(1, 1)).omits_regions(None, boundary_types));
+        assert!(Operation::<Constant>::Scan(ScanOperation::new(1, 0)).omits_regions(
+            None,
+            LoweringRules::builtin(),
+            boundary_types
+        ));
+        assert!(!Operation::<Constant>::Scan(ScanOperation::new(1, 1)).omits_regions(
+            None,
+            LoweringRules::builtin(),
+            boundary_types
+        ));
     }
 }

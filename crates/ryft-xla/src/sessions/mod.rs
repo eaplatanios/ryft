@@ -130,15 +130,16 @@ use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
     RegionReadAnalysis, merge_requested_placement,
 };
+use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::operations::call::{CallEagerExtension, EagerCallDecision};
-use crate::operations::composites::NamedCompositeImplementation;
 use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
 use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
-    Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, Constant, Dimension, DistributedRuntime, Error,
-    FromPjrt, LiveArray, Operation, Options, ProgramLoweringOperation, RetainedArray, Type, Value,
+    Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompositeReplacement, Constant, Dimension,
+    DistributedRuntime, Error, FromPjrt, LiveArray, Operation, Options, ProgramLoweringOperation, RetainedArray, Type,
+    Value,
 };
 
 pub mod effects;
@@ -312,6 +313,7 @@ impl Session {
             eager_dispatch_cache_capacity: DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY,
             live_array_tracking: false,
             runtime_extensions: RuntimeExtensions::new(),
+            lowering_rules: LoweringRules::default(),
             value_comparison: true,
             remote_devices: Vec::new(),
         }
@@ -989,6 +991,12 @@ impl Session {
         &self.state.host_upload_workers
     }
 
+    /// Returns the [`LoweringRule`]s that everything that this session lowers uses.
+    #[inline]
+    pub(crate) fn lowering_rules(&self) -> &LoweringRules {
+        &self.state.lowering_rules
+    }
+
     /// Returns whether placements of this session compare the values that the processes of a run place onto a
     /// destination that all of them share. Refer to [`SessionBuilder::value_comparison`] for more information.
     #[inline]
@@ -1459,7 +1467,7 @@ impl Context for Session {
 
         let omits_own_regions = !is_call
             && regions.regions().next().is_some_and(|primal| {
-                operation.omits_regions(target_platform, || {
+                operation.omits_regions(target_platform, self.lowering_rules(), || {
                     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect();
                     (input_types, primal.interface().output_types().to_vec())
                 })
@@ -1472,7 +1480,9 @@ impl Context for Session {
                 .filter(|(index, _)| {
                     !omits_own_regions && operation.region_role(*index) == Some(RegionRole::Computation)
                 })
-                .flat_map(move |(_, region)| region.emitted_regions(target_platform, CallTraversal::Enter))
+                .flat_map(move |(_, region)| {
+                    region.emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Enter)
+                })
         };
 
         // The intrinsic operation effects alone would miss state carried by regions, while effect scans alone
@@ -1628,11 +1638,12 @@ impl Context for Session {
                                 // Use the original program if either transform fails so the analysis sees its captures.
                                 let entry = pruned.as_ref().unwrap_or(&program).entry_region_ref();
                                 let target_platform = target_platform.as_deref();
-                                let regions = entry.emitted_regions(target_platform, CallTraversal::Skip);
+                                let regions =
+                                    entry.emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Skip);
                                 Arc::from(
                                     ProgramSessionConstants::from_regions(
                                         regions,
-                                        RegionReadAnalysis::new(target_platform),
+                                        RegionReadAnalysis::new(target_platform, self.lowering_rules()),
                                     )
                                     .into_inputs(),
                                 )
@@ -1688,7 +1699,8 @@ impl Context for Session {
                 region
                     .transform::<RequestedPlacementMesh, _, Error>(target_platform.map(str::to_owned), |region, _| {
                         let requested =
-                            RegionPlacementRequests::for_lowering(region, target_platform).requested_mesh()?;
+                            RegionPlacementRequests::for_lowering(region, target_platform, self.lowering_rules())
+                                .requested_mesh()?;
                         Ok(TransformArtifact::new(Vec::new(), requested))
                     })
                     .and_then(|artifact| match artifact.metadata() {
@@ -1719,7 +1731,7 @@ impl Context for Session {
                     .enumerate()
                     .filter(|(index, _)| operation.region_role(*index) == Some(RegionRole::Computation))
                     .any(|(_, region)| {
-                        RegionPlacementRequests::for_lowering(region, target_platform)
+                        RegionPlacementRequests::for_lowering(region, target_platform, self.lowering_rules())
                             .requests()
                             .iter()
                             .any(|(request, _)| matches!(request, RequestedPlacement::Devices(_)))
@@ -2094,7 +2106,8 @@ impl Context for Session {
         // composites does, because that region describes the call at its traced types rather than at the exact types
         // of its inputs. Calls at their traced types compile as one program, so backend implementations of named
         // composites (e.g., fused kernels) still apply to them. A named call that explicitly requests a backend
-        // implementation reports that it cannot use it instead of silently replaying its body.
+        // implementation reports that it cannot use it instead of silently replaying its body, and a named call
+        // that requires an implementation that is unavailable for it reports the error of its rule.
         if operation.name() == COMPOSITE_OPERATION_NAME
             && let Some(primal) = regions.regions().next()
             && primal
@@ -2112,16 +2125,25 @@ impl Context for Session {
                 let target =
                     self.target().map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
                 let target_platform = Some(target.platform_name());
-                let implementation = NamedCompositeImplementation::select(
+                let replacement = self.lowering_rules().named_composite_replacement(
                     key,
                     input_types.as_slice(),
                     primal.interface().output_types(),
                     target_platform,
                 );
-
-                if let Some(error) = implementation.and_then(|implementation| implementation.body_substitution_error())
-                {
-                    return Err(ProgramError::UnsupportedOperation { message: error.to_string() });
+                match replacement {
+                    Ok(CompositeReplacement::None | CompositeReplacement::Optional) => {}
+                    Ok(CompositeReplacement::Required) => {
+                        return Err(ProgramError::UnsupportedOperation {
+                            message: format!(
+                                "eager execution cannot use the backend implementation that `{}` requests, because it \
+                                 replays the body of a call whose inputs refine the types at which it was staged; \
+                                 execute the compiled program instead",
+                                key.name(),
+                            ),
+                        });
+                    }
+                    Err(error) => return Err(ProgramError::UnsupportedOperation { message: error.to_string() }),
                 }
             }
 
@@ -2613,6 +2635,10 @@ struct SessionState {
     /// is dropped and their queued uploads have run.
     host_upload_workers: HostUploadWorkers,
 
+    /// [`LoweringRule`]s that everything that the session lowers uses, which are the built-in rules unless
+    /// [`SessionBuilder::named_composite_lowering_rule`] registered others.
+    lowering_rules: LoweringRules,
+
     /// State of the comparison of the values that the processes of a run place onto a destination that they share.
     value_comparison: ValueComparisonState,
 
@@ -2699,6 +2725,9 @@ pub struct SessionBuilder {
 
     /// [`RuntimeExtensions`] of the session.
     runtime_extensions: RuntimeExtensions,
+
+    /// [`LoweringRule`]s of the session. Refer to [`Self::named_composite_lowering_rule`] for more information.
+    lowering_rules: LoweringRules,
 
     /// Whether placements of the session compare the values of the processes of a run.
     /// Refer to [`Self::value_comparison`] for more information.
@@ -2889,6 +2918,23 @@ impl SessionBuilder {
         self
     }
 
+    /// Registers `rule` as the [`LoweringRule`] that replaces the calls of the named composite whose definition
+    /// is named `name` (i.e., [`CompositeKey::name`](ryft_core::CompositeKey::name)) in everything that the session
+    /// lowers, in place of any rule that the session held for that named composite, including a built-in one. The rule
+    /// replaces a call unless its [`LoweringRule::replacement`] returns [`CompositeReplacement::None`] for the key, the
+    /// boundary, and the target platform of the call, and every such call runs its body. Compiled functions, eager
+    /// operations, and the analyses that decide what they read and place all ask the same rule, so the body of a
+    /// replaced call is never visited. A call for which the rule returns an error reports that error.
+    #[inline]
+    pub fn named_composite_lowering_rule<N: Into<String>, R: LoweringRule + 'static>(
+        mut self,
+        name: N,
+        rule: R,
+    ) -> Self {
+        self.lowering_rules = self.lowering_rules.with_named_composite_rule(name.into(), Arc::new(rule));
+        self
+    }
+
     /// Sets whether the placements of the session check that the processes of a run place equal values onto a
     /// destination that all of them share, which is enabled by default. Every process uploads a host value, or places
     /// an array whose devices it chose on its own (e.g., one uploaded without a destination that names devices), onto
@@ -3010,6 +3056,7 @@ impl SessionBuilder {
                 work: SessionWorkTracker::default(),
                 array_tracker: Arc::new(ArrayTracker::new(self.live_array_tracking)),
                 host_upload_workers: HostUploadWorkers::default(),
+                lowering_rules: self.lowering_rules,
                 value_comparison: ValueComparisonState {
                     enabled: self.value_comparison,
                     participants: OnceLock::new(),
@@ -3254,6 +3301,7 @@ pub(crate) mod tests {
         differentiate_at, i4, rematerialize, scan, shard_map, shard_map_along, shard_map_with_inferred_input_shardings,
         r#while,
     };
+    use ryft_mlir::ValueRef;
     use ryft_pjrt::protos::Precision;
     use ryft_pjrt::{CpuClientOptions, ExecutionFence, load_cpu_plugin};
 
@@ -3269,6 +3317,7 @@ pub(crate) mod tests {
     use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
     use crate::lowering::tests::test_manual_mesh;
+    use crate::operations::composites::tests::SquareLoweringRule;
     use crate::operations::sharding::shard_map::tests::read_device_f32s;
     use crate::sessions::effects::EffectCallbackGuard;
     use crate::tests::{
@@ -3277,7 +3326,7 @@ pub(crate) mod tests {
     };
     use crate::{
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
-        LoweringError, PlacementOptions, Reference, compile, jit,
+        LoweringError, LoweringRuleContext, PlacementOptions, Reference, compile, jit,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -4842,8 +4891,13 @@ pub(crate) mod tests {
     #[test]
     fn test_session_bind_skips_captures_in_composite_bodies_that_the_target_replaces() {
         // When the nested composite lowers to a square, the enclosing operation stays on the input device.
-        // With the portable body it uses the committed capture and runs there.
-        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        // With the portable body it uses the committed capture and runs there. The session registers the rule that
+        // replaces the composite, so eager dispatch, its analyses, and lowering all ask the same rule.
+        let session = Session::builder()
+            .client(cpu_client(2))
+            .named_composite_lowering_rule("ryft.tests.xla_session_square", SquareLoweringRule { platform: "cpu" })
+            .build()
+            .unwrap();
         let devices = session.devices().unwrap();
         let input = session.place(3f32, PlacementOptions::default()).unwrap();
         let captured = session.place(2f32, PlacementOptions::to(devices[1])).unwrap();
@@ -4858,7 +4912,7 @@ pub(crate) mod tests {
         };
         let cases = [(1, (vec![devices[0]], false, vec![9.0])), (2, (vec![devices[1]], true, vec![5.0]))];
         for (version, expected) in cases {
-            let key = CompositeKey::new("ryft.tests.xla_cpu_named_square".to_string(), version);
+            let key = CompositeKey::new("ryft.tests.xla_session_square".to_string(), version);
             let named =
                 NamedComposite::new(key, |types: &[Type]| Ok(types.to_vec()), |inputs| Ok(vec![inputs[0].clone()]));
             let rules = CustomRuleRegistration::new(CustomRuleDefinition::new("adding").with_named_composite(named));
@@ -7444,6 +7498,96 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(program_array(&outputs[0]).shape(), StaticShape::new(vec![4]));
         assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![1.0, 4.0, 9.0, 16.0]);
+    }
+
+    #[test]
+    fn test_session_bind_replays_composites_refined_by_their_inputs() {
+        /// [`LoweringRule`] that replaces the calls of version 1 of its named composite as required and those of
+        /// version 2 optionally, declines those of version 3, and reports that an implementation of every other
+        /// version is unavailable.
+        struct VersionedLoweringRule;
+
+        impl LoweringRule for VersionedLoweringRule {
+            fn lower<'b, 'c: 'b, 't: 'c>(
+                &self,
+                context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+                context.lower_default()
+            }
+
+            fn replacement(
+                &self,
+                key: &CompositeKey,
+                input_types: &[Type],
+                output_types: &[Type],
+                target_platform: Option<&str>,
+            ) -> Result<CompositeReplacement, Error> {
+                let _ = (input_types, output_types, target_platform);
+                match key.version() {
+                    1 => Ok(CompositeReplacement::Required),
+                    2 => Ok(CompositeReplacement::Optional),
+                    3 => Ok(CompositeReplacement::None),
+                    version => Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                        operation: key.name().to_string(),
+                        reason: format!("version {version} is unavailable"),
+                    })),
+                }
+            }
+        }
+
+        // The bounded `f32[rows]` input type of the body is refined by the static `f32[4]` input, so eager execution
+        // replays the body of the call instead of compiling the call at its staged types.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder()
+            .client(client)
+            .named_composite_lowering_rule("ryft.tests.xla_session_versioned", VersionedLoweringRule)
+            .build()
+            .unwrap();
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let body_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(rows)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(body_type.into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 1], vec![Placeholder; 1])
+                .unwrap()
+        };
+        let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        let bind = |version: u32| {
+            let key = CompositeKey::new("ryft.tests.xla_session_versioned".to_string(), version);
+            let named =
+                NamedComposite::new(key, |types: &[Type]| Ok(types.to_vec()), |inputs| Ok(vec![inputs[0].clone()]));
+            let rules = CustomRuleRegistration::new(CustomRuleDefinition::new("doubling").with_named_composite(named));
+            let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+            session.bind(operation, [body.clone()], &[Value::Array(input.clone())])
+        };
+
+        // A call that requires its backend implementation reports that eager execution cannot use it, and a call that
+        // requires an implementation that is unavailable for it reports the error of its rule.
+        assert!(matches!(
+            bind(1),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message
+                    == "eager execution cannot use the backend implementation that `ryft.tests.xla_session_versioned` \
+                        requests, because it replays the body of a call whose inputs refine the types at which it was \
+                        staged; execute the compiled program instead",
+        ));
+        assert!(matches!(
+            bind(4),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "cannot lower `ryft.tests.xla_session_versioned`: version 4 is unavailable",
+        ));
+
+        // A call whose body is an equivalent substitute and a declined call replay the body.
+        for version in [2, 3] {
+            let outputs = bind(version).unwrap();
+            assert_eq!(program_array(&outputs[0]).shape(), StaticShape::new(vec![4]));
+            assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![2.0, 4.0, 6.0, 8.0]);
+        }
     }
 
     #[test]

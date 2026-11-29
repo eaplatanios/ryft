@@ -7,6 +7,8 @@
 //! configuration, and output refinement. The attention mathematics (e.g., grouped head expansion, masking, and softmax)
 //! remain exclusively in the core bodies.
 
+use std::sync::Arc;
+
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, AttentionConfiguration, AttentionImplementation, AttentionInputs, AttentionKey, CompositeKey,
@@ -20,10 +22,13 @@ use ryft_mlir::{
     ValueRef,
 };
 
-use crate::operations::composites::NamedCompositeImplementation;
+use crate::lowering::rules::LoweringRules;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
-use crate::{ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LoweringError, PhysicalStoragePadding, Type};
+use crate::{
+    ArrayTypeExtension, ArrayTypeLoweringExtension, CompositeReplacement, Error, LoweringError, LoweringRule,
+    LoweringRuleContext, PhysicalStoragePadding, Type,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -82,16 +87,6 @@ pub(crate) enum FusedAttention {
         /// Structure of the inputs of the definition (i.e., which optional inputs are present).
         input_structure: AttentionInputs<Placeholder>,
     },
-
-    /// Implementation of an attention definition that requests the fused kernels for a call that they cannot
-    /// implement, which reports why instead of silently lowering the portable body.
-    Unavailable {
-        /// Name of the definition.
-        name: &'static str,
-
-        /// Reason why the fused kernels are unavailable.
-        reason: String,
-    },
 }
 
 /// Returns the implementation that replaces the calls of the named attention definition `key` with the provided
@@ -102,33 +97,47 @@ pub(crate) enum FusedAttention {
 /// state, because the fused kernels cannot reproduce the mask of a random state that the caller provides.
 /// [`AttentionImplementation::Automatic`] selects the fused kernels when [`fused_attention_eligibility`] accepts the
 /// boundary and its head dimension is within [`fused_attention_portable_head_dimension_limit`], and the body
-/// otherwise. [`AttentionImplementation::Fused`] selects the fused kernels when they are eligible and an
-/// implementation that reports why they are not otherwise, so that it never silently changes the requested numerics.
+/// otherwise. [`AttentionImplementation::Fused`] selects the fused kernels when they are eligible and returns an error
+/// that reports why they are not otherwise, so that it never silently changes the requested numerics.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::UnsupportedOperation`] when the call requests the fused kernels and they cannot implement
+/// it.
 pub(crate) fn select_attention_implementation(
     key: &CompositeKey,
     input_types: &[Type],
     output_types: &[Type],
     target_platform: Option<&str>,
-) -> Option<FusedAttention> {
-    let key = AttentionKey::from_composite_key(key).ok()??;
+) -> Result<Option<FusedAttention>, Error> {
+    let Ok(Some(key)) = AttentionKey::from_composite_key(key) else {
+        return Ok(None);
+    };
     let configuration = key.configuration();
     let input_structure = key.input_structure();
     let implementation = configuration.implementation();
     if implementation == AttentionImplementation::Portable {
-        return None;
+        return Ok(None);
     }
     let array_types = |types: &[Type]| {
         types.iter().map(|r#type| <&ArrayType>::try_from(r#type).ok().cloned()).collect::<Option<Vec<_>>>()
     };
-    let input_types = array_types(input_types)?;
-    array_types(output_types)?;
+    let Some(input_types) = array_types(input_types) else {
+        return Ok(None);
+    };
+    if array_types(output_types).is_none() {
+        return Ok(None);
+    }
     let name = match key {
         AttentionKey::Forward { .. } => DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
         AttentionKey::Backward { .. } => DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME,
     };
     let unavailable = |reason: String| match implementation {
-        AttentionImplementation::Fused => Some(FusedAttention::Unavailable { name, reason }),
-        AttentionImplementation::Automatic | AttentionImplementation::Portable => None,
+        AttentionImplementation::Fused => Err(Error::Lowering(LoweringError::UnsupportedOperation {
+            operation: name.to_string(),
+            reason: format!("the fused attention implementation is unavailable because {reason}"),
+        })),
+        AttentionImplementation::Automatic | AttentionImplementation::Portable => Ok(None),
     };
     if input_structure.dropout_state.is_some() {
         return unavailable(
@@ -140,7 +149,7 @@ pub(crate) fn select_attention_implementation(
     let expected_input_count =
         input_structure.parameter_count() + 3 * usize::from(matches!(key, AttentionKey::Backward { .. }));
     if input_types.len() != expected_input_count {
-        return None;
+        return Ok(None);
     }
     match fused_attention_eligibility(configuration, input_structure, input_types.as_slice(), target_platform) {
         // The largest head dimension that cuDNN supports depends on the GPU architecture, which lowering does not
@@ -156,20 +165,29 @@ pub(crate) fn select_attention_implementation(
                     },
                 ) =>
         {
-            None
+            Ok(None)
         }
-        Ok(FmhaEligibility::Eligible) => Some(match key {
+        Ok(FmhaEligibility::Eligible) => Ok(Some(match key {
             AttentionKey::Forward { return_residual, .. } => {
                 FusedAttention::Forward { configuration, input_structure, return_residual }
             }
             AttentionKey::Backward { .. } => FusedAttention::Backward { configuration, input_structure },
-        }),
+        })),
         Ok(FmhaEligibility::Ineligible(reason)) => unavailable(reason.to_string()),
         Err(error) => unavailable(error.to_string()),
     }
 }
 
-impl NamedCompositeImplementation for FusedAttention {
+impl FusedAttention {
+    /// Returns the configuration of the attention definition that this implementation implements.
+    fn configuration(&self) -> AttentionConfiguration {
+        match self {
+            Self::Forward { configuration, .. } | Self::Backward { configuration, .. } => *configuration,
+        }
+    }
+
+    /// Lowers one call with this implementation, whose boundary has the provided input and output types, to operations
+    /// appended to `block`, returning one MLIR value per output.
     fn lower<'b, 'c: 'b, 't: 'c>(
         &self,
         input_values: &[ValueRef<'b, 'c, 't>],
@@ -671,35 +689,63 @@ impl NamedCompositeImplementation for FusedAttention {
                     Ok(results)
                 }
             }
-            Self::Unavailable { name, reason } => Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: name.to_string(),
-                reason: format!("the fused attention implementation is unavailable because {reason}"),
-            })),
+        }
+    }
+}
+
+/// [`LoweringRule`] that replaces the calls of the named attention definitions with the cuDNN fused attention
+/// kernels that [`select_attention_implementation`] selects for them.
+struct FusedAttentionLoweringRule;
+
+impl LoweringRule for FusedAttentionLoweringRule {
+    fn lower<'b, 'c: 'b, 't: 'c>(
+        &self,
+        context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let implementation = match context.composite_key() {
+            Some(key) => select_attention_implementation(
+                key,
+                context.input_types(),
+                context.output_types(),
+                context.target_platform(),
+            )?,
+            None => None,
+        };
+        match implementation {
+            Some(implementation) => {
+                let (input_values, location) = (context.input_values().to_vec(), context.location());
+                let (input_types, output_types) = (context.input_types().to_vec(), context.output_types().to_vec());
+                implementation.lower(&input_values, &input_types, &output_types, &mut context.block(), location)
+            }
+            None => context.lower_default(),
         }
     }
 
-    fn body_substitution_error(&self) -> Option<Error> {
-        let (name, reason) = match self {
-            Self::Forward { configuration, .. } | Self::Backward { configuration, .. }
-                if configuration.implementation() != AttentionImplementation::Fused =>
-            {
-                return None;
+    fn replacement(
+        &self,
+        key: &CompositeKey,
+        input_types: &[Type],
+        output_types: &[Type],
+        target_platform: Option<&str>,
+    ) -> Result<CompositeReplacement, Error> {
+        // A call that explicitly requests the fused kernels must never silently run its portable body instead.
+        let implementation = select_attention_implementation(key, input_types, output_types, target_platform)?;
+        Ok(match implementation.map(|implementation| implementation.configuration().implementation()) {
+            None => CompositeReplacement::None,
+            Some(AttentionImplementation::Fused) => CompositeReplacement::Required,
+            Some(AttentionImplementation::Automatic | AttentionImplementation::Portable) => {
+                CompositeReplacement::Optional
             }
-            Self::Forward { .. } => (DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, None),
-            Self::Backward { .. } => (DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME, None),
-            Self::Unavailable { name, reason } => (*name, Some(reason.as_str())),
-        };
-
-        let reason = reason.unwrap_or(
-            "eager execution replays the body of a call whose inputs refine the types at which it was staged; \
-             execute the compiled program instead",
-        );
-
-        Some(Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: name.to_string(),
-            reason: format!("the fused attention implementation is unavailable because {reason}"),
-        }))
+        })
     }
+}
+
+/// Returns `rules` with the built-in rules of the named attention definitions.
+pub(crate) fn register_lowering_rules(rules: LoweringRules) -> LoweringRules {
+    let rule: Arc<dyn LoweringRule> = Arc::new(FusedAttentionLoweringRule);
+    rules
+        .with_builtin_named_composite_rule(DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, Arc::clone(&rule))
+        .with_builtin_named_composite_rule(DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME, rule)
 }
 
 /// Result of checking one attention boundary against the complete cuDNN fMHA contract.
@@ -1239,54 +1285,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fused_attention_lower() {
-        // An unavailable fused attention implementation reports why instead of emitting anything.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-        let unavailable = FusedAttention::Unavailable {
-            name: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
-            reason: "the inputs are not `bf16`".to_string(),
-        };
-        assert!(matches!(
-            unavailable.lower(&[], &[], &[], &mut block.as_ref(), location),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
-                    && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
-        ));
-        assert!(block.as_ref().is_empty());
-    }
-
-    #[test]
-    fn test_fused_attention_body_substitution_error() {
-        // An implementation that the call explicitly requests rejects substituting the portable body, while the
-        // implementations that the automatic selection chose accept it.
-        let configuration = AttentionConfiguration::new();
-        let input_structure = AttentionInputs::new(Placeholder, Placeholder, Placeholder);
-        let unavailable = FusedAttention::Unavailable {
-            name: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
-            reason: "the inputs are not `bf16`".to_string(),
-        };
-        assert!(matches!(
-            unavailable.body_substitution_error(),
-            Some(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
-                    && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
-        ));
-        let requested = FusedAttention::Backward {
-            configuration: configuration.with_implementation(AttentionImplementation::Fused),
-            input_structure,
-        };
-        assert!(matches!(
-            requested.body_substitution_error(),
-            Some(Error::Lowering(LoweringError::UnsupportedOperation { operation, .. }))
-                if operation == DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME,
-        ));
-        let automatic = FusedAttention::Forward { configuration, input_structure, return_residual: false };
-        assert!(automatic.body_substitution_error().is_none());
-    }
-
-    #[test]
     fn test_select_attention_implementation() {
         let operand_type = Type::from(attention_array_type(DataType::BF16, &[1, 4, 2, 8]));
         let f32_operand_type = Type::from(attention_array_type(DataType::F32, &[1, 4, 2, 8]));
@@ -1316,18 +1314,18 @@ mod tests {
         for implementation in [AttentionImplementation::Automatic, AttentionImplementation::Fused] {
             assert!(matches!(
                 select(implementation, configuration, input_structure, &forward_types, Some("cuda")),
-                Some(FusedAttention::Forward {
+                Ok(Some(FusedAttention::Forward {
                     configuration: selected,
                     input_structure: selected_input_structure,
                     return_residual: false,
-                }) if selected == configuration.with_implementation(implementation)
+                })) if selected == configuration.with_implementation(implementation)
                     && selected_input_structure == input_structure,
             ));
         }
-        assert!(
-            select(AttentionImplementation::Portable, configuration, input_structure, &forward_types, Some("cuda"))
-                .is_none()
-        );
+        assert!(matches!(
+            select(AttentionImplementation::Portable, configuration, input_structure, &forward_types, Some("cuda")),
+            Ok(None),
+        ));
 
         // The residual request of a forward key reaches the selected implementation.
         let residual_key = AttentionKey::Forward { configuration, input_structure, return_residual: true };
@@ -1338,7 +1336,7 @@ mod tests {
                 &[operand_type.clone(), Type::from(attention_array_type(DataType::BF16, &[1, 4, 2]))],
                 Some("cuda"),
             ),
-            Some(FusedAttention::Forward { return_residual: true, .. }),
+            Ok(Some(FusedAttention::Forward { return_residual: true, .. })),
         ));
 
         // Ineligible calls lower their body unless the fused kernels are requested, which reports why they are not.
@@ -1348,20 +1346,21 @@ mod tests {
             (&forward_types, Some("cpu"), "the target platform is not CUDA"),
             (&f32_types, Some("cuda"), "the operand data type is not `f16` or `bf16`"),
         ] {
-            assert!(
+            assert!(matches!(
                 select(
                     AttentionImplementation::Automatic,
                     configuration,
                     input_structure,
                     input_types,
-                    target_platform
-                )
-                .is_none()
-            );
+                    target_platform,
+                ),
+                Ok(None),
+            ));
             assert!(matches!(
                 select(AttentionImplementation::Fused, configuration, input_structure, input_types, target_platform),
-                Some(FusedAttention::Unavailable { name, reason: selected_reason })
-                    if name == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME && selected_reason == reason,
+                Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason: message }))
+                    if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
+                        && message == format!("the fused attention implementation is unavailable because {reason}"),
             ));
         }
 
@@ -1369,17 +1368,20 @@ mod tests {
         let dropout = configuration.with_dropout(0.5);
         let stateful = AttentionInputs { dropout_state: Some(Placeholder), ..input_structure };
         let stateful_types = forward_types.iter().cloned().chain([state_type]).collect::<Vec<_>>();
-        assert!(select(AttentionImplementation::Automatic, dropout, stateful, &stateful_types, Some("cuda")).is_none());
+        assert!(matches!(
+            select(AttentionImplementation::Automatic, dropout, stateful, &stateful_types, Some("cuda")),
+            Ok(None),
+        ));
         assert!(matches!(
             select(AttentionImplementation::Fused, dropout, stateful, &stateful_types, Some("cuda")),
-            Some(FusedAttention::Unavailable { reason, .. })
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason
-                    == "the fused kernels cannot reproduce the dropout mask of a dropout state; omit the dropout state \
-                        to use the fused kernels' own mask",
+                    == "the fused attention implementation is unavailable because the fused kernels cannot reproduce \
+                        the dropout mask of a dropout state; omit the dropout state to use the fused kernels' own mask",
         ));
         assert!(matches!(
             select(AttentionImplementation::Automatic, dropout, input_structure, &forward_types, Some("cuda")),
-            Some(FusedAttention::Forward { .. }),
+            Ok(Some(FusedAttention::Forward { .. })),
         ));
 
         // Backward definitions select the fused backward kernels.
@@ -1395,37 +1397,40 @@ mod tests {
         let backward_key = AttentionKey::Backward { configuration, input_structure }.to_composite_key();
         assert!(matches!(
             select_attention_implementation(&backward_key, &backward_types, &forward_types, Some("cuda")),
-            Some(FusedAttention::Backward { .. }),
+            Ok(Some(FusedAttention::Backward { .. })),
         ));
 
         // Other composites, malformed attention keys, and boundaries that do not match their key are declined.
-        assert!(
+        assert!(matches!(
             select_attention_implementation(
                 &CompositeKey::new("ryft.other", 1),
                 &forward_types,
                 &forward_types,
-                Some("cuda")
-            )
-            .is_none()
-        );
+                Some("cuda"),
+            ),
+            Ok(None),
+        ));
         let malformed =
             CompositeKey::new(DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, DOT_PRODUCT_ATTENTION_COMPOSITE_VERSION);
-        assert!(select_attention_implementation(&malformed, &forward_types, &forward_types, Some("cuda")).is_none());
-        assert!(
+        assert!(matches!(
+            select_attention_implementation(&malformed, &forward_types, &forward_types, Some("cuda")),
+            Ok(None),
+        ));
+        assert!(matches!(
             select(
                 AttentionImplementation::Automatic,
                 configuration,
                 input_structure,
                 &forward_types[..2],
-                Some("cuda")
-            )
-            .is_none()
-        );
+                Some("cuda"),
+            ),
+            Ok(None),
+        ));
         let differentiable_key = CompositeKey::new(DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME, 1);
-        assert!(
-            select_attention_implementation(&differentiable_key, &forward_types, &forward_types, Some("cuda"))
-                .is_none()
-        );
+        assert!(matches!(
+            select_attention_implementation(&differentiable_key, &forward_types, &forward_types, Some("cuda")),
+            Ok(None),
+        ));
     }
 
     #[test]
@@ -1527,6 +1532,56 @@ mod tests {
             lower(&program, Some("cuda")),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "the fused attention implementation is unavailable because a nonzero right local-window radius requires causal masking",
+        ));
+    }
+
+    #[test]
+    fn test_fused_attention_lowering_rule_replacement() {
+        let operand_type = Type::from(attention_array_type(DataType::BF16, &[1, 4, 2, 8]));
+        let input_types = vec![operand_type.clone(); 3];
+        let replacement = |implementation: AttentionImplementation, target_platform: Option<&str>| {
+            let key = AttentionKey::Forward {
+                configuration: AttentionConfiguration::new().with_causal(true).with_implementation(implementation),
+                input_structure: AttentionInputs::new(Placeholder, Placeholder, Placeholder),
+                return_residual: false,
+            };
+            FusedAttentionLoweringRule.replacement(
+                &key.to_composite_key(),
+                &input_types,
+                std::slice::from_ref(&operand_type),
+                target_platform,
+            )
+        };
+
+        // A call that explicitly requests the fused kernels requires them, while a call whose kernels the automatic
+        // selection chose may run its portable body instead.
+        assert!(matches!(
+            replacement(AttentionImplementation::Fused, Some("cuda")),
+            Ok(CompositeReplacement::Required),
+        ));
+        assert!(matches!(
+            replacement(AttentionImplementation::Automatic, Some("cuda")),
+            Ok(CompositeReplacement::Optional),
+        ));
+
+        // A request for kernels that cannot implement the call reports why, and declined calls lower their body.
+        assert!(matches!(
+            replacement(AttentionImplementation::Fused, Some("cpu")),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
+                    && reason == "the fused attention implementation is unavailable because the target platform is not \
+                        CUDA",
+        ));
+        assert!(matches!(replacement(AttentionImplementation::Automatic, Some("cpu")), Ok(CompositeReplacement::None)));
+        assert!(matches!(replacement(AttentionImplementation::Portable, Some("cuda")), Ok(CompositeReplacement::None)));
+        assert!(matches!(
+            FusedAttentionLoweringRule.replacement(
+                &CompositeKey::new("ryft.other", 1),
+                &input_types,
+                &[],
+                Some("cuda"),
+            ),
+            Ok(CompositeReplacement::None),
         ));
     }
 

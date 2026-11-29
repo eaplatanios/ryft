@@ -1,17 +1,14 @@
 use std::hash::Hash;
 
 use ryft_core::{
-    ArrayType, AttentionConfiguration, AttentionImplementation, AttentionInputs, COMPOSITE_OPERATION_NAME,
-    COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeKey, CompositeOperation, CompositeTransposeOperation,
-    CustomRuleSource, DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME, DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
-    DifferentiableType, Operation, Parameter, Placeholder, ProgramError, Typed,
+    ArrayType, COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeOperation,
+    CompositeTransposeOperation, CustomRuleSource, DifferentiableType, Operation, Parameter, ProgramError, Typed,
 };
 use ryft_mlir::ValueRef;
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::attention::select_attention_implementation;
 use crate::operations::call::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
-use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
 
 impl<V: Typed + Parameter, RegionOperation, S: CustomRuleSource<V, RegionOperation>> LowerableOperation
     for CompositeOperation<V, RegionOperation, S>
@@ -26,17 +23,13 @@ where
         input_types: &[Self::Type],
         output_types: &[Self::Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // A named composite call lowers to the backend implementation that replaces it, if any, and otherwise to a call
-        // of the shared function that implements its body, if it has one, before falling back to inlining its body.
+        // A lowering rule that replaces a named composite call lowers it in place of this implementation (refer to
+        // `ProgramLoweringOptions::with_named_composite_lowering_rule`). Any other named composite call lowers to a
+        // call of the shared function that implements its body, if it has one, before falling back to inlining its
+        // body.
         if let Some(key) = self.key() {
             let input_types = input_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
             let output_types = output_types.iter().cloned().map(Into::into).collect::<Vec<Type>>();
-            let target_platform = context.target_platform();
-            if let Some(backend) =
-                NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform)
-            {
-                return backend.lower(context, input_values, &input_types, &output_types);
-            }
 
             // Calls whose key and boundary are shared by calls with another body have no function under that key and
             // boundary, so they find their shared function by their own body instead, as `NamedFunctionKey` explains.
@@ -116,100 +109,6 @@ where
     }
 }
 
-// TODO(eaplatanios): Why do we need to hardcode specific operation types here? This does not seem very extensible.
-/// Backend implementation that replaces the calls of a named composite when the XLA lowering targets a platform that
-/// supports it. Implementations are selected from an explicit table by the name and version of the definition, together
-/// with the boundary of the call and the target platform, before anything is emitted, so that a call either lowers to
-/// its implementation or never touches one (i.e., declining emits nothing). A call that no implementation replaces
-/// lowers its body. Every implementation must validate the attributes of the key and the boundary that it supports
-/// and decline any other call, because its key alone does not fix them.
-pub(crate) enum NamedCompositeImplementation {
-    /// cuDNN fused attention kernels for a call of the forward attention definition, which
-    /// [`select_attention_implementation`] selects.
-    Attention {
-        /// Configuration of the definition.
-        configuration: AttentionConfiguration,
-
-        /// Structure of the inputs of the definition (i.e., which optional inputs are present).
-        input_structure: AttentionInputs<Placeholder>,
-
-        /// Whether the definition also returns the log-sum-exp residual of its softmax.
-        return_residual: bool,
-    },
-
-    /// cuDNN fused attention backward kernels for a call of the backward attention definition, which
-    /// [`select_attention_implementation`] selects.
-    AttentionBackward {
-        /// Configuration of the definition.
-        configuration: AttentionConfiguration,
-
-        /// Structure of the inputs of the definition (i.e., which optional inputs are present).
-        input_structure: AttentionInputs<Placeholder>,
-    },
-
-    /// Implementation of an attention definition that requests the fused kernels for a call that they cannot
-    /// implement, which reports why instead of silently lowering the portable body.
-    FusedAttentionUnavailable {
-        /// Name of the definition.
-        name: &'static str,
-
-        /// Reason why the fused kernels are unavailable.
-        reason: String,
-    },
-
-    /// Squares the input of a named composite in lowering and eager dispatch tests.
-    #[cfg(test)]
-    TestSquare,
-}
-
-impl NamedCompositeImplementation {
-    /// Returns the implementation that replaces the calls of the named composite `key` with the provided input
-    /// and output types when lowering for `target_platform`, or [`None`] when the calls lower their body.
-    pub(crate) fn select(
-        key: &CompositeKey,
-        input_types: &[Type],
-        output_types: &[Type],
-        target_platform: Option<&str>,
-    ) -> Option<Self> {
-        match (key.name(), key.version(), target_platform) {
-            #[cfg(test)]
-            ("ryft.tests.xla_named_square", 1, Some("cuda")) | ("ryft.tests.xla_cpu_named_square", 1, Some("cpu")) => {
-                Some(Self::TestSquare)
-            }
-            _ => select_attention_implementation(key, input_types, output_types, target_platform),
-        }
-    }
-
-    /// Returns the error that a call with this implementation reports when it cannot use the implementation and would
-    /// otherwise lower its portable body instead (e.g., when eager execution replays the body of a call whose concrete
-    /// inputs refine the types at which it was staged), or [`None`] when the body is an acceptable substitute. Calls
-    /// that explicitly request a backend implementation (e.g., fused attention) never silently use their body.
-    pub(crate) fn body_substitution_error(&self) -> Option<Error> {
-        let (name, reason) = match self {
-            Self::Attention { configuration, .. } | Self::AttentionBackward { configuration, .. }
-                if configuration.implementation() != AttentionImplementation::Fused =>
-            {
-                return None;
-            }
-            Self::Attention { .. } => (DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, None),
-            Self::AttentionBackward { .. } => (DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME, None),
-            Self::FusedAttentionUnavailable { name, reason } => (*name, Some(reason.as_str())),
-            #[cfg(test)]
-            Self::TestSquare => return None,
-        };
-
-        let reason = reason.unwrap_or(
-            "eager execution replays the body of a call whose inputs refine the types at which it was staged; \
-             execute the compiled program instead",
-        );
-
-        Some(Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: name.to_string(),
-            reason: format!("the fused attention implementation is unavailable because {reason}"),
-        }))
-    }
-}
-
 /// Returns the backend-local input types of a named decomposition after boundary validation and differentiation,
 /// which are `input_types` with their varying manual axes cleared. Private decomposition functions contain local array
 /// computations and bind no manual axes. Manual variation has already determined the explicit transitions and adjoints
@@ -231,31 +130,70 @@ pub(crate) fn named_composition_input_types(input_types: &[ArrayType]) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, BatchAxis, BatchingLevelExtent, Compare, ComparisonDirection, CompositeJvpRule,
+        AddOperation, BatchAxis, BatchingLevelExtent, Compare, ComparisonDirection, CompositeJvpRule, CompositeKey,
         CustomRuleDefinition, CustomRuleRegistration, DataType, DimensionValue, DomainTracer, Error as CoreError,
         FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NamedComposite, NamedCompositeOperation,
-        PrintOperation, Program, ProgramBuilder, ProjectedContext, Reduce, Shape, Sharding, ShardingDimension, Softmax,
-        batch, composite, differentiate_at, softmax,
+        Placeholder, PrintOperation, Program, ProgramBuilder, ProjectedContext, Reduce, Shape, Sharding,
+        ShardingDimension, Softmax, batch, composite, differentiate_at, softmax,
     };
-    use ryft_mlir::{Block, Context as MlirContext, Location};
+    use ryft_mlir::dialects::stable_hlo;
+    use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::test_vector_type;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{Array, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{
+        Array, CompositeReplacement, Constant, LoweringRule, LoweringRuleContext, Operation, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session,
+    };
 
     use super::*;
 
-    // Value that composite rules see when a composite executes through the projection of the session onto arrays.
+    /// Value that composite rules see when a composite executes through the projection of the session onto arrays.
     type ArrayTracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
+
+    /// [`LoweringRule`] that squares the input of the calls that it replaces, which are those of version 1 of its
+    /// named composite on `platform`. The built-in rules of test builds hold it for `ryft.tests.xla_named_square` on
+    /// CUDA and for `ryft.tests.xla_cpu_named_square` on CPU (refer to `register_builtin_lowering_rules`).
+    pub(crate) struct SquareLoweringRule {
+        /// Platform on which the rule replaces calls.
+        pub(crate) platform: &'static str,
+    }
+
+    impl LoweringRule for SquareLoweringRule {
+        fn lower<'b, 'c: 'b, 't: 'c>(
+            &self,
+            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let input = context.input_values()[0];
+            let location = context.location();
+            let square = context.block().append_operation(stable_hlo::multiply(input, input, location)?)?;
+            Ok(vec![square.result(0)?.as_ref()])
+        }
+
+        fn replacement(
+            &self,
+            key: &CompositeKey,
+            input_types: &[Type],
+            output_types: &[Type],
+            target_platform: Option<&str>,
+        ) -> Result<CompositeReplacement, Error> {
+            let _ = (input_types, output_types);
+            if key.version() == 1 && target_platform == Some(self.platform) {
+                Ok(CompositeReplacement::Optional)
+            } else {
+                Ok(CompositeReplacement::None)
+            }
+        }
+    }
 
     /// Returns a program that applies `calls` named composite calls of `rules` to the same input, each attaching the
     /// interned `body`, and returns their outputs.
@@ -307,70 +245,6 @@ mod tests {
                     .with_target_platform(target_platform),
             )
             .map(|module| module.into_stable_hlo())
-    }
-
-    #[test]
-    fn test_named_composite_implementation_select() -> Result<(), Error> {
-        // Selection depends on the name, the version, and the target platform of the call. Definitions that no
-        // implementation recognizes, including attention definitions behind other names, lower their body.
-        let types = [Type::from(test_vector_type(4))];
-        let select = |name: &str, version: u32, target_platform: Option<&str>| {
-            let key = CompositeKey::new(name.to_string(), version);
-            NamedCompositeImplementation::select(&key, &types, &types, target_platform)
-        };
-        assert!(matches!(
-            select("ryft.tests.xla_named_square", 1, Some("cuda")),
-            Some(NamedCompositeImplementation::TestSquare),
-        ));
-        assert!(matches!(
-            select("ryft.tests.xla_cpu_named_square", 1, Some("cpu")),
-            Some(NamedCompositeImplementation::TestSquare),
-        ));
-        assert!(select("ryft.tests.xla_named_square", 1, Some("cpu")).is_none());
-        assert!(select("ryft.tests.xla_named_square", 1, None).is_none());
-        assert!(select("ryft.tests.xla_named_square", 2, Some("cuda")).is_none());
-        assert!(select("ryft.tests.xla_named_unrecognized", 1, Some("cuda")).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn test_named_composite_implementation_body_substitution_error() -> Result<(), Error> {
-        // An implementation that the call explicitly requests rejects substituting the portable body, while other
-        // implementations accept it.
-        let unavailable = NamedCompositeImplementation::FusedAttentionUnavailable {
-            name: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
-            reason: "the inputs are not `bf16`".to_string(),
-        };
-        assert!(matches!(
-            unavailable.body_substitution_error(),
-            Some(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
-                    && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
-        ));
-        assert!(NamedCompositeImplementation::TestSquare.body_substitution_error().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn test_named_composite_implementation_lower() -> Result<(), Error> {
-        // An unavailable fused attention implementation reports why instead of emitting anything.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
-            .with_regions(Vec::<FlatProgram<Session>>::new());
-        let unavailable = NamedCompositeImplementation::FusedAttentionUnavailable {
-            name: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
-            reason: "the inputs are not `bf16`".to_string(),
-        };
-        assert!(matches!(
-            unavailable.lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == DOT_PRODUCT_ATTENTION_COMPOSITE_NAME
-                    && reason == "the fused attention implementation is unavailable because the inputs are not `bf16`",
-        ));
-        assert!(block.as_ref().is_empty());
-        Ok(())
     }
 
     #[test]
@@ -602,6 +476,58 @@ mod tests {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
                     %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
                     return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_named_composite_with_registered_lowering_rule() -> Result<(), Error> {
+        // A rule that the lowering options register replaces the calls that it accepts, which then need no shared
+        // function, and the calls that it declines lower their body.
+        let rules = named_rules_with_version("ryft.tests.xla_named_registered", 1);
+        let body = doubled_body()?;
+        let program = named_calls_program(&rules, &body, 2)?;
+        let lower = |target_platform: Option<&str>| {
+            let types = vec![test_vector_type(4)];
+            let options = ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&[types[0].clone(), types[0].clone()])
+                .without_boundary_shardings()
+                .with_named_composite_lowering_rule(
+                    "ryft.tests.xla_named_registered",
+                    SquareLoweringRule { platform: "cpu" },
+                )
+                .with_target_platform(target_platform);
+            program.to_mlir("main", &options).map(|module| module.into_stable_hlo())
+        };
+        assert_eq!(
+            lower(Some("cpu"))?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    %1 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            lower(Some("cuda"))?,
+            indoc! {r#"
+                module {
+                  func.func private @ryft.tests.xla_named_registered.v1(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>) {
+                    %0 = call @ryft.tests.xla_named_registered.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @ryft.tests.xla_named_registered.v1(%arg0) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %1 : tensor<4xf32>, tensor<4xf32>
                   }
                 }
             "#},

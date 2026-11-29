@@ -3,6 +3,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ryft_core::{
     ArrayType, CompositeKey, EagerContext, EffectClass, FlatProgram, LogicalMesh, Operation as CoreOperation,
@@ -551,6 +552,9 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
     /// [`TagOperation::key_of`](ryft_core::TagOperation::key_of)).
     fn operation(&self) -> &dyn OperationPayloadProjection;
 
+    /// Returns the key of the named composite that the instruction calls, or [`None`] for any other instruction.
+    fn composite_key(&self) -> Option<&CompositeKey>;
+
     /// Returns the lowered MLIR values of the instruction inputs, one per input.
     fn input_values(&self) -> &[ValueRef<'b, 'c, 't>];
 
@@ -571,6 +575,10 @@ pub trait LoweringRuleContext<'b, 'c: 'b, 't: 'c> {
 
     /// Returns the location of the emitted operations, which carries the provenance of the instruction.
     fn location(&self) -> LocationRef<'c, 't>;
+
+    /// Returns the PJRT platform name of the compilation target, or [`None`] when the lowering has no target
+    /// information.
+    fn target_platform(&self) -> Option<&str>;
 
     /// Adds `requirement` to the module's runtime requirements (refer to [`LoweringContext::add_runtime_requirement`]).
     fn add_runtime_requirement(&self, requirement: RuntimeRequirement) -> Result<(), Error>;
@@ -645,6 +653,11 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
     }
 
     #[inline]
+    fn composite_key(&self) -> Option<&CompositeKey> {
+        self.operation.composite_key()
+    }
+
+    #[inline]
     fn input_values(&self) -> &[ValueRef<'b, 'c, 't>] {
         self.input_values
     }
@@ -667,6 +680,11 @@ impl<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> LoweringRuleContext<'b, 'c
     #[inline]
     fn location(&self) -> LocationRef<'c, 't> {
         self.parent.location()
+    }
+
+    #[inline]
+    fn target_platform(&self) -> Option<&str> {
+        self.parent.target_platform()
     }
 
     #[inline]
@@ -772,14 +790,20 @@ impl ProgramLoweringContext {
     /// Returns the rule that lowers the instructions of the operation named `operation_name` in this module, in
     /// place of the lowering of their operation family, if the module has one.
     #[inline]
-    pub(crate) fn lowering_rule(&self, operation_name: &str) -> Option<&Rc<dyn LoweringRule>> {
+    pub(crate) fn lowering_rule(&self, operation_name: &str) -> Option<&Arc<dyn LoweringRule>> {
         self.state.lowering_rules.get(operation_name)
+    }
+
+    /// Returns the [`LoweringRule`]s of this module.
+    #[inline]
+    pub(crate) fn lowering_rules(&self) -> &LoweringRules {
+        &self.state.lowering_rules
     }
 
     /// Starts the input read analysis for this module's target and lowering rules.
     #[inline]
     pub(crate) fn read_analysis(&self) -> RegionReadAnalysis<'_> {
-        RegionReadAnalysis::with_rules(self.target_platform(), &self.state.lowering_rules)
+        RegionReadAnalysis::new(self.target_platform(), &self.state.lowering_rules)
     }
 
     /// Returns the private function at position `index` among those that this module holds so far, in the order in
@@ -1599,7 +1623,7 @@ mod tests {
         // The rules belong to the module, so the body of a manual region has them as well.
         let lowering_context = ProgramLoweringContext::new();
         assert!(lowering_context.lowering_rule("add").is_none());
-        let rules = LoweringRules::default().with_rule("add".to_string(), Rc::new(DefaultLoweringRule));
+        let rules = LoweringRules::default().with_rule("add".to_string(), Arc::new(DefaultLoweringRule));
         let lowering_context = lowering_context.with_lowering_rules(rules);
         assert!(lowering_context.lowering_rule("add").is_some());
         assert!(lowering_context.lowering_rule("mul").is_none());

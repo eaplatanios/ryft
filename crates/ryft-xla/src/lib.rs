@@ -69,9 +69,9 @@ pub use kernels::{
     stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 pub use lowering::{
-    ArrayTypeLoweringExtension, DataTypeLoweringExtension, DimensionExtension, EntryShardingOverride,
-    LogicalMeshExtension, LowerableOperation, LoweringContext, LoweringError, LoweringRule, LoweringRuleContext,
-    MemberLowerableOperation, MemoryLoweringExtension, MlirProgram, MlirProgramBoundaryMapping,
+    ArrayTypeLoweringExtension, CompositeReplacement, DataTypeLoweringExtension, DimensionExtension,
+    EntryShardingOverride, LogicalMeshExtension, LowerableOperation, LoweringContext, LoweringError, LoweringRule,
+    LoweringRuleContext, MemberLowerableOperation, MemoryLoweringExtension, MlirProgram, MlirProgramBoundaryMapping,
     MlirProgramBoundaryMappingInputDimension, MlirProgramBoundaryMappingOutputDimension, NamedCompositionKey,
     OpenDimensions, PhysicalStoragePadding, ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions,
     RaggedDotLoweringStrategy, SHARDY_MESH_SYMBOL_NAME, ShardingExtension, TypeLoweringExtension,

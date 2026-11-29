@@ -48,6 +48,7 @@ use crate::lowering::programs::{
     CallTraversal, ProgramInlineLoweringExtension, ProgramSessionConstants, RegionLoweringExtension,
     RegionPlacementRequestsExtension,
 };
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
@@ -411,10 +412,11 @@ impl CallEagerExtension for CallOperation<Type> {
         // required to hold buffers here, as an execution of the callee requires nothing of it. A callee without
         // captures pays one comparison, and one with captures a look-up.
         let target_platform = session.target()?.platform_name();
-        let callee_requests = || RegionPlacementRequests::for_lowering(callee, Some(target_platform));
+        let rules = session.lowering_rules();
+        let callee_requests = || RegionPlacementRequests::for_lowering(callee, Some(target_platform), rules);
         let unread_captures = match self.capture_count() {
             0 => None,
-            capture_count => cached_unread_lifted_captures(callee, capture_count, Some(target_platform)),
+            capture_count => cached_unread_lifted_captures(callee, capture_count, Some(target_platform), rules),
         };
         let unread = unread_captures.as_deref();
         let read_arrays = inputs.iter().enumerate().map(|(index, input)| read_array(unread, index, input));
@@ -1076,10 +1078,9 @@ where
             if instruction.operation().projected_payload::<ShardMapOperation>().is_some() {
                 continue;
             }
-            if instruction
-                .operation()
-                .omits_regions(target_platform, || region_ref.instruction_boundary_types(instruction))
-            {
+            if instruction.operation().omits_regions(target_platform, LoweringRules::builtin(), || {
+                region_ref.instruction_boundary_types(instruction)
+            }) {
                 continue;
             }
             for (index, &nested) in instruction.regions().iter().enumerate() {

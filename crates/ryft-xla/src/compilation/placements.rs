@@ -24,6 +24,7 @@ use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::execution::validate_capture_reduction;
 use crate::lowering::programs::{CallTraversal, ProgramLoweringAnalysisExtension, RegionLoweringExtension};
+use crate::lowering::rules::LoweringRules;
 use crate::{
     ArrayTypeExtension, Constant, Error, LoweringError, OpShardingExtension, RetainedArray, Session, Type, Value,
 };
@@ -485,6 +486,7 @@ pub(super) fn requests_placement(
     program: &FlatProgram<Session>,
     options: &Options,
     target_platform: Option<&str>,
+    rules: &LoweringRules,
     includes_memory_requests: bool,
 ) -> bool {
     let mut overrides = options
@@ -492,7 +494,7 @@ pub(super) fn requests_placement(
         .into_iter()
         .flatten()
         .chain(options.output_shardings().into_iter().flatten());
-    overrides.next().is_some() || program.has_placement_requests(target_platform, includes_memory_requests)
+    overrides.next().is_some() || program.has_placement_requests(target_platform, rules, includes_memory_requests)
 }
 
 /// Validates that every `place` and every `call` that is lowered as part of `program`, including inside executed
@@ -555,8 +557,9 @@ pub(super) fn validate_placements(
     mesh: &DeviceMesh,
     use_shardy_partitioner: bool,
     target_platform: Option<&str>,
+    rules: &LoweringRules,
 ) -> Result<(), Error> {
-    for region in program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter) {
+    for region in program.entry_region_ref().emitted_regions(target_platform, rules, CallTraversal::Enter) {
         for instruction in region.instructions() {
             // A call places values on the devices that its callee was compiled for, so it is valid exactly when those
             // are the devices of `mesh`, and the replicas of a bounded dynamic program cannot enforce an override that
@@ -796,7 +799,8 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder]);
         let program = program.unwrap();
         let validate = |target_platform| {
-            validate_placements(&program, &mesh, true, target_platform).map_err(|error| error.to_string())
+            validate_placements(&program, &mesh, true, target_platform, LoweringRules::builtin())
+                .map_err(|error| error.to_string())
         };
         assert_eq!(validate(Some("cuda")), Ok(()));
         assert_eq!(
@@ -937,7 +941,8 @@ mod tests {
                 .unwrap()
         };
         let validate = |length, target_platform| {
-            validate_placements(&program(length), &mesh, true, target_platform).map_err(|error| error.to_string())
+            validate_placements(&program(length), &mesh, true, target_platform, LoweringRules::builtin())
+                .map_err(|error| error.to_string())
         };
         let rejected = Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
             device: elsewhere,
@@ -982,7 +987,8 @@ mod tests {
             let mesh = DeviceMesh::new(logical_mesh, first.clone()).unwrap();
             let program = program(sharding, source_devices);
             assert_eq!(
-                validate_placements(&program, &mesh, use_shardy_partitioner, None).map_err(|error| error.to_string()),
+                validate_placements(&program, &mesh, use_shardy_partitioner, None, LoweringRules::builtin())
+                    .map_err(|error| error.to_string()),
                 Ok(()),
             );
         }
@@ -1015,7 +1021,11 @@ mod tests {
                 })
                 .unwrap();
             let program = pushforward.program();
-            assert_eq!(validate_placements(program, &second, true, None).map_err(|error| error.to_string()), Ok(()));
+            assert_eq!(
+                validate_placements(program, &second, true, None, LoweringRules::builtin())
+                    .map_err(|error| error.to_string()),
+                Ok(())
+            );
             let lowered = session.lower_program(program, 0, &Options::new(second.clone())).unwrap();
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = CompilationDomain::execute(&session, &compiled, vec![Value::Array(tangent.clone())]).unwrap();

@@ -29,9 +29,9 @@ use ryft_mlir::{
     Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::rules::LoweringRules;
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::control_flow::{

@@ -40,6 +40,7 @@ use crate::lowering::programs::{
     ProgramLoweringOptions, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
     entry_output_shardings, entry_outputs_with_compiler_chosen_placement,
 };
+use crate::lowering::rules::LoweringRules;
 use crate::{ArrayTypeExtension, Constant, Error, ExecutionError, Operation, RetainedArray, Session, Type, Value};
 
 // TODO(eaplatanios): Review this module.
@@ -105,7 +106,7 @@ impl CompilationDomain for Session {
         // No session is at hand here, so the callee is read for no target, and the pruning of the program that
         // lowering emits for its target drops the mesh of a call whose callee names devices only inside a body that
         // the target replaces (refer to `ProgramLoweringAnalysisExtension::pruned_for_lowering`).
-        let mesh = requests_placement(callee, options, None, false).then(|| options.mesh());
+        let mesh = requests_placement(callee, options, None, LoweringRules::builtin(), false).then(|| options.mesh());
         let call = call.with_boundary(mesh, input_shardings, output_shardings).with_function_mesh(options.mesh());
         if dispatched && options.input_shardings().is_none() { call.with_kept_input_placements() } else { call }
     }
@@ -175,7 +176,11 @@ impl Session {
             _ => None,
         };
         let entry = staged.source_program().program().entry_region_ref();
-        let is_read = entry.used_captures(capture_count, false, &mut RegionReadAnalysis::new(target_platform));
+        let is_read = entry.used_captures(
+            capture_count,
+            false,
+            &mut RegionReadAnalysis::new(target_platform, self.lowering_rules()),
+        );
         let capture_placements = staged
             .source_program()
             .captures()
@@ -336,7 +341,7 @@ impl Session {
         };
         // Every step below sees the program that lowering emits, without its dead instructions (refer to
         // `ProgramLoweringAnalysisExtension::pruned_for_lowering`), as the analysis of its placement requests does.
-        let program = &program.pruned_for_lowering(target_platform)?;
+        let program = &program.pruned_for_lowering(target_platform, self.lowering_rules())?;
         // Kernel selection validates the actual attached body and discharges only its owned local state before the
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let selected = crate::kernels::select_kernels(program, options.kernel_compiler(), || {
@@ -440,7 +445,9 @@ impl Session {
         // The executable does not take the public inputs that the program never reads, as `jax.jit` drops unused
         // arguments, unless the options keep them, and it never takes the inputs that the caller states to be unread.
         // `unread_logical_inputs` keeps those of a dynamic shape and the external reference states anyway.
-        let read_inputs = program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(target_platform));
+        let read_inputs = program
+            .entry_region_ref()
+            .used_inputs(&mut RegionReadAnalysis::new(target_platform, self.lowering_rules()));
         let unread_inputs = (0..public_input_count)
             .map(|index| {
                 options.unread_inputs().and_then(|unread_inputs| unread_inputs.get(index)).copied().unwrap_or(false)
@@ -511,6 +518,7 @@ impl Session {
             .with_open_outputs(outputs.open.clone())
             .with_target_platforms(target_platforms.iter().cloned())
             .with_shardy_support(supports_shardy)
+            .with_lowering_rules(self.lowering_rules().clone())
             .with_reference_bindings(reference_states.to_vec(), donation_flags.clone(), unread_inputs)
             .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
         let lowering_options = if use_shardy_partitioner {
@@ -575,7 +583,7 @@ impl Session {
     ) -> Result<(), Error> {
         let regions = program
             .entry_region_ref()
-            .emitted_regions(target_platform, CallTraversal::Enter)
+            .emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Enter)
             .collect::<Vec<_>>();
         let mut data_derived_dimensions = HashSet::new();
         for region in &regions {
@@ -702,13 +710,14 @@ impl Session {
                 ),
             }));
         }
-        let use_shardy_partitioner = supports_shardy && has_only_static_array_types(program, target_platform);
+        let use_shardy_partitioner =
+            supports_shardy && has_only_static_array_types(program, target_platform, self.lowering_rules());
         // Validate the emitted placement requests before placing any retained arrays on the compilation mesh.
-        validate_placements(program, mesh, use_shardy_partitioner, target_platform)?;
+        validate_placements(program, mesh, use_shardy_partitioner, target_platform, self.lowering_rules())?;
         // A `shard_map` body only ever has static boundary types, so it can coexist with dynamic tensors staged
         // elsewhere in the same program. Its `sdy.manual_computation` lowering is meaningless without Shardy on any
         // device count, and bounded dynamic tensors force Shardy off for the whole module.
-        if !use_shardy_partitioner && contains_shard_map(program, target_platform) {
+        if !use_shardy_partitioner && contains_shard_map(program, target_platform, self.lowering_rules()) {
             return Err(Error::Lowering(crate::LoweringError::UnsupportedOperation {
                 operation: SHARD_MAP_OPERATION_NAME.to_string(),
                 reason: if supports_shardy {
@@ -758,10 +767,13 @@ impl Session {
         // target. Each constant supplies its declared type.
         let regions = program
             .entry_region_ref()
-            .emitted_regions(target_platform, CallTraversal::Enter)
+            .emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Enter)
             .collect::<Vec<_>>();
-        let constants =
-            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(target_platform)).into_inputs();
+        let constants = ProgramSessionConstants::from_regions(
+            regions,
+            RegionReadAnalysis::new(target_platform, self.lowering_rules()),
+        )
+        .into_inputs();
         let program_input_types = program.input_types();
         let (capture_types, public_input_types) = program_input_types.split_at(capture_count);
         let types = capture_types
@@ -806,7 +818,7 @@ impl Session {
             session_constants.len(),
             unread_inputs,
             &reference_state_indices,
-            RegionReadAnalysis::new(target_platform),
+            RegionReadAnalysis::new(target_platform, self.lowering_rules()),
         );
         let shardings = types
             .iter()
@@ -1013,17 +1025,18 @@ impl Session {
         let commits_public_outputs = commits_public_outputs(
             options.mesh(),
             function_mesh,
-            requests_placement(program, options, target_platform, true),
+            requests_placement(program, options, target_platform, self.lowering_rules(), true),
         );
         let runs_on_multiple_devices = options.mesh().devices().len() > 1;
         let committed = (0..types.len())
             .map(|index| runs_on_multiple_devices || index < output_count && commits_public_outputs)
             .collect::<Vec<_>>();
-        let device_assignment = if mesh.is_named() || requests_placement(program, options, target_platform, false) {
-            OutputDeviceAssignment::Fixed
-        } else {
-            OutputDeviceAssignment::FromCaller
-        };
+        let device_assignment =
+            if mesh.is_named() || requests_placement(program, options, target_platform, self.lowering_rules(), false) {
+                OutputDeviceAssignment::Fixed
+            } else {
+                OutputDeviceAssignment::FromCaller
+            };
         Ok(OutputBoundary { types, annotations, shardings, open, committed, device_assignment })
     }
 
@@ -1036,8 +1049,10 @@ impl Session {
         target_platform: Option<&str>,
     ) -> Result<Option<Vec<u8>>, Error> {
         let target = self.target()?;
-        let embeds_kernels =
-            program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter).any(|region| {
+        let embeds_kernels = program
+            .entry_region_ref()
+            .emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Enter)
+            .any(|region| {
                 region.instructions().iter().any(|instruction| match instruction.operation() {
                     Operation::CustomCall(operation) | Operation::Array(ArrayOperation::CustomCall(operation)) => {
                         operation.attributes().iter().any(|(name, _)| name == "ryft.kernel.schema")
@@ -1264,30 +1279,40 @@ fn validate_output_types(declared: &[Type], actual: &[ArrayType]) -> Result<(), 
 /// so that they cannot change how the rest of the program is compiled. First-class atoms of dimension type are ignored
 /// because they lower to ordinary scalars. Only dynamically shaped *array* types make the lowered module unacceptable
 /// to the Shardy partitioner.
-fn has_only_static_array_types(program: &FlatProgram<Session>, target_platform: Option<&str>) -> bool {
-    program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter).all(|region| {
-        region.atoms().iter().all(|atom| match atom.r#type().as_ref() {
-            Type::Array(array_type) => array_type.static_shape().is_some(),
-            Type::Dimension(_) => true,
-            // The predicate answers its own question rather than relying on the reference rejection during lowering
-            // firing first. A dynamically shaped referent counts as dynamic so that partitioner selection and its
-            // guards stay correct even for programs whose only dynamic type is a reference referent.
-            Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
+fn has_only_static_array_types(
+    program: &FlatProgram<Session>,
+    target_platform: Option<&str>,
+    rules: &LoweringRules,
+) -> bool {
+    program
+        .entry_region_ref()
+        .emitted_regions(target_platform, rules, CallTraversal::Enter)
+        .all(|region| {
+            region.atoms().iter().all(|atom| match atom.r#type().as_ref() {
+                Type::Array(array_type) => array_type.static_shape().is_some(),
+                Type::Dimension(_) => true,
+                // The predicate answers its own question rather than relying on the reference rejection during lowering
+                // firing first. A dynamically shaped referent counts as dynamic so that partitioner selection and its
+                // guards stay correct even for programs whose only dynamic type is a reference referent.
+                Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
+            })
         })
-    })
 }
 
 /// Returns whether `program` lowers a `shard_map` for `target_platform`, including inside executed nested regions but
 /// not inside regions that lowering never reaches (refer to [`RegionLoweringExtension::emitted_regions`]). The
 /// documentation of [`ShardMapOperation`](ryft_core::ShardMapOperation) requires `shard_map` boundaries to be static,
 /// so a `shard_map` can still appear in a program that is bounded dynamic elsewhere, which this predicate detects.
-fn contains_shard_map(program: &FlatProgram<Session>, target_platform: Option<&str>) -> bool {
-    program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter).any(|region| {
-        region
-            .instructions()
-            .iter()
-            .any(|instruction| matches!(instruction.operation(), Operation::ShardMap(_)))
-    })
+fn contains_shard_map(program: &FlatProgram<Session>, target_platform: Option<&str>, rules: &LoweringRules) -> bool {
+    program
+        .entry_region_ref()
+        .emitted_regions(target_platform, rules, CallTraversal::Enter)
+        .any(|region| {
+            region
+                .instructions()
+                .iter()
+                .any(|instruction| matches!(instruction.operation(), Operation::ShardMap(_)))
+        })
 }
 
 #[cfg(test)]
@@ -3336,9 +3361,9 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
             .unwrap();
-        assert!(has_only_static_array_types(&program, Some("cuda")));
-        assert!(!has_only_static_array_types(&program, Some("cpu")));
-        assert!(!has_only_static_array_types(&program, None));
+        assert!(has_only_static_array_types(&program, Some("cuda"), LoweringRules::builtin()));
+        assert!(!has_only_static_array_types(&program, Some("cpu"), LoweringRules::builtin()));
+        assert!(!has_only_static_array_types(&program, None, LoweringRules::builtin()));
     }
 
     #[test]
@@ -3570,7 +3595,7 @@ mod tests {
                 .unwrap()[0];
             let program: FlatProgram<Session> =
                 builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap();
-            assert!(!program.has_placement_requests(None, true));
+            assert!(!program.has_placement_requests(None, LoweringRules::builtin(), true));
             let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
             assert_eq!(lowered.invocation().committed_outputs(), [false]);
             let compiled = session.compile_program(&lowered).unwrap();

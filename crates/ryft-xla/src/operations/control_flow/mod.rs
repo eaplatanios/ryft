@@ -11,9 +11,9 @@ use ryft_mlir::{
     Type as MlirType, TypeRef, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::rules::LoweringRules;
 use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, RegionLoweringExtension};
+use crate::lowering::rules::LoweringRules;
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::types::{ArrayTypeLoweringExtension, dimension_extent_to_i32, dimension_extent_to_i64};
 use crate::operations::assertions::{lower_guard, validates_output_extents};

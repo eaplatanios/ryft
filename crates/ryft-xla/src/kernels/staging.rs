@@ -34,6 +34,7 @@ use crate::kernels::{
     validate_kernel_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
+use crate::lowering::rules::LoweringRules;
 use crate::{
     Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation, ProgramLoweringOperation, Session,
     Target, Type,
@@ -1481,8 +1482,13 @@ pub(crate) fn select_kernels(
         .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?
         .to_program();
     // Only the regions that lowering emits for the platform of the execution facts must be free of kernel operations
-    // (refer to `emitted_regions`), as lowering never emits the others.
-    for region in selected.entry_region_ref().emitted_regions(Some(facts.platform_name()), CallTraversal::Enter) {
+    // (refer to `emitted_regions`), as lowering never emits the others. The regions are those of the built-in
+    // lowering rules, so a kernel operation in the body of a call that only a registered rule replaces is rejected.
+    for region in selected.entry_region_ref().emitted_regions(
+        Some(facts.platform_name()),
+        LoweringRules::builtin(),
+        CallTraversal::Enter,
+    ) {
         if let Some(instruction) = region
             .instructions()
             .iter()
