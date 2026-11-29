@@ -11,98 +11,18 @@ use ryft_mlir::{
     Attribute, Block, Operation as MlirOperation, StringRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::NamedCompositionKey;
-use crate::lowering::types::{ArrayTypeLoweringExtension, DataTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::call::lower_shared_function_call;
 use crate::operations::composites::named_composition_input_types;
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Session, Tracer, Type,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
+    LoweringContext, NamedCompositionKey, PhysicalStoragePadding, ProgramLoweringOperation, Session, Tracer, Type,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Name of the StableHLO composite that a scaled dot lowers to, which also names the private function that holds its
 /// decomposition.
 const SCALED_DOT_COMPOSITION_NAME: &str = "xla.scaled_dot";
 
-/// Traces the canonical scaled dot decomposition for one validated operation boundary.
-pub(crate) fn trace_scaled_dot_composition(
-    operation: &ScaledDotOperation,
-    input_types: &[ArrayType],
-) -> Result<FlatProgram<Session>, Error> {
-    let input_types = named_composition_input_types(&scaled_dot_composite_input_types(operation, input_types)?)?;
-    let (_, program) = DomainTracingContext::<Session>::trace(
-        |inputs: Vec<Tracer>| {
-            let [left, right, left_scale, right_scale] = inputs.as_slice() else {
-                return Err(ProgramError::InvalidInputCount { expected: 4, actual: inputs.len() });
-            };
-            let mut inputs = vec![left.clone(), right.clone()];
-            inputs.extend(operation.has_lhs_scale().then(|| left_scale.clone()));
-            inputs.extend(operation.has_rhs_scale().then(|| right_scale.clone()));
-            operation.interpret_in_parent(&left.domain(), &EmptyRegionDriver, &inputs)
-        },
-        input_types,
-    )?;
-    Ok(program.into_simplified()?)
-}
-
-/// Returns the typed scaled dot composition boundary used for the target platform, or [`None`] when the call lowers to
-/// the `__op$block_scaled_dot` custom call, as [`block_scaled_dot_custom_call_permutations`] decides, and needs no
-/// composition. XLA's CUDA block scaled dot replacement cannot propagate dynamic dimension annotations through its
-/// fused HLO, so eligible CUDA calls use the bounded static carriers while the caller masks physical suffix elements
-/// and restores the logical output dimensions. Other calls retain the logical boundary consumed by the portable
-/// decomposition.
-pub(crate) fn scaled_dot_composition_types(
-    operation: &ScaledDotOperation,
-    input_types: &[ArrayType],
-    output_types: &[ArrayType],
-    target_platform: Option<&str>,
-) -> Result<Option<(Vec<ArrayType>, Vec<ArrayType>)>, Error> {
-    if block_scaled_dot_custom_call_permutations(operation, input_types, target_platform)?.is_some() {
-        return Ok(None);
-    }
-    if !scaled_dot_uses_cuda_physical_boundary(operation, input_types, target_platform)? {
-        return Ok(Some((input_types.to_vec(), output_types.to_vec())));
-    }
-    Ok(Some((
-        input_types.iter().map(|r#type| r#type.physical_bound_type()).collect::<Result<Vec<_>, _>>()?,
-        output_types.iter().map(|r#type| r#type.physical_bound_type()).collect::<Result<Vec<_>, _>>()?,
-    )))
-}
-
-/// Builds the canonical named composition identity for one scaled dot boundary.
-pub(crate) fn scaled_dot_composition_key(
-    operation: &ScaledDotOperation,
-    input_types: &[ArrayType],
-    output_types: &[ArrayType],
-) -> Result<NamedCompositionKey, Error> {
-    let dimensions = operation.dimensions();
-    Ok(NamedCompositionKey::new(
-        CompositeKey::new(SCALED_DOT_COMPOSITION_NAME, 0)
-            .with_attribute(
-                "dimension_numbers",
-                vec![
-                    vec![
-                        dimensions.lhs_contracting_dimensions().to_vec(),
-                        dimensions.rhs_contracting_dimensions().to_vec(),
-                    ],
-                    vec![dimensions.lhs_batching_dimensions().to_vec(), dimensions.rhs_batching_dimensions().to_vec()],
-                ],
-            )
-            .with_attribute("preferred_element_type", operation.accumulation_type()),
-        scaled_dot_composite_input_types(operation, input_types)?,
-        output_types.to_vec(),
-    ))
-}
-
 impl LowerableOperation for ScaledDotOperation {
-    /// Lowers one scaled dot. On CUDA, calls whose formats cuDNN accepts, as
-    /// `block_scaled_dot_custom_call_permutations` decides, lower to the `__op$block_scaled_dot` custom call, which
-    /// XLA hands to cuDNN's block-scaled matrix product on capable devices. Every other call lowers to the exact
-    /// four-operand `stablehlo.composite "xla.scaled_dot"` boundary consumed by XLA's block-scaling replacement pass.
-    /// Either scale omitted by the public Ryft call is represented by the same JAX-compatible identity scale used by
-    /// the pinned composite contract. The typed decomposition remains the portable fallback when XLA does not replace
-    /// the composite.
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -110,12 +30,21 @@ impl LowerableOperation for ScaledDotOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Lowers one scaled dot. On CUDA, calls whose formats cuDNN accepts, as
+        // `block_scaled_dot_custom_call_permutations` decides, lower to the `__op$block_scaled_dot` custom call, which
+        // XLA hands to cuDNN's block-scaled matrix product on capable devices. Every other call lowers to the exact
+        // four-operand `stablehlo.composite "xla.scaled_dot"` boundary consumed by XLA's block-scaling replacement
+        // pass. Either scale omitted by the public Ryft call is represented by the same JAX-compatible identity scale
+        // used by the pinned composite contract. The typed decomposition remains the portable fallback when XLA does
+        // not replace the composite.
         let block = &mut context.block();
         let (mlir_context, location) = (context.mlir_context(), context.location());
         let expected_input_count = 2 + usize::from(self.has_lhs_scale()) + usize::from(self.has_rhs_scale());
+
         check_count!("input", input_values, expected_input_count, ProgramError);
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+
         // Keep conversions to narrow floating-point inputs visible to XLA. The portable decomposition converts
         // these inputs to BF16, and folding both conversions into one would erase quantization before contraction.
         let narrow = input_types
@@ -139,18 +68,19 @@ impl LowerableOperation for ScaledDotOperation {
                 .zip(narrow)
                 .map(|(value, narrow)| {
                     if !narrow {
-                        return *value;
+                        return Ok(*value);
                     }
                     barrier_index += 1;
-                    barrier.result(barrier_index - 1).unwrap().as_ref()
+                    Ok(barrier.result(barrier_index - 1)?.as_ref())
                 })
-                .collect()
+                .collect::<Result<Vec<_>, Error>>()?
         };
+
         if let Some(permutations) =
             block_scaled_dot_custom_call_permutations(self, input_types, context.target_platform())?
         {
-            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with
-            // zeros so they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
+            // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros so
+            // they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
             let mut operands = Vec::with_capacity(input_values.len());
             for (index, (value, r#type)) in input_values.iter().zip(input_types).enumerate() {
                 let padding_value = if index < 2 { 0.0 } else { 1.0 };
@@ -167,9 +97,11 @@ impl LowerableOperation for ScaledDotOperation {
                     continue;
                 }
                 let transposed = block.append_operation(stable_hlo::transpose(value, permutation, location)?)?;
-                operands.push(transposed.result(0).unwrap().as_ref());
+                operands.push(transposed.result(0)?.as_ref());
             }
+
             let output_type = output_types[0].physical_bound_type()?.lower(mlir_context, location)?;
+
             // XLA can use a permuted layout to make a transpose a bitcast. Declaring default layouts forces
             // materialization so the block-scaling rewriter can hand the transposed inputs to cuDNN.
             let default_layout = |rank: usize| (0..rank).rev().collect::<Vec<_>>();
@@ -189,7 +121,9 @@ impl LowerableOperation for ScaledDotOperation {
                 &[output_type],
                 location,
             )?)?;
-            let result = custom_call.result(0).unwrap().as_ref();
+
+            let result = custom_call.result(0)?.as_ref();
+
             // The result already has axis order `[batch, lhs free, rhs free]`. Restore its logical extents.
             return Ok(vec![output_types[0].restore_dynamic_dimensions(
                 result,
@@ -199,16 +133,28 @@ impl LowerableOperation for ScaledDotOperation {
                 location,
             )?]);
         }
+
+        // XLA's CUDA block scaled dot replacement cannot propagate dynamic dimension annotations through its fused HLO,
+        // so eligible CUDA calls use bounded static carriers, whose physical suffix elements are masked, and restore
+        // the logical output dimensions afterwards. Other calls keep the logical boundary of the portable
+        // decomposition.
         let uses_physical_boundary =
             scaled_dot_uses_cuda_physical_boundary(self, input_types, context.target_platform())?;
-        // The composition types are present because the call does not lower to the custom call.
-        let (composition_input_types, composition_output_types) =
-            scaled_dot_composition_types(self, input_types, output_types, context.target_platform())?.unwrap();
+        let (composition_input_types, composition_output_types) = if uses_physical_boundary {
+            (
+                input_types.iter().map(|r#type| r#type.physical_bound_type()).collect::<Result<Vec<_>, _>>()?,
+                output_types.iter().map(|r#type| r#type.physical_bound_type()).collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            (input_types.to_vec(), output_types.to_vec())
+        };
+
         // The module emits the decomposition as a private function because this call requests it here.
         let key = scaled_dot_composition_key(self, &composition_input_types, &composition_output_types)?;
         let symbol = context.require_function(key, SCALED_DOT_COMPOSITION_NAME, || {
             trace_scaled_dot_composition(self, &composition_input_types)
         })?;
+
         if context.target_platform() == Some("cuda") && !uses_physical_boundary {
             let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
             return lower_shared_function_call(
@@ -220,6 +166,7 @@ impl LowerableOperation for ScaledDotOperation {
                 location,
             );
         }
+
         let composition_input_values = if uses_physical_boundary {
             input_values
                 .iter()
@@ -237,6 +184,7 @@ impl LowerableOperation for ScaledDotOperation {
         } else {
             input_values.to_vec()
         };
+
         let mut composite_values = vec![composition_input_values[0], composition_input_values[1]];
         let mut scale_index = 2;
         for (present, element_index, contracting_dimensions) in [
@@ -266,6 +214,7 @@ impl LowerableOperation for ScaledDotOperation {
                 )?);
             }
         }
+
         let render_axes = |axes: &[usize]| axes.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
         let dimensions = format!(
             "[[[{}], [{}]], [[{}], [{}]]]",
@@ -274,6 +223,7 @@ impl LowerableOperation for ScaledDotOperation {
             render_axes(self.dimensions().lhs_batching_dimensions()),
             render_axes(self.dimensions().rhs_batching_dimensions()),
         );
+
         let attributes = HashMap::from([
             (StringRef::from("dimension_numbers"), mlir_context.parse_attribute(dimensions.as_str())?),
             (
@@ -281,10 +231,12 @@ impl LowerableOperation for ScaledDotOperation {
                 mlir_context.type_attribute(self.accumulation_type().lower(mlir_context)?).as_ref(),
             ),
         ]);
+
         let result_types = composition_output_types
             .iter()
             .map(|r#type| r#type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
+
         let composite = block.append_operation(stable_hlo::composite(
             SCALED_DOT_COMPOSITION_NAME,
             0,
@@ -295,19 +247,66 @@ impl LowerableOperation for ScaledDotOperation {
             result_types.as_slice(),
             location,
         )?)?;
-        let results =
-            (0..output_types.len()).map(|index| composite.result(index).unwrap().as_ref()).collect::<Vec<_>>();
+
+        let result = composite.result(0)?.as_ref();
         if !uses_physical_boundary {
-            return Ok(results);
+            return Ok(vec![result]);
         }
-        return Ok(vec![output_types[0].restore_dynamic_dimensions(
-            results[0],
+
+        Ok(vec![output_types[0].restore_dynamic_dimensions(
+            result,
             scaled_dot_output_sources(self, input_values, input_types).as_slice(),
             block,
             mlir_context,
             location,
-        )?]);
+        )?])
     }
+}
+
+/// Traces the canonical scaled dot decomposition for one validated operation boundary.
+fn trace_scaled_dot_composition(
+    operation: &ScaledDotOperation,
+    input_types: &[ArrayType],
+) -> Result<FlatProgram<Session>, Error> {
+    let input_types = named_composition_input_types(&scaled_dot_composite_input_types(operation, input_types)?)?;
+    let (_, program) = DomainTracingContext::<Session>::trace(
+        |inputs: Vec<Tracer>| {
+            let [left, right, left_scale, right_scale] = inputs.as_slice() else {
+                return Err(ProgramError::InvalidInputCount { expected: 4, actual: inputs.len() });
+            };
+            let mut inputs = vec![left.clone(), right.clone()];
+            inputs.extend(operation.has_lhs_scale().then(|| left_scale.clone()));
+            inputs.extend(operation.has_rhs_scale().then(|| right_scale.clone()));
+            operation.interpret_in_parent(&left.domain(), &EmptyRegionDriver, &inputs)
+        },
+        input_types,
+    )?;
+    Ok(program.into_simplified()?)
+}
+
+/// Builds the canonical named composition identity for one scaled dot boundary.
+fn scaled_dot_composition_key(
+    operation: &ScaledDotOperation,
+    input_types: &[ArrayType],
+    output_types: &[ArrayType],
+) -> Result<NamedCompositionKey, Error> {
+    let dimensions = operation.dimensions();
+    Ok(NamedCompositionKey::new(
+        CompositeKey::new(SCALED_DOT_COMPOSITION_NAME, 0)
+            .with_attribute(
+                "dimension_numbers",
+                vec![
+                    vec![
+                        dimensions.lhs_contracting_dimensions().to_vec(),
+                        dimensions.rhs_contracting_dimensions().to_vec(),
+                    ],
+                    vec![dimensions.lhs_batching_dimensions().to_vec(), dimensions.rhs_batching_dimensions().to_vec()],
+                ],
+            )
+            .with_attribute("preferred_element_type", operation.accumulation_type()),
+        scaled_dot_composite_input_types(operation, input_types)?,
+        output_types.to_vec(),
+    ))
 }
 
 /// Returns the input value and axis that carry the runtime extent of each scaled dot output dimension, in the
@@ -339,7 +338,9 @@ fn scaled_dot_composite_input_types(
     input_types: &[ArrayType],
 ) -> Result<Vec<ArrayType>, Error> {
     let expected_input_count = 2 + usize::from(operation.has_lhs_scale()) + usize::from(operation.has_rhs_scale());
+
     check_count!("input", input_types, expected_input_count, ProgramError);
+
     let mut scale_index = 2;
     let left_scale = if operation.has_lhs_scale() {
         let r#type = input_types[scale_index].clone();
@@ -348,11 +349,13 @@ fn scaled_dot_composite_input_types(
     } else {
         scaled_dot_dummy_scale_type(&input_types[0], operation.dimensions().lhs_contracting_dimensions())
     };
+
     let right_scale = if operation.has_rhs_scale() {
         input_types[scale_index].clone()
     } else {
         scaled_dot_dummy_scale_type(&input_types[1], operation.dimensions().rhs_contracting_dimensions())
     };
+
     Ok(vec![input_types[0].clone(), input_types[1].clone(), left_scale, right_scale])
 }
 
@@ -387,8 +390,11 @@ fn scaled_dot_uses_cuda_physical_boundary(
     if target_platform != Some("cuda") {
         return Ok(false);
     }
+
     let expected_input_count = 2 + usize::from(operation.has_lhs_scale()) + usize::from(operation.has_rhs_scale());
+
     check_count!("input", input_types, expected_input_count, ProgramError);
+
     let mut scale_index = 2;
     for (element_index, has_scale, contracting_dimensions) in [
         (0, operation.has_lhs_scale(), operation.dimensions().lhs_contracting_dimensions()),
@@ -400,6 +406,7 @@ fn scaled_dot_uses_cuda_physical_boundary(
         {
             return Ok(false);
         }
+
         if has_scale {
             if contracting_dimensions
                 .iter()
@@ -407,11 +414,15 @@ fn scaled_dot_uses_cuda_physical_boundary(
             {
                 return Ok(false);
             }
+
             scale_index += 1;
         }
     }
+
     Ok(true)
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the input permutations that bring one scaled dot to the `[batch, free, contracting]` layout of the
 /// `__op$block_scaled_dot` custom call, which omits `batch` when there is no batching dimension, or [`None`] when the
@@ -463,9 +474,11 @@ fn block_scaled_dot_custom_call_permutations(
             return Ok(None);
         }
         formats.push((elements.data_type(), scales.data_type(), element_extent / scale_extent));
-        let free_dimension = (0..rank)
-            .find(|axis| *axis != contracting_dimension && !batching_dimensions.contains(axis))
-            .unwrap();
+        let Some(free_dimension) =
+            (0..rank).find(|axis| *axis != contracting_dimension && !batching_dimensions.contains(axis))
+        else {
+            return Ok(None);
+        };
         permutations.push(
             batching_dimensions
                 .iter()
@@ -481,7 +494,7 @@ fn block_scaled_dot_custom_call_permutations(
             | ((DataType::F8E4M3FN, DataType::F8E8M0FNU, 32), (DataType::F8E5M2, DataType::F8E8M0FNU, 32))
             | ((DataType::F8E5M2, DataType::F8E8M0FNU, 32), (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32))
     );
-    Ok(supported.then(|| permutations.try_into().unwrap()))
+    Ok(permutations.try_into().ok().filter(|_| supported))
 }
 
 #[cfg(test)]
@@ -490,70 +503,104 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, Array as CoreArray, ArrayOperation, BlockQuantize, BlockQuantizedValue,
         BlockScaledDotConfiguration, ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionVariable,
-        DotDimensionNumbers, EagerContext, LogicalMesh, MeshAxis, MeshAxisType, Placeholder,
-        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RandomAlgorithm, ScaledDot, ScaledDotOperation,
-        Sharding, Typed, block_scaled_dot, differentiate_at, f4e2m1fn, f8e4m3fn,
+        DotDimensionNumbers, EagerContext, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Placeholder,
+        ProgramBuilder as ArrayIrProgramBuilder, ProjectedContext, RandomAlgorithm, ScaledDot, Sharding, Typed,
+        block_scaled_dot, differentiate_at, f4e2m1fn, f8e4m3fn,
     };
+    use ryft_mlir::Context as MlirContext;
 
     use crate::lowering::tests::{
         MixedValue, ProgramBuilder, add_call, execute_mixed_program, unproject_plain_program,
     };
-    use crate::operations::Operation;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Constant, FromPjrt, LoweringError, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Type, compile,
+        Array, ArrayConstant, CompiledFunction, Constant, FromPjrt, LoweringError, Operation, Options,
+        ProgramLoweringExtension, ProgramLoweringOptions, compile,
     };
 
     use super::*;
 
-    /// Builds the NVFP4 scaled dot program shared by the platform-gated lowering fixtures below, with
+    /// Builds the NVFP4 scaled dot program shared by the platform-dependent lowering tests below, with
     /// `f4e2m1fn [2, 16]` inputs and `f8e4m3fn [2, 1]` scales over blocks of 16.
-    fn scaled_dot_fixture_program() -> (FlatProgram<Session>, Vec<ArrayType>, Vec<ArrayType>) {
-        let element_type =
-            ArrayType::new(DataType::F4E2M1FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(16)]));
-        let scale_type =
-            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(1)]));
-        let output_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Static(2)]));
+    fn scaled_dot_fixture_program() -> Result<FlatProgram<Session>, Error> {
+        let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 16]);
+        let scale_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 1]);
         let mut builder = ProgramBuilder::new();
         let inputs = vec![
             builder.add_input(element_type.clone()),
-            builder.add_input(element_type.clone()),
+            builder.add_input(element_type),
             builder.add_input(scale_type.clone()),
-            builder.add_input(scale_type.clone()),
+            builder.add_input(scale_type),
         ];
-        let output = builder
-            .add_instruction(
-                ScaledDotOperation::new(
-                    DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                    DataType::F32,
-                    true,
-                    true,
-                ),
-                Vec::new(),
-                inputs,
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-            .unwrap();
-        let input_types = vec![element_type.clone(), element_type, scale_type.clone(), scale_type];
-        (unproject_plain_program(program), input_types, vec![output_type])
+        let output = builder.add_instruction(
+            ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+                DataType::F32,
+                true,
+                true,
+            ),
+            Vec::new(),
+            inputs,
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 4],
+            vec![Placeholder],
+        )?;
+        Ok(unproject_plain_program(program))
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower() {
+    fn test_compile_block_quantize_dynamic_extents() -> Result<(), Error> {
+        let client = execution_client();
+        for (element_type, scale_type) in
+            [(DataType::F8E4M3FN, DataType::F8E8M0FNU), (DataType::F4E2M1FN, DataType::F8E4M3FN)]
+        {
+            let extent = DimensionVariable::new("n", DimensionBounds::new(0, Some(9))?);
+            let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]));
+            let (_, program) = DomainTracingContext::<Session>::trace(
+                |inputs: Vec<Tracer>| {
+                    let BlockQuantizedValue { elements, scales, .. } =
+                        inputs[0].block_quantize(4, element_type, scale_type)?;
+                    // Return ordinary floating-point arrays so that the mixed executable fixture can decode them.
+                    Ok(vec![elements.convert_element_type(DataType::F64)?, scales.convert_element_type(DataType::F64)?])
+                },
+                vec![Type::Array(input_type)],
+            )?;
+            let program = program.into_flat_program().into_simplified()?;
+            let input = CoreArray::vector(vec![3.0f64, 1.5, 0.5, 6.0])?;
+            let BlockQuantizedValue { elements, scales, .. } = input.block_quantize(4, element_type, scale_type)?;
+            assert_eq!(
+                execute_mixed_program(
+                    client,
+                    &program,
+                    &[MixedValue::Array(vec![3.0, 1.5, 0.5, 6.0, 0.0, 0.0, 0.0, 0.0], vec![8])],
+                    &[4],
+                )?,
+                vec![
+                    MixedValue::Array(elements.to_f64s(), vec![4]),
+                    MixedValue::Array(scales.to_f64s(), vec![1]),
+                    MixedValue::Dimension(4),
+                    MixedValue::Dimension(1),
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_operation_lower() -> Result<(), Error> {
         // StableHLO that does not depend on a target contains the exact named composite plus its portable typed
         // decomposition, and the eventual XLA target decides whether to replace that boundary. The narrow inputs pass
         // through an optimization barrier, so their producers' conversions cannot fold into the decomposition's
         // conversions.
-        let (program, _, _) = scaled_dot_fixture_program();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = scaled_dot_fixture_program()?.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -586,38 +633,35 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_materializes_absent_scales() {
+    fn test_scaled_dot_operation_lower_materializes_absent_scales() -> Result<(), Error> {
         // The public API with optional scales still lowers to JAX's exact four-operand composite. Contracting dummy
         // scale axes have size one, noncontracting axes retain the corresponding element extents, and the
         // decomposition ignores the identity operands rather than imposing block ratio requirements on an absent
         // scale.
-        let element_type =
-            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(2)]));
+        let element_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 2]);
         let mut builder = ProgramBuilder::new();
-        let inputs = vec![builder.add_input(element_type.clone()), builder.add_input(element_type.clone())];
-        let output = builder
-            .add_instruction(
-                ScaledDotOperation::new(
-                    DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()),
-                    DataType::F32,
-                    false,
-                    false,
-                ),
-                Vec::new(),
-                inputs,
-                None,
-            )
-            .unwrap()[0];
-        let program = unproject_plain_program(
-            builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap(),
-        );
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-
+        let inputs = vec![builder.add_input(element_type.clone()), builder.add_input(element_type)];
+        let output = builder.add_instruction(
+            ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()),
+                DataType::F32,
+                false,
+                false,
+            ),
+            Vec::new(),
+            inputs,
+            None,
+        )?[0];
+        let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?);
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -645,29 +689,30 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_matches_reference_backend() {
+    fn test_scaled_dot_operation_lower_matches_reference_backend() -> Result<(), Error> {
         // NVFP4 inputs (`f4e2m1fn [2, 16]` elements with one `f8e4m3fn` scale per block of 16) produce the same
         // `f32` product on both backends. Every element, scale, product, and sum is exact, so the comparison is exact
         // whether XLA runs the portable decomposition of the `xla.scaled_dot` composite or a native kernel.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let element_candidates = [0f64, 0.5, 1.0, 1.5, 2.0, 3.0, -0.5, -1.0];
-        let elements = |seed: usize| {
+        let elements = |seed: usize| -> Result<CoreArray, Error> {
             let values = (0..32)
-                .map(|index| f4e2m1fn::from_f64(element_candidates[(index * 5 + seed) % 8]).unwrap())
-                .collect::<Vec<_>>();
-            CoreArray::from_elements(ArrayType::new_static(DataType::F4E2M1FN, [2, 16]), &values).unwrap()
+                .map(|index| f4e2m1fn::from_f64(element_candidates[(index * 5 + seed) % 8]))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(CoreArray::from_elements(ArrayType::new_static(DataType::F4E2M1FN, [2, 16]), &values)?)
         };
-        let scales = |values: [f64; 2]| {
-            let values = values.map(|value| f8e4m3fn::from_f64(value).unwrap());
-            CoreArray::from_elements(ArrayType::new_static(DataType::F8E4M3FN, [2, 1]), &values).unwrap()
+        let scales = |values: [f64; 2]| -> Result<CoreArray, Error> {
+            let values = [f8e4m3fn::from_f64(values[0])?, f8e4m3fn::from_f64(values[1])?];
+            Ok(CoreArray::from_elements(ArrayType::new_static(DataType::F8E4M3FN, [2, 1]), &values)?)
         };
-        let reference_left = BlockQuantizedValue::new(elements(0), scales([0.5, 2.0]));
-        let reference_right = BlockQuantizedValue::new(elements(3), scales([2.0, 0.5]));
+        let reference_left = BlockQuantizedValue::new(elements(0)?, scales([0.5, 2.0])?);
+        let reference_right = BlockQuantizedValue::new(elements(3)?, scales([2.0, 0.5])?);
         let device = |value: &BlockQuantizedValue<CoreArray>| {
             BlockQuantizedValue::new(
                 replicated_array(&session, &mesh, DataType::F4E2M1FN, &[2, 16], &value.elements.logical_bytes()),
@@ -676,27 +721,25 @@ mod tests {
         };
 
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
-        let product = device(&reference_left).scaled_dot(&device(&reference_right), Some(&dimensions), None).unwrap();
-        let reference_product = reference_left.scaled_dot(&reference_right, Some(&dimensions), None).unwrap();
+        let product = device(&reference_left).scaled_dot(&device(&reference_right), Some(&dimensions), None)?;
+        let reference_product = reference_left.scaled_dot(&reference_right, Some(&dimensions), None)?;
         assert_eq!(
             product.r#type().into_owned(),
             ArrayType::new_static(DataType::F32, [2, 2])
-                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
-                .unwrap(),
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))?,
         );
-        assert_eq!(product.copy_to_host_bytes().unwrap(), reference_product.logical_bytes());
+        assert_eq!(product.copy_to_host_bytes()?, reference_product.logical_bytes());
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_emits_block_scaled_dot_custom_call_on_cuda() {
+    fn test_scaled_dot_operation_lower_emits_block_scaled_dot_custom_call_on_cuda() -> Result<(), Error> {
         // On CUDA, NVFP4 inputs lower to the `__op$block_scaled_dot` custom call, which XLA hands to cuDNN's
         // block-scaled matrix product on capable devices, instead of the composite. The narrow inputs still pass
         // through the optimization barrier, because XLA's dequantized fallback for other devices would otherwise
         // expose foldable conversion pairs.
-        let (program, _, _) = scaled_dot_fixture_program();
-        let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))
-            .unwrap()
+        let module = scaled_dot_fixture_program()?
+            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -710,10 +753,11 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_transposes_block_scaled_dot_custom_call_inputs_on_cuda() {
+    fn test_scaled_dot_operation_lower_transposes_block_scaled_dot_custom_call_inputs_on_cuda() -> Result<(), Error> {
         // A product that contracts the middle right dimension (e.g., the input gradient of a block-scaled dot)
         // transposes the right elements and scales to the `[batch, free, contracting]` layout of the custom call. The
         // left inputs already have that layout and stay untransposed.
@@ -723,27 +767,24 @@ mod tests {
             vec![element_type([1, 2, 32]), element_type([1, 32, 4]), scale_type([1, 2, 2]), scale_type([1, 2, 4])];
         let mut builder = ProgramBuilder::new();
         let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-        let output = builder
-            .add_instruction(
-                ScaledDotOperation::new(
-                    DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
-                    DataType::BF16,
-                    true,
-                    true,
-                ),
-                Vec::new(),
-                inputs,
-                None,
-            )
-            .unwrap()[0];
-        let program = unproject_plain_program(
-            builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-                .unwrap(),
-        );
+        let output = builder.add_instruction(
+            ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
+                DataType::BF16,
+                true,
+                true,
+            ),
+            Vec::new(),
+            inputs,
+            None,
+        )?[0];
+        let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 4],
+            vec![Placeholder],
+        )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))
-            .unwrap()
+            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -759,10 +800,11 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_preserves_composite_for_unsupported_formats_on_cuda() {
+    fn test_scaled_dot_operation_lower_preserves_composite_for_unsupported_formats_on_cuda() -> Result<(), Error> {
         // MXFP4 (i.e., `f4e2m1fn` elements with `f8e8m0fnu` scales over blocks of 32) is not a format pair that cuDNN
         // accepts, so CUDA lowering keeps the named composite and its private decomposition.
         let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 32]);
@@ -770,29 +812,25 @@ mod tests {
         let input_types = vec![element_type.clone(), element_type, scale_type.clone(), scale_type];
         let mut builder = ProgramBuilder::new();
         let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-        let output = builder
-            .add_instruction(
-                ScaledDotOperation::new(
-                    DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                    DataType::F32,
-                    true,
-                    true,
-                ),
-                Vec::new(),
-                inputs,
-                None,
-            )
-            .unwrap()[0];
-        let program = unproject_plain_program(
-            builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-                .unwrap(),
-        );
+        let output = builder.add_instruction(
+            ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+                DataType::F32,
+                true,
+                true,
+            ),
+            Vec::new(),
+            inputs,
+            None,
+        )?[0];
+        let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 4],
+            vec![Placeholder],
+        )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))
-            .unwrap()
+            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
-
         assert_eq!(
             module,
             indoc! {"
@@ -834,50 +872,41 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_physicalizes_dynamic_inputs_on_cuda() {
+    fn test_scaled_dot_operation_lower_physicalizes_dynamic_inputs_on_cuda() -> Result<(), Error> {
         // XLA's block-scaling expansion requires a static boundary. Ryft masks the bounded physical inputs of the
         // MXFP8 custom call, padding elements with zeros and scales with ones, and restores the logical row extent on
         // the result.
-        let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(5)).unwrap());
-        let left_type = ArrayType::new(
-            DataType::F8E4M3FN,
-            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(32)]),
-        );
-        let right_type =
-            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(1), Dimension::Static(32)]));
-        let left_scale_type = ArrayType::new(
-            DataType::F8E8M0FNU,
-            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(1)]),
-        );
-        let right_scale_type =
-            ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Static(1), Dimension::Static(1)]));
-        let input_types = vec![left_type, right_type, left_scale_type, right_scale_type];
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(5))?));
+        let input_types = vec![
+            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![rows.clone(), Dimension::Static(32)])),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 32]),
+            ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![rows, Dimension::Static(1)])),
+            ArrayType::new_static(DataType::F8E8M0FNU, [1, 1]),
+        ];
         let mut builder = ProgramBuilder::new();
         let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-        let output = builder
-            .add_instruction(
-                ScaledDotOperation::new(
-                    DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                    DataType::F32,
-                    true,
-                    true,
-                ),
-                Vec::new(),
-                inputs,
-                None,
-            )
-            .unwrap()[0];
-        let program = unproject_plain_program(
-            builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-                .unwrap(),
-        );
+        let output = builder.add_instruction(
+            ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+                DataType::F32,
+                true,
+                true,
+            ),
+            Vec::new(),
+            inputs,
+            None,
+        )?[0];
+        let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 4],
+            vec![Placeholder],
+        )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))
-            .unwrap()
+            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -915,18 +944,18 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scaled_dot_operation_lower_dynamic_composition_on_cuda() {
+    fn test_scaled_dot_operation_lower_dynamic_composition_on_cuda() -> Result<(), Error> {
         // Dynamic contracting dimensions stay on the logical decomposition rather than CUDA's static fused
-        // boundary. A single block makes divisibility trivial, and folding the dimension arithmetic also preserves
-        // the reshape extent identity without an equality assertion.
+        // boundary, which CUDA calls as a plain function rather than a composite. A single block makes divisibility
+        // trivial, and folding the dimension arithmetic also preserves the reshape extent identity without an
+        // equality assertion. Multiple possible blocks still fail when their physical reshape capacities differ.
         for block_bound in [2, 3] {
-            let elements = DimensionVariable::new("elements", DimensionBounds::new(32, Some(65)).unwrap());
-            // A single block keeps reshape capacities equal, and the element bounds prove the minimum ratio.
-            // Multiple possible blocks still fail when their physical reshape capacities differ.
-            let blocks = DimensionVariable::new("blocks", DimensionBounds::new(1, Some(block_bound)).unwrap());
+            let elements = DimensionVariable::new("elements", DimensionBounds::new(32, Some(65))?);
+            let blocks = DimensionVariable::new("blocks", DimensionBounds::new(1, Some(block_bound))?);
             let element_type = ArrayType::new(
                 DataType::F8E4M3FN,
                 Shape::new(vec![Dimension::Static(1), Dimension::Dynamic(elements)]),
@@ -941,64 +970,7 @@ mod tests {
             let input_types = vec![element_type.clone(), element_type, scale_type.clone(), scale_type];
             let mut builder = ProgramBuilder::new();
             let inputs = input_types.iter().cloned().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-            let output = builder
-                .add_instruction(
-                    ScaledDotOperation::new(
-                        DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                        DataType::F32,
-                        true,
-                        true,
-                    ),
-                    Vec::new(),
-                    inputs,
-                    None,
-                )
-                .unwrap()[0];
-            let program = unproject_plain_program(
-                builder
-                    .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
-                        vec![output],
-                        vec![Placeholder; 4],
-                        vec![Placeholder],
-                    )
-                    .unwrap(),
-            );
-            let module = program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")));
-            if block_bound == 3 {
-                assert!(matches!(
-                    module.err().unwrap(),
-                    Error::Lowering(LoweringError::UnsupportedOperation { reason, .. })
-                        if reason == "`reshape` with unequal physical capacities (input 128, output 64); dynamic bounds must \
-                           preserve the physical element count",
-                ));
-                continue;
-            }
-            let module = module.unwrap().into_stable_hlo();
-
-            assert!(module.contains("call @xla.scaled_dot"));
-            assert!(!module.contains("stablehlo.custom_call @ryft.assert"));
-            assert!(!module.contains("stablehlo.composite \"xla.scaled_dot\""));
-        }
-    }
-
-    #[test]
-    fn test_scaled_dot_operation_lower_emits_block_scaled_dot_custom_call_in_shared_call_callee() {
-        // A block scaled dot custom call nested inside a shared `call` callee is emitted once, because the CUDA
-        // target platform reaches the callee body, while both outer call sites reuse the same function.
-
-        let element_type =
-            ArrayType::new(DataType::F4E2M1FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(16)]));
-        let scale_type =
-            ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![Dimension::Static(2), Dimension::Static(1)]));
-        let mut callee_builder = ProgramBuilder::new();
-        let callee_inputs = vec![
-            callee_builder.add_input(element_type.clone()),
-            callee_builder.add_input(element_type.clone()),
-            callee_builder.add_input(scale_type.clone()),
-            callee_builder.add_input(scale_type.clone()),
-        ];
-        let callee_output = callee_builder
-            .add_instruction(
+            let output = builder.add_instruction(
                 ScaledDotOperation::new(
                     DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
                     DataType::F32,
@@ -1006,32 +978,105 @@ mod tests {
                     true,
                 ),
                 Vec::new(),
-                callee_inputs,
+                inputs,
                 None,
-            )
-            .unwrap()[0];
-        let callee = Arc::new(unproject_plain_program(
-            callee_builder.build(vec![callee_output], vec![Placeholder; 4], vec![Placeholder]).unwrap(),
-        ));
+            )?[0];
+            let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                vec![output],
+                vec![Placeholder; 4],
+                vec![Placeholder],
+            )?);
+            let module = program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")));
+            if block_bound == 3 {
+                assert!(matches!(
+                    module,
+                    Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
+                        if reason
+                            == "`reshape` with unequal physical capacities (input 128, output 64); dynamic bounds \
+                                must preserve the physical element count",
+                ));
+                continue;
+            }
+            assert_eq!(
+                module?.into_stable_hlo(),
+                indoc! {r#"
+                    module {
+                      func.func private @xla.scaled_dot(%arg0: tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, %arg1: tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, %arg2: tensor<1x1xf8E8M0FNU>, %arg3: tensor<1x1xf8E8M0FNU>) -> tensor<1x1xf32> {
+                        %0 = stablehlo.convert %arg0 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %1 = stablehlo.get_dimension_size %arg0, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
+                        %2 = stablehlo.convert %1 : (tensor<i32>) -> tensor<i64>
+                        %3 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
+                        %4 = stablehlo.convert %2 : (tensor<i64>) -> tensor<i32>
+                        %5 = stablehlo.set_dimension_size %3, %4, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
+                        %c = stablehlo.constant dense<1> : tensor<i64>
+                        %6 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
+                        %7 = stablehlo.reshape %2 : (tensor<i64>) -> tensor<1xi64>
+                        %8 = stablehlo.concatenate %6, %7, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
+                        %9 = stablehlo.convert %8 : (tensor<2xi64>) -> tensor<2xi32>
+                        %10 = stablehlo.dynamic_reshape %5, %9 : (tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>, tensor<2xi32>) -> tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>>
+                        %cast = tensor.cast %10 : tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>> to tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>
+                        %11 = stablehlo.convert %cast : (tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %12 = stablehlo.convert %0 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %13 = stablehlo.convert %11 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %14 = stablehlo.multiply %12, %13 : tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %15 = stablehlo.convert %14 : (tensor<1x?xf32, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %16 = stablehlo.convert %arg1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %17 = stablehlo.get_dimension_size %arg1, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
+                        %18 = stablehlo.convert %17 : (tensor<i32>) -> tensor<i64>
+                        %19 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
+                        %20 = stablehlo.convert %18 : (tensor<i64>) -> tensor<i32>
+                        %21 = stablehlo.set_dimension_size %19, %20, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
+                        %c_0 = stablehlo.constant dense<1> : tensor<i64>
+                        %22 = stablehlo.reshape %c_0 : (tensor<i64>) -> tensor<1xi64>
+                        %23 = stablehlo.reshape %18 : (tensor<i64>) -> tensor<1xi64>
+                        %24 = stablehlo.concatenate %22, %23, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
+                        %25 = stablehlo.convert %24 : (tensor<2xi64>) -> tensor<2xi32>
+                        %26 = stablehlo.dynamic_reshape %21, %25 : (tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>, tensor<2xi32>) -> tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>>
+                        %cast_1 = tensor.cast %26 : tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>> to tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>
+                        %27 = stablehlo.convert %cast_1 : (tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %28 = stablehlo.convert %16 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %29 = stablehlo.convert %27 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %30 = stablehlo.multiply %28, %29 : tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %31 = stablehlo.convert %30 : (tensor<1x?xf32, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %32 = stablehlo.dot_general %15, %31, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>, tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x1xf32>
+                        return %32 : tensor<1x1xf32>
+                      }
+                      func.func @main(%arg0: tensor<1x64xf8E4M3FN>, %arg1: tensor<1x64xf8E4M3FN>, %arg2: tensor<1x1xf8E8M0FNU>, %arg3: tensor<1x1xf8E8M0FNU>, %arg4: tensor<i32>, %arg5: tensor<i32>) -> tensor<1x1xf32> {
+                        %0 = stablehlo.set_dimension_size %arg0, %arg4, dim = 1 : (tensor<1x64xf8E4M3FN>, tensor<i32>) -> tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>
+                        %1 = stablehlo.set_dimension_size %arg1, %arg5, dim = 1 : (tensor<1x64xf8E4M3FN>, tensor<i32>) -> tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>
+                        %2:4 = stablehlo.optimization_barrier %0, %1, %arg2, %arg3 : tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, tensor<1x1xf8E8M0FNU>, tensor<1x1xf8E8M0FNU>
+                        %3 = call @xla.scaled_dot(%2#0, %2#1, %2#2, %2#3) : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, tensor<1x1xf8E8M0FNU>, tensor<1x1xf8E8M0FNU>) -> tensor<1x1xf32>
+                        return %3 : tensor<1x1xf32>
+                      }
+                    }
+                "#},
+            );
+        }
+        Ok(())
+    }
 
+    #[test]
+    fn test_scaled_dot_operation_lower_emits_block_scaled_dot_custom_call_in_shared_call_callee() -> Result<(), Error> {
+        // A block scaled dot custom call nested inside a shared `call` callee is emitted once, because the CUDA
+        // target platform reaches the callee body, while both outer call sites reuse the same function.
+        let element_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 16]);
+        let scale_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 1]);
+        let callee = Arc::new(scaled_dot_fixture_program()?);
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let inputs = vec![
             builder.add_input(element_type.clone().into()),
-            builder.add_input(element_type.clone().into()),
+            builder.add_input(element_type.into()),
             builder.add_input(scale_type.clone().into()),
-            builder.add_input(scale_type.clone().into()),
+            builder.add_input(scale_type.into()),
         ];
         let first = add_call(&mut builder, &callee, inputs.clone());
         let second = add_call(&mut builder, &callee, inputs);
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![first, second], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![first, second], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])?;
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))
-            .unwrap()
+            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
-
         assert_eq!(
             module,
             indoc! {"
@@ -1059,73 +1104,30 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_compile_block_quantize_dynamic_extents() {
-        let client = execution_client();
-        for (element_type, scale_type) in
-            [(DataType::F8E4M3FN, DataType::F8E8M0FNU), (DataType::F4E2M1FN, DataType::F8E4M3FN)]
-        {
-            let extent = DimensionVariable::new("n", DimensionBounds::new(0, Some(9)).unwrap());
-            let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]));
-            let (_, program) = DomainTracingContext::<Session>::trace(
-                |inputs: Vec<Tracer>| {
-                    let BlockQuantizedValue { elements, scales, .. } =
-                        inputs[0].block_quantize(4, element_type, scale_type)?;
-                    // Return ordinary floating-point arrays so that the mixed executable fixture can decode them.
-                    Ok(vec![elements.convert_element_type(DataType::F64)?, scales.convert_element_type(DataType::F64)?])
-                },
-                vec![Type::Array(input_type)],
-            )
-            .unwrap();
-            let program = program.into_flat_program().into_simplified().unwrap();
-            let input = CoreArray::vector(vec![3.0f64, 1.5, 0.5, 6.0]).unwrap();
-            let BlockQuantizedValue { elements, scales, .. } =
-                input.block_quantize(4, element_type, scale_type).unwrap();
-            assert_eq!(
-                execute_mixed_program(
-                    client,
-                    &program,
-                    &[MixedValue::Array(vec![3.0, 1.5, 0.5, 6.0, 0.0, 0.0, 0.0, 0.0], vec![8])],
-                    &[4],
-                )
-                .unwrap(),
-                vec![
-                    MixedValue::Array(elements.to_f64s(), vec![4]),
-                    MixedValue::Array(scales.to_f64s(), vec![1]),
-                    MixedValue::Dimension(4),
-                    MixedValue::Dimension(1),
-                ],
-            );
-        }
-    }
-
-    #[test]
-    fn test_compile_block_scaled_dot_gradients_match_reference_backend() {
+    fn test_compile_block_scaled_dot_gradients_match_reference_backend() -> Result<(), Error> {
         // The compiled NVIDIA NVFP4 training recipe matches the reference backend on values off the NVFP4 grid. This
         // also shows that the compiled program keeps every quantization step rather than folding the conversions to
         // and from the narrow types away, and that random draws agree across backends.
         let client = execution_client();
-        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
-            vec![device],
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
+        let session = Session::builder().client(client).build()?;
         let placed = |data_type: DataType, shape: &[usize]| {
             ArrayType::new_static(data_type, shape.to_vec())
                 .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), shape.len()))
-                .unwrap()
         };
         let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
         let configuration = BlockScaledDotConfiguration::nvfp4_training(dimensions);
-        let function = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration.clone()).unwrap();
+        let function = block_scaled_dot::<ProjectedContext<Session, ArrayType>>(configuration.clone())?;
         let compiled: CompiledFunction<
             (ArrayType, ArrayType, ArrayType, ArrayType),
             (ArrayType, ArrayType, ArrayType),
         > = compile(
+            // The traced function cannot return errors, so it panics on the errors of the operations it stages.
             move |(left, right, seed, state)| {
                 let (output, pullback) = differentiate_at((left, right))
                     .with_captures(state)
@@ -1135,55 +1137,45 @@ mod tests {
                 (output, left_cotangent, right_cotangent)
             },
             (
-                placed(DataType::F32, &[32, 32]),
-                placed(DataType::F32, &[16, 32]),
-                placed(DataType::F32, &[32, 16]),
-                placed(DataType::U64, &[2]),
+                placed(DataType::F32, &[32, 32])?,
+                placed(DataType::F32, &[16, 32])?,
+                placed(DataType::F32, &[32, 16])?,
+                placed(DataType::U64, &[2])?,
             ),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
         let values = |rows: usize, columns: usize, phase: f64| {
             (0..rows * columns).map(|index| (index as f64 * 0.37 + phase).sin() as f32).collect::<Vec<_>>()
         };
         let (left, right, seed) = (values(32, 32, 0.1), values(16, 32, 0.7), values(32, 16, 1.3));
-        let device = |data_type: DataType, shape: &[usize], bytes: Vec<u8>| {
-            Array::from_host_buffer(&session, placed(data_type, shape), mesh.clone(), None, bytes.as_slice()).unwrap()
+        let device = |data_type: DataType, shape: &[usize], bytes: Vec<u8>| -> Result<Array, Error> {
+            Array::from_host_buffer(&session, placed(data_type, shape)?, mesh.clone(), None, bytes.as_slice())
         };
-        let outputs = compiled
-            .executable()
-            .execute(
-                &session,
-                (
-                    device(DataType::F32, &[32, 32], values_to_bytes(&left)),
-                    device(DataType::F32, &[16, 32], values_to_bytes(&right)),
-                    device(DataType::F32, &[32, 16], values_to_bytes(&seed)),
-                    device(DataType::U64, &[2], values_to_bytes(&[7u64, 0])),
-                ),
-            )
-            .unwrap();
-        let device_id = client.addressable_devices().unwrap()[0].id().unwrap();
-        let read = |array: &Array| {
-            let bytes = array.device_shard(device_id).unwrap().buffer().unwrap().copy_to_host(None).unwrap();
-            values_from_bytes::<f32>(bytes.r#await().unwrap().as_slice())
-        };
+        let outputs = compiled.executable().execute(
+            &session,
+            (
+                device(DataType::F32, &[32, 32], values_to_bytes(&left))?,
+                device(DataType::F32, &[16, 32], values_to_bytes(&right))?,
+                device(DataType::F32, &[32, 16], values_to_bytes(&seed))?,
+                device(DataType::U64, &[2], values_to_bytes(&[7u64, 0]))?,
+            ),
+        )?;
+        let read = |array: &Array| -> Result<Vec<f32>, Error> { Ok(values_from_bytes(&array.copy_to_host_bytes()?)) };
 
-        let reference_function =
-            block_scaled_dot::<EagerContext<CoreArray, ArrayOperation<CoreArray>>>(configuration).unwrap();
+        let reference_function = block_scaled_dot::<EagerContext<CoreArray, ArrayOperation<CoreArray>>>(configuration)?;
         let host = |shape: [usize; 2], values: &[f32]| {
-            CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, shape), values).unwrap()
+            CoreArray::from_elements::<f32>(ArrayType::new_static(DataType::F32, shape), values)
         };
-        let state = CoreArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[7u64, 0]).unwrap();
-        let (reference_output, pullback) = differentiate_at((host([32, 32], &left), host([16, 32], &right)))
+        let state = CoreArray::from_elements(RandomAlgorithm::ThreeFry.state_type(), &[7u64, 0])?;
+        let (reference_output, pullback) = differentiate_at((host([32, 32], &left)?, host([16, 32], &right)?))
             .with_captures(state)
-            .vjp(|(left, right), state| reference_function.call(left, right, None, None, None, Some(state)))
-            .unwrap();
-        let (reference_left, reference_right) = pullback.apply_materialized(host([32, 16], &seed)).unwrap();
+            .vjp(|(left, right), state| reference_function.call(left, right, None, None, None, Some(state)))?;
+        let (reference_left, reference_right) = pullback.apply_materialized(host([32, 16], &seed)?)?;
         for (actual, expected) in [
-            (read(&outputs.0), reference_output),
-            (read(&outputs.1), reference_left),
-            (read(&outputs.2), reference_right),
+            (read(&outputs.0)?, reference_output),
+            (read(&outputs.1)?, reference_left),
+            (read(&outputs.2)?, reference_right),
         ] {
             let expected = expected.to_f64s();
             assert_eq!(actual.len(), expected.len());
@@ -1195,5 +1187,241 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_trace_scaled_dot_composition() -> Result<(), Error> {
+        // The decomposition takes all four composite inputs and ignores the identity scale of the absent right scale.
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()),
+            DataType::F32,
+            true,
+            false,
+        );
+        let input_types = [
+            ArrayType::new_static(DataType::F8E4M3FN, [2, 32]),
+            ArrayType::new_static(DataType::F8E4M3FN, [32, 3]),
+            ArrayType::new_static(DataType::F8E8M0FNU, [2, 1]),
+        ];
+        assert_eq!(
+            trace_scaled_dot_composition(&operation, &input_types)?.to_string(),
+            indoc! {"
+                lambda %0:f8e4m3fn[2, 32], %1:f8e4m3fn[32, 3], %2:f8e8m0fnu[2, 1], %3:f8e8m0fnu[1, 3] .
+                let %4:bf16[2, 32] = convert_element_type [data_type=bf16] %0
+                    %5:dimension<2> = constant [value=2]
+                    %6:dimension<1> = constant [value=1]
+                    %7:dimension<32> = constant [value=32]
+                    %8:f8e8m0fnu[2, 1, 32] = broadcast [output_axes=[0, 1]] %2 %5 %6 %7
+                    %9:dimension<2> = constant [value=2]
+                    %10:f8e8m0fnu[2, 32] = reshape [requires_runtime_assertion=false] %8 %9 %7
+                    %11:bf16[2, 32] = convert_element_type [data_type=bf16] %10
+                    %12:bf16[2, 32] = mul %4 %11
+                    %13:bf16[32, 3] = convert_element_type [data_type=bf16] %1
+                    %14:f32[2, 3] = dot [
+                        dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                        accumulation_type=f32,
+                    ] %12 %13
+                in (%14)"},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_composition_key() -> Result<(), Error> {
+        // The key holds the four composite input types, including the identity scale type of the absent right scale.
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
+            DataType::BF16,
+            true,
+            false,
+        );
+        let left_type = ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 32]);
+        let right_type = ArrayType::new_static(DataType::F8E4M3FN, [1, 32, 3]);
+        let left_scale_type = ArrayType::new_static(DataType::F8E8M0FNU, [1, 2, 1]);
+        let output_type = ArrayType::new_static(DataType::BF16, [1, 2, 3]);
+        assert_eq!(
+            scaled_dot_composition_key(
+                &operation,
+                &[left_type.clone(), right_type.clone(), left_scale_type.clone()],
+                std::slice::from_ref(&output_type),
+            )?,
+            NamedCompositionKey::new(
+                CompositeKey::new("xla.scaled_dot", 0)
+                    .with_attribute("dimension_numbers", vec![vec![vec![2], vec![1]], vec![vec![0], vec![0]]])
+                    .with_attribute("preferred_element_type", DataType::BF16),
+                vec![left_type, right_type, left_scale_type, ArrayType::new_static(DataType::F8E8M0FNU, [1, 1, 3]),],
+                vec![output_type],
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_output_sources() -> Result<(), Error> {
+        // The output axes are the batching axes and the left free axes, which the left input defines, followed by the
+        // right free axes, which the right input defines.
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
+            DataType::F32,
+            false,
+            false,
+        );
+        let input_types = [
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 32]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 32, 3]),
+        ];
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let block = context.block(&[
+            (input_types[0].lower(&context, location)?, location),
+            (input_types[1].lower(&context, location)?, location),
+        ]);
+        let [left, right] = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
+        assert_eq!(
+            scaled_dot_output_sources(&operation, &[left, right], &input_types),
+            vec![(left, 0), (left, 1), (right, 2)],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_composite_input_types() -> Result<(), Error> {
+        // Present scales keep their types, and absent scales take identity scale types.
+        let left_type = ArrayType::new_static(DataType::F4E2M1FN, [2, 32]);
+        let right_type = ArrayType::new_static(DataType::F4E2M1FN, [32, 3]);
+        let right_scale_type = ArrayType::new_static(DataType::F8E4M3FN, [2, 3]);
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![1], vec![0], Vec::new(), Vec::new()),
+            DataType::F32,
+            false,
+            true,
+        );
+        assert_eq!(
+            scaled_dot_composite_input_types(
+                &operation,
+                &[left_type.clone(), right_type.clone(), right_scale_type.clone()],
+            )?,
+            vec![left_type.clone(), right_type, ArrayType::new_static(DataType::F8E8M0FNU, [2, 1]), right_scale_type],
+        );
+
+        // The input count follows the present scales.
+        assert!(matches!(
+            scaled_dot_composite_input_types(&operation, &[left_type]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidInputCount { expected: 3, actual: 1 }),
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_dummy_scale_type() -> Result<(), Error> {
+        // Contracting axes have extent one, and every other axis keeps its extent, including dynamic ones.
+        let rows = Dimension::Dynamic(DimensionVariable::new("rows", DimensionBounds::new(1, Some(5))?));
+        let elements = ArrayType::new(
+            DataType::F8E4M3FN,
+            Shape::new(vec![Dimension::Static(3), rows.clone(), Dimension::Static(32)]),
+        );
+        assert_eq!(
+            scaled_dot_dummy_scale_type(&elements, &[2]),
+            ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Static(3), rows, Dimension::Static(1)])),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_uses_cuda_physical_boundary() -> Result<(), Error> {
+        // Only CUDA uses physical boundaries, and only when no contracting element or scale extent is dynamic.
+        let dynamic = |name: &str, upper_bound: usize| -> Result<Dimension, Error> {
+            Ok(Dimension::Dynamic(DimensionVariable::new(name, DimensionBounds::new(1, Some(upper_bound))?)))
+        };
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+            DataType::F32,
+            true,
+            false,
+        );
+        let element_type = |columns: Dimension| -> Result<ArrayType, Error> {
+            Ok(ArrayType::new(DataType::F8E4M3FN, Shape::new(vec![dynamic("rows", 5)?, columns])))
+        };
+        let scale_type =
+            |columns: Dimension| ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Static(4), columns]));
+        let static_types = [
+            element_type(Dimension::Static(32))?,
+            element_type(Dimension::Static(32))?,
+            scale_type(Dimension::Static(1)),
+        ];
+        assert!(!scaled_dot_uses_cuda_physical_boundary(&operation, &static_types, None)?);
+        assert!(!scaled_dot_uses_cuda_physical_boundary(&operation, &static_types, Some("cpu"))?);
+        assert!(scaled_dot_uses_cuda_physical_boundary(&operation, &static_types, Some("cuda"))?);
+        let dynamic_element_types = [
+            element_type(Dimension::Static(32))?,
+            element_type(dynamic("columns", 33)?)?,
+            scale_type(Dimension::Static(1)),
+        ];
+        assert!(!scaled_dot_uses_cuda_physical_boundary(&operation, &dynamic_element_types, Some("cuda"))?);
+        let dynamic_scale_types = [
+            element_type(Dimension::Static(32))?,
+            element_type(Dimension::Static(32))?,
+            scale_type(dynamic("blocks", 2)?),
+        ];
+        assert!(!scaled_dot_uses_cuda_physical_boundary(&operation, &dynamic_scale_types, Some("cuda"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_scaled_dot_custom_call_permutations() -> Result<(), Error> {
+        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
+        let operation = ScaledDotOperation::new(dimensions.clone(), DataType::F32, true, true);
+        let types = |element_type: DataType, scale_type: DataType, block_size: usize| {
+            [
+                ArrayType::new_static(element_type, [2, 32]),
+                ArrayType::new_static(element_type, [3, 32]),
+                ArrayType::new_static(scale_type, [2, 32 / block_size]),
+                ArrayType::new_static(scale_type, [3, 32 / block_size]),
+            ]
+        };
+
+        // NVFP4 and MXFP8 qualify on CUDA, and inputs already in `[free, contracting]` order need no transposition.
+        let nvfp4 = types(DataType::F4E2M1FN, DataType::F8E4M3FN, 16);
+        let identity = Some([vec![0, 1], vec![0, 1]]);
+        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &nvfp4, Some("cuda"))?, identity);
+        let mxfp8 = types(DataType::F8E4M3FN, DataType::F8E8M0FNU, 32);
+        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &mxfp8, Some("cuda"))?, identity);
+
+        // Other platforms, formats, block sizes, accumulation types, and absent scales keep the composite.
+        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &nvfp4, Some("cpu"))?, None);
+        for input_types in [
+            types(DataType::F4E2M1FN, DataType::F8E8M0FNU, 32),
+            types(DataType::F8E5M2, DataType::F8E8M0FNU, 32),
+            types(DataType::F4E2M1FN, DataType::F8E4M3FN, 32),
+        ] {
+            assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &input_types, Some("cuda"))?, None);
+        }
+        let f16_operation = ScaledDotOperation::new(dimensions.clone(), DataType::F16, true, true);
+        assert_eq!(block_scaled_dot_custom_call_permutations(&f16_operation, &nvfp4, Some("cuda"))?, None);
+        let unscaled_operation = ScaledDotOperation::new(dimensions, DataType::F32, true, false);
+        assert_eq!(block_scaled_dot_custom_call_permutations(&unscaled_operation, &nvfp4[..3], Some("cuda"))?, None);
+
+        // A side whose contracting axis precedes its free axis is transposed after the batching axes.
+        let operation = ScaledDotOperation::new(
+            DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
+            DataType::BF16,
+            true,
+            true,
+        );
+        let input_types = [
+            ArrayType::new_static(DataType::F4E2M1FN, [1, 2, 32]),
+            ArrayType::new_static(DataType::F4E2M1FN, [1, 32, 4]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 2]),
+            ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 4]),
+        ];
+        assert_eq!(
+            block_scaled_dot_custom_call_permutations(&operation, &input_types, Some("cuda"))?,
+            Some([vec![0, 1, 2], vec![0, 2, 1]]),
+        );
+        Ok(())
     }
 }
