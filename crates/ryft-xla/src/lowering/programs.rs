@@ -42,8 +42,8 @@ use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::call::{NamedFunctionKey, plan_call_functions};
 use crate::operations::composites::NamedCompositeImplementation;
 use crate::{
-    CompilationError, Constant, Error, ExecutionError, RetainedArray, RuntimeRequirement, ToPjrt, Type,
-    normalize_runtime_requirements,
+    CompilationError, Constant, Error, ExecutionError, ProgramBoundarySide, RetainedArray, RuntimeRequirement, ToPjrt,
+    Type, normalize_runtime_requirements,
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
@@ -2133,10 +2133,6 @@ impl ProgramBoundary {
             return Ok(None);
         };
         let Layout::Tiled(tiled) = layout else {
-            let side = match side {
-                ProgramBoundarySide::Input => "input",
-                ProgramBoundarySide::Output => "output",
-            };
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
                 reason: format!("strided {side} layout `{layout}`"),
@@ -2145,7 +2141,7 @@ impl ProgramBoundary {
 
         // The pinned XLA SliceToDynamic emitter assumes row-major source/result layouts. Requesting a different
         // dynamic result layout can abort compilation.
-        if matches!(side, ProgramBoundarySide::Output)
+        if side == ProgramBoundarySide::Output
             && array_type.static_shape().is_none()
             && !tiled.minor_to_major().iter().copied().eq((0..array_type.rank()).rev())
         {
@@ -2358,16 +2354,6 @@ impl ProgramBoundary {
 
         Ok(())
     }
-}
-
-/// Side of the entry function boundary to which an executable layout applies.
-#[derive(Copy, Clone)]
-enum ProgramBoundarySide {
-    /// An executable input, represented by an argument of the lowered entry function.
-    Input,
-
-    /// An executable output, represented by a result of the lowered entry function.
-    Output,
 }
 
 /// Distinct session constants bound by a lowered program's entry function. Each group preserves the order in which
@@ -3026,14 +3012,14 @@ where
         // or output, and the open output flags may also be left out entirely.
         if logical_input_shardings.len() != logical_input_types.len() {
             return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                kind: "input",
+                side: ProgramBoundarySide::Input,
                 expected: logical_input_types.len(),
                 actual: logical_input_shardings.len(),
             }));
         }
         if output_shardings.len() != output_types.len() {
             return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                kind: "output",
+                side: ProgramBoundarySide::Output,
                 expected: output_types.len(),
                 actual: output_shardings.len(),
             }));
@@ -7856,9 +7842,12 @@ mod tests {
         assert_eq!(entry.executable_input_types, vec![vector_type.clone()]);
 
         // The shardings must cover every logical input and every output.
-        let mismatch = |kind, expected| CompilationError::ShardingCountMismatch { kind, expected, actual: 0 };
-        assert_eq!(boundary(&[], &[None]).err(), Some(Error::Compilation(mismatch("input", 2))));
-        assert_eq!(boundary(&[None, None], &[]).err(), Some(Error::Compilation(mismatch("output", 1))));
+        let mismatch = |side, expected| CompilationError::ShardingCountMismatch { side, expected, actual: 0 };
+        assert_eq!(boundary(&[], &[None]).err(), Some(Error::Compilation(mismatch(ProgramBoundarySide::Input, 2))));
+        assert_eq!(
+            boundary(&[None, None], &[]).err(),
+            Some(Error::Compilation(mismatch(ProgramBoundarySide::Output, 1)))
+        );
 
         // The trailing capture types must be the types of the session constants.
         let client = cpu_client(1);
