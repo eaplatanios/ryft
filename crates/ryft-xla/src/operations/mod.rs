@@ -42,11 +42,11 @@ use ryft_core::{
     ZeroLikeOperation, ZeroOperation,
 };
 use ryft_kernels::KernelReferenceOperation;
-use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
+use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{
-    Block, Context as MlirContext, Location, Operation as MlirOperation, TensorTypeRef, Type as MlirType,
-    Value as MlirValue, ValueRef,
+    Block, BlockRef, Context as MlirContext, Location, LocationRef, Operation as MlirOperation, TensorTypeRef,
+    Type as MlirType, Value as MlirValue, ValueRef,
 };
 
 use crate::lowering::programs::{RegionLoweringExtension, UnreadLiftedCaptures};
@@ -54,7 +54,8 @@ use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::{
     ArrayTypeExtension, Constant, Error, KernelOperation, LowerableOperation, LoweringContext, LoweringError,
-    MemberLowerableOperation, ProgramLoweringOperation, Type,
+    MemberLowerableOperation, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector,
+    lower_index_constant,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -1197,6 +1198,26 @@ pub(crate) fn cached_unread_lifted_captures(
     artifact.metadata().clone()
 }
 
+/// Broadcasts a scalar to the shape of an exemplar of the same element type, preserving its runtime extents.
+fn broadcast_scalar_like<'b, 'c: 'b, 't: 'c>(
+    scalar: ValueRef<'b, 'c, 't>,
+    exemplar: ValueRef<'b, 'c, 't>,
+    exemplar_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let inputs = [ArrayType::scalar(exemplar_type.data_type()), exemplar_type.clone()];
+    let [broadcast, _] = normalize_binary_elementwise_inputs(
+        &[scalar, exemplar],
+        &inputs,
+        std::slice::from_ref(exemplar_type),
+        block,
+        block.context(),
+        location,
+    )?;
+    Ok(broadcast)
+}
+
 /// Converts and broadcasts one implicitly compatible elementwise operand to the exact StableHLO result tensor type.
 pub(crate) fn normalize_elementwise_input<'b, 'c: 'b, 't: 'c, B, L>(
     input: ValueRef<'b, 'c, 't>,
@@ -1221,9 +1242,10 @@ where
     let mut input = input;
     if input_tensor_type.element_type()? != output_element_type {
         let dimensions = input_tensor_type.dimensions().collect::<Vec<_>>();
-        let converted_type = mlir_context.tensor_type(output_element_type, dimensions.as_slice(), None, location)?;
+        let converted_type =
+            mlir_context.tensor_type(output_element_type, &dimensions, input_tensor_type.encoding()?, location)?;
         let converted = block.append_operation(stable_hlo::convert(input, converted_type, location)?)?;
-        input = converted.result(0).unwrap().as_ref();
+        input = converted.result(0)?.as_ref();
     }
     if input_tensor_type.dimensions().ne(output_tensor_type.dimensions()) {
         let output_rank = output_tensor_type.rank();
@@ -1241,7 +1263,7 @@ where
             dimensions.as_slice(),
             location,
         )?)?;
-        input = broadcast.result(0).unwrap().as_ref();
+        input = broadcast.result(0)?.as_ref();
     }
     Ok(input)
 }
@@ -1269,6 +1291,7 @@ impl AccuracyLoweringExtension for CoreAccuracy {
 /// Normalizes both operands of one implicitly broadcasting binary elementwise operation to its exact result type.
 pub(crate) fn normalize_binary_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L>(
     input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[ArrayType],
     output_types: &[ArrayType],
     block: &mut B,
     mlir_context: &'c MlirContext<'t>,
@@ -1280,59 +1303,141 @@ where
 {
     check_count!("input", input_values, 2, ProgramError);
     check_count!("output", output_types, 1, ProgramError);
-    let output_type = &output_types[0];
-    let output_tensor_type = output_type.lower(mlir_context, location)?;
-    let multiple_dynamic_axes = output_type
-        .shape()
+    normalize_elementwise_inputs(
+        "elementwise",
+        [input_values[0], input_values[1]],
+        input_types,
+        [&output_types[0]; 2],
+        block,
+        mlir_context,
+        location,
+    )
+}
+
+/// Converts and broadcasts each input to its target type. All target types share the inferred output shape.
+/// For multiple bounded dynamic dimensions, each expanded input broadcasts at physical capacity before recovering the
+/// logical extents. For unbounded dimensions, StableHLO takes an explicit shape built from the inputs' runtime extents.
+fn normalize_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L, const N: usize>(
+    operation: &str,
+    mut inputs: [ValueRef<'b, 'c, 't>; N],
+    input_types: &[ArrayType],
+    target_types: [&ArrayType; N],
+    block: &mut B,
+    mlir_context: &'c MlirContext<'t>,
+    location: L,
+) -> Result<[ValueRef<'b, 'c, 't>; N], Error>
+where
+    B: Block<'b, 'c, 't>,
+    L: Copy + Location<'c, 't>,
+{
+    check_count!("input", input_types, N, ProgramError);
+    let output_shape = target_types[0].shape();
+    let multiple_dynamic_axes = output_shape
         .dimensions()
         .iter()
         .filter(|dimension| matches!(dimension, Dimension::Dynamic(_)))
         .count()
         > 1;
-    let mut inputs = [input_values[0], input_values[1]];
-    for index in 0..2 {
-        let input_tensor_type = input_values[index].r#type()?.cast::<TensorTypeRef>();
-        let peer_tensor_type = input_values[1 - index].r#type()?.cast::<TensorTypeRef>();
-        if multiple_dynamic_axes
-            && input_tensor_type.is_some_and(|r#type| r#type.rank() == 0)
-            && peer_tensor_type.is_some_and(|r#type| r#type.dimensions().eq(output_tensor_type.dimensions()))
-        {
-            // Native broadcast accepts at most one bounded dynamic result axis. For scalar arithmetic over an array
-            // with several dynamic axes (e.g., `[rows, columns]`), broadcast to physical capacity and restore both
-            // logical extents from the array input. The scalar itself cannot supply these sizes, and inventing the
-            // maximum sizes would incorrectly make padding observable. Other broadcasting cases use the ordinary path
-            // below.
-            let scalar = normalize_elementwise_input(
-                input_values[index],
-                &ArrayType::scalar(output_type.data_type()),
-                block,
-                mlir_context,
-                location,
-            )?;
-            let physical_type = output_type.physical_bound_type()?;
-            let broadcast = block.append_operation(stable_hlo::broadcast(
-                scalar,
-                physical_type.lower(mlir_context, location)?,
-                &[],
-                location,
-            )?)?;
-            let result = physical_type.lower_layout_constraint(
-                broadcast.result(0).unwrap().as_ref(),
-                &mut block.as_ref(),
-                location.as_ref(),
-            )?;
-            let sources = (0..output_type.rank()).map(|axis| (input_values[1 - index], axis)).collect::<Vec<_>>();
-            inputs[index] = output_type.restore_dynamic_dimensions(
-                result,
-                &sources,
-                &mut block.as_ref(),
-                mlir_context,
-                location.as_ref(),
-            )?;
-        } else {
-            inputs[index] =
-                normalize_elementwise_input(input_values[index], output_type, block, mlir_context, location)?;
+    let has_unbounded_axis = output_shape
+        .dimensions()
+        .iter()
+        .any(|dimension| matches!(dimension, Dimension::Dynamic(variable) if variable.bounds().upper().is_none()));
+    let mut sources = Vec::new();
+    if (multiple_dynamic_axes || has_unbounded_axis) && input_types.iter().any(|input| input.shape() != output_shape) {
+        // In a cross broadcast of [rows, 1] and [1, columns], different operands supply the two extents.
+        for (output_axis, dimension) in output_shape.dimensions().iter().enumerate() {
+            if matches!(dimension, Dimension::Static(_)) {
+                sources.push((inputs[0], 0));
+                continue;
+            }
+            let source = input_types.iter().zip(inputs).find_map(|(input_type, input)| {
+                let offset = output_shape.rank().checked_sub(input_type.rank())?;
+                let input_axis = output_axis.checked_sub(offset)?;
+                (input_type.shape().dimensions().get(input_axis) == Some(dimension)).then_some((input, input_axis))
+            });
+            sources.push(source.ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: operation.to_owned(),
+                    reason: format!("cannot recover `{operation}` output axis {output_axis} extent from its inputs"),
+                })
+            })?);
         }
+    }
+
+    // An unbounded shape has no physical allocation at which to broadcast. All expanding operands share the same
+    // shape vector, so read each runtime extent once, including extents contributed by different operands.
+    let runtime_shape = if has_unbounded_axis && !sources.is_empty() {
+        let extents = output_shape
+            .dimensions()
+            .iter()
+            .zip(&sources)
+            .map(|(dimension, &(source, axis))| match dimension {
+                Dimension::Static(extent) => lower_index_constant(*extent, block, location),
+                Dimension::Dynamic(_) => source.widen_dimension_to_i64(axis, &mut block.as_ref(), location.as_ref()),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Some(lower_i64_vector(&extents, block, location)?)
+    } else {
+        None
+    };
+
+    for ((input, input_type), target_type) in inputs.iter_mut().zip(input_types).zip(target_types) {
+        if sources.is_empty() || input_type.shape() == output_shape {
+            *input = normalize_elementwise_input(*input, target_type, block, mlir_context, location)?;
+            continue;
+        }
+
+        let offset = output_shape.rank().checked_sub(input_type.rank()).ok_or_else(|| {
+            Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: operation.to_owned(),
+                reason: format!(
+                    "cannot broadcast rank-{} `{operation}` input to rank-{} output",
+                    input_type.rank(),
+                    output_shape.rank(),
+                ),
+            })
+        })?;
+        let axes = (offset..output_shape.rank()).collect::<Vec<_>>();
+        let converted_type = input_type.clone().with_data_type(target_type.data_type());
+        let converted = normalize_elementwise_input(*input, &converted_type, block, mlir_context, location)?;
+        if let Some(shape) = runtime_shape {
+            let broadcast = block
+                .append_operation(stable_hlo::dynamic_broadcast(converted, shape, &axes, None, None, location)?)?;
+            let result = broadcast.result(0)?.as_ref();
+            // The dynamic broadcast infers a fully dynamic result. Refine its static axes and any finite bounds.
+            let expected_type = target_type.lower(mlir_context, location)?;
+            *input = if result.r#type()? == expected_type.as_ref() {
+                result
+            } else {
+                block.append_operation(tensor::cast(result, expected_type, location)?)?.result(0)?.as_ref()
+            };
+            continue;
+        }
+
+        // StableHLO broadcast_in_dim allows at most one dynamic result dimension. Broadcast the physical storage,
+        // then restore the logical extents. Right-aligned broadcasting reads padding only outside the logical
+        // output, so the operation can expose the input capacity without filling its padding.
+        let physical_input =
+            converted_type.lower_physical_storage(converted, &mut block.as_ref(), mlir_context, location.as_ref())?;
+        let physical_type = target_type.physical_bound_type()?;
+        let broadcast = block.append_operation(stable_hlo::broadcast(
+            physical_input,
+            physical_type.lower(mlir_context, location)?,
+            &axes,
+            location,
+        )?)?;
+        let result = physical_type.lower_layout_constraint(
+            broadcast.result(0)?.as_ref(),
+            &mut block.as_ref(),
+            location.as_ref(),
+        )?;
+        *input = target_type.restore_dynamic_dimensions(
+            result,
+            &sources,
+            &mut block.as_ref(),
+            mlir_context,
+            location.as_ref(),
+        )?;
     }
     Ok(inputs)
 }
@@ -1375,8 +1480,9 @@ mod tests {
     use crate::Platform;
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
-        ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, lower_replicated_shard_map_body,
-        lower_unreduced_application, lowered_unary_module, test_vector_type, unproject_plain_program,
+        MixedValue, ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, dynamic_dimension,
+        execute_mixed_program, lower_replicated_shard_map_body, lower_unreduced_application, lowered_unary_module,
+        test_vector_type, unproject_plain_program,
     };
     use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes, vector_type};
@@ -2610,6 +2716,19 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_elementwise_input_preserves_bounds_on_promotion() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let input_type = ArrayType::new(DataType::I32, Shape::new(vec![dynamic_dimension("rows", Some(5))]));
+        let output_type = input_type.clone().with_data_type(DataType::F64);
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let input = block.as_ref().argument(0)?.as_ref();
+        let output = normalize_elementwise_input(input, &output_type, &mut block.as_ref(), &context, location)?;
+        assert_eq!(output.r#type()?, output_type.lower(&context, location)?.as_ref());
+        Ok(())
+    }
+
+    #[test]
     fn test_normalize_elementwise_input_rejects_incompatible_inputs() {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
@@ -2911,6 +3030,136 @@ mod tests {
                 UnreducedOperation::Not => inputs[0].not(),
             }
         }
+    }
+
+    #[test]
+    fn test_normalize_binary_elementwise_inputs_dynamic_broadcast() -> Result<(), Error> {
+        let rows = dynamic_dimension("rows", Some(5));
+        let columns = dynamic_dimension("columns", Some(5));
+        let mut builder = PlainProgramBuilder::new();
+        let row_values = builder.add_input(ArrayType::new(DataType::I32, Shape::new(vec![rows, 1.into()])));
+        let column_values = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![1.into(), columns])));
+        let scalar = builder.add_input(ArrayType::scalar(DataType::F64));
+
+        // The row operand promotes before it broadcasts. Each operand supplies one runtime extent, and adding a
+        // scalar to the column operand exercises a broadcast with only one dynamic result dimension.
+        let adjusted = builder.add_instruction(AddOperation::new(), Vec::new(), vec![scalar, column_values], None)?[0];
+        let total = builder.add_instruction(AddOperation::new(), Vec::new(), vec![row_values, adjusted], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![total],
+            vec![Placeholder; 3],
+            vec![Placeholder],
+        )?;
+        let program = unproject_plain_program(program);
+        let inputs = [
+            MixedValue::Integers(vec![2, -1, 99, 99], vec![4, 1]),
+            MixedValue::Array(vec![10., 20., 30., 99.], vec![1, 4]),
+            MixedValue::Array(vec![0.5], Vec::new()),
+        ];
+        let client = execution_client();
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[2, 3])?,
+            [
+                MixedValue::Array(vec![12.5, 22.5, 32.5, 9.5, 19.5, 29.5], vec![2, 3]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(3),
+            ],
+        );
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[2, 0])?,
+            [MixedValue::Array(Vec::new(), vec![2, 0]), MixedValue::Dimension(2), MixedValue::Dimension(0)],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_binary_elementwise_inputs_unbounded_broadcast() -> Result<(), Error> {
+        let mut builder = PlainProgramBuilder::new();
+        let rows = builder
+            .add_input(ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", None), 1.into()])));
+        let columns = builder
+            .add_input(ArrayType::new(DataType::F32, Shape::new(vec![1.into(), dynamic_dimension("columns", None)])));
+        let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
+
+        // A scalar needs the column extent even when it is the only dynamic dimension. The cross broadcast then
+        // combines the row and column extents and shares that shape between both expanding operands.
+        let shifted = builder.add_instruction(AddOperation::new(), Vec::new(), vec![scalar, columns], None)?[0];
+        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![rows, shifted], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![sum],
+            vec![Placeholder; 3],
+            vec![Placeholder],
+        )?;
+        assert_eq!(
+            unproject_plain_program(program)
+                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<?x1xf32>, %arg1: tensor<1x?xf32>, %arg2: tensor<f32>) -> tensor<?x?xf32> {
+                    %c = stablehlo.constant dense<1> : tensor<i64>
+                    %0 = stablehlo.get_dimension_size %arg1, dim = 1 : (tensor<1x?xf32>) -> tensor<i32>
+                    %1 = stablehlo.convert %0 : (tensor<i32>) -> tensor<i64>
+                    %2 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
+                    %3 = stablehlo.reshape %1 : (tensor<i64>) -> tensor<1xi64>
+                    %4 = stablehlo.concatenate %2, %3, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
+                    %5 = stablehlo.dynamic_broadcast_in_dim %arg2, %4, dims = [] : (tensor<f32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %cast = tensor.cast %5 : tensor<?x?xf32> to tensor<1x?xf32>
+                    %6 = stablehlo.add %cast, %arg1 : tensor<1x?xf32>
+                    %7 = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x1xf32>) -> tensor<i32>
+                    %8 = stablehlo.convert %7 : (tensor<i32>) -> tensor<i64>
+                    %9 = stablehlo.get_dimension_size %6, dim = 1 : (tensor<1x?xf32>) -> tensor<i32>
+                    %10 = stablehlo.convert %9 : (tensor<i32>) -> tensor<i64>
+                    %11 = stablehlo.reshape %8 : (tensor<i64>) -> tensor<1xi64>
+                    %12 = stablehlo.reshape %10 : (tensor<i64>) -> tensor<1xi64>
+                    %13 = stablehlo.concatenate %11, %12, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
+                    %14 = stablehlo.dynamic_broadcast_in_dim %arg0, %13, dims = [0, 1] : (tensor<?x1xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %15 = stablehlo.dynamic_broadcast_in_dim %6, %13, dims = [0, 1] : (tensor<1x?xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %16 = stablehlo.add %14, %15 : tensor<?x?xf32>
+                    return %16 : tensor<?x?xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_inputs_rejects_incompatible_shapes() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let cube_type = ArrayType::new_static(DataType::F64, [2, 2, 2]);
+        let output_type = ArrayType::new(
+            DataType::F64,
+            Shape::new(vec![dynamic_dimension("rows", Some(5)), dynamic_dimension("columns", Some(5))]),
+        );
+        let block = context.block(&[
+            (scalar_type.lower(&context, location)?, location),
+            (cube_type.lower(&context, location)?, location),
+            (output_type.lower(&context, location)?, location),
+        ]);
+        let scalar = block.as_ref().argument(0)?.as_ref();
+        let cube = block.as_ref().argument(1)?.as_ref();
+        let matrix = block.as_ref().argument(2)?.as_ref();
+
+        // Each dynamic axis must come from an input, and the output rank must accommodate both inputs.
+        assert!(matches!(
+            normalize_elementwise_inputs(
+                "elementwise", [scalar, scalar], &[scalar_type.clone(), scalar_type], [&output_type; 2],
+                &mut block.as_ref(), &context, location,
+            ),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise" && reason == "cannot recover `elementwise` output axis 0 extent from its inputs",
+        ));
+        assert!(matches!(
+            normalize_elementwise_inputs(
+                "elementwise", [cube, matrix], &[cube_type, output_type.clone()], [&output_type; 2],
+                &mut block.as_ref(), &context, location,
+            ),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise" && reason == "cannot broadcast rank-3 `elementwise` input to rank-2 output",
+        ));
+        Ok(())
     }
 
     #[test]

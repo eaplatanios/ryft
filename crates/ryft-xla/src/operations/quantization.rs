@@ -618,14 +618,20 @@ mod tests {
                     %1 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<2x1xf8E4M3FN>) -> tensor<2x1x16xf8E4M3FN>
                     %2 = stablehlo.reshape %1 : (tensor<2x1x16xf8E4M3FN>) -> tensor<2x16xf8E4M3FN>
                     %3 = stablehlo.convert %2 : (tensor<2x16xf8E4M3FN>) -> tensor<2x16xbf16>
-                    %4 = stablehlo.multiply %0, %3 : tensor<2x16xbf16>
-                    %5 = stablehlo.convert %arg1 : (tensor<2x16xf4E2M1FN>) -> tensor<2x16xbf16>
-                    %6 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<2x1xf8E4M3FN>) -> tensor<2x1x16xf8E4M3FN>
-                    %7 = stablehlo.reshape %6 : (tensor<2x1x16xf8E4M3FN>) -> tensor<2x16xf8E4M3FN>
-                    %8 = stablehlo.convert %7 : (tensor<2x16xf8E4M3FN>) -> tensor<2x16xbf16>
-                    %9 = stablehlo.multiply %5, %8 : tensor<2x16xbf16>
-                    %10 = stablehlo.dot_general %4, %9, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<2x16xbf16>, tensor<2x16xbf16>) -> tensor<2x2xf32>
-                    return %10 : tensor<2x2xf32>
+                    %4 = stablehlo.convert %0 : (tensor<2x16xbf16>) -> tensor<2x16xf32>
+                    %5 = stablehlo.convert %3 : (tensor<2x16xbf16>) -> tensor<2x16xf32>
+                    %6 = stablehlo.multiply %4, %5 : tensor<2x16xf32>
+                    %7 = stablehlo.convert %6 : (tensor<2x16xf32>) -> tensor<2x16xbf16>
+                    %8 = stablehlo.convert %arg1 : (tensor<2x16xf4E2M1FN>) -> tensor<2x16xbf16>
+                    %9 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<2x1xf8E4M3FN>) -> tensor<2x1x16xf8E4M3FN>
+                    %10 = stablehlo.reshape %9 : (tensor<2x1x16xf8E4M3FN>) -> tensor<2x16xf8E4M3FN>
+                    %11 = stablehlo.convert %10 : (tensor<2x16xf8E4M3FN>) -> tensor<2x16xbf16>
+                    %12 = stablehlo.convert %8 : (tensor<2x16xbf16>) -> tensor<2x16xf32>
+                    %13 = stablehlo.convert %11 : (tensor<2x16xbf16>) -> tensor<2x16xf32>
+                    %14 = stablehlo.multiply %12, %13 : tensor<2x16xf32>
+                    %15 = stablehlo.convert %14 : (tensor<2x16xf32>) -> tensor<2x16xbf16>
+                    %16 = stablehlo.dot_general %7, %15, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<2x16xbf16>, tensor<2x16xbf16>) -> tensor<2x2xf32>
+                    return %16 : tensor<2x2xf32>
                   }
                   func.func @main(%arg0: tensor<2x16xf4E2M1FN>, %arg1: tensor<2x16xf4E2M1FN>, %arg2: tensor<2x1xf8E4M3FN>, %arg3: tensor<2x1xf8E4M3FN>) -> tensor<2x2xf32> {
                     %0:4 = stablehlo.optimization_barrier %arg0, %arg1, %arg2, %arg3 : tensor<2x16xf4E2M1FN>, tensor<2x16xf4E2M1FN>, tensor<2x1xf8E4M3FN>, tensor<2x1xf8E4M3FN>
@@ -853,16 +859,22 @@ mod tests {
                         tensor<2x1x32xf8E8M0FNU>
                     %2 = stablehlo.reshape %1 : (tensor<2x1x32xf8E8M0FNU>) -> tensor<2x32xf8E8M0FNU>
                     %3 = stablehlo.convert %2 : (tensor<2x32xf8E8M0FNU>) -> tensor<2x32xbf16>
-                    %4 = stablehlo.multiply %0, %3 : tensor<2x32xbf16>
-                    %5 = stablehlo.convert %arg1 : (tensor<2x32xf4E2M1FN>) -> tensor<2x32xbf16>
-                    %6 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<2x1xf8E8M0FNU>) -> \
+                    %4 = stablehlo.convert %0 : (tensor<2x32xbf16>) -> tensor<2x32xf32>
+                    %5 = stablehlo.convert %3 : (tensor<2x32xbf16>) -> tensor<2x32xf32>
+                    %6 = stablehlo.multiply %4, %5 : tensor<2x32xf32>
+                    %7 = stablehlo.convert %6 : (tensor<2x32xf32>) -> tensor<2x32xbf16>
+                    %8 = stablehlo.convert %arg1 : (tensor<2x32xf4E2M1FN>) -> tensor<2x32xbf16>
+                    %9 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<2x1xf8E8M0FNU>) -> \
                         tensor<2x1x32xf8E8M0FNU>
-                    %7 = stablehlo.reshape %6 : (tensor<2x1x32xf8E8M0FNU>) -> tensor<2x32xf8E8M0FNU>
-                    %8 = stablehlo.convert %7 : (tensor<2x32xf8E8M0FNU>) -> tensor<2x32xbf16>
-                    %9 = stablehlo.multiply %5, %8 : tensor<2x32xbf16>
-                    %10 = stablehlo.dot_general %4, %9, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : \
+                    %10 = stablehlo.reshape %9 : (tensor<2x1x32xf8E8M0FNU>) -> tensor<2x32xf8E8M0FNU>
+                    %11 = stablehlo.convert %10 : (tensor<2x32xf8E8M0FNU>) -> tensor<2x32xbf16>
+                    %12 = stablehlo.convert %8 : (tensor<2x32xbf16>) -> tensor<2x32xf32>
+                    %13 = stablehlo.convert %11 : (tensor<2x32xbf16>) -> tensor<2x32xf32>
+                    %14 = stablehlo.multiply %12, %13 : tensor<2x32xf32>
+                    %15 = stablehlo.convert %14 : (tensor<2x32xf32>) -> tensor<2x32xbf16>
+                    %16 = stablehlo.dot_general %7, %15, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : \
                         (tensor<2x32xbf16>, tensor<2x32xbf16>) -> tensor<2x2xf32>
-                    return %10 : tensor<2x2xf32>
+                    return %16 : tensor<2x2xf32>
                   }
                   func.func @main(%arg0: tensor<2x32xf4E2M1FN>, %arg1: tensor<2x32xf4E2M1FN>, %arg2: \
                       tensor<2x1xf8E8M0FNU>, %arg3: tensor<2x1xf8E8M0FNU>) -> tensor<2x2xf32> {

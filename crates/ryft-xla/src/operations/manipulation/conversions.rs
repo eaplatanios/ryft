@@ -11,6 +11,7 @@ use ryft_mlir::{
 
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{lower_dependency_barrier, lower_type_relationship_checks};
+use crate::operations::broadcast_scalar_like;
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
 use crate::operations::extrema::FloatExtremumForm;
@@ -55,27 +56,27 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
             let imaginary = context.block().append_operation(stable_hlo::imag(input, context.location())?)?;
             let real = context.block().append_operation(stable_hlo::convert(
-                real.result(0).unwrap().as_ref(),
+                real.result(0)?.as_ref(),
                 output_type,
                 context.location(),
             )?)?;
             let imaginary = context.block().append_operation(stable_hlo::convert(
-                imaginary.result(0).unwrap().as_ref(),
+                imaginary.result(0)?.as_ref(),
                 output_type,
                 context.location(),
             )?)?;
             let result = context.block().append_operation(stable_hlo::or(
-                real.result(0).unwrap().as_ref(),
-                imaginary.result(0).unwrap().as_ref(),
+                real.result(0)?.as_ref(),
+                imaginary.result(0)?.as_ref(),
                 context.location(),
             )?)?;
-            return Ok(vec![result.result(0).unwrap().as_ref()]);
+            return Ok(vec![result.result(0)?.as_ref()]);
         }
 
         // Floating destinations use the real component, retaining its precision for the rounding adjustment below.
         if input_data_type.is_complex() && output_data_type.is_floating_point() {
             let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
-            input = real.result(0).unwrap().as_ref();
+            input = real.result(0)?.as_ref();
             input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
         }
 
@@ -108,7 +109,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 carrier_tensor_type,
                 context.location(),
             )?)?;
-            let mut converted = converted.result(0).unwrap().as_ref();
+            let mut converted = converted.result(0)?.as_ref();
             if input_data_type.is_floating_point() || input_data_type.is_complex() {
                 let (minimum, maximum) = match output_data_type {
                     DataType::I1 => (-1, 0),
@@ -126,7 +127,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     maximum,
                     context.location(),
                 )?)?;
-                converted = clamped.result(0).unwrap().as_ref();
+                converted = clamped.result(0)?.as_ref();
             }
             let mask = carrier_type.lower_i64_splat(
                 match output_data_type {
@@ -138,7 +139,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 context.location(),
             )?;
             let masked = context.block().append_operation(stable_hlo::and(converted, mask, context.location())?)?;
-            input = masked.result(0).unwrap().as_ref();
+            input = masked.result(0)?.as_ref();
         }
         if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
             && matches!(output_data_type, DataType::BF16 | DataType::F8E8M0FNU))
@@ -163,14 +164,15 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 context
                     .block()
                     .append_operation(stable_hlo::convert(input, float_tensor_type, context.location())?)?;
-            input = converted.result(0).unwrap().as_ref();
+            input = converted.result(0)?.as_ref();
             let maximum = match output_data_type {
                 DataType::F4E2M1FN => 6.0,
                 DataType::F6E2M3FN => 7.5,
                 _ => 28.0,
             };
-            let minimum = float_type.lower_f64_splat(-maximum, &mut context.block(), context.location())?;
-            let maximum = float_type.lower_f64_splat(maximum, &mut context.block(), context.location())?;
+            let scalar_type = ArrayType::scalar(DataType::F32);
+            let minimum = scalar_type.lower_f64_splat(-maximum, &mut context.block(), context.location())?;
+            let maximum = scalar_type.lower_f64_splat(maximum, &mut context.block(), context.location())?;
             let is_nan = context.block().append_operation(stable_hlo::compare(
                 input,
                 input,
@@ -180,16 +182,17 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             )?)?;
             let clamped =
                 context.block().append_operation(stable_hlo::clamp(minimum, input, maximum, context.location())?)?;
+            let maximum = broadcast_scalar_like(maximum, input, &float_type, &mut context.block(), context.location())?;
             let normalized = context.block().append_operation(stable_hlo::select(
-                is_nan.result(0).unwrap().as_ref(),
+                is_nan.result(0)?.as_ref(),
                 maximum,
-                clamped.result(0).unwrap().as_ref(),
+                clamped.result(0)?.as_ref(),
                 context.location(),
             )?)?;
-            input = normalized.result(0).unwrap().as_ref();
+            input = normalized.result(0)?.as_ref();
         }
         let result = context.block().append_operation(stable_hlo::convert(input, output_type, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -547,14 +550,14 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let float_type = input_type.clone().with_data_type(DataType::F32).lower(mlir_context, location)?;
     let float = block.append_operation(stable_hlo::convert(input, float_type, location)?)?;
-    let float = float.result(0).unwrap().as_ref();
+    let float = float.result(0)?.as_ref();
     // The intermediate rounding is observable here. Prevent excess precision optimizations from cancelling
     // the narrowing and widening pair and incorrectly proving that the original conversion was exact.
     let float = block.append_operation(stable_hlo::optimization_barrier(&[float], location)?)?;
-    let float = float.result(0).unwrap().as_ref();
+    let float = float.result(0)?.as_ref();
     let recovered =
         block.append_operation(stable_hlo::convert(float, input_type.lower(mlir_context, location)?, location)?)?;
-    let recovered = recovered.result(0).unwrap().as_ref();
+    let recovered = recovered.result(0)?.as_ref();
     let comparison_type = if input_type.data_type().is_floating_point() {
         stable_hlo::ComparisonType::Float
     } else if input_type.data_type().is_signed() {
@@ -569,7 +572,7 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         comparison_type,
         location,
     )?)?;
-    let inexact = inexact.result(0).unwrap().as_ref();
+    let inexact = inexact.result(0)?.as_ref();
     let increased = block.append_operation(stable_hlo::compare(
         recovered,
         input,
@@ -577,9 +580,15 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         comparison_type,
         location,
     )?)?;
-    let mut increased = increased.result(0).unwrap().as_ref();
+    let mut increased = increased.result(0)?.as_ref();
     if input_type.data_type().is_signed() || input_type.data_type().is_floating_point() {
-        let zero = input_type.lower_i64_splat(0, block, location)?;
+        let zero = if input_type.data_type().is_signed() {
+            // An integer XOR with itself yields zeros with the same runtime extents.
+            block.append_operation(stable_hlo::xor(input, input, location)?)?.result(0)?.as_ref()
+        } else {
+            let zero = ArrayType::scalar(input_type.data_type()).lower_i64_splat(0, block, location)?;
+            broadcast_scalar_like(zero, input, input_type, block, location)?
+        };
         let negative = block.append_operation(stable_hlo::compare(
             input,
             zero,
@@ -595,28 +604,24 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             location,
         )?)?;
         let direction = block.append_operation(stable_hlo::select(
-            negative.result(0).unwrap().as_ref(),
-            decreased.result(0).unwrap().as_ref(),
+            negative.result(0)?.as_ref(),
+            decreased.result(0)?.as_ref(),
             increased,
             location,
         )?)?;
-        increased = direction.result(0).unwrap().as_ref();
+        increased = direction.result(0)?.as_ref();
     }
-    let bits_type = input_type.clone().with_data_type(DataType::U32);
-    let bits = block.append_operation(stable_hlo::bitcast_convert(
-        float,
-        bits_type.lower(mlir_context, location)?,
-        location,
-    )?)?;
-    let bits = bits.result(0).unwrap().as_ref();
-    let one = bits_type.lower_i64_splat(1, block, location)?;
-    let previous = block.append_operation(stable_hlo::subtract(bits, one, location)?)?;
-    let truncated =
-        block.append_operation(stable_hlo::select(increased, previous.result(0).unwrap().as_ref(), bits, location)?)?;
-    let odd = block.append_operation(stable_hlo::or(truncated.result(0).unwrap().as_ref(), one, location)?)?;
-    let rounded =
-        block.append_operation(stable_hlo::select(inexact, odd.result(0).unwrap().as_ref(), bits, location)?)?;
-    let mut rounded = rounded.result(0).unwrap().as_ref();
+    let bits_type = input_type.clone().with_data_type(DataType::U32).lower(mlir_context, location)?;
+    let bits = block
+        .append_operation(stable_hlo::bitcast_convert(float, bits_type, location)?)?
+        .result(0)?
+        .as_ref();
+    // Round toward zero by one F32 bit wherever the intermediate rounded away from zero, then set the low bit of
+    // every inexact intermediate. Converting the predicates gives zero or one in the original runtime shape.
+    let decrement = block.append_operation(stable_hlo::convert(increased, bits_type, location)?)?.result(0)?.as_ref();
+    let sticky = block.append_operation(stable_hlo::convert(inexact, bits_type, location)?)?.result(0)?.as_ref();
+    let truncated = block.append_operation(stable_hlo::subtract(bits, decrement, location)?)?.result(0)?.as_ref();
+    let mut rounded = block.append_operation(stable_hlo::or(truncated, sticky, location)?)?.result(0)?.as_ref();
     if input_type.data_type() == DataType::F64 {
         // CPU floating-point modes may flush subnormal f32 results during the initial narrowing. Construct these
         // encodings directly from f64 bits instead. Shift the exact significand to f32 subnormal precision and
@@ -624,37 +629,42 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         let wide_type = input_type.clone().with_data_type(DataType::U64);
         let wide_tensor_type = wide_type.lower(mlir_context, location)?;
         let source_bits = block.append_operation(stable_hlo::bitcast_convert(input, wide_tensor_type, location)?)?;
-        let source_bits = source_bits.result(0).unwrap().as_ref();
-        let magnitude_mask = wide_type.lower_i64_splat(i64::MAX, block, location)?;
-        let exponent_shift = wide_type.lower_i64_splat(52, block, location)?;
+        let source_bits = source_bits.result(0)?.as_ref();
+        let scalar_type = ArrayType::scalar(DataType::U64);
+        let mut splat = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
+            let scalar = scalar_type.lower_i64_splat(value, block, location)?;
+            broadcast_scalar_like(scalar, source_bits, &wide_type, block, location)
+        };
+        let magnitude_mask = splat(i64::MAX)?;
+        let exponent_shift = splat(52)?;
         // The smallest normal f32 has f64 biased exponent 1023 - 126 = 897. Its subnormal unit is 2^-149,
         // so an f64 significand at biased exponent `e` needs a right shift of 1023 + 52 - 149 - e = 926 - e.
-        let smallest_normal_exponent = wide_type.lower_i64_splat(897, block, location)?;
-        let shift_offset = wide_type.lower_i64_splat(926, block, location)?;
-        let mantissa_mask = wide_type.lower_i64_splat((1i64 << 52) - 1, block, location)?;
-        let implicit_bit = wide_type.lower_i64_splat(1i64 << 52, block, location)?;
-        let wide_one = wide_type.lower_i64_splat(1, block, location)?;
-        let wide_zero = wide_type.lower_i64_splat(0, block, location)?;
-        let sign_shift = wide_type.lower_i64_splat(32, block, location)?;
-        let sign_mask = wide_type.lower_i64_splat(1i64 << 31, block, location)?;
+        let smallest_normal_exponent = splat(897)?;
+        let shift_offset = splat(926)?;
+        let mantissa_mask = splat((1i64 << 52) - 1)?;
+        let implicit_bit = splat(1i64 << 52)?;
+        let wide_one = splat(1)?;
+        let wide_zero = splat(0)?;
+        let sign_shift = splat(32)?;
+        let sign_mask = splat(1i64 << 31)?;
         let magnitude = block.append_operation(stable_hlo::and(source_bits, magnitude_mask, location)?)?;
-        let magnitude = magnitude.result(0).unwrap().as_ref();
+        let magnitude = magnitude.result(0)?.as_ref();
         let exponent = block.append_operation(stable_hlo::shift_right_logical(magnitude, exponent_shift, location)?)?;
-        let exponent = exponent.result(0).unwrap().as_ref();
+        let exponent = exponent.result(0)?.as_ref();
         let mantissa = block.append_operation(stable_hlo::and(magnitude, mantissa_mask, location)?)?;
-        let mantissa = mantissa.result(0).unwrap().as_ref();
+        let mantissa = mantissa.result(0)?.as_ref();
         let significand = block.append_operation(stable_hlo::or(mantissa, implicit_bit, location)?)?;
-        let significand = significand.result(0).unwrap().as_ref();
+        let significand = significand.result(0)?.as_ref();
         let shift = block.append_operation(stable_hlo::subtract(shift_offset, exponent, location)?)?;
-        let shift = shift.result(0).unwrap().as_ref();
+        let shift = shift.result(0)?.as_ref();
         let truncated = block.append_operation(stable_hlo::shift_right_logical(significand, shift, location)?)?;
-        let truncated = truncated.result(0).unwrap().as_ref();
+        let truncated = truncated.result(0)?.as_ref();
         let discarded_mask = block.append_operation(stable_hlo::shift_left(wide_one, shift, location)?)?;
-        let discarded_mask = discarded_mask.result(0).unwrap().as_ref();
+        let discarded_mask = discarded_mask.result(0)?.as_ref();
         let discarded_mask = block.append_operation(stable_hlo::subtract(discarded_mask, wide_one, location)?)?;
-        let discarded_mask = discarded_mask.result(0).unwrap().as_ref();
+        let discarded_mask = discarded_mask.result(0)?.as_ref();
         let discarded = block.append_operation(stable_hlo::and(significand, discarded_mask, location)?)?;
-        let discarded = discarded.result(0).unwrap().as_ref();
+        let discarded = discarded.result(0)?.as_ref();
         let sticky = block.append_operation(stable_hlo::compare(
             discarded,
             wide_zero,
@@ -662,11 +672,11 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Unsigned,
             location,
         )?)?;
-        let sticky = sticky.result(0).unwrap().as_ref();
+        let sticky = sticky.result(0)?.as_ref();
         let sticky = block.append_operation(stable_hlo::convert(sticky, wide_tensor_type, location)?)?;
-        let sticky = sticky.result(0).unwrap().as_ref();
+        let sticky = sticky.result(0)?.as_ref();
         let subnormal = block.append_operation(stable_hlo::or(truncated, sticky, location)?)?;
-        let subnormal = subnormal.result(0).unwrap().as_ref();
+        let subnormal = subnormal.result(0)?.as_ref();
         // A shift beyond 63 bits gives zero and an all-ones discarded mask, so every nonzero tiny f64 jams to
         // the smallest f32 subnormal. Clear that sticky bit only for an exact signed zero.
         let is_zero = block.append_operation(stable_hlo::compare(
@@ -676,21 +686,21 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Unsigned,
             location,
         )?)?;
-        let is_zero = is_zero.result(0).unwrap().as_ref();
+        let is_zero = is_zero.result(0)?.as_ref();
         let subnormal = block.append_operation(stable_hlo::select(is_zero, wide_zero, subnormal, location)?)?;
-        let subnormal = subnormal.result(0).unwrap().as_ref();
+        let subnormal = subnormal.result(0)?.as_ref();
         let sign = block.append_operation(stable_hlo::shift_right_logical(source_bits, sign_shift, location)?)?;
-        let sign = sign.result(0).unwrap().as_ref();
+        let sign = sign.result(0)?.as_ref();
         let sign = block.append_operation(stable_hlo::and(sign, sign_mask, location)?)?;
-        let sign = sign.result(0).unwrap().as_ref();
+        let sign = sign.result(0)?.as_ref();
         let subnormal = block.append_operation(stable_hlo::or(subnormal, sign, location)?)?;
-        let subnormal = subnormal.result(0).unwrap().as_ref();
+        let subnormal = subnormal.result(0)?.as_ref();
         let subnormal = block.append_operation(stable_hlo::convert(
             subnormal,
             input_type.clone().with_data_type(DataType::U32).lower(mlir_context, location)?,
             location,
         )?)?;
-        let subnormal = subnormal.result(0).unwrap().as_ref();
+        let subnormal = subnormal.result(0)?.as_ref();
         let is_subnormal = block.append_operation(stable_hlo::compare(
             exponent,
             smallest_normal_exponent,
@@ -698,15 +708,15 @@ fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Unsigned,
             location,
         )?)?;
-        let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
+        let is_subnormal = is_subnormal.result(0)?.as_ref();
         let corrected = block.append_operation(stable_hlo::select(is_subnormal, subnormal, rounded, location)?)?;
-        let corrected = corrected.result(0).unwrap().as_ref();
+        let corrected = corrected.result(0)?.as_ref();
         rounded = corrected;
     }
     // Saturating cast-back cannot detect the inexact representation of the largest positive integer. Its rounded
     // power of two is nevertheless already the correct result for both destination formats, far from a midpoint.
     let result = block.append_operation(stable_hlo::bitcast_convert(rounded, float_type, location)?)?;
-    Ok(result.result(0).unwrap().as_ref())
+    Ok(result.result(0)?.as_ref())
 }
 
 /// Reinterprets physical encoding bits, including logical one-bit integers whose XLA predicate carrier occupies a

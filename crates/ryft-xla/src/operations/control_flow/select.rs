@@ -3,25 +3,16 @@
 //! StableHLO requires the condition and both branches of a `stablehlo.select` to match the output shape exactly, so
 //! [`normalize_select_inputs`] first broadcasts and converts them. The condition becomes a Boolean array of the
 //! output shape and each branch takes the output type, and an `I1` branch of a wider output type first recovers its
-//! sign. When the output has more than one dynamic axis, each input whose shape differs from the output shape is
-//! broadcast at its physical bound and then given the runtime extent of every output axis, which is read from an input
-//! that carries that axis.
+//! sign. For several bounded dynamic axes, broadcasting uses physical storage and restores the logical extents. When
+//! any axis is unbounded, the broadcast takes a shape vector. Each dynamic extent comes from the input carrying it.
 
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, DataType, Dimension, SELECT_OPERATION_NAME, SelectOperation};
+use ryft_core::{ArrayType, DataType, SELECT_OPERATION_NAME, SelectOperation};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, Context as MlirContext, Location, Operation as MlirOperation, TensorTypeRef, Type as MlirType,
-    Value as MlirValue, ValueRef,
-};
+use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding};
-use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
-use crate::operations::normalize_elementwise_input;
-use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
-    ValueRefExtension,
-};
+use crate::operations::normalize_elementwise_inputs;
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, ValueRefExtension};
 
 // TODO(eaplatanios): Review this module.
 
@@ -45,7 +36,7 @@ impl LowerableOperation for SelectOperation<ArrayType> {
             context
                 .block()
                 .append_operation(stable_hlo::select(condition, on_true, on_false, context.location())?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -68,95 +59,22 @@ where
     check_count!("input", input_types, 3, ProgramError);
     check_count!("output", output_types, 1, ProgramError);
     let output_type = &output_types[0];
-    let output_tensor_type = output_type.lower(mlir_context, location)?;
-    let multiple_dynamic_axes = output_type
-        .shape()
-        .dimensions()
-        .iter()
-        .filter(|dimension| matches!(dimension, Dimension::Dynamic(_)))
-        .count()
-        > 1;
-    // Each dynamic output extent is inherited from a right-aligned input dimension. Cross broadcasts such as
-    // `[rows, 1]` and `[1, columns]` need different inputs for different axes, rather than one input of the full shape.
-    let mut sources = vec![(input_values[0], 0); output_type.rank()];
-    if multiple_dynamic_axes {
-        for (output_axis, dimension) in output_type.shape().dimensions().iter().enumerate() {
-            if matches!(dimension, Dimension::Static(_)) {
-                continue;
-            }
-            let source = input_types.iter().enumerate().find_map(|(index, input_type)| {
-                let offset = output_type.rank().checked_sub(input_type.rank())?;
-                let input_axis = output_axis.checked_sub(offset)?;
-                (input_type.shape().dimensions().get(input_axis) == Some(dimension))
-                    .then_some((input_values[index], input_axis))
-            });
-            sources[output_axis] = source.ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: SELECT_OPERATION_NAME.to_string(),
-                    reason: format!("cannot recover `select` output axis {output_axis} extent from its inputs"),
-                })
-            })?;
-        }
-    }
     let mut inputs = [input_values[0], input_values[1], input_values[2]];
-    for index in 0..3 {
-        let target_type =
-            if index == 0 { output_type.clone().with_data_type(DataType::Boolean) } else { output_type.clone() };
-        // StableHLO stores `I1` in a predicate carrier. Recover its signed value before promoting a branch, while
-        // `I1` branches of an `I1` output keep their original carrier and the Boolean condition stays a predicate.
-        if index != 0 && input_types[index].data_type() == DataType::I1 && output_type.data_type() != DataType::I1 {
-            inputs[index] = inputs[index].widen_i1_to_i8(block, location)?;
-        }
-        let input_tensor_type = inputs[index].r#type()?.cast::<TensorTypeRef>();
-        if multiple_dynamic_axes
-            && input_tensor_type.is_some_and(|r#type| r#type.dimensions().ne(output_tensor_type.dimensions()))
-        {
-            // Native broadcast supports at most one bounded dynamic result axis. Convert at the input shape,
-            // expose its physical capacity, broadcast that capacity, then restore the composed logical extents.
-            let converted_type = input_types[index].clone().with_data_type(target_type.data_type());
-            let converted = normalize_elementwise_input(inputs[index], &converted_type, block, mlir_context, location)?;
-            let physical_input = converted_type.lower_padded_physical_storage(
-                converted,
-                PhysicalStoragePadding::Constant(0.0),
-                &mut block.as_ref(),
-                mlir_context,
-                location.as_ref(),
-            )?;
-            let physical_type = target_type.physical_bound_type()?;
-            let first_axis = target_type.rank().checked_sub(converted_type.rank()).ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: SELECT_OPERATION_NAME.to_string(),
-                    reason: format!(
-                        "cannot broadcast rank-{} `select` input to rank-{} output",
-                        converted_type.rank(),
-                        target_type.rank(),
-                    ),
-                })
-            })?;
-            let output_axes = (first_axis..target_type.rank()).collect::<Vec<_>>();
-            let broadcast = block.append_operation(stable_hlo::broadcast(
-                physical_input,
-                physical_type.lower(mlir_context, location)?,
-                &output_axes,
-                location,
-            )?)?;
-            let result = physical_type.lower_layout_constraint(
-                broadcast.result(0).unwrap().as_ref(),
-                &mut block.as_ref(),
-                location.as_ref(),
-            )?;
-            inputs[index] = target_type.restore_dynamic_dimensions(
-                result,
-                &sources,
-                &mut block.as_ref(),
-                mlir_context,
-                location.as_ref(),
-            )?;
-        } else {
-            inputs[index] = normalize_elementwise_input(inputs[index], &target_type, block, mlir_context, location)?;
+    // StableHLO stores I1 in a predicate carrier. Recover its signed value before promoting either branch.
+    for (branch, input_type) in inputs[1..].iter_mut().zip(&input_types[1..]) {
+        if input_type.data_type() == DataType::I1 && output_type.data_type() != DataType::I1 {
+            *branch = branch.widen_i1_to_i8(block, location)?;
         }
     }
-    Ok(inputs)
+    normalize_elementwise_inputs(
+        SELECT_OPERATION_NAME,
+        inputs,
+        input_types,
+        [&output_type.clone().with_data_type(DataType::Boolean), output_type, output_type],
+        block,
+        mlir_context,
+        location,
+    )
 }
 
 #[cfg(test)]
@@ -335,49 +253,5 @@ mod tests {
             condition.select(&wide, &signed).unwrap().copy_to_host().unwrap().elements::<i32>().unwrap(),
             [2, -1, 4, 0],
         );
-    }
-
-    #[test]
-    fn test_normalize_select_inputs() {
-        // An output with more than one dynamic axis takes the runtime extent of each axis from an input that carries
-        // it, so an output axis that no input carries and an input of higher rank than the output are rejected.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let rows = dynamic_dimension("rows", Some(5));
-        let columns = dynamic_dimension("columns", Some(5));
-        let output_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone(), columns.clone()]));
-        let normalize = |input_types: [ArrayType; 3]| {
-            let block = context.block(
-                &input_types
-                    .iter()
-                    .map(|r#type| (r#type.lower(&context, location).unwrap(), location))
-                    .collect::<Vec<_>>(),
-            );
-            let input_values = (0..3).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect::<Vec<_>>();
-            normalize_select_inputs(
-                &input_values,
-                &input_types,
-                std::slice::from_ref(&output_type),
-                &mut block.as_ref(),
-                &context,
-                location,
-            )
-            .map(|_| ())
-        };
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        assert!(matches!(
-            normalize([ArrayType::scalar(DataType::Boolean), scalar_type.clone(), scalar_type]),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "select" && reason == "cannot recover `select` output axis 0 extent from its inputs",
-        ));
-        assert!(matches!(
-            normalize([
-                ArrayType::new_static(DataType::Boolean, [2, 2, 2]),
-                output_type.clone(),
-                output_type.clone(),
-            ]),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "select" && reason == "cannot broadcast rank-3 `select` input to rank-2 output",
-        ));
     }
 }

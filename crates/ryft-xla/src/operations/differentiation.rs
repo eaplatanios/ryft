@@ -861,15 +861,30 @@ mod tests {
                   func.func @main(%arg0: tensor<bf16>) -> tensor<bf16> {
                     %0 = stablehlo.sine %arg0 : tensor<bf16>
                     %1 = stablehlo.reduce_precision %0, format = e8m7 : tensor<bf16>
-                    %2 = stablehlo.multiply %1, %1 : tensor<bf16>
-                    %3 = stablehlo.cosine %arg0 : tensor<bf16>
+                    %2 = stablehlo.convert %1 : (tensor<bf16>) -> tensor<f32>
+                    %3 = stablehlo.convert %1 : (tensor<bf16>) -> tensor<f32>
+                    %4 = stablehlo.multiply %2, %3 : tensor<f32>
+                    %5 = stablehlo.convert %4 : (tensor<f32>) -> tensor<bf16>
+                    %6 = stablehlo.cosine %arg0 : tensor<bf16>
                     %cst = stablehlo.constant dense<1.000000e+00> : tensor<bf16>
-                    %4:3 = stablehlo.optimization_barrier %cst, %3, %1 : tensor<bf16>, tensor<bf16>, tensor<bf16>
-                    %5 = stablehlo.multiply %4#2, %4#0 : tensor<bf16>
-                    %6 = stablehlo.multiply %4#2, %4#0 : tensor<bf16>
-                    %7 = stablehlo.add %5, %6 : tensor<bf16>
-                    %8 = stablehlo.multiply %4#1, %7 : tensor<bf16>
-                    return %8 : tensor<bf16>
+                    %7:3 = stablehlo.optimization_barrier %cst, %6, %1 : tensor<bf16>, tensor<bf16>, tensor<bf16>
+                    %8 = stablehlo.convert %7#2 : (tensor<bf16>) -> tensor<f32>
+                    %9 = stablehlo.convert %7#0 : (tensor<bf16>) -> tensor<f32>
+                    %10 = stablehlo.multiply %8, %9 : tensor<f32>
+                    %11 = stablehlo.convert %10 : (tensor<f32>) -> tensor<bf16>
+                    %12 = stablehlo.convert %7#2 : (tensor<bf16>) -> tensor<f32>
+                    %13 = stablehlo.convert %7#0 : (tensor<bf16>) -> tensor<f32>
+                    %14 = stablehlo.multiply %12, %13 : tensor<f32>
+                    %15 = stablehlo.convert %14 : (tensor<f32>) -> tensor<bf16>
+                    %16 = stablehlo.convert %11 : (tensor<bf16>) -> tensor<f32>
+                    %17 = stablehlo.convert %15 : (tensor<bf16>) -> tensor<f32>
+                    %18 = stablehlo.add %16, %17 : tensor<f32>
+                    %19 = stablehlo.convert %18 : (tensor<f32>) -> tensor<bf16>
+                    %20 = stablehlo.convert %7#1 : (tensor<bf16>) -> tensor<f32>
+                    %21 = stablehlo.convert %19 : (tensor<bf16>) -> tensor<f32>
+                    %22 = stablehlo.multiply %20, %21 : tensor<f32>
+                    %23 = stablehlo.convert %22 : (tensor<f32>) -> tensor<bf16>
+                    return %23 : tensor<bf16>
                   }
                 }
             "#},

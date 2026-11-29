@@ -76,6 +76,7 @@ impl LowerableOperation for CompareOperation<ArrayType> {
         }
         let [left, right] = normalize_binary_elementwise_inputs(
             &inputs,
+            input_types,
             &[operand_type],
             &mut context.block(),
             context.mlir_context(),

@@ -1,16 +1,135 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    AbsOperation, AddOperation, ArrayType, DataType, DivOperation, MulOperation, NegOperation, Operation, PowOperation,
-    RemOperation, RsqrtOperation, SaturatingSubOperation, SignOperation, SqrtOperation, SubOperation,
+    AbsOperation, AddOperation, ArrayType, ComparisonDirection, ConvertElementTypeOperation, DataType, DivOperation,
+    MulOperation, NegOperation, Operation, PowOperation, RemOperation, RsqrtOperation, SaturatingSubOperation,
+    SignOperation, SqrtOperation, SubOperation,
 };
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{Block, Operation as MlirOperation, TensorTypeRef, Type as MlirType, Value as MlirValue, ValueRef};
+use ryft_mlir::{
+    Block, BlockRef, DetachedOp, Error as MlirError, LocationRef, Operation as MlirOperation, Value as MlirValue,
+    ValueRef,
+};
 
-use crate::lowering::types::{ArrayTypeLoweringExtension, DataTypeLoweringExtension};
-use crate::operations::{AccuracyLoweringExtension, normalize_binary_elementwise_inputs};
-use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, ValueRefExtension};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
+use crate::operations::{AccuracyLoweringExtension, broadcast_scalar_like, normalize_binary_elementwise_inputs};
+use crate::{
+    ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
+    ValueRefExtension,
+};
 
-// TODO(eaplatanios): Review this module.
+impl LowerableOperation for SignOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
+        if output_types[0].data_type() == DataType::I1 {
+            return Ok(vec![input]);
+        }
+        lower_unary_arithmetic(context, input, &output_types[0], fp6_arithmetic_carrier, stable_hlo::sign)
+    }
+}
+
+impl LowerableOperation for NegOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
+        if matches!(output_types[0].data_type(), DataType::I1 | DataType::U1) {
+            return Ok(vec![input]);
+        }
+        lower_unary_arithmetic(context, input, &output_types[0], fp6_arithmetic_carrier, stable_hlo::negate)
+    }
+}
+
+impl LowerableOperation for AbsOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
+        let location = context.location();
+        let block = &mut context.block();
+
+        // The upper exponent is half the largest normal exponent, rounded down. The scale exponent is half the
+        // distance from the smallest subnormal exponent to zero, rounded up.
+        let (upper_exponent, scale_exponent) = match input_types[0].data_type() {
+            DataType::C64 => (63, 75),
+            DataType::C128 => (511, 537),
+            _ => return Ok(vec![block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref()]),
+        };
+        let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
+        let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
+        let real = block.append_operation(stable_hlo::abs(real, location)?)?.result(0)?.as_ref();
+        let imaginary = block.append_operation(stable_hlo::abs(imaginary, location)?)?.result(0)?.as_ref();
+        let largest = block.append_operation(stable_hlo::maximum(real, imaginary, location)?)?.result(0)?.as_ref();
+
+        // Compute hypot by scaling both components by an exact power of two before squaring. Below 2^upper_exponent
+        // two squares can be added without overflow. The scale exponent puts even the smallest subnormal into range
+        // for squaring. Between the two thresholds neither component needs scaling.
+        let output_type = &output_types[0];
+        let scalar_type = ArrayType::scalar(output_type.data_type());
+        let mut splat = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
+            let scalar = scalar_type.lower_f64_splat(value, block, location)?;
+            broadcast_scalar_like(scalar, largest, output_type, block, location)
+        };
+        let upper = splat(2f64.powi(upper_exponent))?;
+        let lower = splat(2f64.powi(upper_exponent - scale_exponent))?;
+        let up = splat(2f64.powi(scale_exponent))?;
+        let down = splat(2f64.powi(-scale_exponent))?;
+        let one = splat(1.0)?;
+        let infinity = splat(f64::INFINITY)?;
+        let large = ComparisonDirection::GreaterThanOrEqual.lower_comparison(largest, upper, block, location)?;
+        let small = ComparisonDirection::LessThanOrEqual.lower_comparison(largest, lower, block, location)?;
+
+        // Select the scaled components before squaring them. Selecting a scale factor instead lets XLA reassociate
+        // (component * scale)^2 into component^2 * scale^2 when the component is constant.
+        let mut scaled_square = |component| -> Result<ValueRef<'b, 'c, 't>, Error> {
+            let smaller = block.append_operation(stable_hlo::multiply(component, down, location)?)?.result(0)?.as_ref();
+            let larger = block.append_operation(stable_hlo::multiply(component, up, location)?)?.result(0)?.as_ref();
+            let scaled =
+                block.append_operation(stable_hlo::select(small, larger, component, location)?)?.result(0)?.as_ref();
+            let scaled =
+                block.append_operation(stable_hlo::select(large, smaller, scaled, location)?)?.result(0)?.as_ref();
+            Ok(block.append_operation(stable_hlo::multiply(scaled, scaled, location)?)?.result(0)?.as_ref())
+        };
+        let real_squared = scaled_square(real)?;
+        let imaginary_squared = scaled_square(imaginary)?;
+        let sum = block
+            .append_operation(stable_hlo::add(real_squared, imaginary_squared, location)?)?
+            .result(0)?
+            .as_ref();
+        let norm = block
+            .append_operation(stable_hlo::sqrt(sum, stable_hlo::Accuracy::Default, location)?)?
+            .result(0)?
+            .as_ref();
+        let inverse_scale =
+            block.append_operation(stable_hlo::select(small, down, one, location)?)?.result(0)?.as_ref();
+        let inverse_scale =
+            block.append_operation(stable_hlo::select(large, up, inverse_scale, location)?)?.result(0)?.as_ref();
+        let norm = block.append_operation(stable_hlo::multiply(norm, inverse_scale, location)?)?.result(0)?.as_ref();
+
+        // An infinite component determines the magnitude even when its companion is NaN.
+        let real_infinite = ComparisonDirection::Equal.lower_comparison(real, infinity, block, location)?;
+        let imaginary_infinite = ComparisonDirection::Equal.lower_comparison(imaginary, infinity, block, location)?;
+        let infinite = block
+            .append_operation(stable_hlo::or(real_infinite, imaginary_infinite, location)?)?
+            .result(0)?
+            .as_ref();
+        let result = block.append_operation(stable_hlo::select(infinite, infinity, norm, location)?)?;
+        Ok(vec![result.result(0)?.as_ref()])
+    }
+}
 
 impl LowerableOperation for AddOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -68,57 +187,30 @@ impl LowerableOperation for SaturatingSubOperation<ArrayType> {
             }));
         }
 
-        let carrier_data_type = if data_type == DataType::I1 { DataType::I8 } else { data_type };
-        let carrier_type = output_types[0].clone().with_data_type(carrier_data_type);
+        let carrier_type = output_types[0].clone().with_data_type(arithmetic_carrier_data_type(data_type));
         let width = data_type.bit_width();
-        let minimum = i64::MIN >> (64 - width);
-        let maximum = i64::MAX >> (64 - width);
-        let scalar_type = ArrayType::scalar(carrier_data_type).lower(context.mlir_context(), context.location())?;
-        let constants = [minimum, maximum, 0]
-            .into_iter()
-            .map(|value| {
-                let elements =
-                    carrier_data_type.lower_i64_splat_attribute(scalar_type, value, context.mlir_context())?;
-                let constant = context.block().append_operation(stable_hlo::constant(elements, context.location())?)?;
-
-                // Broadcasting against a normalized input retains its runtime extents for bounded dynamic arrays.
-                Ok(normalize_binary_elementwise_inputs(
-                    &[constant.result(0)?.as_ref(), left],
-                    std::slice::from_ref(&carrier_type),
-                    &mut context.block(),
-                    context.mlir_context(),
-                    context.location(),
-                )?[0])
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let [minimum, maximum, zero] = constants.as_slice() else { unreachable!() };
+        let block = &mut context.block();
+        let location = context.location();
+        let minimum = lower_integer_splat_like(i64::MIN >> (64 - width), left, &carrier_type, block, location)?;
+        let maximum = lower_integer_splat_like(i64::MAX >> (64 - width), left, &carrier_type, block, location)?;
+        let zero = lower_integer_splat_like(0, left, &carrier_type, block, location)?;
 
         // Clamp the minuend to `[MIN + max(right, 0), MAX + min(right, 0)]` before subtracting. Each bound addition
         // stays in range, and the final difference cannot overflow. This also avoids assumptions about intermediate
         // wrapping in native sub-byte arithmetic, while I64 needs no wider representation.
-        let positive = context.block().append_operation(stable_hlo::maximum(right, *zero, context.location())?)?;
-        let negative = context.block().append_operation(stable_hlo::minimum(right, *zero, context.location())?)?;
-        let lower = context.block().append_operation(stable_hlo::add(
-            *minimum,
-            positive.result(0)?.as_ref(),
-            context.location(),
-        )?)?;
-        let upper = context.block().append_operation(stable_hlo::add(
-            *maximum,
-            negative.result(0)?.as_ref(),
-            context.location(),
-        )?)?;
-        let clamped = context.block().append_operation(stable_hlo::clamp(
-            lower.result(0)?.as_ref(),
-            left,
-            upper.result(0)?.as_ref(),
-            context.location(),
-        )?)?;
-        let difference = context.block().append_operation(stable_hlo::subtract(
+        let positive = block.append_operation(stable_hlo::maximum(right, zero, location)?)?;
+        let negative = block.append_operation(stable_hlo::minimum(right, zero, location)?)?;
+        let lower = block.append_operation(stable_hlo::add(minimum, positive.result(0)?.as_ref(), location)?)?;
+        let upper = block.append_operation(stable_hlo::add(maximum, negative.result(0)?.as_ref(), location)?)?;
+
+        // Both extrema retain the bounded tensor type. StableHLO's inferred clamp result drops its bounds.
+        let clamped = block.append_operation(stable_hlo::maximum(left, lower.result(0)?.as_ref(), location)?)?;
+        let clamped = block.append_operation(stable_hlo::minimum(
             clamped.result(0)?.as_ref(),
-            right,
-            context.location(),
+            upper.result(0)?.as_ref(),
+            location,
         )?)?;
+        let difference = block.append_operation(stable_hlo::subtract(clamped.result(0)?.as_ref(), right, location)?)?;
 
         Ok(vec![lower_arithmetic_output(context, difference.result(0)?.as_ref(), &output_types[0])?])
     }
@@ -147,99 +239,14 @@ impl LowerableOperation for DivOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
-        let result = context.block().append_operation(stable_hlo::divide(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
-    }
-}
-
-impl LowerableOperation for NegOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
-        if matches!(output_types[0].data_type(), DataType::I1 | DataType::U1) {
-            return Ok(vec![input_values[0]]);
-        }
-        let result = context.block().append_operation(stable_hlo::negate(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0)?.as_ref()])
-    }
-}
-
-impl LowerableOperation for SqrtOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (input_types, output_types);
-        let result = context.block().append_operation(stable_hlo::sqrt(
-            input_values[0],
-            self.accuracy().lower(),
-            context.location(),
-        )?)?;
-        Ok(vec![result.result(0)?.as_ref()])
-    }
-}
-
-impl LowerableOperation for RsqrtOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (input_types, output_types);
-        let result = context.block().append_operation(stable_hlo::rsqrt(
-            input_values[0],
-            self.accuracy().lower(),
-            context.location(),
-        )?)?;
-        Ok(vec![result.result(0)?.as_ref()])
-    }
-}
-
-impl LowerableOperation for PowOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
-        let [left, right] = normalize_binary_elementwise_inputs(
-            input_values,
-            output_types,
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
-        let result = context.block().append_operation(stable_hlo::power(left, right, context.location())?)?;
-        Ok(vec![result.result(0)?.as_ref()])
-    }
-}
-
-impl LowerableOperation for SignOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
-        if matches!(output_types[0].data_type(), DataType::I1 | DataType::U1) {
-            return Ok(vec![input_values[0]]);
-        }
-        let result = context.block().append_operation(stable_hlo::sign(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0)?.as_ref()])
+        let output_type = &output_types[0];
+        let result = if output_type.data_type().is_integer() {
+            IntegerDivisionResult::Quotient.lower(left, right, output_type, &mut context.block(), context.location())?
+        } else {
+            let result = context.block().append_operation(stable_hlo::divide(left, right, context.location())?)?;
+            result.result(0)?.as_ref()
+        };
+        Ok(vec![lower_arithmetic_output(context, result, output_type)?])
     }
 }
 
@@ -252,12 +259,24 @@ impl LowerableOperation for RemOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
-        let result = context.block().append_operation(stable_hlo::remainder(left, right, context.location())?)?;
-        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
+        let output_type = &output_types[0];
+        let result = if output_type.data_type().is_integer() {
+            IntegerDivisionResult::Remainder.lower(
+                left,
+                right,
+                output_type,
+                &mut context.block(),
+                context.location(),
+            )?
+        } else {
+            let result = context.block().append_operation(stable_hlo::remainder(left, right, context.location())?)?;
+            result.result(0)?.as_ref()
+        };
+        Ok(vec![lower_arithmetic_output(context, result, output_type)?])
     }
 }
 
-impl LowerableOperation for AbsOperation<ArrayType> {
+impl LowerableOperation for PowOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -265,13 +284,184 @@ impl LowerableOperation for AbsOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (input_types, output_types);
-        let result = context.block().append_operation(stable_hlo::abs(input_values[0], context.location())?)?;
-        Ok(vec![result.result(0)?.as_ref()])
+        let [left, right] = normalize_arithmetic_inputs(context, input_values, input_types, output_types)?;
+        let result = context.block().append_operation(stable_hlo::power(left, right, context.location())?)?;
+        Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), &output_types[0])?])
     }
 }
 
-/// Recovers signed one-bit values before promotion and computes one-bit arithmetic in a byte carrier.
+impl LowerableOperation for SqrtOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
+        lower_unary_arithmetic(context, input, &output_types[0], arithmetic_carrier_data_type, |input, location| {
+            stable_hlo::sqrt(input, self.accuracy().lower(), location)
+        })
+    }
+}
+
+impl LowerableOperation for RsqrtOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
+        lower_unary_arithmetic(context, input, &output_types[0], arithmetic_carrier_data_type, |input, location| {
+            stable_hlo::rsqrt(input, self.accuracy().lower(), location)
+        })
+    }
+}
+
+/// Result of integer division with the exceptional values specified by the core array operations.
+enum IntegerDivisionResult {
+    Quotient,
+    Remainder,
+}
+
+impl IntegerDivisionResult {
+    /// Lowers a quotient or remainder of normalized integer arrays, including division by zero and signed overflow.
+    fn lower<'b, 'c: 'b, 't: 'c>(
+        self,
+        dividend: ValueRef<'b, 'c, 't>,
+        divisor: ValueRef<'b, 'c, 't>,
+        output_type: &ArrayType,
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let carrier_type = output_type.clone().with_data_type(arithmetic_carrier_data_type(output_type.data_type()));
+        let zero = lower_integer_splat_like(0, divisor, &carrier_type, block, location)?;
+        let one = lower_integer_splat_like(1, divisor, &carrier_type, block, location)?;
+        let by_zero = ComparisonDirection::Equal.lower_comparison(divisor, zero, block, location)?;
+
+        // StableHLO leaves integer division by zero and signed overflow implementation-defined. Substitute a safe
+        // divisor before the instruction so even a backend that traps on those inputs only sees valid divisions.
+        let all_ones = block.append_operation(stable_hlo::not(zero, location)?)?.result(0)?.as_ref();
+        let mut exceptional = by_zero;
+        let mut fallback = match self {
+            Self::Quotient => all_ones,
+            Self::Remainder => dividend,
+        };
+
+        if output_type.data_type().is_signed() {
+            // Handling every divisor of -1 also covers MIN / -1. Modular negation returns MIN in that case.
+            let by_negative_one = ComparisonDirection::Equal.lower_comparison(divisor, all_ones, block, location)?;
+            exceptional =
+                block.append_operation(stable_hlo::or(by_zero, by_negative_one, location)?)?.result(0)?.as_ref();
+            let negative_one_result = match self {
+                Self::Quotient => block.append_operation(stable_hlo::negate(dividend, location)?)?.result(0)?.as_ref(),
+                Self::Remainder => zero,
+            };
+            fallback = block
+                .append_operation(stable_hlo::select(by_zero, fallback, negative_one_result, location)?)?
+                .result(0)?
+                .as_ref();
+        }
+
+        let safe_divisor = block
+            .append_operation(stable_hlo::select(exceptional, one, divisor, location)?)?
+            .result(0)?
+            .as_ref();
+
+        let result = match self {
+            Self::Quotient => {
+                block.append_operation(stable_hlo::divide(dividend, safe_divisor, location)?)?.result(0)?.as_ref()
+            }
+            Self::Remainder => block
+                .append_operation(stable_hlo::remainder(dividend, safe_divisor, location)?)?
+                .result(0)?
+                .as_ref(),
+        };
+
+        Ok(block
+            .append_operation(stable_hlo::select(exceptional, fallback, result, location)?)?
+            .result(0)?
+            .as_ref())
+    }
+}
+
+/// Returns the operand of a unary arithmetic operation after checking its signature.
+fn validate_unary_arithmetic_input<'b, 'c: 'b, 't: 'c>(
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[ArrayType],
+    output_types: &[ArrayType],
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    check_count!("input", input_values, 1, ProgramError);
+    check_count!("input", input_types, 1, ProgramError);
+    check_count!("output", output_types, 1, ProgramError);
+    Ok(input_values[0])
+}
+
+/// Emits a unary operation at its arithmetic precision and rounds its result back to the declared data type.
+fn lower_unary_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: DetachedOp<'b, 'c, 't>>(
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    input: ValueRef<'b, 'c, 't>,
+    output_type: &ArrayType,
+    carrier: fn(DataType) -> DataType,
+    operation: impl FnOnce(ValueRef<'b, 'c, 't>, LocationRef<'c, 't>) -> Result<M, MlirError>,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    let data_type = output_type.data_type();
+    let carrier = carrier(data_type);
+    let location = context.location();
+    if data_type == carrier {
+        let result = context.block().append_operation(operation(input, location)?)?;
+        return Ok(vec![result.result(0)?.as_ref()]);
+    }
+    let carrier_type = output_type.clone().with_data_type(carrier).lower(context.mlir_context(), location)?;
+    let converted = context.block().append_operation(stable_hlo::convert(input, carrier_type, location)?)?;
+    let result = context.block().append_operation(operation(converted.result(0)?.as_ref(), location)?)?;
+    Ok(vec![lower_arithmetic_output(context, result.result(0)?.as_ref(), output_type)?])
+}
+
+/// Returns the carrier for sign and negation. XLA's CPU backend needs an F32 input for these operations on FP6.
+fn fp6_arithmetic_carrier(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::F6E2M3FN | DataType::F6E3M2FN => DataType::F32,
+        _ => data_type,
+    }
+}
+
+/// Returns the StableHLO element type used for arithmetic on a logical Ryft data type.
+fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::I1 => DataType::I8,
+        DataType::U1 => DataType::U8,
+        DataType::BF16 => {
+            // An explicit conversion back to BF16 preserves its rounding before a fused F32 consumer.
+            DataType::F32
+        }
+        DataType::F8E8M0FNU => {
+            // The smallest exponent-only value is 2^-127, which can flush to zero during F32 arithmetic.
+            DataType::F64
+        }
+        _ => fp6_arithmetic_carrier(data_type),
+    }
+}
+
+/// Splats an integer to the logical shape of an already normalized input.
+fn lower_integer_splat_like<'b, 'c: 'b, 't: 'c>(
+    value: i64,
+    input: ValueRef<'b, 'c, 't>,
+    carrier_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    if carrier_type.static_shape().is_some() {
+        return carrier_type.lower_i64_splat(value, block, location);
+    }
+    let scalar = ArrayType::scalar(carrier_type.data_type()).lower_i64_splat(value, block, location)?;
+    broadcast_scalar_like(scalar, input, carrier_type, block, location)
+}
+
+/// Promotes the inputs to the arithmetic carrier and broadcasts them to the result shape. Integer-to-float promotion
+/// uses the same rounding as an explicit element-type conversion.
 fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -279,23 +469,30 @@ fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     output_types: &[ArrayType],
 ) -> Result<[ValueRef<'b, 'c, 't>; 2], Error> {
     check_count!("input", input_values, 2, ProgramError);
+    check_count!("input", input_types, 2, ProgramError);
     check_count!("output", output_types, 1, ProgramError);
 
+    let promoted = output_types[0].data_type();
+    let output_type = output_types[0].clone().with_data_type(arithmetic_carrier_data_type(promoted));
     let mut inputs = [input_values[0], input_values[1]];
     for (input, input_type) in inputs.iter_mut().zip(input_types) {
-        if input_type.data_type() == DataType::I1 {
+        if input_type.data_type().is_integer() && promoted.is_floating_point() {
+            // Round to the promoted type before widening. An integer halfway between two BF16 values must already
+            // have its BF16 value when the F32 arithmetic consumes it.
+            *input = ConvertElementTypeOperation::new(promoted, false).lower(
+                context,
+                &[*input],
+                std::slice::from_ref(input_type),
+                &[input_type.clone().with_data_type(promoted)],
+            )?[0];
+        } else if input_type.data_type() == DataType::I1 {
             *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
         }
     }
 
-    let output_type = match output_types[0].data_type() {
-        DataType::I1 => output_types[0].clone().with_data_type(DataType::I8),
-        DataType::U1 => output_types[0].clone().with_data_type(DataType::U8),
-        _ => output_types[0].clone(),
-    };
-
     normalize_binary_elementwise_inputs(
         &inputs,
+        input_types,
         &[output_type],
         &mut context.block(),
         context.mlir_context(),
@@ -303,32 +500,33 @@ fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     )
 }
 
-/// Restores wrapping one-bit arithmetic by retaining the low bit before converting to the predicate carrier.
+/// Rounds a floating-point carrier to the declared result type or restores wrapping one-bit arithmetic by retaining
+/// the low bit before converting to the predicate carrier. The compiled conversion saturates finite-only FP6 overflow
+/// and maps an unrepresentable NaN to the positive maximum. Exponent-only conversion maps zero to NaN.
 fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     output: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    if !matches!(output_type.data_type(), DataType::I1 | DataType::U1) {
+    let data_type = output_type.data_type();
+    let carrier = arithmetic_carrier_data_type(data_type);
+    if carrier == data_type {
         return Ok(output);
+    }
+    if data_type.is_floating_point() {
+        let narrowed = ConvertElementTypeOperation::new(data_type, false).lower(
+            context,
+            &[output],
+            &[output_type.clone().with_data_type(carrier)],
+            std::slice::from_ref(output_type),
+        )?;
+        return Ok(narrowed[0]);
     }
 
     // A direct conversion from an integer to a predicate tests nonzero, which would incorrectly turn an even sum
     // into one.
-    let tensor_type = output.r#type()?.cast::<TensorTypeRef>().unwrap();
-    let scalar_type = context.mlir_context().tensor_type(tensor_type.element_type()?, &[], None, context.location())?;
-    let data_type = if output_type.data_type() == DataType::I1 { DataType::I8 } else { DataType::U8 };
-
-    let one = data_type.lower_i64_splat_attribute(scalar_type, 1, context.mlir_context())?;
-    let one = context.block().append_operation(stable_hlo::constant(one, context.location())?)?;
-    let one = normalize_binary_elementwise_inputs(
-        &[one.result(0)?.as_ref(), output],
-        &[output_type.clone().with_data_type(data_type)],
-        &mut context.block(),
-        context.mlir_context(),
-        context.location(),
-    )?[0];
-
+    let carrier_type = output_type.clone().with_data_type(carrier);
+    let one = lower_integer_splat_like(1, output, &carrier_type, &mut context.block(), context.location())?;
     let masked = context.block().append_operation(stable_hlo::and(output, one, context.location())?)?;
 
     let narrowed = context.block().append_operation(stable_hlo::convert(
@@ -346,15 +544,18 @@ mod tests {
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Abs, Accuracy, Add, ArrayOperation, ConvertElementType, Div, Instruction, Mul, Placeholder, Rem,
-        SATURATING_SUB_OPERATION_NAME, SaturatingSub, Sub, Tolerance, Typed, differentiate_at,
+        Abs, Accuracy, Add, ArrayOperation, ConvertElementType, Div, Instruction, Mul, Neg, Placeholder, Pow,
+        ProgramError, Rem, Rsqrt, SATURATING_SUB_OPERATION_NAME, SaturatingSub, Shape, Sqrt, Sub, Tolerance, Typed,
+        ZeroOperation, differentiate_at,
     };
 
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
-    use crate::lowering::tests::{ProgramBuilder, lowered_unary_module, unproject_plain_program};
+    use crate::lowering::tests::{
+        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, lowered_unary_module,
+        unproject_plain_program,
+    };
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{ArrayConstant, CompiledFunction, Options, Session};
+    use crate::{ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session};
 
     use super::*;
 
@@ -478,6 +679,49 @@ mod tests {
     }
 
     #[test]
+    fn test_abs_operation_lower_complex() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Each 3-4-5 triangle has an exactly representable magnitude. Squaring its components directly would
+        // overflow for the large triangle and underflow for the small one.
+        let large = 2f32.powi(100);
+        let small = 2f32.powi(-100);
+        let values = [
+            Complex::new(-3.0 * large, 4.0 * large),
+            Complex::new(3.0 * small, -4.0 * small),
+            Complex::new(0.7477363, 0.63371176),
+            Complex::new(-0.0, -0.0),
+        ];
+        let input = replicated_array(&session, &mesh, DataType::C64, &[values.len()], &values_to_bytes(&values));
+        let magnitudes = input.abs()?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(magnitudes.len(), values.len());
+        assert_eq!(magnitudes[..2], [5.0 * large, 5.0 * small]);
+        // Computing max * sqrt(1 + (min / max)^2) loses two ulps on this ordinary finite input.
+        let rounded = f64::from(values[2].re).hypot(f64::from(values[2].im)) as f32;
+        assert!(magnitudes[2].to_bits().abs_diff(rounded.to_bits()) <= 1, "{}", magnitudes[2]);
+        assert_eq!(magnitudes[3].to_bits(), 0);
+
+        // A NaN component propagates unless the other component is infinite, in either order.
+        let large = 2f64.powi(800);
+        let small = 2f64.powi(-900);
+        let values = [
+            Complex::new(3.0 * large, 4.0 * large),
+            Complex::new(3.0 * small, 4.0 * small),
+            Complex::new(f64::NEG_INFINITY, f64::NAN),
+            Complex::new(f64::NAN, f64::INFINITY),
+            Complex::new(1.0, f64::NAN),
+        ];
+        let input = replicated_array(&session, &mesh, DataType::C128, &[values.len()], &values_to_bytes(&values));
+        let magnitudes = input.abs()?.copy_to_host()?.elements::<f64>()?;
+        assert_eq!(magnitudes.len(), values.len());
+        assert_eq!(magnitudes[..4], [5.0 * large, 5.0 * small, f64::INFINITY, f64::INFINITY]);
+        assert!(magnitudes[4].is_nan());
+        Ok(())
+    }
+
+    #[test]
     fn test_abs_operation_lower_differentiation_at_zero() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
@@ -597,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn test_saturating_sub_operation_lower_floating_point() -> Result<(), Error> {
+    fn test_saturating_sub_operation_lower_rejects_floating_point() -> Result<(), Error> {
         // Saturation is only defined for integers, so unchecked programs over other data types fail to lower.
         let mut builder = ProgramBuilder::new();
         let left = builder.add_input(ArrayType::new_static(DataType::F32, [2]));
@@ -669,12 +913,14 @@ mod tests {
     #[test]
     fn test_pow_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(PowOperation::new(), [(DataType::F32, &[4]); 2])?,
+            lowered_binary_module(PowOperation::new(), [(DataType::C64, &[2]), (DataType::F32, &[])])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.power %arg0, %arg1 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                  func.func @main(%arg0: tensor<2xcomplex<f32>>, %arg1: tensor<f32>) -> tensor<2xcomplex<f32>> {
+                    %0 = stablehlo.convert %arg1 : (tensor<f32>) -> tensor<complex<f32>>
+                    %1 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<complex<f32>>) -> tensor<2xcomplex<f32>>
+                    %2 = stablehlo.power %arg0, %1 : tensor<2xcomplex<f32>>
+                    return %2 : tensor<2xcomplex<f32>>
                   }
                 }
             "},
@@ -688,7 +934,7 @@ mod tests {
             lowered_unary_module(
                 ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(Accuracy::Highest)),
                 DataType::F32,
-                vec![4]
+                vec![4],
             )?,
             indoc! {"
                 module {
@@ -710,7 +956,7 @@ mod tests {
             lowered_unary_module(
                 ArrayOperation::Rsqrt(RsqrtOperation::new().with_accuracy(accuracy)),
                 DataType::F32,
-                vec![4]
+                vec![4],
             )?,
             indoc! {"
                 module {
@@ -721,6 +967,82 @@ mod tests {
                   }
                 }
             "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_integer_division_result_lower() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Include signed overflow, zero divisors, and truncation with either sign of the divisor.
+        let left = replicated_array(
+            &session,
+            &mesh,
+            DataType::I64,
+            &[6],
+            &values_to_bytes(&[i64::MIN, i64::MIN, 0, -7, -7, 7]),
+        );
+        let right = replicated_array(&session, &mesh, DataType::I64, &[6], &values_to_bytes(&[-1i64, 0, 0, -1, 3, -3]));
+        assert_eq!(left.div(&right)?.copy_to_host()?.elements::<i64>()?, [i64::MIN, -1, -1, 7, -2, -2]);
+        assert_eq!(left.rem(&right)?.copy_to_host()?.elements::<i64>()?, [0, i64::MIN, 0, 0, -1, 1]);
+
+        // The unsigned maximum exercises all 64 bits, including when dividing by zero.
+        let left =
+            replicated_array(&session, &mesh, DataType::U64, &[4], &values_to_bytes(&[u64::MAX, 0, u64::MAX, 7]));
+        let right = replicated_array(&session, &mesh, DataType::U64, &[4], &values_to_bytes(&[0u64, 0, 2, 3]));
+        assert_eq!(left.div(&right)?.copy_to_host()?.elements::<u64>()?, [u64::MAX, u64::MAX, u64::MAX / 2, 2]);
+        assert_eq!(left.rem(&right)?.copy_to_host()?.elements::<u64>()?, [u64::MAX, 0, 1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_validate_unary_arithmetic_input_missing_operand() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let output = builder.add_variable(ArrayType::scalar(DataType::F32));
+        builder.add_instruction_unchecked(Instruction::new(
+            ArrayOperation::Neg(NegOperation::new()),
+            Vec::new(),
+            vec![output],
+            Vec::new(),
+        ));
+        let program = unproject_plain_program(builder.build(vec![output], Vec::new(), vec![Placeholder])?);
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).err(),
+            Some(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_integer_splat_like_dynamic_shape() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
+        let left = builder.add_input(ArrayType::new(DataType::I32, shape));
+        let right = builder.add_input(ArrayType::scalar(DataType::I32));
+        let difference =
+            builder.add_instruction(SaturatingSubOperation::new(), Vec::new(), vec![left, right], None)?[0];
+        let program =
+            unproject_plain_program(builder.build(vec![difference], vec![Placeholder; 2], vec![Placeholder])?);
+        let inputs = [
+            MixedValue::Integers(vec![i32::MIN, i32::MAX, 99, 0, 1, 99], vec![2, 3]),
+            MixedValue::Integers(vec![1], Vec::new()),
+        ];
+        // The saturation bounds have the logical shape of the matrix, including when its live prefix is empty.
+        let client = execution_client();
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+            [
+                MixedValue::Integers(vec![i32::MIN, i32::MAX - 1, -1, 0], vec![2, 2]),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(2),
+            ],
+        );
+        assert_eq!(
+            execute_mixed_program(client, &program, &inputs, &[0, 2])?,
+            [MixedValue::Integers(Vec::new(), vec![0, 2]), MixedValue::Dimension(0), MixedValue::Dimension(2)],
         );
         Ok(())
     }
@@ -761,6 +1083,67 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_arithmetic_inputs_integer_to_bf16_rounding() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // A conversion through a nearest-even F32 midpoint loses the distinction between these three U64 values.
+        let midpoint = (1u64 << 60) + (1u64 << 52);
+        let integers = replicated_array(
+            &session,
+            &mesh,
+            DataType::U64,
+            &[3],
+            &values_to_bytes(&[midpoint - 1, midpoint, midpoint + 1]),
+        );
+        let zeros = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&[0u16; 3]));
+        assert_eq!(integers.add(&zeros)?.copy_to_host_bytes()?, values_to_bytes(&[0x5d80u16, 0x5d80, 0x5d81]));
+
+        // The promoted integer is 256 in BF16, so its difference from 256 must vanish in the F32 carrier.
+        let integer = replicated_array(&session, &mesh, DataType::I32, &[], &257i32.to_ne_bytes());
+        let rounded = replicated_array(&session, &mesh, DataType::BF16, &[], &0x4380u16.to_ne_bytes());
+        assert_eq!(integer.sub(&rounded)?.copy_to_host_bytes()?, 0u16.to_ne_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_arithmetic_inputs_integer_to_bf16_dynamic_shape() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(5))]);
+        let integers = builder.add_input(ArrayType::new(DataType::I32, shape));
+        let zero = builder.add_instruction(
+            ZeroOperation::new(ArrayType::scalar(DataType::BF16)),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?[0];
+        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![integers, zero], None)?[0];
+        let output = builder.add_instruction(
+            ConvertElementTypeOperation::new(DataType::I32, false),
+            Vec::new(),
+            vec![sum],
+            None,
+        )?[0];
+        let program = unproject_plain_program(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?);
+
+        // Return rounded integer values and both logical extents. The remaining physical capacity is padding.
+        let lower = 1i32 << 29;
+        let upper = lower + (1 << 22);
+        let midpoint = lower + (1 << 21);
+        let input = MixedValue::Integers(vec![-midpoint - 1, midpoint, midpoint + 1, 0, 0, 0, 0, 0], vec![2, 4]);
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &[input], &[1, 3])?,
+            vec![
+                MixedValue::Integers(vec![-upper, lower, upper], vec![1, 3]),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(3),
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_lower_arithmetic_output() -> Result<(), Error> {
         assert_eq!(
             lowered_binary_module(AddOperation::new(), [(DataType::I1, &[]); 2])?,
@@ -779,6 +1162,111 @@ mod tests {
                   }
                 }
             "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_arithmetic_output_fp6() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Both FP6 encodings round sqrt(2) differently. Multiplication overflows in both directions and saturates.
+        for (data_type, sqrt_two, four) in [(DataType::F6E2M3FN, 0x0b, 0x18), (DataType::F6E3M2FN, 0x0e, 0x14)] {
+            let positive = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
+            let input = replicated_array(&session, &mesh, data_type, &[3], &[0x10, 0x1f, 0x3f]);
+            assert_eq!(positive.sqrt_with_accuracy(Accuracy::Highest)?.copy_to_host_bytes()?, [sqrt_two]);
+            assert_eq!(positive.neg()?.copy_to_host_bytes()?, [0x30]);
+            assert_eq!(input.mul(&positive)?.copy_to_host_bytes()?, [four, 0x1f, 0x3f]);
+            assert_eq!(positive.pow(&positive)?.copy_to_host_bytes()?, [four]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_arithmetic_output_bf16_fused_root() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[2], &values_to_bytes(&[0x4000u16, 0x3f00]));
+        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, input| Ok(input.sqrt_with_accuracy(Accuracy::Highest)?.convert_element_type(DataType::F32)?),
+            Vec::new(),
+            input.r#type().into_owned(),
+            &session,
+            Options::new(mesh),
+        )?;
+
+        // Each square root rounds to BF16 before the F32 consumer sees it.
+        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(roots, [1.4140625, 0.70703125]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_arithmetic_output_exponent_only_float() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        // The lowest encoding represents 2^-127. Its reciprocal square root rounds to 2^63 and adding it to itself
+        // produces the next encoding. Both results require retaining the input's full exponent range.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[0, 128, 255]);
+        assert_eq!(input.add(&input)?.copy_to_host_bytes()?, [1, 129, 255]);
+        assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, [190, 126, 255]);
+
+        // A downstream F32 consumer must see the rounded root of 2 even when both operations are fused.
+        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, input| Ok(input.sqrt()?.convert_element_type(DataType::F32)?),
+            Vec::new(),
+            input.r#type().into_owned(),
+            &session,
+            Options::new(mesh),
+        )?;
+        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[..2], [2f32.powi(-64), 1.0]);
+        assert!(roots[2].is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_arithmetic_output_narrow_float_dynamic_extents() -> Result<(), Error> {
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, shape));
+        let mut outputs = Vec::new();
+        for data_type in [DataType::F6E2M3FN, DataType::F8E8M0FNU] {
+            let narrow = builder.add_instruction(
+                ConvertElementTypeOperation::new(data_type, false),
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let root = builder.add_instruction(SqrtOperation::new(), Vec::new(), vec![narrow], None)?[0];
+            outputs.push(
+                builder.add_instruction(
+                    ConvertElementTypeOperation::new(DataType::F64, false),
+                    Vec::new(),
+                    vec![root],
+                    None,
+                )?[0],
+            );
+        }
+        let program = unproject_plain_program(builder.build(outputs, vec![Placeholder], vec![Placeholder; 2])?);
+
+        // Both formats return their rounded values across the live prefix of a partially filled allocation.
+        let input = MixedValue::Array(vec![2.0, 4.0, 7.0, 1.0, 1.0, 1.0], vec![2, 3]);
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &[input], &[1, 2])?,
+            vec![
+                MixedValue::Array(vec![1.375, 2.0], vec![1, 2]),
+                MixedValue::Array(vec![1.0, 2.0], vec![1, 2]),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+            ],
         );
         Ok(())
     }

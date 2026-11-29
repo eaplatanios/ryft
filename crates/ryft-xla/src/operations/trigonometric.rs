@@ -88,9 +88,9 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
         let [left, right] = normalize_binary_elementwise_inputs(
             input_values,
+            input_types,
             output_types,
             &mut context.block(),
             context.mlir_context(),
