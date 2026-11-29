@@ -11,7 +11,9 @@ use ryft_mlir::{
 };
 
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::{AccuracyLoweringExtension, broadcast_scalar_like, normalize_binary_elementwise_inputs};
+use crate::operations::{
+    AccuracyLoweringExtension, broadcast_scalar_like, lower_subnormal_fraction, normalize_binary_elementwise_inputs,
+};
 use crate::{
     ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
     ValueRefExtension,
@@ -38,7 +40,18 @@ impl LowerableOperation for SignOperation<ArrayType> {
             return Ok(vec![sign.result(0)?.as_ref()]);
         }
 
-        lower_unary_arithmetic(context, input, output_type, fp6_arithmetic_carrier, stable_hlo::sign)
+        // A backend that flushes subnormal inputs takes their sign as that of a zero. Their ratio to the smallest
+        // normal magnitude is normal and has the same sign.
+        let location = context.location();
+        let block = &mut context.block();
+        let input = match lower_subnormal_ratio(input, output_type, block, location)? {
+            Some((subnormal, ratio)) => {
+                block.append_operation(stable_hlo::select(subnormal, ratio, input, location)?)?.result(0)?.as_ref()
+            }
+            None => input,
+        };
+
+        lower_unary_arithmetic(context, input, output_type, fp6_arithmetic_carrier_data_type, stable_hlo::sign)
     }
 }
 
@@ -51,10 +64,11 @@ impl LowerableOperation for NegOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
-        if matches!(output_types[0].data_type(), DataType::I1 | DataType::U1) {
+        let output_type = &output_types[0];
+        if matches!(output_type.data_type(), DataType::I1 | DataType::U1) {
             return Ok(vec![input]);
         }
-        lower_unary_arithmetic(context, input, &output_types[0], fp6_arithmetic_carrier, stable_hlo::negate)
+        lower_unary_arithmetic(context, input, output_type, fp6_arithmetic_carrier_data_type, stable_hlo::negate)
     }
 }
 
@@ -308,7 +322,7 @@ impl LowerableOperation for SqrtOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
-        lower_unary_arithmetic(context, input, &output_types[0], arithmetic_carrier_data_type, |input, location| {
+        lower_square_root(context, input, &output_types[0], false, |input, location| {
             stable_hlo::sqrt(input, self.accuracy().lower(), location)
         })
     }
@@ -323,7 +337,7 @@ impl LowerableOperation for RsqrtOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
-        lower_unary_arithmetic(context, input, &output_types[0], arithmetic_carrier_data_type, |input, location| {
+        lower_square_root(context, input, &output_types[0], true, |input, location| {
             stable_hlo::rsqrt(input, self.accuracy().lower(), location)
         })
     }
@@ -396,6 +410,32 @@ impl IntegerDivisionResult {
     }
 }
 
+/// Returns the carrier for sign, negation and extrema. XLA's CPU backend needs an F32 input for these operations on
+/// `FP6`, which widens to `F32` exactly.
+pub(super) fn fp6_arithmetic_carrier_data_type(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::F6E2M3FN | DataType::F6E3M2FN => DataType::F32,
+        _ => data_type,
+    }
+}
+
+/// Returns the StableHLO element type used for arithmetic on a logical Ryft data type.
+pub(super) fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
+    match data_type {
+        DataType::I1 => DataType::I8,
+        DataType::U1 => DataType::U8,
+        DataType::BF16 => {
+            // An explicit conversion back to BF16 preserves its rounding before a fused F32 consumer.
+            DataType::F32
+        }
+        DataType::F8E8M0FNU => {
+            // The smallest exponent-only value is 2^-127, which can flush to zero during F32 arithmetic.
+            DataType::F64
+        }
+        _ => fp6_arithmetic_carrier_data_type(data_type),
+    }
+}
+
 /// Returns the operand of a unary arithmetic operation after checking its signature.
 pub(super) fn validate_unary_arithmetic_input<'b, 'c: 'b, 't: 'c>(
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -439,31 +479,6 @@ pub(super) fn lower_unary_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOpera
     )
 }
 
-/// Returns the carrier for sign and negation. XLA's CPU backend needs an F32 input for these operations on FP6.
-fn fp6_arithmetic_carrier(data_type: DataType) -> DataType {
-    match data_type {
-        DataType::F6E2M3FN | DataType::F6E3M2FN => DataType::F32,
-        _ => data_type,
-    }
-}
-
-/// Returns the StableHLO element type used for arithmetic on a logical Ryft data type.
-pub(super) fn arithmetic_carrier_data_type(data_type: DataType) -> DataType {
-    match data_type {
-        DataType::I1 => DataType::I8,
-        DataType::U1 => DataType::U8,
-        DataType::BF16 => {
-            // An explicit conversion back to BF16 preserves its rounding before a fused F32 consumer.
-            DataType::F32
-        }
-        DataType::F8E8M0FNU => {
-            // The smallest exponent-only value is 2^-127, which can flush to zero during F32 arithmetic.
-            DataType::F64
-        }
-        _ => fp6_arithmetic_carrier(data_type),
-    }
-}
-
 /// Splats an integer to the logical shape of an already normalized input.
 pub(super) fn lower_integer_splat_like<'b, 'c: 'b, 't: 'c>(
     value: i64,
@@ -479,8 +494,70 @@ pub(super) fn lower_integer_splat_like<'b, 'c: 'b, 't: 'c>(
     broadcast_scalar_like(scalar, input, carrier_type, block, location)
 }
 
-/// Promotes the inputs to the arithmetic carrier and broadcasts them to the result shape. Integer-to-float promotion
-/// uses the same rounding as an explicit element-type conversion.
+/// Splats a real value to the logical shape of an exemplar of the same type, retaining bounded dynamic dimensions.
+pub(super) fn lower_float_splat_like<'b, 'c: 'b, 't: 'c>(
+    value: f64,
+    exemplar: ValueRef<'b, 'c, 't>,
+    exemplar_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    if exemplar_type.static_shape().is_some() {
+        return exemplar_type.lower_f64_splat(value, block, location);
+    }
+    let scalar = ArrayType::scalar(exemplar_type.data_type()).lower_f64_splat(value, block, location)?;
+    broadcast_scalar_like(scalar, exemplar, exemplar_type, block, location)
+}
+
+/// Classifies the nonzero subnormal elements of a real floating-point `input` and decodes them as exact ratios to the
+/// smallest normal magnitude. A backend can flush subnormal inputs to zero (e.g., XLA's CPU backend), so the predicate
+/// uses only integer operations on the encoding of the input, and the ratios come from arithmetic on normal values
+/// that are built from that encoding. Returns the predicate and the ratios, which are meaningful only where the
+/// predicate holds, or `None` for data types without such elements. Narrower floating-point types evaluate in carriers
+/// in which all of their values are normal.
+pub(super) fn lower_subnormal_ratio<'b, 'c: 'b, 't: 'c>(
+    input: ValueRef<'b, 'c, 't>,
+    input_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<Option<(ValueRef<'b, 'c, 't>, ValueRef<'b, 'c, 't>)>, Error> {
+    let (bits_data_type, magnitude_mask, fraction_bits) = match input_type.data_type() {
+        DataType::BF16 => (DataType::U16, 0x7fff, 7),
+        DataType::F32 => (DataType::U32, 0x7fff_ffff, 23),
+        DataType::F64 => (DataType::U64, i64::MAX, 52),
+        _ => return Ok(None),
+    };
+
+    let bits_type = input_type.clone().with_data_type(bits_data_type);
+    let bits_tensor = bits_type.lower(block.context(), location)?;
+    let float_tensor = input_type.lower(block.context(), location)?;
+    let one = lower_float_splat_like(1.0, input, input_type, block, location)?;
+
+    let mut bits = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
+        Ok(block
+            .append_operation(stable_hlo::bitcast_convert(value, bits_tensor, location)?)?
+            .result(0)?
+            .as_ref())
+    };
+
+    let input_bits = bits(input)?;
+    let one_bits = bits(one)?;
+
+    // Subtracting one wraps a zero magnitude past the encodings of the nonzero subnormal magnitudes, which count
+    // from one up to the fraction mask.
+    let magnitude_mask = lower_integer_splat_like(magnitude_mask, input_bits, &bits_type, block, location)?;
+    let unit = lower_integer_splat_like(1, input_bits, &bits_type, block, location)?;
+    let subnormal_count = lower_integer_splat_like((1 << fraction_bits) - 1, input_bits, &bits_type, block, location)?;
+    let magnitude_bits =
+        block.append_operation(stable_hlo::and(input_bits, magnitude_mask, location)?)?.result(0)?.as_ref();
+    let offset = block.append_operation(stable_hlo::subtract(magnitude_bits, unit, location)?)?.result(0)?.as_ref();
+    let subnormal = ComparisonDirection::LessThan.lower_comparison(offset, subnormal_count, block, location)?;
+    let ratio = lower_subnormal_fraction(input_bits, one_bits, one, float_tensor, block, location)?;
+    Ok(Some((subnormal, ratio)))
+}
+
+/// Promotes the inputs to the arithmetic carrier and broadcasts them to the result shape. Promotion from an integer to
+/// a floating-point type uses the same rounding as an explicit conversion of the element type.
 fn normalize_arithmetic_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -557,6 +634,38 @@ fn lower_arithmetic_output<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     Ok(narrowed.result(0)?.as_ref())
 }
 
+/// Lowers a square root, or a reciprocal square root when `reciprocal` is set, through the provided constructor of
+/// its StableHLO operation. A backend that flushes subnormal inputs takes their root as that of a zero, although the
+/// exact root is normal. For those inputs the operation applies to their exact ratio to the smallest normal magnitude,
+/// and the result is multiplied by the same root of that magnitude (i.e., its square root or its reciprocal square
+/// root), which is an exact power of two.
+fn lower_square_root<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: DetachedOp<'b, 'c, 't>>(
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    input: ValueRef<'b, 'c, 't>,
+    output_type: &ArrayType,
+    reciprocal: bool,
+    operation: impl FnOnce(ValueRef<'b, 'c, 't>, LocationRef<'c, 't>) -> Result<M, MlirError>,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    let location = context.location();
+    let Some((subnormal, ratio)) = lower_subnormal_ratio(input, output_type, &mut context.block(), location)? else {
+        return lower_unary_arithmetic(context, input, output_type, arithmetic_carrier_data_type, operation);
+    };
+    let argument = context
+        .block()
+        .append_operation(stable_hlo::select(subnormal, ratio, input, location)?)?
+        .result(0)?
+        .as_ref();
+    let root = lower_unary_arithmetic(context, argument, output_type, arithmetic_carrier_data_type, operation)?[0];
+
+    // The smallest normal magnitude is 2^-126 for `BF16` and `F32` and 2^-1022 for `F64`.
+    let exponent = if output_type.data_type() == DataType::F64 { 511 } else { 63 };
+    let scale = 2f64.powi(if reciprocal { exponent } else { -exponent });
+    let block = &mut context.block();
+    let scale = lower_float_splat_like(scale, input, output_type, block, location)?;
+    let scaled = block.append_operation(stable_hlo::multiply(root, scale, location)?)?.result(0)?.as_ref();
+    Ok(vec![block.append_operation(stable_hlo::select(subnormal, scaled, root, location)?)?.result(0)?.as_ref()])
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -611,12 +720,12 @@ mod tests {
     #[test]
     fn test_sign_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::F32, vec![4])?,
+            lowered_unary_module(ArrayOperation::Sign(SignOperation::new()), DataType::F16, vec![4])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.sign %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
+                    %0 = stablehlo.sign %arg0 : tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
@@ -663,6 +772,9 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&[point, zero]));
         let directions = [Complex::new(1.0f32, 2.0); 2];
         let tangent = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&directions));
+
+        // The compiled JVP keeps the component of the direction that is tangent to the unit circle, scaled by the
+        // inverse magnitude of the input, and vanishes at the origin.
         let (_, result) = differentiate_at(input).jvp(tangent, |z| z.sign())?;
         assert_eq!(result.copy_to_host()?.elements::<Complex<f32>>()?, [Complex::new(0.5, 0.0), zero]);
         Ok(())
@@ -872,7 +984,7 @@ mod tests {
     #[test]
     fn test_saturating_sub_operation_lower_promoted_data_type() -> Result<(), Error> {
         let session = Session::builder().client(execution_client()).build()?;
-        assert_eq!(execute_saturating_sub(&session, [DataType::I8, DataType::U8], &[-128, 127], &[255])?, [-383, -128],);
+        assert_eq!(execute_saturating_sub(&session, [DataType::I8, DataType::U8], &[-128, 127], &[255])?, [-383, -128]);
         assert_eq!(execute_saturating_sub(&session, [DataType::I1, DataType::I8], &[-1, 0], &[1])?, [-2, -1]);
         assert_eq!(execute_saturating_sub(&session, [DataType::I1, DataType::I2], &[-1, 0], &[-1])?, [0, 1]);
         assert_eq!(execute_saturating_sub(&session, [DataType::I2, DataType::I4], &[-2, 1], &[-8])?, [6, 7]);
@@ -1058,15 +1170,15 @@ mod tests {
         assert_eq!(
             lowered_unary_module(
                 ArrayOperation::Sqrt(SqrtOperation::new().with_accuracy(Accuracy::Highest)),
-                DataType::F32,
+                DataType::F16,
                 vec![4],
             )?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
                     %0 = stablehlo.sqrt %arg0 {result_accuracy = \
-                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
@@ -1080,15 +1192,16 @@ mod tests {
         assert_eq!(
             lowered_unary_module(
                 ArrayOperation::Rsqrt(RsqrtOperation::new().with_accuracy(accuracy)),
-                DataType::F32,
+                DataType::F16,
                 vec![4],
             )?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
                     %0 = stablehlo.rsqrt %arg0 {result_accuracy = \
-                        #stablehlo.result_accuracy<ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                        #stablehlo.result_accuracy<ulps = 2, \
+                        mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
@@ -1124,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_unary_arithmetic_input_missing_operand() -> Result<(), Error> {
+    fn test_validate_unary_arithmetic_input() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let output = builder.add_variable(ArrayType::scalar(DataType::F32));
         builder.add_instruction_unchecked(Instruction::new(
@@ -1142,7 +1255,155 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_integer_splat_like_dynamic_shape() -> Result<(), Error> {
+    fn test_lower_unary_arithmetic() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[2], &values_to_bytes(&[0x4000u16, 0x3f00]));
+        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, input| Ok(input.sqrt_with_accuracy(Accuracy::Highest)?.convert_element_type(DataType::F32)?),
+            Vec::new(),
+            input.r#type().into_owned(),
+            &session,
+            Options::new(mesh),
+        )?;
+
+        // Each square root rounds to BF16 before the F32 consumer sees it.
+        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(roots, [1.4140625, 0.70703125]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_unary_arithmetic_fp6() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The two FP6 encodings round sqrt(2) differently and encode one differently. Negation and sign are exact.
+        for (data_type, sqrt_two, one) in [(DataType::F6E2M3FN, 0x0b, 0x08), (DataType::F6E3M2FN, 0x0e, 0x0c)] {
+            let two = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
+            assert_eq!(two.sqrt_with_accuracy(Accuracy::Highest)?.copy_to_host_bytes()?, [sqrt_two]);
+            assert_eq!(two.neg()?.copy_to_host_bytes()?, [0x30]);
+            let input = replicated_array(&session, &mesh, data_type, &[4], &[0x10, 0x3f, 0x00, 0x20]);
+            assert_eq!(input.sign()?.copy_to_host_bytes()?, [one, one | 0x20, 0x00, 0x20]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_unary_arithmetic_exponent_only() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The lowest encoding represents 2^-127. Its reciprocal square root rounds to 2^63, which requires retaining
+        // the full exponent range of the input.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[0, 128, 255]);
+        assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, [190, 126, 255]);
+
+        // A downstream F32 consumer must see the rounded root of 2 even when both operations are fused.
+        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, input| Ok(input.sqrt()?.convert_element_type(DataType::F32)?),
+            Vec::new(),
+            input.r#type().into_owned(),
+            &session,
+            Options::new(mesh),
+        )?;
+        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(roots.len(), 3);
+        assert_eq!(roots[..2], [2f32.powi(-64), 1.0]);
+        assert!(roots[2].is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_unary_arithmetic_narrow_float_dynamic_extents() -> Result<(), Error> {
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(ArrayType::new(DataType::F64, shape));
+        let mut outputs = Vec::new();
+        for data_type in [DataType::F6E2M3FN, DataType::F8E8M0FNU] {
+            let narrow = builder.add_instruction(
+                ConvertElementTypeOperation::new(data_type, false),
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let root = builder.add_instruction(SqrtOperation::new(), Vec::new(), vec![narrow], None)?[0];
+            outputs.push(
+                builder.add_instruction(
+                    ConvertElementTypeOperation::new(DataType::F64, false),
+                    Vec::new(),
+                    vec![root],
+                    None,
+                )?[0],
+            );
+        }
+        let program = unproject_plain_program(builder.build(outputs, vec![Placeholder], vec![Placeholder; 2])?);
+
+        // Both formats return their rounded values across the live prefix of a partially filled allocation.
+        let input = MixedValue::Array(vec![2.0, 4.0, 7.0, 1.0, 1.0, 1.0], vec![2, 3]);
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &[input], &[1, 2])?,
+            vec![
+                MixedValue::Array(vec![1.375, 2.0], vec![1, 2]),
+                MixedValue::Array(vec![1.0, 2.0], vec![1, 2]),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_root() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The roots of the smallest and largest subnormals are normal, a negative subnormal has none, and both zeros
+        // and the first normal value keep their native results. The square root is correctly rounded.
+        let tiny = f32::from_bits(1);
+        let values = [tiny, f32::from_bits(0x007f_ffff), -tiny, 0.0, -0.0, f32::MIN_POSITIVE];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
+        let roots = input.sqrt()?.copy_to_host()?.elements::<f32>()?;
+        let reciprocals = input.rsqrt()?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(roots.len(), values.len());
+        assert_eq!(reciprocals.len(), values.len());
+        for ((root, reciprocal), x) in roots.into_iter().zip(reciprocals).zip(values) {
+            if x.is_sign_negative() && x != 0.0 {
+                assert!(root.is_nan() && reciprocal.is_nan(), "{x:e}");
+            } else {
+                assert_eq!(root.to_bits(), x.sqrt().to_bits(), "{x:e}");
+                let expected = f64::from(x).sqrt().recip() as f32;
+                assert!(reciprocal.to_bits().abs_diff(expected.to_bits()) <= 1, "{x:e}: {reciprocal:e}");
+            }
+        }
+
+        let tiny = f64::from_bits(1);
+        let values = [tiny, f64::from_bits((1 << 52) - 1), 0.0, f64::MIN_POSITIVE];
+        let input = replicated_array(&session, &mesh, DataType::F64, &[values.len()], &values_to_bytes(&values));
+        let roots = input.sqrt()?.copy_to_host()?.elements::<f64>()?;
+        let reciprocals = input.rsqrt()?.copy_to_host()?.elements::<f64>()?;
+        assert_eq!(roots.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), values.map(|x| x.sqrt().to_bits()));
+        assert_eq!(reciprocals.len(), values.len());
+        for (reciprocal, x) in reciprocals.into_iter().zip(values) {
+            let expected = x.sqrt().recip();
+            assert!(reciprocal.to_bits().abs_diff(expected.to_bits()) <= 1, "{x:e}: {reciprocal:e}");
+        }
+
+        // BF16 evaluates in F32, where its subnormal values are subnormal as well.
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&[1u16, 2, 4]));
+        assert_eq!(input.sqrt()?.copy_to_host_bytes()?, values_to_bytes(&[0x1e35u16, 0x1e80, 0x1eb5]));
+        assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, values_to_bytes(&[0x60b5u16, 0x6080, 0x6035]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_integer_splat_like() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
         let left = builder.add_input(ArrayType::new(DataType::I32, shape));
@@ -1169,6 +1430,73 @@ mod tests {
             execute_mixed_program(client, &program, &inputs, &[0, 2])?,
             [MixedValue::Integers(Vec::new(), vec![0, 2]), MixedValue::Dimension(0), MixedValue::Dimension(2)],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_float_splat_like() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let shape = Shape::new(vec![dynamic_dimension("n", Some(5))]);
+        let input = builder.add_input(ArrayType::new(DataType::F64, shape));
+        let root = builder.add_instruction(SqrtOperation::new(), Vec::new(), vec![input], None)?[0];
+        let program = unproject_plain_program(builder.build(vec![root], vec![Placeholder], vec![Placeholder])?);
+
+        // The scale of the subnormal root and its selection use the three live elements of the allocation.
+        let tiny = f64::from_bits(1);
+        let inputs = [MixedValue::Array(vec![tiny, 4.0, 0.0, 9.0], vec![4])];
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &inputs, &[3])?,
+            [MixedValue::Array(vec![tiny.sqrt(), 2.0, 0.0], vec![3]), MixedValue::Dimension(3)],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_subnormal_ratio() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The sign of a subnormal input is that of its ratio to the smallest normal magnitude. The smallest and
+        // largest subnormals of either sign select the ratio, while both zeros and the first normal values do not.
+        for (data_type, input, expected) in [
+            (
+                DataType::BF16,
+                values_to_bytes(&[0x0001u16, 0x8001, 0x007f, 0x807f, 0x0000, 0x8000, 0x0080, 0x8080]),
+                values_to_bytes(&[0x3f80u16, 0xbf80, 0x3f80, 0xbf80, 0x0000, 0x8000, 0x3f80, 0xbf80]),
+            ),
+            (
+                DataType::F32,
+                values_to_bytes(&[
+                    1u32,
+                    0x8000_0001,
+                    0x007f_ffff,
+                    0x807f_ffff,
+                    0,
+                    0x8000_0000,
+                    0x0080_0000,
+                    0x8080_0000,
+                ]),
+                values_to_bytes(&[1f32, -1.0, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]),
+            ),
+            (
+                DataType::F64,
+                values_to_bytes(&[
+                    1u64,
+                    0x8000_0000_0000_0001,
+                    0x000f_ffff_ffff_ffff,
+                    0x800f_ffff_ffff_ffff,
+                    0,
+                    0x8000_0000_0000_0000,
+                    0x0010_0000_0000_0000,
+                    0x8010_0000_0000_0000,
+                ]),
+                values_to_bytes(&[1f64, -1.0, 1.0, -1.0, 0.0, -0.0, 1.0, -1.0]),
+            ),
+        ] {
+            let input = replicated_array(&session, &mesh, data_type, &[8], &input);
+            assert_eq!(input.sign()?.copy_to_host_bytes()?, expected, "{data_type}");
+        }
         Ok(())
     }
 
@@ -1269,6 +1597,19 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_arithmetic_inputs_exponent_only() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The lowest encoding represents 2^-127. Adding it to itself produces the next encoding, which requires
+        // retaining the full exponent range of the input.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[0, 128, 255]);
+        assert_eq!(input.add(&input)?.copy_to_host_bytes()?, [1, 129, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn test_lower_arithmetic_output() -> Result<(), Error> {
         assert_eq!(
             lowered_binary_module(AddOperation::new(), [(DataType::I1, &[]); 2])?,
@@ -1297,102 +1638,13 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Both FP6 encodings round sqrt(2) differently. Multiplication overflows in both directions and saturates.
-        for (data_type, sqrt_two, four) in [(DataType::F6E2M3FN, 0x0b, 0x18), (DataType::F6E3M2FN, 0x0e, 0x14)] {
-            let positive = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
+        // Doubling the largest magnitude overflows in both directions and saturates on conversion back to FP6.
+        for (data_type, four) in [(DataType::F6E2M3FN, 0x18), (DataType::F6E3M2FN, 0x14)] {
+            let two = replicated_array(&session, &mesh, data_type, &[], &[0x10]);
             let input = replicated_array(&session, &mesh, data_type, &[3], &[0x10, 0x1f, 0x3f]);
-            assert_eq!(positive.sqrt_with_accuracy(Accuracy::Highest)?.copy_to_host_bytes()?, [sqrt_two]);
-            assert_eq!(positive.neg()?.copy_to_host_bytes()?, [0x30]);
-            assert_eq!(input.mul(&positive)?.copy_to_host_bytes()?, [four, 0x1f, 0x3f]);
-            assert_eq!(positive.pow(&positive)?.copy_to_host_bytes()?, [four]);
+            assert_eq!(input.mul(&two)?.copy_to_host_bytes()?, [four, 0x1f, 0x3f]);
+            assert_eq!(two.pow(&two)?.copy_to_host_bytes()?, [four]);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_arithmetic_output_bf16_fused_root() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-        let input = replicated_array(&session, &mesh, DataType::BF16, &[2], &values_to_bytes(&[0x4000u16, 0x3f00]));
-        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
-            |_, _, input| Ok(input.sqrt_with_accuracy(Accuracy::Highest)?.convert_element_type(DataType::F32)?),
-            Vec::new(),
-            input.r#type().into_owned(),
-            &session,
-            Options::new(mesh),
-        )?;
-
-        // Each square root rounds to BF16 before the F32 consumer sees it.
-        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
-        assert_eq!(roots, [1.4140625, 0.70703125]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_arithmetic_output_exponent_only_float() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-        // The lowest encoding represents 2^-127. Its reciprocal square root rounds to 2^63 and adding it to itself
-        // produces the next encoding. Both results require retaining the input's full exponent range.
-        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[3], &[0, 128, 255]);
-        assert_eq!(input.add(&input)?.copy_to_host_bytes()?, [1, 129, 255]);
-        assert_eq!(input.rsqrt()?.copy_to_host_bytes()?, [190, 126, 255]);
-
-        // A downstream F32 consumer must see the rounded root of 2 even when both operations are fused.
-        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
-            |_, _, input| Ok(input.sqrt()?.convert_element_type(DataType::F32)?),
-            Vec::new(),
-            input.r#type().into_owned(),
-            &session,
-            Options::new(mesh),
-        )?;
-        let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
-        assert_eq!(roots.len(), 3);
-        assert_eq!(roots[..2], [2f32.powi(-64), 1.0]);
-        assert!(roots[2].is_nan());
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_arithmetic_output_narrow_float_dynamic_extents() -> Result<(), Error> {
-        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
-        let mut builder = ProgramBuilder::new();
-        let input = builder.add_input(ArrayType::new(DataType::F64, shape));
-        let mut outputs = Vec::new();
-        for data_type in [DataType::F6E2M3FN, DataType::F8E8M0FNU] {
-            let narrow = builder.add_instruction(
-                ConvertElementTypeOperation::new(data_type, false),
-                Vec::new(),
-                vec![input],
-                None,
-            )?[0];
-            let root = builder.add_instruction(SqrtOperation::new(), Vec::new(), vec![narrow], None)?[0];
-            outputs.push(
-                builder.add_instruction(
-                    ConvertElementTypeOperation::new(DataType::F64, false),
-                    Vec::new(),
-                    vec![root],
-                    None,
-                )?[0],
-            );
-        }
-        let program = unproject_plain_program(builder.build(outputs, vec![Placeholder], vec![Placeholder; 2])?);
-
-        // Both formats return their rounded values across the live prefix of a partially filled allocation.
-        let input = MixedValue::Array(vec![2.0, 4.0, 7.0, 1.0, 1.0, 1.0], vec![2, 3]);
-        assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[input], &[1, 2])?,
-            vec![
-                MixedValue::Array(vec![1.375, 2.0], vec![1, 2]),
-                MixedValue::Array(vec![1.0, 2.0], vec![1, 2]),
-                MixedValue::Dimension(1),
-                MixedValue::Dimension(2),
-                MixedValue::Dimension(1),
-                MixedValue::Dimension(2),
-            ],
-        );
         Ok(())
     }
 

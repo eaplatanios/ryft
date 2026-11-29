@@ -6,12 +6,11 @@ use ryft_mlir::{
     Block, DetachedOp, Error as MlirError, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::arithmetic::{
     arithmetic_carrier_data_type, lower_integer_splat_like, lower_unary_arithmetic, validate_unary_arithmetic_input,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 impl LowerableOperation for CeilOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -69,6 +68,12 @@ impl LowerableOperation for RoundOperation<ArrayType> {
 }
 
 /// Lowers floor or ceil and restores outward rounding of subnormal inputs on backends that flush them to signed zero.
+///
+/// # Parameters
+///
+///   - `subnormal_result`: Result for the subnormal inputs that round away from zero, which is `1` for ceil and `-1`
+///     for floor. Its sign also selects the interval of subnormal encodings that the correction applies to.
+///   - `operation`: Constructor of the StableHLO rounding operation for all other inputs.
 fn lower_directed_rounding<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, M: DetachedOp<'b, 'c, 't>>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
     input: ValueRef<'b, 'c, 't>,
@@ -111,7 +116,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, ArrayOperation, Ceil, ConvertElementType, Floor, Placeholder, Round, Shape, Typed};
+    use ryft_core::{
+        Array as CoreArray, ArrayOperation, Ceil, ConvertElementType, Floor, Placeholder, Round, Shape, Typed,
+    };
 
     use crate::lowering::tests::{
         MixedValue, PlainProgram, ProgramBuilder, dynamic_dimension, execute_mixed_program, lowered_unary_module,
@@ -206,7 +213,61 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_directed_rounding_subnormals() -> Result<(), Error> {
+    fn test_round_operation_lower_fp6() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            // Include every encoding. Rounding ±7.5 away from zero in E2M3 must saturate on conversion back to FP6.
+            let bytes = (0u8..64).collect::<Vec<_>>();
+            let input = replicated_array(&session, &mesh, data_type, &[64], &bytes);
+            let reference = CoreArray::new(ArrayType::new_static(data_type, [64]), bytes)?;
+            assert_eq!(input.round()?.copy_to_host_bytes()?, reference.round()?.logical_bytes(), "{data_type}");
+            let away = RoundingMethod::AwayFromZero;
+            assert_eq!(
+                input.round_with_method(away)?.copy_to_host_bytes()?,
+                reference.round_with_method(away)?.logical_bytes(),
+                "{data_type}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_round_operation_lower_exponent_only_fused_conversion() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Minimum, 0.25, 0.5, 1, 2 and NaN. A result of zero has to become E8M0 NaN before widening to F32.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[0, 125, 126, 127, 128, 255]);
+        let compiled = CompiledFunction::<ArrayType, Vec<ArrayType>>::compile(
+            |_, _, input| {
+                Ok(vec![
+                    input.round()?.convert_element_type(DataType::F32)?,
+                    input.round_with_method(RoundingMethod::AwayFromZero)?.convert_element_type(DataType::F32)?,
+                ])
+            },
+            Vec::new(),
+            input.r#type().into_owned(),
+            &session,
+            Options::new(mesh),
+        )?;
+        let outputs = compiled.executable().execute(&session, input)?;
+        let expected =
+            [[None, None, None, Some(1.0), Some(2.0), None], [None, None, Some(1.0), Some(1.0), Some(2.0), None]];
+        assert_eq!(outputs.len(), expected.len());
+
+        for (output, expected) in outputs.into_iter().zip(expected) {
+            let values = output.copy_to_host()?.elements::<f32>()?;
+            assert_eq!(values.into_iter().map(|x| (!x.is_nan()).then_some(x)).collect::<Vec<_>>(), expected);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_directed_rounding() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -242,6 +303,23 @@ mod tests {
                 assert_eq!((ceil.to_bits(), floor.to_bits()), (x.ceil().to_bits(), x.floor().to_bits()), "{x:e}");
             }
         }
+
+        // The F64 intervals end at the largest subnormal of either sign and exclude the first normal values.
+        let encodings = [
+            0x8000_0000_0000_0000u64,
+            0,
+            0x8000_0000_0000_0001,
+            1,
+            0x800f_ffff_ffff_ffff,
+            0x000f_ffff_ffff_ffff,
+            0x8010_0000_0000_0000,
+            0x0010_0000_0000_0000,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::F64, &[encodings.len()], &values_to_bytes(&encodings));
+        let ceil = [-0.0f64, 0.0, -0.0, 1.0, -0.0, 1.0, -0.0, 1.0];
+        let floor = [-0.0f64, 0.0, -1.0, 0.0, -1.0, 0.0, -1.0, 0.0];
+        assert_eq!(input.ceil()?.copy_to_host_bytes()?, values_to_bytes(&ceil));
+        assert_eq!(input.floor()?.copy_to_host_bytes()?, values_to_bytes(&floor));
 
         let encodings = [0x8000u16, 0x0000, 0x8001, 0x0001, 0x807f, 0x007f, 0x8080, 0x0080];
         let input = replicated_array(&session, &mesh, DataType::BF16, &[encodings.len()], &values_to_bytes(&encodings));
@@ -284,43 +362,34 @@ mod tests {
     }
 
     #[test]
-    fn test_rounding_fp6() -> Result<(), Error> {
+    fn test_lower_directed_rounding_fp6() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
-            // Include every encoding. Rounding ±7.5 away from zero in E2M3 must saturate on conversion back to FP6.
+            // Include every encoding. Each rounds in F32 and converts back to its FP6 format.
             let bytes = (0u8..64).collect::<Vec<_>>();
             let input = replicated_array(&session, &mesh, data_type, &[64], &bytes);
-            let reference = Array::new(ArrayType::new_static(data_type, [64]), bytes)?;
+            let reference = CoreArray::new(ArrayType::new_static(data_type, [64]), bytes)?;
             assert_eq!(input.ceil()?.copy_to_host_bytes()?, reference.ceil()?.logical_bytes(), "{data_type}");
             assert_eq!(input.floor()?.copy_to_host_bytes()?, reference.floor()?.logical_bytes(), "{data_type}");
-            assert_eq!(input.round()?.copy_to_host_bytes()?, reference.round()?.logical_bytes(), "{data_type}");
-            let away = RoundingMethod::AwayFromZero;
-            assert_eq!(
-                input.round_with_method(away)?.copy_to_host_bytes()?,
-                reference.round_with_method(away)?.logical_bytes(),
-                "{data_type}"
-            );
         }
         Ok(())
     }
 
     #[test]
-    fn test_rounding_exponent_only_fused_conversion() -> Result<(), Error> {
+    fn test_lower_directed_rounding_exponent_only_fused_conversion() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Minimum, 0.25, 0.5, 1, 2 and NaN. A result of zero has to become E8M0 NaN before widening to F32.
+        // Minimum, 0.25, 0.5, 1, 2 and NaN. A floor of zero has to become E8M0 NaN before widening to F32.
         let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[6], &[0, 125, 126, 127, 128, 255]);
         let compiled = CompiledFunction::<ArrayType, Vec<ArrayType>>::compile(
             |_, _, input| {
                 Ok(vec![
                     input.ceil()?.convert_element_type(DataType::F32)?,
                     input.floor()?.convert_element_type(DataType::F32)?,
-                    input.round()?.convert_element_type(DataType::F32)?,
-                    input.round_with_method(RoundingMethod::AwayFromZero)?.convert_element_type(DataType::F32)?,
                 ])
             },
             Vec::new(),
@@ -332,14 +401,14 @@ mod tests {
         let expected = [
             [Some(1.0), Some(1.0), Some(1.0), Some(1.0), Some(2.0), None],
             [None, None, None, Some(1.0), Some(2.0), None],
-            [None, None, None, Some(1.0), Some(2.0), None],
-            [None, None, Some(1.0), Some(1.0), Some(2.0), None],
         ];
         assert_eq!(outputs.len(), expected.len());
+
         for (output, expected) in outputs.into_iter().zip(expected) {
             let values = output.copy_to_host()?.elements::<f32>()?;
             assert_eq!(values.into_iter().map(|x| (!x.is_nan()).then_some(x)).collect::<Vec<_>>(), expected);
         }
+
         Ok(())
     }
 }

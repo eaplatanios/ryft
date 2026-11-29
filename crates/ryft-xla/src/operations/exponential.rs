@@ -9,14 +9,12 @@ use ryft_mlir::{
 };
 
 use crate::operations::arithmetic::{
-    arithmetic_carrier_data_type, lower_unary_arithmetic, validate_unary_arithmetic_input,
+    arithmetic_carrier_data_type, lower_float_splat_like, lower_unary_arithmetic, validate_unary_arithmetic_input,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::complex::lower_select_principal_phase;
 use crate::operations::manipulation::conversions::{lower_bf16_to_f64, lower_conversion_round_to_odd};
-use crate::operations::{
-    AccuracyLoweringExtension, broadcast_scalar_like, lower_subnormal_fraction, normalize_binary_elementwise_inputs,
-};
+use crate::operations::{AccuracyLoweringExtension, lower_subnormal_fraction, normalize_binary_elementwise_inputs};
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 impl LowerableOperation for ExpOperation<ArrayType> {
@@ -229,8 +227,8 @@ impl LowerableOperation for LogisticOperation<ArrayType> {
             converted.result(0)?.as_ref()
         };
 
-        let one = lower_exponential_constant_like(1.0, input, &working_type, block, location)?;
-        let zero = lower_exponential_constant_like(0.0, input, &working_type, block, location)?;
+        let one = lower_float_splat_like(1.0, input, &working_type, block, location)?;
+        let zero = lower_float_splat_like(0.0, input, &working_type, block, location)?;
         let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(input, zero, block, location)?;
 
         // Both tails use `t = exp(-|x|)`, so neither the positive nor the negative branch overflows.
@@ -278,21 +276,6 @@ fn complex_component_type(complex_type: &ArrayType) -> ArrayType {
     complex_type.clone().with_data_type(component)
 }
 
-/// Broadcasts a real scalar literal to an exemplar's runtime shape, retaining bounded dynamic dimensions.
-fn lower_exponential_constant_like<'b, 'c: 'b, 't: 'c>(
-    factor: f64,
-    input: ValueRef<'b, 'c, 't>,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    if output_type.static_shape().is_some() {
-        return output_type.lower_f64_splat(factor, block, location);
-    }
-    let scalar = ArrayType::scalar(output_type.data_type()).lower_f64_splat(factor, block, location)?;
-    broadcast_scalar_like(scalar, input, output_type, block, location)
-}
-
 /// Computes the real `F32` or `F64` exponential, retaining the subnormal result even when backend arithmetic
 /// flushes it.
 fn lower_real_exponential<'b, 'c: 'b, 't: 'c>(
@@ -304,14 +287,14 @@ fn lower_real_exponential<'b, 'c: 'b, 't: 'c>(
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     // The cutoff is `log(MIN_NORMAL)` rounded to the working precision. The scale is `exp(cutoff) / MIN_SUBNORMAL`,
     // rounded once at high precision. Multiplying by it retains the cutoff's rounding residual. Throughout the
-    // non-zero tail, `x - cutoff` is exact by Sterbenz's lemma and `exp(x - cutoff)` is normal.
-    let (cutoff, scale, bits_type) = if input_type.data_type() == DataType::F32 {
+    // nonzero tail, `x - cutoff` is exact by Sterbenz's lemma and `exp(x - cutoff)` is normal.
+    let (cutoff, scale, bits_data_type) = if input_type.data_type() == DataType::F32 {
         (-87.336_547_851_562_5, 8_388_582.0, DataType::U32)
     } else {
         (-708.396_418_532_264_1, 4_503_599_627_370_620.0, DataType::U64)
     };
 
-    let mut splat = |value| lower_exponential_constant_like(value, input, input_type, block, location);
+    let mut splat = |value| lower_float_splat_like(value, input, input_type, block, location);
     let cutoff = splat(cutoff)?;
     let scale = splat(scale)?;
     let zero = splat(0.0)?;
@@ -330,7 +313,7 @@ fn lower_real_exponential<'b, 'c: 'b, 't: 'c>(
         .append_operation(stable_hlo::round_with_nearest_even_tie_break(units, location)?)?
         .result(0)?
         .as_ref();
-    let bits_tensor = input_type.clone().with_data_type(bits_type).lower(block.context(), location)?;
+    let bits_tensor = input_type.clone().with_data_type(bits_data_type).lower(block.context(), location)?;
     let bits = block.append_operation(stable_hlo::convert(rounded, bits_tensor, location)?)?.result(0)?.as_ref();
     let float_tensor = input_type.lower(block.context(), location)?;
     let result = block
@@ -352,17 +335,17 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let part_type = complex_component_type(output_type);
-    let (bits, minimum_normal) = if part_type.data_type() == DataType::F32 {
+    let (bits_data_type, minimum_normal) = if part_type.data_type() == DataType::F32 {
         (DataType::U32, f64::from(f32::MIN_POSITIVE))
     } else {
         (DataType::U64, f64::MIN_POSITIVE)
     };
 
     let part_tensor = part_type.lower(block.context(), location)?;
-    let bits_tensor = output_type.clone().with_data_type(bits).lower(block.context(), location)?;
+    let bits_tensor = output_type.clone().with_data_type(bits_data_type).lower(block.context(), location)?;
     let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let phase = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let mut splat = |value| lower_exponential_constant_like(value, real, &part_type, block, location);
+    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
     let zero = splat(0.0)?;
     let one = splat(1.0)?;
     let quarter = splat(0.25)?;
@@ -373,7 +356,7 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     // Native complex exp scales its components even if `exp(real)` overflows. A subnormal phase can still flush before
     // multiplication. For these phases `sin(phase)` rounds to phase, so recover its signed fraction and compute
     // `(fraction * MIN_NORMAL) * exp(real)` in quarters. The quarter exponential is finite throughout the range
-    // where any non-zero phase can produce a finite imaginary result.
+    // where any nonzero phase can produce a finite imaginary result.
     let exponential = block.append_operation(stable_hlo::exponential(input, accuracy, location)?)?.result(0)?.as_ref();
     let native_real = block.append_operation(stable_hlo::real(exponential, location)?)?.result(0)?.as_ref();
     let native_imaginary = block.append_operation(stable_hlo::imag(exponential, location)?)?.result(0)?.as_ref();
@@ -467,7 +450,7 @@ fn lower_complex_exp<'b, 'c: 'b, 't: 'c>(
     Ok(block.append_operation(stable_hlo::complex(real_output, imaginary, location)?)?.result(0)?.as_ref())
 }
 
-/// Computes the complex exponential minus one with a cancellation-resistant real component near zero.
+/// Computes the complex exponential minus one with a real component that resists cancellation near zero.
 fn lower_complex_exp_m1<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
     output_type: &ArrayType,
@@ -481,7 +464,9 @@ fn lower_complex_exp_m1<'b, 'c: 'b, 't: 'c>(
     let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let phase = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
     let part_type = complex_component_type(output_type);
-    let mut splat = |value| lower_exponential_constant_like(value, real, &part_type, block, location);
+
+    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
+
     let zero = splat(0.0)?;
     let half = splat(0.5)?;
     let one = splat(1.0)?;
@@ -531,14 +516,14 @@ fn lower_real_logarithm<'b, 'c: 'b, 't: 'c>(
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (bits_type, minimum_normal) = if input_type.data_type() == DataType::F32 {
+    let (bits_data_type, minimum_normal) = if input_type.data_type() == DataType::F32 {
         (DataType::U32, f64::from(f32::MIN_POSITIVE))
     } else {
         (DataType::U64, f64::MIN_POSITIVE)
     };
 
     let mlir_context = block.context();
-    let threshold = lower_exponential_constant_like(minimum_normal, input, input_type, block, location)?;
+    let threshold = lower_float_splat_like(minimum_normal, input, input_type, block, location)?;
     let magnitude = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
     let small = ComparisonDirection::LessThan.lower_comparison(magnitude, threshold, block, location)?;
     if plus_one {
@@ -550,8 +535,8 @@ fn lower_real_logarithm<'b, 'c: 'b, 't: 'c>(
 
     // For `|x|` below `MIN_NORMAL`, recover `x / MIN_NORMAL` from its bits before any arithmetic can flush `x`.
     // Its logarithm has the same domain as `log(x)`, including for negative subnormals and either zero.
-    let one = lower_exponential_constant_like(1.0, input, input_type, block, location)?;
-    let bits_tensor = input_type.clone().with_data_type(bits_type).lower(mlir_context, location)?;
+    let one = lower_float_splat_like(1.0, input, input_type, block, location)?;
+    let bits_tensor = input_type.clone().with_data_type(bits_data_type).lower(mlir_context, location)?;
     let bits = block
         .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
         .result(0)?
@@ -564,7 +549,7 @@ fn lower_real_logarithm<'b, 'c: 'b, 't: 'c>(
         lower_subnormal_fraction(bits, one_bits, one, input_type.lower(mlir_context, location)?, block, location)?;
     let argument = block.append_operation(stable_hlo::select(small, fraction, input, location)?)?.result(0)?.as_ref();
     let logarithm = block.append_operation(stable_hlo::log(argument, accuracy, location)?)?.result(0)?.as_ref();
-    let correction = lower_exponential_constant_like(minimum_normal.ln(), input, input_type, block, location)?;
+    let correction = lower_float_splat_like(minimum_normal.ln(), input, input_type, block, location)?;
     let corrected = block.append_operation(stable_hlo::add(logarithm, correction, location)?)?.result(0)?.as_ref();
     Ok(block
         .append_operation(stable_hlo::select(small, corrected, logarithm, location)?)?
@@ -586,7 +571,7 @@ fn lower_complex_log<'b, 'c: 'b, 't: 'c>(
     let magnitude = block.append_operation(stable_hlo::real(logarithm, location)?)?.result(0)?.as_ref();
     let angle = block.append_operation(stable_hlo::imag(logarithm, location)?)?.result(0)?.as_ref();
     let part_type = complex_component_type(output_type);
-    let mut splat = |value| lower_exponential_constant_like(value, largest, &part_type, block, location);
+    let mut splat = |value| lower_float_splat_like(value, largest, &part_type, block, location);
     let one = splat(1.0)?;
     let half = splat(0.5)?;
     let infinity = splat(f64::INFINITY)?;
@@ -607,9 +592,12 @@ fn lower_complex_log<'b, 'c: 'b, 't: 'c>(
         .append_operation(stable_hlo::select(undefined_phase, angle, magnitude, location)?)?
         .result(0)?
         .as_ref();
-    let real_inf = ComparisonDirection::Equal.lower_comparison(abs_real, infinity, block, location)?;
-    let imaginary_inf = ComparisonDirection::Equal.lower_comparison(abs_imaginary, infinity, block, location)?;
-    let infinite = block.append_operation(stable_hlo::or(real_inf, imaginary_inf, location)?)?.result(0)?.as_ref();
+    let real_infinite = ComparisonDirection::Equal.lower_comparison(abs_real, infinity, block, location)?;
+    let imaginary_infinite = ComparisonDirection::Equal.lower_comparison(abs_imaginary, infinity, block, location)?;
+    let infinite = block
+        .append_operation(stable_hlo::or(real_infinite, imaginary_infinite, location)?)?
+        .result(0)?
+        .as_ref();
     let magnitude = block
         .append_operation(stable_hlo::select(infinite, infinity, magnitude, location)?)?
         .result(0)?
@@ -638,7 +626,7 @@ fn lower_scaled_complex_log<'b, 'c: 'b, 't: 'c>(
     let bits_tensor = output_type.clone().with_data_type(bits_data_type).lower(block.context(), location)?;
     let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let mut splat = |value| lower_exponential_constant_like(value, real, &part_type, block, location);
+    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
     let boost = 2.0f64.powi(fraction_bits);
     let one = splat(1.0)?;
     let minimum = splat(minimum_normal)?;
@@ -715,7 +703,7 @@ fn lower_complex_ln_1p<'b, 'c: 'b, 't: 'c>(
     let part_type = complex_component_type(output_type);
     let real = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let mut splat = |value| lower_exponential_constant_like(value, real, &part_type, block, location);
+    let mut splat = |value| lower_float_splat_like(value, real, &part_type, block, location);
     let one = splat(1.0)?;
     let half = splat(0.5)?;
     let minimum =
@@ -735,7 +723,7 @@ fn lower_complex_ln_1p<'b, 'c: 'b, 't: 'c>(
         .as_ref();
 
     // For subnormal coordinates the quadratic terms round to zero. The log norm at a purely imaginary displacement
-    // rounds to positive zero. Match the exact negative-zero bits to preserve subnormal real parts.
+    // rounds to positive zero. Match the exact bits of negative zero to preserve subnormal real parts.
     let largest = block.append_operation(stable_hlo::maximum(abs_real, abs_imaginary, location)?)?.result(0)?.as_ref();
     let tiny = ComparisonDirection::LessThan.lower_comparison(largest, minimum, block, location)?;
     let bits_data_type = if part_type.data_type() == DataType::F32 { DataType::U32 } else { DataType::U64 };
@@ -766,7 +754,7 @@ fn lower_complex_ln_1p<'b, 'c: 'b, 't: 'c>(
 /// Computes the logarithm of the sum of exponentials for two operands of the same tensor type. The elementwise
 /// operation normalizes its operands before calling this helper, and the cumulative log-sum-exp reducer calls it with
 /// scalar block arguments. The real formula factors out the larger value and uses the plain sum when the difference is
-/// NaN, preserving equal-sign infinities and propagating NaNs.
+/// NaN, preserving infinities of equal sign and propagating NaNs.
 pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
     left: ValueRef<'b, 'c, 't>,
     right: ValueRef<'b, 'c, 't>,
@@ -775,12 +763,12 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let output_tensor_type = output_type.lower(mlir_context, location)?;
     let data_type = output_type.data_type();
     if data_type.is_complex() {
         return lower_complex_log_add_exp(left, right, output_type, block, location);
     }
 
+    let output_tensor_type = output_type.lower(mlir_context, location)?;
     let narrow = !matches!(data_type, DataType::F32 | DataType::F64);
     let (left, right) = if data_type == DataType::BF16 {
         // `BF16` subnormals and exponential tails can flush to zero in an `F32` working type.
@@ -799,14 +787,7 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
 
     let difference = block.append_operation(stable_hlo::subtract(left, right, location)?)?;
     let difference = difference.result(0)?.as_ref();
-    let is_nan = block.append_operation(stable_hlo::compare(
-        difference,
-        difference,
-        stable_hlo::ComparisonDirection::NotEqual,
-        stable_hlo::ComparisonType::Float,
-        location,
-    )?)?;
-    let is_nan = is_nan.result(0)?.as_ref();
+    let is_nan = ComparisonDirection::NotEqual.lower_comparison(difference, difference, block, location)?;
     let naive = block.append_operation(stable_hlo::add(left, right, location)?)?;
     let naive = naive.result(0)?.as_ref();
     let magnitude = block.append_operation(stable_hlo::abs(difference, location)?)?;
@@ -850,13 +831,8 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
         )?
     } else if data_type == DataType::F6E2M3FN {
         // This finite-only format can exceed its rounding range at the top of a log-add-exp sum.
-        let largest = lower_exponential_constant_like(
-            7.5,
-            output,
-            &output_type.clone().with_data_type(DataType::F32),
-            block,
-            location,
-        )?;
+        let largest =
+            lower_float_splat_like(7.5, output, &output_type.clone().with_data_type(DataType::F32), block, location)?;
         block.append_operation(stable_hlo::minimum(output, largest, location)?)?.result(0)?.as_ref()
     } else {
         output
@@ -872,8 +848,8 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
     }
 }
 
-/// Adds the larger real operand and its nonnegative log1p correction. Below the scale where subnormals can
-/// change the rounded sum, express both inputs in units of the smallest normal before adding them.
+/// Adds the larger real operand and its `log1p` correction. Below the scale where subnormals can change the rounded
+/// sum, express both inputs in units of the smallest normal before adding them.
 fn lower_log_add_exp_shift<'b, 'c: 'b, 't: 'c>(
     shift: ValueRef<'b, 'c, 't>,
     exponential: ValueRef<'b, 'c, 't>,
@@ -883,19 +859,23 @@ fn lower_log_add_exp_shift<'b, 'c: 'b, 't: 'c>(
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (minimum, fraction_bits, unsigned) = if output_type.data_type() == DataType::F32 {
+    let (minimum, fraction_bits, bits_data_type) = if output_type.data_type() == DataType::F32 {
         (f64::from(f32::MIN_POSITIVE), 23, DataType::U32)
     } else {
         (f64::MIN_POSITIVE, 52, DataType::U64)
     };
+
     let real_tensor = output_type.lower(block.context(), location)?;
-    let bits_tensor = output_type.clone().with_data_type(unsigned).lower(block.context(), location)?;
+    let bits_tensor = output_type.clone().with_data_type(bits_data_type).lower(block.context(), location)?;
     let units = 2.0f64.powi(fraction_bits);
-    let mut constant = |value| lower_exponential_constant_like(value, shift, output_type, block, location);
+
+    let mut constant = |value| lower_float_splat_like(value, shift, output_type, block, location);
+
     let one = constant(1.0)?;
     let minimum_normal = constant(minimum)?;
     let fraction_units = constant(units)?;
     let maximum = constant(2.0 * units * minimum)?;
+
     let simple = block.append_operation(stable_hlo::add(shift, correction, location)?)?.result(0)?.as_ref();
 
     // Throughout this interval log1p(exponential) rounds to exponential. Native log1p and addition may flush
@@ -1008,7 +988,7 @@ fn lower_complex_log_add_exp<'b, 'c: 'b, 't: 'c>(
     // Represent half the relative phase as an error-free sum. Halving first prevents overflow, while `FastTwoSum`
     // recovers the small phase lost when the two magnitudes differ. This also resolves nearly opposite phases
     // without subtracting separately rounded sine and cosine products.
-    let mut constant = |value| lower_exponential_constant_like(value, larger_real, &part_type, block, location);
+    let mut constant = |value| lower_float_splat_like(value, larger_real, &part_type, block, location);
     let half = constant(0.5)?;
     let zero = constant(0.0)?;
     let one = constant(1.0)?;
@@ -1067,7 +1047,7 @@ fn lower_complex_log_add_exp<'b, 'c: 'b, 't: 'c>(
         .result(0)?
         .as_ref();
 
-    // Near cancellation, `1 + r cos(d) = -expm1(log r) + r sin²(d)/(1 - cos(d))`; the denominator is at least `1.5`.
+    // Near cancellation, `1 + r cos(d) = -expm1(log r) + r sin²(d)/(1 - cos(d))`, whose denominator is at least `1.5`.
     let divisor = block.append_operation(stable_hlo::subtract(one, cosine, location)?)?.result(0)?.as_ref();
     let residual = block.append_operation(stable_hlo::divide(sine, divisor, location)?)?.result(0)?.as_ref();
     let residual = block
@@ -1092,7 +1072,7 @@ fn lower_complex_log_add_exp<'b, 'c: 'b, 't: 'c>(
     // Outside the cancellation arm, `1 + ratio` has real part at least `1/2`. The native `log1p` is accurate here.
     // If the amplitude is at most twice the smallest normal, all quadratic terms underflow in the component type.
     let minimum = if part_type.data_type() == DataType::F32 { f64::from(f32::MIN_POSITIVE) } else { f64::MIN_POSITIVE };
-    let tiny = lower_exponential_constant_like(2.0 * minimum, amplitude, &part_type, block, location)?;
+    let tiny = lower_float_splat_like(2.0 * minimum, amplitude, &part_type, block, location)?;
     let tiny = ComparisonDirection::LessThanOrEqual.lower_comparison(amplitude, tiny, block, location)?;
     let native = block
         .append_operation(stable_hlo::log_plus_one(ratio, Accuracy::Default, location)?)?
@@ -1155,8 +1135,8 @@ fn lower_complex_logistic<'b, 'c: 'b, 't: 'c>(
     let part_type = complex_component_type(output_type);
     let x = block.append_operation(stable_hlo::real(input, location)?)?.result(0)?.as_ref();
     let y = block.append_operation(stable_hlo::imag(input, location)?)?.result(0)?.as_ref();
-    let zero = lower_exponential_constant_like(0.0, x, &part_type, block, location)?;
-    let half = lower_exponential_constant_like(0.5, x, &part_type, block, location)?;
+    let zero = lower_float_splat_like(0.0, x, &part_type, block, location)?;
+    let half = lower_float_splat_like(0.5, x, &part_type, block, location)?;
     let nonnegative = ComparisonDirection::GreaterThanOrEqual.lower_comparison(x, zero, block, location)?;
     let absolute = block.append_operation(stable_hlo::abs(x, location)?)?.result(0)?.as_ref();
     let negative = block.append_operation(stable_hlo::negate(absolute, location)?)?.result(0)?.as_ref();
@@ -1210,7 +1190,7 @@ fn lower_complex_logistic<'b, 'c: 'b, 't: 'c>(
     // On the real axis, once `1 + t` rounds to one the quotient is exactly its numerator. Return the amplitude directly
     // so the complex arithmetic cannot flush its subnormal bits. Total-order equality on `|y|` distinguishes an exact
     // zero from a subnormal phase, and copying `y` retains the sign of either zero.
-    let one = lower_exponential_constant_like(1.0, x, &part_type, block, location)?;
+    let one = lower_float_splat_like(1.0, x, &part_type, block, location)?;
     let one_plus_t = block.append_operation(stable_hlo::add(one, t, location)?)?.result(0)?.as_ref();
     let unit = ComparisonDirection::Equal.lower_comparison(one_plus_t, one, block, location)?;
     let abs_y = block.append_operation(stable_hlo::abs(y, location)?)?.result(0)?.as_ref();
@@ -1276,54 +1256,6 @@ mod tests {
     }
 
     #[test]
-    fn test_exp_operation_lower_subnormal() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // Adjacent inputs straddle the normal/subnormal boundary and the rounding boundary between zero and
-        // the smallest subnormal. The interior inputs exercise additional mantissa bits.
-        let inputs = [
-            f32::from_bits(0xc2ae_ac4f),
-            f32::from_bits(0xc2ae_ac50),
-            -90.0,
-            f32::from_bits(0xc2cf_f1b4),
-            f32::from_bits(0xc2cf_f1b5),
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::NAN,
-        ];
-        let input = replicated_array(&session, &mesh, DataType::F32, &[inputs.len()], &values_to_bytes(&inputs));
-        let output = input.exp()?.copy_to_host()?.elements::<f32>()?;
-        assert_eq!(output.len(), inputs.len());
-        assert_eq!(
-            output[..7].iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-            [0x0080_0026, 0x007f_ffe6, 0x0008_ec28, 1, 0, 0, f32::INFINITY.to_bits()],
-        );
-        assert!(output[7].is_nan());
-
-        let inputs = [
-            f64::from_bits(0xc086_232b_dd7a_bcd2),
-            f64::from_bits(0xc086_232b_dd7a_bcd3),
-            -720.0,
-            f64::from_bits(0xc087_4910_d52d_3051),
-            f64::from_bits(0xc087_4910_d52d_3052),
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            f64::NAN,
-        ];
-        let input = replicated_array(&session, &mesh, DataType::F64, &[inputs.len()], &values_to_bytes(&inputs));
-        let output = input.exp()?.copy_to_host()?.elements::<f64>()?;
-        assert_eq!(output.len(), inputs.len());
-        assert_eq!(
-            output[..7].iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-            [0x0010_0000_0000_007c, 0x000f_ffff_ffff_fe7c, 0x0000_0009_93b4_dc95, 1, 0, 0, f64::INFINITY.to_bits()],
-        );
-        assert!(output[7].is_nan());
-        Ok(())
-    }
-
-    #[test]
     fn test_exp_operation_lower_bf16() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
@@ -1382,7 +1314,7 @@ mod tests {
         // Subtracting one from a rounded exponential would lose both tiny results.
         assert_eq!(
             values.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
-            [-0.0, 0.0, -tiny, tiny, -1.0].map(f64::to_bits)
+            [-0.0, 0.0, -tiny, tiny, -1.0].map(f64::to_bits),
         );
         Ok(())
     }
@@ -1608,54 +1540,6 @@ mod tests {
         assert!((derivative[1] / expected - 1.0).abs() < 1e-12);
         assert_eq!(derivative[2..4], [0.0, 0.0]);
         assert!(derivative[4].is_nan());
-
-        // Complex inputs select the branch by their real component and keep exact zero imaginary components.
-        let input = replicated_array(
-            &session,
-            &mesh,
-            DataType::C128,
-            &[2],
-            &values_to_bytes(&[Complex::new(-700f64, 0.0), Complex::new(700.0, 0.0)]),
-        );
-        let tangent = replicated_array(
-            &session,
-            &mesh,
-            DataType::C128,
-            &[2],
-            &values_to_bytes(&[Complex::new(1f64, 0.0), Complex::new(1.0, 0.0)]),
-        );
-        let (output, derivative) = differentiate_at(input).jvp(tangent, |input| input.logistic())?;
-        let output = output.copy_to_host()?.elements::<Complex<f64>>()?;
-        let derivative = derivative.copy_to_host()?.elements::<Complex<f64>>()?;
-        assert!((output[0].re / expected - 1.0).abs() < 1e-12);
-        assert_eq!([output[0].im, output[1].re, output[1].im], [0.0, 1.0, 0.0]);
-        assert!((derivative[0].re / expected - 1.0).abs() < 1e-12);
-        assert!((derivative[1].re / expected - 1.0).abs() < 1e-12);
-        assert_eq!([derivative[0].im, derivative[1].im], [0.0, 0.0]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_logistic_operation_lower_near_complex_pole() -> Result<(), Error> {
-        let session = Session::builder().client(execution_client()).build()?;
-        let mesh = domain_mesh(session.client(), "x", 1);
-        let perturbation = 2f64.powi(-68);
-        let inputs = [Complex::new(0.0, PI), Complex::new(perturbation, PI), Complex::new(-perturbation, PI)];
-        let input = replicated_array(&session, &mesh, DataType::C128, &[3], &values_to_bytes(&inputs));
-        let values = input.logistic()?.copy_to_host()?.elements::<Complex<f64>>()?;
-
-        // On the imaginary axis, logistic(iy) = (1 + i tan(y/2))/2.
-        assert_eq!(values[0].re, 0.5);
-        assert!((values[0].im / (0.5 * (PI * 0.5).tan()) - 1.0).abs() < 1e-14);
-
-        // At iπ + w the sigmoid is 1/w + 1/2 + O(w). For the floating-point value PI the imaginary part of w
-        // equals -sin(PI) to working precision. The omitted term is below one ULP of either expected component.
-        for (value, real) in values[1..].iter().zip([perturbation, -perturbation]) {
-            let offset = Complex::new(real, -PI.sin());
-            let expected = offset.inv() + 0.5;
-            assert!((value.re / expected.re - 1.0).abs() < 1e-14);
-            assert!((value.im / expected.im - 1.0).abs() < 1e-14);
-        }
         Ok(())
     }
 
@@ -1675,31 +1559,15 @@ mod tests {
     }
 
     #[test]
-    fn test_logistic_operation_lower_complex_real_axis_tail() -> Result<(), Error> {
+    fn test_logistic_operation_lower_bf16_subnormal_tail() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        // Real-axis tails retain the real sigmoid's subnormal or saturated amplitude and the input phase's zero sign.
-        let input = [Complex::new(-90f32, -0.0), Complex::new(90.0, 0.0)];
-        let input = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&input));
-        let expected = [Complex::new(f32::from_bits(0x0008_ec28), -0.0), Complex::new(1.0, 0.0)];
-        assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&expected));
-
-        let input = [Complex::new(-720f64, 0.0), Complex::new(720.0, -0.0)];
-        let input = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&input));
-        let expected = [Complex::new(f64::from_bits(0x0000_0009_93b4_dc95), 0.0), Complex::new(1.0, -0.0)];
-        assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&expected));
-        Ok(())
-    }
-
-    #[test]
-    fn test_logistic_operation_lower_bf16_subnormal_tail() -> Result<(), Error> {
-        let session = Session::builder().client(execution_client()).build()?;
-        let mesh = domain_mesh(session.client(), "x", 1);
-        let input = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&[-88f32, -90.0, -92.0]));
-        let result = input.convert_element_type(DataType::BF16)?.logistic()?;
-        assert_eq!(result.copy_to_host_bytes()?, values_to_bytes(&[0x0042u16, 0x0009, 0x0001]));
+        // These negative arguments have positive BF16 subnormal sigmoids, which an F32 exponential would flush.
+        let values = [-88.0, -90.0, -92.0].map(bf16::from_f32);
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[3], &values_to_bytes(&values));
+        assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&[0x0042u16, 0x0009, 0x0001]));
         Ok(())
     }
 
@@ -1733,39 +1601,50 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_exponential_constant_like_dynamic_shape() -> Result<(), Error> {
-        let mut builder = ProgramBuilder::new();
-        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
-        let real = builder.add_input(ArrayType::new(DataType::F64, shape.clone()));
-        let imaginary = builder.add_input(ArrayType::new(DataType::F64, shape));
-        let input = builder.add_instruction(ComplexOperation::new(), Vec::new(), vec![real, imaginary], None)?[0];
-        let exponential = builder.add_instruction(ExpM1Operation::new(), Vec::new(), vec![input], None)?[0];
-        let logarithm = builder.add_instruction(Ln1pOperation::new(), Vec::new(), vec![input], None)?[0];
-        let exponential = builder.add_instruction(RealOperation::new(), Vec::new(), vec![exponential], None)?[0];
-        let logarithm = builder.add_instruction(ImaginaryOperation::new(), Vec::new(), vec![logarithm], None)?[0];
-        let program = unproject_plain_program(builder.build(
-            vec![exponential, logarithm],
-            vec![Placeholder; 2],
-            vec![Placeholder; 2],
-        )?);
+    fn test_lower_real_exponential() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
 
-        // Each component function splats its constants at the two live extents of the padded complex tensor.
-        let tiny = 2f64.powi(-60);
+        // Adjacent inputs straddle the normal/subnormal boundary and the rounding boundary between zero and
+        // the smallest subnormal. The interior inputs exercise additional mantissa bits.
         let inputs = [
-            MixedValue::Array(vec![tiny, -tiny, 1.0, 1.0, 1.0, 1.0], vec![2, 3]),
-            MixedValue::Array(vec![-tiny, tiny, 2.0, 2.0, 2.0, 2.0], vec![2, 3]),
+            f32::from_bits(0xc2ae_ac4f),
+            f32::from_bits(0xc2ae_ac50),
+            -90.0,
+            f32::from_bits(0xc2cf_f1b4),
+            f32::from_bits(0xc2cf_f1b5),
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
         ];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[inputs.len()], &values_to_bytes(&inputs));
+        let output = input.exp()?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(output.len(), inputs.len());
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
-            [
-                MixedValue::Array(vec![tiny, -tiny], vec![1, 2]),
-                MixedValue::Array(vec![-tiny, tiny], vec![1, 2]),
-                MixedValue::Dimension(1),
-                MixedValue::Dimension(2),
-                MixedValue::Dimension(1),
-                MixedValue::Dimension(2),
-            ],
+            output[..7].iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            [0x0080_0026, 0x007f_ffe6, 0x0008_ec28, 1, 0, 0, f32::INFINITY.to_bits()],
         );
+        assert!(output[7].is_nan());
+
+        let inputs = [
+            f64::from_bits(0xc086_232b_dd7a_bcd2),
+            f64::from_bits(0xc086_232b_dd7a_bcd3),
+            -720.0,
+            f64::from_bits(0xc087_4910_d52d_3051),
+            f64::from_bits(0xc087_4910_d52d_3052),
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::F64, &[inputs.len()], &values_to_bytes(&inputs));
+        let output = input.exp()?.copy_to_host()?.elements::<f64>()?;
+        assert_eq!(output.len(), inputs.len());
+        assert_eq!(
+            output[..7].iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            [0x0010_0000_0000_007c, 0x000f_ffff_ffff_fe7c, 0x0000_0009_93b4_dc95, 1, 0, 0, f64::INFINITY.to_bits()],
+        );
+        assert!(output[7].is_nan());
         Ok(())
     }
 
@@ -1784,7 +1663,7 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::C128, &[inputs.len()], &values_to_bytes(&inputs));
         let values = input.exp()?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(values.len(), inputs.len());
-        // A subnormal phase can give a finite, non-zero component even after exp(real) overflows.
+        // A subnormal phase can give a finite, nonzero component even after exp(real) overflows.
         assert_eq!(values[0].re, f64::INFINITY);
         assert!((values[0].im / -5.431_174_774_208_59e297 - 1.0).abs() < 2e-15);
         assert_eq!(values[1].re, f64::INFINITY);
@@ -1803,24 +1682,22 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
-        let real = replicated_array(&session, &mesh, DataType::F32, &[1], &values_to_bytes(&[-90.0f32]));
-        let tail = real.exp()?.copy_to_host()?.elements::<f32>()?[0];
-        assert!(tail.is_subnormal());
+        // On the real axis the real component has the bits of the real exponential's subnormal tail, and the
+        // imaginary component keeps the sign of its zero.
+        let tail = f32::from_bits(0x0008_ec28);
         let inputs = [Complex::new(-90.0f32, 0.0), Complex::new(-90.0, -0.0)];
         let input = replicated_array(&session, &mesh, DataType::C64, &[inputs.len()], &values_to_bytes(&inputs));
         assert_eq!(
             input.exp()?.copy_to_host_bytes()?,
-            values_to_bytes(&[Complex::new(tail, 0.0), Complex::new(tail, -0.0)])
+            values_to_bytes(&[Complex::new(tail, 0.0), Complex::new(tail, -0.0)]),
         );
 
-        let real = replicated_array(&session, &mesh, DataType::F64, &[1], &values_to_bytes(&[-720.0f64]));
-        let tail = real.exp()?.copy_to_host()?.elements::<f64>()?[0];
-        assert!(tail.is_subnormal());
+        let tail = f64::from_bits(0x0000_0009_93b4_dc95);
         let inputs = [Complex::new(-720.0f64, -0.0), Complex::new(-720.0, 0.0)];
         let input = replicated_array(&session, &mesh, DataType::C128, &[inputs.len()], &values_to_bytes(&inputs));
         assert_eq!(
             input.exp()?.copy_to_host_bytes()?,
-            values_to_bytes(&[Complex::new(tail, -0.0), Complex::new(tail, 0.0)])
+            values_to_bytes(&[Complex::new(tail, -0.0), Complex::new(tail, 0.0)]),
         );
         Ok(())
     }
@@ -1890,8 +1767,7 @@ mod tests {
             &mesh,
             DataType::C128,
             &[3],
-            values_to_bytes(&[Complex::new(1e-20f64, 1e-20), Complex::new(0.0, 1e-10), Complex::new(-40.0, 1.0)])
-                .as_slice(),
+            &values_to_bytes(&[Complex::new(1e-20f64, 1e-20), Complex::new(0.0, 1e-10), Complex::new(-40.0, 1.0)]),
         );
         let output = input.exp_m1()?.copy_to_host()?.elements::<Complex<f64>>()?;
         assert_eq!(output.len(), 3);
@@ -1930,6 +1806,43 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_complex_exp_m1_dynamic_shape() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
+        let real = builder.add_input(ArrayType::new(DataType::F64, shape.clone()));
+        let imaginary = builder.add_input(ArrayType::new(DataType::F64, shape));
+        let input = builder.add_instruction(ComplexOperation::new(), Vec::new(), vec![real, imaginary], None)?[0];
+        let exponential = builder.add_instruction(ExpM1Operation::new(), Vec::new(), vec![input], None)?[0];
+        let logarithm = builder.add_instruction(Ln1pOperation::new(), Vec::new(), vec![input], None)?[0];
+        let exponential = builder.add_instruction(RealOperation::new(), Vec::new(), vec![exponential], None)?[0];
+        let logarithm = builder.add_instruction(ImaginaryOperation::new(), Vec::new(), vec![logarithm], None)?[0];
+        let program = unproject_plain_program(builder.build(
+            vec![exponential, logarithm],
+            vec![Placeholder; 2],
+            vec![Placeholder; 2],
+        )?);
+
+        // Each component function splats its constants at the two live extents of the padded complex tensor.
+        let tiny = 2f64.powi(-60);
+        let inputs = [
+            MixedValue::Array(vec![tiny, -tiny, 1.0, 1.0, 1.0, 1.0], vec![2, 3]),
+            MixedValue::Array(vec![-tiny, tiny, 2.0, 2.0, 2.0, 2.0], vec![2, 3]),
+        ];
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
+            [
+                MixedValue::Array(vec![tiny, -tiny], vec![1, 2]),
+                MixedValue::Array(vec![-tiny, tiny], vec![1, 2]),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+                MixedValue::Dimension(1),
+                MixedValue::Dimension(2),
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_lower_complex_log() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
@@ -1961,6 +1874,24 @@ mod tests {
             assert!(output.im.is_nan());
         }
         assert!(outputs[6].re.is_nan() && outputs[6].im.is_nan());
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_scaled_complex_log() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // A zero coordinate beside an ordinary one takes the logarithm of the larger magnitude directly, so the
+        // real component has the bits of the real logarithm and the phase keeps the sign of its zero.
+        let inputs = [Complex::new(0.25f64, 0.0), Complex::new(0.25, -0.0)];
+        let input = replicated_array(&session, &mesh, DataType::C128, &[inputs.len()], &values_to_bytes(&inputs));
+        let magnitude = 0.25f64.ln();
+        assert_eq!(
+            input.log()?.copy_to_host_bytes()?,
+            values_to_bytes(&[Complex::new(magnitude, 0.0), Complex::new(magnitude, -0.0)]),
+        );
         Ok(())
     }
 
@@ -2013,7 +1944,7 @@ mod tests {
         assert_eq!(outputs[5].re.to_bits(), tiny.to_bits());
         assert_eq!(outputs[5].im.to_bits(), (-tiny).to_bits());
 
-        // A near-cancellation of 2·re(z) and im(z)² leaves a small, non-zero real part.
+        // A near cancellation of 2·re(z) and im(z)² leaves a small, nonzero real part.
         assert!((outputs[6].re / 4.3873667468111174e-33 - 1.0).abs() < 1e-14, "{}", outputs[6]);
         assert_eq!(outputs[7].re.to_bits(), 0.0f64.to_bits());
         assert_eq!(outputs[7].im.to_bits(), (-tiny).to_bits());
@@ -2170,6 +2101,15 @@ mod tests {
         let output = input.log_add_exp(&input)?.copy_to_host()?.elements::<Complex<f32>>()?;
         assert!((output[0].re - std::f32::consts::LN_2).abs() <= f32::EPSILON);
         assert_eq!(output[0].im, 1e-20);
+
+        // Doubling the half difference of these phases overflows, so the relative rotation squares the half angle.
+        let left = Complex::new(0.0f64, 1e308);
+        let right = Complex::new(-1.0f64, -1e308);
+        let expected = (left.exp() + right.exp()).ln();
+        let left = replicated_array(&session, &mesh, DataType::C128, &[1], &values_to_bytes(&[left]));
+        let right = replicated_array(&session, &mesh, DataType::C128, &[1], &values_to_bytes(&[right]));
+        let output = left.log_add_exp(&right)?.copy_to_host()?.elements::<Complex<f64>>()?;
+        assert!((output[0] - expected).norm() < 1e-15, "{} vs {expected}", output[0]);
         Ok(())
     }
 
@@ -2219,6 +2159,84 @@ mod tests {
             execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
             [MixedValue::Array(vec![0.0, 0.125], vec![1, 2]), MixedValue::Dimension(1), MixedValue::Dimension(2)],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_complex_logistic() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let perturbation = 2f64.powi(-68);
+        let inputs = [Complex::new(0.0, PI), Complex::new(perturbation, PI), Complex::new(-perturbation, PI)];
+        let input = replicated_array(&session, &mesh, DataType::C128, &[3], &values_to_bytes(&inputs));
+        let values = input.logistic()?.copy_to_host()?.elements::<Complex<f64>>()?;
+
+        // On the imaginary axis, logistic(iy) = (1 + i tan(y/2))/2.
+        assert_eq!(values[0].re, 0.5);
+        assert!((values[0].im / (0.5 * (PI * 0.5).tan()) - 1.0).abs() < 1e-14);
+
+        // At iπ + w the sigmoid is 1/w + 1/2 + O(w). For the floating-point value PI the imaginary part of w
+        // equals -sin(PI) to working precision. The omitted term is below one ULP of either expected component.
+        for (value, real) in values[1..].iter().zip([perturbation, -perturbation]) {
+            let offset = Complex::new(real, -PI.sin());
+            let expected = offset.inv() + 0.5;
+            assert!((value.re / expected.re - 1.0).abs() < 1e-14);
+            assert!((value.im / expected.im - 1.0).abs() < 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_complex_logistic_real_axis_tail() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Real-axis tails retain the real sigmoid's subnormal or saturated amplitude and the input phase's zero sign.
+        let input = [Complex::new(-90f32, -0.0), Complex::new(90.0, 0.0)];
+        let input = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&input));
+        let expected = [Complex::new(f32::from_bits(0x0008_ec28), -0.0), Complex::new(1.0, 0.0)];
+        assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&expected));
+
+        let input = [Complex::new(-720f64, 0.0), Complex::new(720.0, -0.0)];
+        let input = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&input));
+        let expected = [Complex::new(f64::from_bits(0x0000_0009_93b4_dc95), 0.0), Complex::new(1.0, -0.0)];
+        assert_eq!(input.logistic()?.copy_to_host_bytes()?, values_to_bytes(&expected));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_complex_logistic_saturated() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Complex inputs select the branch by their real component and keep exact zero imaginary components.
+        // The derivative logistic(z) · logistic(-z) retains both tails after the positive primal has rounded to one.
+        let expected = (-700f64).exp();
+        let input = replicated_array(
+            &session,
+            &mesh,
+            DataType::C128,
+            &[2],
+            &values_to_bytes(&[Complex::new(-700f64, 0.0), Complex::new(700.0, 0.0)]),
+        );
+        let tangent = replicated_array(
+            &session,
+            &mesh,
+            DataType::C128,
+            &[2],
+            &values_to_bytes(&[Complex::new(1f64, 0.0), Complex::new(1.0, 0.0)]),
+        );
+        let (output, derivative) = differentiate_at(input).jvp(tangent, |input| input.logistic())?;
+        let output = output.copy_to_host()?.elements::<Complex<f64>>()?;
+        let derivative = derivative.copy_to_host()?.elements::<Complex<f64>>()?;
+        assert!((output[0].re / expected - 1.0).abs() < 1e-12);
+        assert_eq!([output[0].im, output[1].re, output[1].im], [0.0, 1.0, 0.0]);
+        assert!((derivative[0].re / expected - 1.0).abs() < 1e-12);
+        assert!((derivative[1].re / expected - 1.0).abs() < 1e-12);
+        assert_eq!([derivative[0].im, derivative[1].im], [0.0, 0.0]);
         Ok(())
     }
 }

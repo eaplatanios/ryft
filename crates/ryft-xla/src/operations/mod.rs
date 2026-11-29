@@ -1311,6 +1311,34 @@ impl AccuracyLoweringExtension for CoreAccuracy {
     }
 }
 
+/// Converts the inputs of an implicitly promoting elementwise operation whose promotion to `promoted` differs from a
+/// plain `stablehlo.convert`, so that the promotion agrees with an explicit element type conversion. An integer input
+/// of a floating-point operation rounds once to `promoted`, including when that type evaluates in a wider carrier, and
+/// a signed one-bit input recovers its set bit as `-1` from the predicate carrier before it widens. Every other input
+/// is returned as it is, for [`normalize_binary_elementwise_inputs`] to convert.
+fn lower_promoted_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, const N: usize>(
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    mut inputs: [ValueRef<'b, 'c, 't>; N],
+    input_types: &[ArrayType],
+    promoted: DataType,
+) -> Result<[ValueRef<'b, 'c, 't>; N], Error> {
+    check_count!("input", input_types, N, ProgramError);
+    for (input, input_type) in inputs.iter_mut().zip(input_types) {
+        let data_type = input_type.data_type();
+        if data_type.is_integer() && promoted.is_floating_point() {
+            *input = ConvertElementTypeOperation::new(promoted, false).lower(
+                context,
+                &[*input],
+                std::slice::from_ref(input_type),
+                &[input_type.clone().with_data_type(promoted)],
+            )?[0];
+        } else if data_type == DataType::I1 && promoted != DataType::I1 {
+            *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
+        }
+    }
+    Ok(inputs)
+}
+
 /// Normalizes both operands of one implicitly broadcasting binary elementwise operation to its exact result type.
 pub(crate) fn normalize_binary_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L>(
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -2732,22 +2760,72 @@ mod tests {
                     %4 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
                     %5 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
                     %6 = stablehlo.broadcast_in_dim %5, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
-                    %7 = stablehlo.atan2 %4, %6 : tensor<3x4xf64>
-                    %8 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
-                    %9 = stablehlo.broadcast_in_dim %8, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
-                    %10 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
-                    %11 = stablehlo.compare GT, %9, %10, FLOAT : (tensor<3x4xf64>, tensor<3x4xf64>) -> tensor<3x4xi1>
-                    %12 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<1x4xi1>
-                    %13 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
-                    %14 = stablehlo.broadcast_in_dim %13, dims = [] : (tensor<f64>) -> tensor<1x4xf64>
-                    %15 = stablehlo.select %12, %14, %arg2 : tensor<1x4xi1>, tensor<1x4xf64>
-                    %16 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %17 = stablehlo.and %16, %arg4 : tensor<4xi1>
-                    %18 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %19 = stablehlo.or %arg4, %18 : tensor<4xi1>
-                    %20 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %21 = stablehlo.xor %20, %arg4 : tensor<4xi1>
-                    return %3, %7, %11, %15, %17, %19, %21 : tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>
+                    %cst = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+                    %7 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %8 = stablehlo.bitcast_convert %4 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %9 = stablehlo.bitcast_convert %7 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %c = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
+                    %10 = stablehlo.broadcast_in_dim %c, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_0 = stablehlo.constant dense<1> : tensor<ui64>
+                    %11 = stablehlo.broadcast_in_dim %c_0, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_1 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
+                    %12 = stablehlo.broadcast_in_dim %c_1, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %13 = stablehlo.and %8, %10 : tensor<3x4xui64>
+                    %14 = stablehlo.subtract %13, %11 : tensor<3x4xui64>
+                    %15 = stablehlo.compare LT, %14, %12, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
+                        tensor<3x4xi1>
+                    %16 = stablehlo.or %8, %9 : tensor<3x4xui64>
+                    %17 = stablehlo.bitcast_convert %16 : (tensor<3x4xui64>) -> tensor<3x4xf64>
+                    %18 = stablehlo.sign %17 : tensor<3x4xf64>
+                    %19 = stablehlo.abs %17 : tensor<3x4xf64>
+                    %20 = stablehlo.subtract %19, %7 : tensor<3x4xf64>
+                    %21 = stablehlo.multiply %20, %18 : tensor<3x4xf64>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+                    %22 = stablehlo.broadcast_in_dim %cst_2, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %23 = stablehlo.bitcast_convert %6 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %24 = stablehlo.bitcast_convert %22 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %c_3 = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
+                    %25 = stablehlo.broadcast_in_dim %c_3, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_4 = stablehlo.constant dense<1> : tensor<ui64>
+                    %26 = stablehlo.broadcast_in_dim %c_4, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_5 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
+                    %27 = stablehlo.broadcast_in_dim %c_5, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %28 = stablehlo.and %23, %25 : tensor<3x4xui64>
+                    %29 = stablehlo.subtract %28, %26 : tensor<3x4xui64>
+                    %30 = stablehlo.compare LT, %29, %27, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
+                        tensor<3x4xi1>
+                    %31 = stablehlo.or %23, %24 : tensor<3x4xui64>
+                    %32 = stablehlo.bitcast_convert %31 : (tensor<3x4xui64>) -> tensor<3x4xf64>
+                    %33 = stablehlo.sign %32 : tensor<3x4xf64>
+                    %34 = stablehlo.abs %32 : tensor<3x4xf64>
+                    %35 = stablehlo.subtract %34, %22 : tensor<3x4xf64>
+                    %36 = stablehlo.multiply %35, %33 : tensor<3x4xf64>
+                    %cst_6 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
+                    %37 = stablehlo.broadcast_in_dim %cst_6, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %38 = stablehlo.or %15, %30 : tensor<3x4xi1>
+                    %39 = stablehlo.multiply %4, %37 : tensor<3x4xf64>
+                    %40 = stablehlo.select %15, %21, %39 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %41 = stablehlo.select %38, %40, %4 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %42 = stablehlo.multiply %6, %37 : tensor<3x4xf64>
+                    %43 = stablehlo.select %30, %36, %42 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %44 = stablehlo.select %38, %43, %6 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %45 = stablehlo.atan2 %41, %44 : tensor<3x4xf64>
+                    %46 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
+                    %47 = stablehlo.broadcast_in_dim %46, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
+                    %48 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
+                    %49 = stablehlo.compare GT, %47, %48, FLOAT : (tensor<3x4xf64>, tensor<3x4xf64>) -> tensor<3x4xi1>
+                    %50 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<1x4xi1>
+                    %51 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
+                    %52 = stablehlo.broadcast_in_dim %51, dims = [] : (tensor<f64>) -> tensor<1x4xf64>
+                    %53 = stablehlo.select %50, %52, %arg2 : tensor<1x4xi1>, tensor<1x4xf64>
+                    %54 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %55 = stablehlo.and %54, %arg4 : tensor<4xi1>
+                    %56 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %57 = stablehlo.or %arg4, %56 : tensor<4xi1>
+                    %58 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %59 = stablehlo.xor %58, %arg4 : tensor<4xi1>
+                    return %3, %45, %49, %53, %55, %57, %59 : tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, \
+                        tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>
                   }
                 }
             "},
@@ -2876,7 +2954,12 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
                     %0 = stablehlo.sine %arg0 : tensor<2xf32>
-                    return %0 : tensor<2xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<2xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<2xi1>, tensor<2xf32>
+                    return %4 : tensor<2xf32>
                   }
                 }
             "#},
@@ -2942,6 +3025,29 @@ mod tests {
                 assert!((tanh - expected).abs() <= 1e-6, "{accuracy:?}: {tanh} vs {expected}");
             }
         }
+    }
+
+    #[test]
+    fn test_lower_promoted_inputs() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // A set signed one-bit input is -1 when it widens, where the predicate carrier alone would give +1.
+        let bits = replicated_array(&session, &mesh, DataType::I1, &[2], &[1, 0]);
+        let zero = replicated_array(&session, &mesh, DataType::I8, &[], &[0]);
+        assert_eq!(
+            bits.compare(&zero, ComparisonDirection::LessThan)?.copy_to_host()?.elements::<bool>()?,
+            [true, false],
+        );
+
+        // An integer rounds once to a promoted floating-point type. This one lies just above the midpoint of two
+        // BF16 values, which rounding to F32 first would turn into a tie.
+        let integer = (1u64 << 60) + (1u64 << 52) + 1;
+        let integer = replicated_array(&session, &mesh, DataType::U64, &[1], &values_to_bytes(&[integer]));
+        let rounded = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[0x5d81u16]));
+        assert_eq!(integer.compare(&rounded, ComparisonDirection::Equal)?.copy_to_host()?.elements::<bool>()?, [true],);
+        Ok(())
     }
 
     /// Operation of [`UnreducedRow`], which [`lower_unreduced_application`] applies to values with and without

@@ -810,7 +810,26 @@ impl LowerableOperation for CallOperation<Type> {
                     false => r#type.lower_cast_shape(value, declared, &mut block, mlir_context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
-            let output_values = callee.lower_call(context, self.capture_count(), &input_values)?;
+            // Pure callees can share a private function. Effectful callees inline and thread the caller's tokens.
+            let capture_count = self.capture_count();
+            let output_values = if let Some(outputs) = lower_shared_call(context, callee, capture_count, &input_values)?
+            {
+                outputs
+            } else {
+                if input_values.len() < capture_count {
+                    // The first missing capture is the next unbound input in the lifted prefix.
+                    return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_values.len() }));
+                }
+
+                // The call's lifted capture count identifies its prefix independently of nested capture namespaces.
+                // The callee binds those inputs and inherits the caller's session constants.
+                let mut captured_values = input_values[..capture_count].to_vec();
+                captured_values.extend_from_slice(context.session_constant_values());
+                let caller_captured_values = context.replace_captured_values(captured_values.into());
+                let outputs = callee.lower_inline(context, &input_values);
+                context.replace_captured_values(caller_captured_values);
+                outputs?
+            };
             output_values
                 .into_iter()
                 .zip(callee.output_types().iter().zip(output_types))
@@ -1179,52 +1198,6 @@ where
         }
     }
     Ok(())
-}
-
-/// Lowering of the callee program of a `call`.
-trait CallProgramLoweringExtension<O: ProgramLoweringOperation> {
-    /// Lowers one `call` to either a `func.call` of a shared private function (when its callee was deduplicated) or
-    /// an inlined copy of the callee body (otherwise), in the block of `lowering_context`.
-    ///
-    /// `input_values` are the lowered call inputs in callee-input order. `capture_count` is the operation payload's
-    /// exact leading lifted-capture prefix length. Deriving it from capture-constant indices instead would conflate the
-    /// independent capture namespaces of nested calls inside the callee arena. An inlined callee binds its own leading
-    /// inputs as its captures and inherits the session constants of the scope of `lowering_context` (refer to
-    /// [`LoweringContext::session_constant_values`]), which gets its own captured values back afterwards.
-    fn lower_call<'b, 'c: 'b, 't: 'c>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        capture_count: usize,
-        input_values: &[ValueRef<'b, 'c, 't>],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl<O: ProgramLoweringOperation> CallProgramLoweringExtension<O> for FlatProgram<EagerContext<Constant, O>> {
-    fn lower_call<'b, 'c: 'b, 't: 'c>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        capture_count: usize,
-        input_values: &[ValueRef<'b, 'c, 't>],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // Only pure callees are ever deduplicated (`plan_call_functions` skips effectful programs), so the shared
-        // function path below never interacts with the caller's effect tokens. Effectful callees always take the inline
-        // path, which threads the caller's per-class tokens through the callee body in program order.
-        if let Some(outputs) = lower_shared_call(lowering_context, self, capture_count, input_values)? {
-            return Ok(outputs);
-        }
-        if input_values.len() < capture_count {
-            // The provided inputs cover the leading captures, so the first capture without a value is the next one.
-            return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_values.len() }));
-        }
-
-        // The callee binds its own leading inputs as captures and inherits the caller's session constant bindings.
-        let mut captured_values = input_values[..capture_count].to_vec();
-        captured_values.extend_from_slice(lowering_context.session_constant_values());
-        let caller_captured_values = lowering_context.replace_captured_values(captured_values.into());
-        let outputs = self.lower_inline(lowering_context, input_values);
-        lowering_context.replace_captured_values(caller_captured_values);
-        outputs
-    }
 }
 
 /// Constrains `value`, an input or an output of type `r#type` of a `call`, to `sharding`, the effective boundary
@@ -3143,7 +3116,12 @@ mod tests {
                   sdy.mesh @mesh = <["x"=2]>
                   func.func private @callee_0(%arg0: tensor<4xf32>) -> tensor<4xf32> {
                     %0 = stablehlo.sine %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
                   }
                   func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
                     %0 = sdy.sharding_constraint %arg0 <@mesh, [{"x"}]> : tensor<4xf32>

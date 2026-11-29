@@ -2,12 +2,11 @@ use ryft_core::{ArrayType, ComparisonDirection, DataType, ErfOperation};
 use ryft_mlir::dialects::{chlo, stable_hlo};
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::arithmetic::{
     arithmetic_carrier_data_type, lower_integer_splat_like, lower_unary_arithmetic, validate_unary_arithmetic_input,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
+use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
 impl LowerableOperation for ErfOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -106,7 +105,7 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{Array, ArrayOperation, ConvertElementType, Erf, Placeholder, Shape, Typed};
+    use ryft_core::{Array as CoreArray, ArrayOperation, ConvertElementType, Erf, Placeholder, Shape, Typed};
 
     use crate::lowering::tests::{
         MixedValue, PlainProgram, ProgramBuilder, dynamic_dimension, execute_mixed_program, lowered_unary_module,
@@ -144,7 +143,7 @@ mod tests {
         let inputs = [-6.5f64, -2.9, -2.0, -1.25, -0.84375, -0.5, -1e-10, 1e-10, 0.1, 0.9, 1.0, 1.5, 3.0, 6.5];
         let input = replicated_array(&session, &mesh, DataType::F64, &[inputs.len()], &values_to_bytes(&inputs));
         let actual = input.erf()?.copy_to_host()?.elements::<f64>()?;
-        let expected = Array::vector(inputs.to_vec())?.erf()?.elements::<f64>()?;
+        let expected = CoreArray::vector(inputs.to_vec())?.erf()?.elements::<f64>()?;
         assert_eq!(actual.len(), inputs.len());
         for ((actual, expected), x) in actual.iter().zip(expected).zip(inputs) {
             assert!(actual.to_bits().abs_diff(expected.to_bits()) <= 3, "erf({x}) = {actual}, expected {expected}");
@@ -153,7 +152,7 @@ mod tests {
         let inputs = inputs.map(|x| x as f32);
         let input = replicated_array(&session, &mesh, DataType::F32, &[inputs.len()], &values_to_bytes(&inputs));
         let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
-        let expected = Array::vector(inputs.to_vec())?.erf()?.elements::<f32>()?;
+        let expected = CoreArray::vector(inputs.to_vec())?.erf()?.elements::<f32>()?;
         assert_eq!(actual, expected);
 
         // The native F32 approximation decreases between the first two inputs and exceeds one at the third.
@@ -161,74 +160,6 @@ mod tests {
         let input = replicated_array(&session, &mesh, DataType::F32, &[3], &values_to_bytes(&inputs));
         let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(actual.into_iter().map(f32::to_bits).collect::<Vec<_>>(), [0x3f7f_fe62, 0x3f7f_fe65, 0x3f7f_ffff]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_erf_operation_lower_subnormal_and_special_values() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // At subnormal inputs the correctly rounded magnitude is the input encoding scaled by 2/√π.
-        // Both largest subnormals give normal outputs. Signed zeros and the values at infinity are exact.
-        let inputs = [
-            -0.0f32,
-            0.0,
-            f32::from_bits(0x0004_d633),
-            f32::from_bits(0x8000_0004),
-            f32::from_bits(0x007f_ffff),
-            f32::from_bits(0x807f_ffff),
-            f32::NEG_INFINITY,
-            f32::INFINITY,
-            f32::NAN,
-        ];
-        let input = replicated_array(&session, &mesh, DataType::F32, &[inputs.len()], &values_to_bytes(&inputs));
-        let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
-        assert_eq!(actual.len(), inputs.len());
-        assert_eq!(
-            actual[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            [
-                (-0.0f32).to_bits(),
-                0,
-                0x0005_7529,
-                0x8000_0005,
-                0x0090_6eb9,
-                0x8090_6eb9,
-                (-1.0f32).to_bits(),
-                1.0f32.to_bits()
-            ],
-        );
-        assert!(actual[8].is_nan());
-
-        let inputs = [
-            -0.0f64,
-            0.0,
-            f64::from_bits(0x0004_83c0_2b11_ee56),
-            f64::from_bits(0x8000_0000_0000_0004),
-            f64::from_bits(0x000f_ffff_ffff_ffff),
-            f64::from_bits(0x800f_ffff_ffff_ffff),
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            f64::NAN,
-        ];
-        let input = replicated_array(&session, &mesh, DataType::F64, &[inputs.len()], &values_to_bytes(&inputs));
-        let actual = input.erf()?.copy_to_host()?.elements::<f64>()?;
-        assert_eq!(actual.len(), inputs.len());
-        assert_eq!(
-            actual[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            [
-                (-0.0f64).to_bits(),
-                0,
-                0x0005_181f_fda2_f99f,
-                0x8000_0000_0000_0005,
-                0x0012_0dd7_5042_9b6c,
-                0x8012_0dd7_5042_9b6c,
-                (-1.0f64).to_bits(),
-                1.0f64.to_bits(),
-            ],
-        );
-        assert!(actual[8].is_nan());
         Ok(())
     }
 
@@ -245,9 +176,10 @@ mod tests {
             let bytes = (0..=maximum_encoding).collect::<Vec<u8>>();
             let shape = [bytes.len()];
             let input = replicated_array(&session, &mesh, data_type, &shape, &bytes);
-            let expected = Array::new(ArrayType::new_static(data_type, shape), bytes)?.erf()?;
+            let expected = CoreArray::new(ArrayType::new_static(data_type, shape), bytes)?.erf()?;
             assert_eq!(input.erf()?.copy_to_host_bytes()?, expected.logical_bytes(), "{data_type}");
         }
+
         Ok(())
     }
 
@@ -284,8 +216,9 @@ mod tests {
         let result = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(
             result.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
-            [0x8000_0000, 0x0005_0000, 0x808f_0000, 0x3f58_0000]
+            [0x8000_0000, 0x0005_0000, 0x808f_0000, 0x3f58_0000],
         );
+
         Ok(())
     }
 
@@ -303,20 +236,87 @@ mod tests {
             MixedValue::Array(vec![0.0, f64::NEG_INFINITY, f64::from_bits(4), 30.0, f64::NAN], vec![5]),
             MixedValue::Array(vec![2.0, 1.0, -1.0, -1e300, f64::NAN], vec![5]),
         ];
-        let results = execute_mixed_program(execution_client(), &derivative, &inputs, &[4, 4])?;
-        let [primal, MixedValue::Array(tangent, tangent_shape), primal_extent, tangent_extent] = results.as_slice()
-        else {
-            panic!("unexpected erf JVP outputs {results:?}");
-        };
-        assert_eq!(primal, &MixedValue::Array(vec![0.0, -1.0, f64::from_bits(5), 1.0], vec![4]));
-        assert_eq!(tangent_shape, &[4]);
-        assert_eq!(primal_extent, &MixedValue::Dimension(4));
-        assert_eq!(tangent_extent, &MixedValue::Dimension(4));
-        assert_eq!(tangent.len(), 4);
-        assert_eq!(tangent[..3], [2.0 * FRAC_2_SQRT_PI, 0.0, -FRAC_2_SQRT_PI]);
 
-        // The last Gaussian underflows in F64.
-        assert_eq!(tangent[3], 0.0);
+        // The last Gaussian underflows in F64, so its tangent is zero.
+        assert_eq!(
+            execute_mixed_program(execution_client(), &derivative, &inputs, &[4, 4])?,
+            [
+                MixedValue::Array(vec![0.0, -1.0, f64::from_bits(5), 1.0], vec![4]),
+                MixedValue::Array(vec![2.0 * FRAC_2_SQRT_PI, 0.0, -FRAC_2_SQRT_PI, 0.0], vec![4]),
+                MixedValue::Dimension(4),
+                MixedValue::Dimension(4),
+            ],
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_erf_subnormal_result() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // At subnormal inputs the correctly rounded magnitude is the input encoding scaled by 2/√π.
+        // Both largest subnormals give normal outputs. Signed zeros and the values at infinity are exact.
+        let inputs = [
+            -0.0f32,
+            0.0,
+            f32::from_bits(0x0004_d633),
+            f32::from_bits(0x8000_0004),
+            f32::from_bits(0x007f_ffff),
+            f32::from_bits(0x807f_ffff),
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[inputs.len()], &values_to_bytes(&inputs));
+        let actual = input.erf()?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(actual.len(), inputs.len());
+        assert_eq!(
+            actual[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [
+                (-0.0f32).to_bits(),
+                0,
+                0x0005_7529,
+                0x8000_0005,
+                0x0090_6eb9,
+                0x8090_6eb9,
+                (-1.0f32).to_bits(),
+                1.0f32.to_bits(),
+            ],
+        );
+        assert!(actual[8].is_nan());
+
+        let inputs = [
+            -0.0f64,
+            0.0,
+            f64::from_bits(0x0004_83c0_2b11_ee56),
+            f64::from_bits(0x8000_0000_0000_0004),
+            f64::from_bits(0x000f_ffff_ffff_ffff),
+            f64::from_bits(0x800f_ffff_ffff_ffff),
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::F64, &[inputs.len()], &values_to_bytes(&inputs));
+        let actual = input.erf()?.copy_to_host()?.elements::<f64>()?;
+        assert_eq!(actual.len(), inputs.len());
+        assert_eq!(
+            actual[..8].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [
+                (-0.0f64).to_bits(),
+                0,
+                0x0005_181f_fda2_f99f,
+                0x8000_0000_0000_0005,
+                0x0012_0dd7_5042_9b6c,
+                0x8012_0dd7_5042_9b6c,
+                (-1.0f64).to_bits(),
+                1.0f64.to_bits(),
+            ],
+        );
+        assert!(actual[8].is_nan());
+
         Ok(())
     }
 }

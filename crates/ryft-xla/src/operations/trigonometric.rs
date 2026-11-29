@@ -8,7 +8,8 @@ use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::arithmetic::{
-    arithmetic_carrier_data_type, lower_unary_arithmetic, validate_unary_arithmetic_input,
+    arithmetic_carrier_data_type, lower_float_splat_like, lower_subnormal_ratio, lower_unary_arithmetic,
+    validate_unary_arithmetic_input,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::{
@@ -35,9 +36,12 @@ impl LowerableOperation for SinOperation<ArrayType> {
                 context.location(),
             )?]);
         }
-        lower_unary_arithmetic(context, input, &output_types[0], arithmetic_carrier_data_type, |input, location| {
-            stable_hlo::sine(input, self.accuracy().lower(), location)
-        })
+        let output_type = &output_types[0];
+        let sine =
+            lower_unary_arithmetic(context, input, output_type, arithmetic_carrier_data_type, |input, location| {
+                stable_hlo::sine(input, self.accuracy().lower(), location)
+            })?;
+        Ok(vec![lower_subnormal_identity(input, sine[0], output_type, &mut context.block(), context.location())?])
     }
 }
 
@@ -75,9 +79,12 @@ impl LowerableOperation for TanOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let input = validate_unary_arithmetic_input(input_values, input_types, output_types)?;
-        lower_unary_arithmetic(context, input, &output_types[0], tangent_carrier_data_type, |input, location| {
-            stable_hlo::tan(input, self.accuracy().lower(), location)
-        })
+        let output_type = &output_types[0];
+        let tangent =
+            lower_unary_arithmetic(context, input, output_type, tangent_carrier_data_type, |input, location| {
+                stable_hlo::tan(input, self.accuracy().lower(), location)
+            })?;
+        Ok(vec![lower_subnormal_identity(input, tangent[0], output_type, &mut context.block(), context.location())?])
     }
 }
 
@@ -101,14 +108,24 @@ impl LowerableOperation for Atan2Operation<ArrayType> {
             context.mlir_context(),
             context.location(),
         )?;
+
         if output_type.data_type().is_complex() {
             return Ok(vec![lower_complex_atan2(left, right, output_type, &mut context.block(), context.location())?]);
         }
-        let result = context.block().append_operation(stable_hlo::atan2(left, right, context.location())?)?;
-        let value = result.result(0)?.as_ref();
+
+        let location = context.location();
+        let block = &mut context.block();
+
+        let value = if matches!(output_type.data_type(), DataType::BF16 | DataType::F32 | DataType::F64) {
+            lower_real_atan2(left, right, &carrier_type, block, location)?
+        } else {
+            block.append_operation(stable_hlo::atan2(left, right, location)?)?.result(0)?.as_ref()
+        };
+
         if carrier == output_type.data_type() {
             return Ok(vec![value]);
         }
+
         ConvertElementTypeOperation::new(output_type.data_type(), false).lower(
             context,
             &[value],
@@ -133,15 +150,8 @@ impl LowerableOperation for TanhOperation<ArrayType> {
     }
 }
 
-/// Real tangent and two-argument arc tangent use at least F32 for signed FP8 inputs. Native implementations can round
-/// these operations one FP8 ULP away from the nearest representable result.
-fn tangent_carrier_data_type(data_type: DataType) -> DataType {
-    let carrier = arithmetic_carrier_data_type(data_type);
-    if carrier.is_floating_point() && carrier.bit_width() == 8 { DataType::F32 } else { carrier }
-}
-
 /// Lowers sine or cosine of a complex tensor into real trigonometric and hyperbolic factors. A zero real input has
-/// an exact positive-zero real sine component or imaginary cosine component, including at infinity and NaN. Each
+/// an exact positive zero real sine component or imaginary cosine component, including at infinity and NaN. Each
 /// underlying transcendental operation receives the requested accuracy.
 fn lower_complex_sine_or_cosine<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
@@ -285,17 +295,49 @@ fn lower_complex_sine_or_cosine<'b, 'c: 'b, 't: 'c>(
         Ok(block.append_operation(stable_hlo::select(large, scaled, ordinary, location)?)?.result(0)?.as_ref())
     };
 
-    let mut re = component(even_factor, cosh, even_factor, sine)?;
-    let mut im = component(odd_factor, sinh, signed_odd_factor, !sine)?;
+    let mut real_result = component(even_factor, cosh, even_factor, sine)?;
+    let mut imaginary_result = component(odd_factor, sinh, signed_odd_factor, !sine)?;
 
     // The hyperbolic factor can be infinite or NaN when sin(a) is zero. Select the known zero independently.
-    let zero_component = if sine { &mut re } else { &mut im };
+    let zero_component = if sine { &mut real_result } else { &mut imaginary_result };
     *zero_component = block
         .append_operation(stable_hlo::select(real_is_zero, zero, *zero_component, location)?)?
         .result(0)?
         .as_ref();
 
-    Ok(block.append_operation(stable_hlo::complex(re, im, location)?)?.result(0)?.as_ref())
+    Ok(block
+        .append_operation(stable_hlo::complex(real_result, imaginary_result, location)?)?
+        .result(0)?
+        .as_ref())
+}
+
+/// Returns `input` for its elements below the smallest normal magnitude and `ordinary` elsewhere. Sine and tangent
+/// round to their input throughout that range, including at both zeros, while a backend that flushes subnormal inputs
+/// returns a signed zero for them (e.g., XLA's CPU backend). Data types whose values are all normal in their carrier
+/// keep `ordinary`.
+fn lower_subnormal_identity<'b, 'c: 'b, 't: 'c>(
+    input: ValueRef<'b, 'c, 't>,
+    ordinary: ValueRef<'b, 'c, 't>,
+    output_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let minimum_normal = match output_type.data_type() {
+        DataType::BF16 | DataType::F32 => f64::from(f32::MIN_POSITIVE),
+        DataType::F64 => f64::MIN_POSITIVE,
+        _ => return Ok(ordinary),
+    };
+    let minimum_normal = lower_float_splat_like(minimum_normal, input, output_type, block, location)?;
+    let magnitude = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
+    let small = ComparisonDirection::LessThan.lower_comparison(magnitude, minimum_normal, block, location)?;
+    Ok(block.append_operation(stable_hlo::select(small, input, ordinary, location)?)?.result(0)?.as_ref())
+}
+
+/// Real tangent and two-argument arc tangent use at least `F32` for signed `FP8` inputs. Native implementations can
+/// round these operations one `FP8` ULP away from the nearest representable result.
+fn tangent_carrier_data_type(data_type: DataType) -> DataType {
+    let carrier = arithmetic_carrier_data_type(data_type);
+    if carrier.is_floating_point() && carrier.bit_width() == 8 { DataType::F32 } else { carrier }
 }
 
 /// Rescales the two complex coordinates before StableHLO evaluates the principal angle. Its formula squares both
@@ -400,6 +442,41 @@ fn lower_complex_atan2<'b, 'c: 'b, 't: 'c>(
     Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref())
 }
 
+/// Lowers the two-argument arc tangent of real coordinates in their `F32` or `F64` carrier. A backend that flushes
+/// subnormal inputs takes the angle of a zero coordinate instead (e.g., zero rather than π/4 for two equal subnormal
+/// coordinates). The angle is invariant under a common positive scale, so when either coordinate is subnormal both
+/// are divided by the smallest normal magnitude. A subnormal coordinate decodes to that exact ratio, and the other
+/// coordinate is multiplied by the reciprocal power of two. That product only overflows when the exact angle differs
+/// from the angle of an axis by less than the smallest normal magnitude, so the result rounds to that axis or is
+/// itself subnormal.
+fn lower_real_atan2<'b, 'c: 'b, 't: 'c>(
+    y: ValueRef<'b, 'c, 't>,
+    x: ValueRef<'b, 'c, 't>,
+    carrier_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let (Some((y_subnormal, y_ratio)), Some((x_subnormal, x_ratio))) = (
+        lower_subnormal_ratio(y, carrier_type, block, location)?,
+        lower_subnormal_ratio(x, carrier_type, block, location)?,
+    ) else {
+        return Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref());
+    };
+
+    let exponent = if carrier_type.data_type() == DataType::F64 { 1022 } else { 126 };
+    let scale = lower_float_splat_like(2f64.powi(exponent), y, carrier_type, block, location)?;
+    let either = block.append_operation(stable_hlo::or(y_subnormal, x_subnormal, location)?)?.result(0)?.as_ref();
+    let mut rescale = |value, subnormal, ratio| -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let raised = block.append_operation(stable_hlo::multiply(value, scale, location)?)?.result(0)?.as_ref();
+        let rescaled =
+            block.append_operation(stable_hlo::select(subnormal, ratio, raised, location)?)?.result(0)?.as_ref();
+        Ok(block.append_operation(stable_hlo::select(either, rescaled, value, location)?)?.result(0)?.as_ref())
+    };
+    let y = rescale(y, y_subnormal, y_ratio)?;
+    let x = rescale(x, x_subnormal, x_ratio)?;
+    Ok(block.append_operation(stable_hlo::atan2(y, x, location)?)?.result(0)?.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -425,13 +502,13 @@ mod tests {
     fn test_sin_operation_lower() -> Result<(), Error> {
         let operation = SinOperation::new().with_accuracy(Accuracy::Highest);
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Sin(operation), DataType::F32, vec![4])?,
+            lowered_unary_module(ArrayOperation::Sin(operation), DataType::F16, vec![4])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
                     %0 = stablehlo.sine %arg0 {result_accuracy = \
-                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
@@ -488,7 +565,8 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
                     %0 = stablehlo.cosine %arg0 {result_accuracy = \
-                        #stablehlo.result_accuracy<ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<4xf32>
+                        #stablehlo.result_accuracy<ulps = 2, \
+                        mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<4xf32>
                     return %0 : tensor<4xf32>
                   }
                 }
@@ -518,13 +596,13 @@ mod tests {
     fn test_tan_operation_lower() -> Result<(), Error> {
         let operation = TanOperation::new().with_accuracy(Accuracy::Highest);
         assert_eq!(
-            lowered_unary_module(ArrayOperation::Tan(operation), DataType::F32, vec![4])?,
+            lowered_unary_module(ArrayOperation::Tan(operation), DataType::F16, vec![4])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                  func.func @main(%arg0: tensor<4xf16>) -> tensor<4xf16> {
                     %0 = stablehlo.tan %arg0 {result_accuracy = \
-                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<4xf16>
+                    return %0 : tensor<4xf16>
                   }
                 }
             "},
@@ -567,14 +645,13 @@ mod tests {
     #[test]
     fn test_atan2_operation_lower() -> Result<(), Error> {
         assert_eq!(
-            lowered_binary_module(Atan2Operation::new(), [(DataType::F64, &[4]), (DataType::F32, &[])])?,
+            lowered_binary_module(Atan2Operation::new(), [(DataType::F16, &[4]), (DataType::F16, &[])])?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<4xf64>, %arg1: tensor<f32>) -> tensor<4xf64> {
-                    %0 = stablehlo.convert %arg1 : (tensor<f32>) -> tensor<f64>
-                    %1 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<f64>) -> tensor<4xf64>
-                    %2 = stablehlo.atan2 %arg0, %1 : tensor<4xf64>
-                    return %2 : tensor<4xf64>
+                  func.func @main(%arg0: tensor<4xf16>, %arg1: tensor<f16>) -> tensor<4xf16> {
+                    %0 = stablehlo.broadcast_in_dim %arg1, dims = [] : (tensor<f16>) -> tensor<4xf16>
+                    %1 = stablehlo.atan2 %arg0, %0 : tensor<4xf16>
+                    return %1 : tensor<4xf16>
                   }
                 }
             "},
@@ -665,61 +742,8 @@ mod tests {
         ];
         assert_eq!(
             execute_mixed_program(execution_client(), &program, &inputs, &[1, 2])?,
-            [MixedValue::Array(vec![0.5, 1.0], vec![1, 2]), MixedValue::Dimension(1), MixedValue::Dimension(2),],
+            [MixedValue::Array(vec![0.5, 1.0], vec![1, 2]), MixedValue::Dimension(1), MixedValue::Dimension(2)],
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_atan2_operation_lower_subnormal_complex_coordinates() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // Flushing either signed component to zero would lose its quadrant or make the angle undefined.
-        let tiny = f32::from_bits(1);
-        let y = [Complex::new(tiny, 0.0), Complex::new(-tiny, 0.0)];
-        let x = [Complex::new(tiny, 0.0); 2];
-        let y = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&y));
-        let x = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&x));
-        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f32>>()?;
-        assert_eq!(angles.len(), 2);
-        assert!((angles[0] - std::f32::consts::FRAC_PI_4).norm() < 1e-6, "{}", angles[0]);
-        assert!((angles[1] + std::f32::consts::FRAC_PI_4).norm() < 1e-6, "{}", angles[1]);
-
-        // Normalizing a subnormal must also work when the other coordinate sets a larger, normal scale.
-        let tiny = f64::from_bits(1);
-        let y = [Complex::new(tiny, 0.0); 2];
-        let x = [Complex::new(tiny, 0.0), Complex::new(2.0 * f64::MIN_POSITIVE, 0.0)];
-        let y = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&y));
-        let x = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&x));
-        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f64>>()?;
-        assert_eq!(angles.len(), 2);
-        assert!((angles[0] - std::f64::consts::FRAC_PI_4).norm() < 1e-14, "{}", angles[0]);
-        assert!((angles[1] - 2.0f64.powi(-53)).norm() < 1e-30, "{}", angles[1]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_atan2_operation_lower_near_complex_singularity() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // x + iy is one ULP away from zero. Dividing each component by 1.125 rounds this difference to zero and
-        // turns a finite principal angle into a singularity.
-        let a = 1.125f64;
-        let b = 0.171875f64;
-        let y =
-            replicated_array(&session, &mesh, DataType::C128, &[], &values_to_bytes(&[Complex::new(-b.next_up(), a)]));
-        let x = replicated_array(&session, &mesh, DataType::C128, &[], &values_to_bytes(&[Complex::new(a, b)]));
-        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f64>>()?;
-        assert_eq!(angles.len(), 1);
-
-        // The reference evaluates (x + iy)(x - iy) before taking the principal root. StableHLO's sum of
-        // squares loses precision this close to the singularity, but still gives the correct branch.
-        let expected = Complex::new(-0.8612009071165847, 19.472780776760654);
-        assert!((angles[0] - expected).norm() < 0.11, "{}", angles[0]);
         Ok(())
     }
 
@@ -766,51 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tangent_carrier_data_type_signed_fp8_rounding() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // The tangent of ±80 rounds to ±10 in E5M2. Native FP8 evaluation returns ±8.
-        let input = replicated_array(&session, &mesh, DataType::F8E5M2, &[2], &[0x55, 0xd5]);
-        assert_eq!(input.tan()?.copy_to_host_bytes()?, [0x49, 0xc9]);
-
-        // The magnitude of atan2(±3/64, 2) falls just below the midpoint between the first two positive E3M4 values.
-        let y = replicated_array(&session, &mesh, DataType::F8E3M4, &[2], &[0x03, 0x83]);
-        let x = replicated_array(&session, &mesh, DataType::F8E3M4, &[], &[0x40]);
-        assert_eq!(y.atan2(&x)?.copy_to_host_bytes()?, [0x01, 0x81]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_complex_sine_or_cosine_accuracy() -> Result<(), Error> {
-        for operation in [
-            ArrayOperation::Sin(SinOperation::new().with_accuracy(Accuracy::Highest)),
-            ArrayOperation::Cos(CosOperation::new().with_accuracy(Accuracy::Highest)),
-        ] {
-            let module = lowered_unary_module(operation, DataType::C64, vec![])?;
-            // Each component function contributes to the final complex result and receives the requested accuracy.
-            let annotated = module
-                .lines()
-                .filter(|line| line.contains("#stablehlo.result_accuracy_mode<HIGHEST>"))
-                .filter_map(|line| line.split_whitespace().nth(2))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                annotated,
-                [
-                    "stablehlo.sine",
-                    "stablehlo.cosine",
-                    "stablehlo.exponential_minus_one",
-                    "stablehlo.exponential_minus_one",
-                    "stablehlo.exponential"
-                ],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_complex_sine_or_cosine_large_imaginary() -> Result<(), Error> {
+    fn test_lower_complex_sine_or_cosine() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -877,6 +857,33 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_complex_sine_or_cosine_accuracy() -> Result<(), Error> {
+        for operation in [
+            ArrayOperation::Sin(SinOperation::new().with_accuracy(Accuracy::Highest)),
+            ArrayOperation::Cos(CosOperation::new().with_accuracy(Accuracy::Highest)),
+        ] {
+            let module = lowered_unary_module(operation, DataType::C64, vec![])?;
+            // Each component function contributes to the final complex result and receives the requested accuracy.
+            let annotated = module
+                .lines()
+                .filter(|line| line.contains("#stablehlo.result_accuracy_mode<HIGHEST>"))
+                .filter_map(|line| line.split_whitespace().nth(2))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                annotated,
+                [
+                    "stablehlo.sine",
+                    "stablehlo.cosine",
+                    "stablehlo.exponential_minus_one",
+                    "stablehlo.exponential_minus_one",
+                    "stablehlo.exponential",
+                ],
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_lower_complex_sine_or_cosine_dynamic_shape() -> Result<(), Error> {
         let shape = Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(4))]);
         let mut builder = ProgramBuilder::new();
@@ -906,6 +913,137 @@ mod tests {
                 MixedValue::Dimension(2),
             ],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_subnormal_identity() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The smallest and largest subnormals of either sign and both zeros are their own sine and tangent.
+        for (data_type, bytes) in [
+            (DataType::BF16, values_to_bytes(&[1u16, 0x007f, 0x8001, 0x807f, 0, 0x8000])),
+            (DataType::F32, values_to_bytes(&[1u32, 0x007f_ffff, 0x8000_0001, 0x807f_ffff, 0, 0x8000_0000])),
+            (
+                DataType::F64,
+                values_to_bytes(&[1u64, (1 << 52) - 1, (1 << 63) | 1, (1 << 63) | ((1 << 52) - 1), 0, 1 << 63]),
+            ),
+        ] {
+            let input = replicated_array(&session, &mesh, data_type, &[6], &bytes);
+            assert_eq!(input.sin()?.copy_to_host_bytes()?, bytes, "{data_type}");
+            assert_eq!(input.tan()?.copy_to_host_bytes()?, bytes, "{data_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_tangent_carrier_data_type() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The tangent of ±80 rounds to ±10 in E5M2. Native FP8 evaluation returns ±8.
+        let input = replicated_array(&session, &mesh, DataType::F8E5M2, &[2], &[0x55, 0xd5]);
+        assert_eq!(input.tan()?.copy_to_host_bytes()?, [0x49, 0xc9]);
+
+        // The magnitude of atan2(±3/64, 2) falls just below the midpoint between the first two positive E3M4 values.
+        let y = replicated_array(&session, &mesh, DataType::F8E3M4, &[2], &[0x03, 0x83]);
+        let x = replicated_array(&session, &mesh, DataType::F8E3M4, &[], &[0x40]);
+        assert_eq!(y.atan2(&x)?.copy_to_host_bytes()?, [0x01, 0x81]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_complex_atan2() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // x + iy is one ULP away from zero. Dividing each component by 1.125 rounds this difference to zero and
+        // turns a finite principal angle into a singularity.
+        let a = 1.125f64;
+        let b = 0.171875f64;
+        let y =
+            replicated_array(&session, &mesh, DataType::C128, &[], &values_to_bytes(&[Complex::new(-b.next_up(), a)]));
+        let x = replicated_array(&session, &mesh, DataType::C128, &[], &values_to_bytes(&[Complex::new(a, b)]));
+        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f64>>()?;
+        assert_eq!(angles.len(), 1);
+
+        // The reference evaluates (x + iy)(x - iy) before taking the principal root. StableHLO's sum of
+        // squares loses precision this close to the singularity, but still gives the correct branch.
+        let expected = Complex::new(-0.8612009071165847, 19.472780776760654);
+        assert!((angles[0] - expected).norm() < 0.11, "{}", angles[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_complex_atan2_subnormal_coordinates() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Flushing either signed component to zero would lose its quadrant or make the angle undefined.
+        let tiny = f32::from_bits(1);
+        let y = [Complex::new(tiny, 0.0), Complex::new(-tiny, 0.0)];
+        let x = [Complex::new(tiny, 0.0); 2];
+        let y = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&y));
+        let x = replicated_array(&session, &mesh, DataType::C64, &[2], &values_to_bytes(&x));
+        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f32>>()?;
+        assert_eq!(angles.len(), 2);
+        assert!((angles[0] - std::f32::consts::FRAC_PI_4).norm() < 1e-6, "{}", angles[0]);
+        assert!((angles[1] + std::f32::consts::FRAC_PI_4).norm() < 1e-6, "{}", angles[1]);
+
+        // Normalizing a subnormal must also work when the other coordinate sets a larger, normal scale.
+        let tiny = f64::from_bits(1);
+        let y = [Complex::new(tiny, 0.0); 2];
+        let x = [Complex::new(tiny, 0.0), Complex::new(2.0 * f64::MIN_POSITIVE, 0.0)];
+        let y = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&y));
+        let x = replicated_array(&session, &mesh, DataType::C128, &[2], &values_to_bytes(&x));
+        let angles = y.atan2(&x)?.copy_to_host()?.elements::<Complex<f64>>()?;
+        assert_eq!(angles.len(), 2);
+        assert!((angles[0] - std::f64::consts::FRAC_PI_4).norm() < 1e-14, "{}", angles[0]);
+        assert!((angles[1] - 2.0f64.powi(-53)).norm() < 1e-30, "{}", angles[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_real_atan2() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // Subnormal coordinates keep their quadrant, and a subnormal beside a small normal coordinate keeps their
+        // ratio. A zero beside a subnormal coordinate and ordinary coordinates give the native angles.
+        let tiny = f32::from_bits(1);
+        let y = [tiny, -tiny, tiny, f32::from_bits(1 << 22), 0.0, tiny, 1.0];
+        let x = [tiny, tiny, -tiny, f32::from_bits(0x0380_0000), tiny, 0.0, -1.0];
+        let y_array = replicated_array(&session, &mesh, DataType::F32, &[y.len()], &values_to_bytes(&y));
+        let x_array = replicated_array(&session, &mesh, DataType::F32, &[x.len()], &values_to_bytes(&x));
+        let angles = y_array.atan2(&x_array)?.copy_to_host()?.elements::<f32>()?;
+        assert_eq!(angles.len(), y.len());
+        for ((angle, y), x) in angles.into_iter().zip(y).zip(x) {
+            let expected = f64::from(y).atan2(f64::from(x)) as f32;
+            assert!(angle.to_bits().abs_diff(expected.to_bits()) <= 2, "atan2({y:e}, {x:e}) = {angle:e}");
+        }
+
+        let tiny = f64::from_bits(1);
+        let y = [tiny, -tiny, f64::from_bits(1 << 51)];
+        let x = [tiny, -tiny, f64::MIN_POSITIVE * 64.0];
+        let y_array = replicated_array(&session, &mesh, DataType::F64, &[y.len()], &values_to_bytes(&y));
+        let x_array = replicated_array(&session, &mesh, DataType::F64, &[x.len()], &values_to_bytes(&x));
+        let angles = y_array.atan2(&x_array)?.copy_to_host()?.elements::<f64>()?;
+        assert_eq!(angles.len(), y.len());
+        for ((angle, y), x) in angles.into_iter().zip(y).zip(x) {
+            // Scale both coordinates by an exact power of two so that the host reference sees normal values.
+            let expected = (y * 2f64.powi(1000)).atan2(x * 2f64.powi(1000));
+            assert!(angle.to_bits().abs_diff(expected.to_bits()) <= 2, "atan2({y:e}, {x:e}) = {angle:e}");
+        }
+
+        // BF16 coordinates widen to F32, where they are subnormal as well. The angle π/4 rounds to 0x3f49.
+        let coordinates = replicated_array(&session, &mesh, DataType::BF16, &[2], &values_to_bytes(&[1u16, 0x007f]));
+        assert_eq!(coordinates.atan2(&coordinates)?.copy_to_host_bytes()?, values_to_bytes(&[0x3f49u16, 0x3f49]));
         Ok(())
     }
 }

@@ -729,7 +729,12 @@ mod tests {
                   func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
                         (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
                     %0 = stablehlo.sine %arg0 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
                   }
                   func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
                         (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {

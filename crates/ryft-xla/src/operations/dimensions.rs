@@ -540,14 +540,14 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("@ryft.assert").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
-        assert!(compiled.requires_assertion_handler());
+        assert!(compiled.invocation().boundary_mapping().requires_assertion_handler());
         // Some PJRT plugins do not serialize executables containing host callbacks. When serialization is available,
         // exercise the path of cache hits and prove that its metadata about runtime features survives restoration.
         let compiled = match session.serialize_program(&compiled).unwrap() {
             Some(bytes) => session.deserialize_program(&lowered, bytes.as_slice()).unwrap().unwrap(),
             None => compiled,
         };
-        assert!(compiled.requires_assertion_handler());
+        assert!(compiled.invocation().boundary_mapping().requires_assertion_handler());
 
         let valid =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 4i64.to_ne_bytes().as_slice())
