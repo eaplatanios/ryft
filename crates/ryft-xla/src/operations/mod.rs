@@ -49,7 +49,7 @@ use ryft_mlir::{
     Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::programs::{RegionLoweringExtension, UnreadLiftedCaptures};
+use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
@@ -1190,7 +1190,7 @@ pub(crate) fn cached_unread_lifted_captures(
 ) -> Option<Arc<[bool]>> {
     // The table of the analysis is local to this derivation, because the flags are retained with the callee itself.
     let derive = |callee: RegionRef<'_, Constant, Operation>| -> Result<_, Infallible> {
-        let unread = callee.unread_lifted_captures(capture_count, target_platform, &mut UnreadLiftedCaptures::new());
+        let unread = callee.unread_lifted_captures(capture_count, &mut RegionReadAnalysis::new(target_platform));
         Ok(TransformArtifact::new(Vec::new(), unread))
     };
     let arguments = (capture_count, target_platform.map(str::to_owned));

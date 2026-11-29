@@ -630,11 +630,14 @@ mod tests {
         scan,
     };
     use ryft_mlir::Location;
+    use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Layout, Program as PjrtProgram};
 
     use crate::lowering::contexts::ProgramLoweringContext;
+    use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
     use crate::operations::Operation;
+    use crate::operations::assertions::ensure_assertion_handler_registered;
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
@@ -1511,6 +1514,105 @@ mod tests {
                 }
             "},
         );
+    }
+
+    #[test]
+    fn test_scan_operation_lower_bounded_zero_reads_guarded_stack_and_runtime_length() {
+        // The body declares the same width for the carry and the first stack's slice. The actual carry fixes that
+        // width at two, so the entry guard must read the stack's dynamic inner extent even when the body never runs.
+        // The second stack supplies the stacked output only inside the omitted body.
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(1)).unwrap());
+        let width = dynamic_dimension("width", Some(4));
+        let slice_type = ArrayType::new(DataType::F64, Shape::new(vec![width.clone()]));
+        let mut body = ProgramBuilder::<Constant, Operation>::new();
+        body.add_input(ArrayType::scalar(DataType::I64).into());
+        let carry = body.add_input(slice_type.clone().into());
+        body.add_input(slice_type.into());
+        let item = body.add_input(ArrayType::scalar(DataType::F64).into());
+        let body: FlatProgram<Session> =
+            body.build(vec![carry, item], vec![Placeholder; 4], vec![Placeholder; 2]).unwrap();
+
+        let carry_type = ArrayType::new_static(DataType::F64, [2]);
+        let guarded_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0), width]));
+        let unused_type = ArrayType::new_static(DataType::F64, [0]);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let region = builder.import_region(body.entry_region_ref());
+        let carry = builder.add_input(carry_type.clone().into());
+        let guarded = builder.add_input(guarded_type.clone().into());
+        let unused = builder.add_input(unused_type.clone().into());
+        let runtime_length = builder.add_input(DimensionType::from(length.clone()).into());
+        let outputs = builder
+            .add_instruction(
+                Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length))),
+                vec![region],
+                vec![carry, guarded, unused, runtime_length],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder; 4], vec![Placeholder; 2]).unwrap();
+
+        assert_eq!(
+            program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(None)),
+            [true, true, false, true],
+        );
+        // Treat the three arrays as lifted captures. Only the second stack loses its executable slot, and the
+        // guard's hidden width scalar follows the runtime length.
+        let module = program
+            .to_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_capture_types(vec![carry_type, guarded_type, unused_type])
+                    .with_input_types(&ArrayType::scalar(DataType::I64))
+                    .without_boundary_shardings(),
+            )
+            .unwrap();
+        let mapping = module.boundary_mapping();
+        assert_eq!(mapping.input_mapping(), &[Some(0), Some(1), None, Some(2)]);
+        assert_eq!(mapping.input_dimensions().len(), 1);
+        assert_eq!(mapping.input_dimensions()[0].logical_input_index(), 1);
+        assert_eq!(mapping.input_dimensions()[0].axis(), 1);
+        assert_eq!(mapping.input_dimensions()[0].executable_input_index(), 3);
+
+        let client = execution_client();
+        ensure_assertion_handler_registered(client).unwrap();
+        let mut options = test_compilation_options(client, None);
+        if client.platform_name().unwrap().eq_ignore_ascii_case("cuda") {
+            // Let the scan's entry guard report the mismatch before CUDA's dynamic shape checks.
+            options.environment_option_overrides.insert(
+                "xla_gpu_shape_checks".to_string(),
+                OptionOverride { value: Some(OptionValue::IntField(ShapeChecks::Ignore as i64)) },
+            );
+        }
+        let executable = client
+            .compile(&PjrtProgram::Mlir { bytecode: module.into_stable_hlo().into_bytes() }, &options)
+            .unwrap();
+        let device = executable.addressable_devices().unwrap().remove(0);
+        let input = |bytes: &[u8], data_type, dimensions: &[u64]| {
+            let buffer = client.buffer(bytes, data_type, dimensions, None, device.clone(), None).unwrap();
+            ExecutionInput { buffer: Arc::new(buffer), donatable: false }
+        };
+        let run = |width: i32| -> Result<_, ryft_pjrt::Error> {
+            let inputs = [
+                input(&values_to_bytes(&[7.0_f64, 9.0]), BufferType::F64, &[2]),
+                input(&[], BufferType::F64, &[0, 3]),
+                input(&0_i64.to_ne_bytes(), BufferType::I64, &[]),
+                input(&width.to_ne_bytes(), BufferType::I32, &[]),
+            ];
+            let outputs = executable
+                .execute(vec![inputs.as_slice().into()], Vec::new(), 0, None, Some(file!()), None, None, &[])?
+                .block_until_ready()?
+                .remove(0)
+                .outputs;
+            let [carry, stack] = outputs.as_slice() else { panic!("expected the carry and stacked output") };
+            let carry = carry.copy_to_host(None)?.r#await()?;
+            Ok((values_from_bytes::<f64>(&carry), stack.unpadded_dimensions()?.to_vec()))
+        };
+        assert_eq!(run(2).unwrap(), (vec![7.0, 9.0], vec![0]));
+        let error = run(1).unwrap_err().to_string();
+        // The runtime appends backend-specific context to the assertion message.
+        assert!(error.contains("input dimension `width` must have one extent at the entry of `scan`"), "{error}");
     }
 
     #[test]

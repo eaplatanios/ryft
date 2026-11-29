@@ -300,7 +300,7 @@ impl LoweredProgram {
         let positional_devices = identity.identifies_devices_by_position();
         let persistent_compilation_options =
             persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices);
-        let location_free_digest = hex::encode(self.location_free_digest());
+        let location_free_digest = hex::encode(self.digest());
         let persistent_bytes =
             encode(&location_free_digest, persistent_compilation_options.as_slice(), positional_devices)?;
         Ok(CompilationKey { exact_bytes, persistent_bytes })
@@ -1370,9 +1370,9 @@ mod tests {
         // the digest of the text of the module without provenance.
         assert_ne!(first.stable_hlo(), second.stable_hlo());
         let unscoped_digest: [u8; 32] = Sha256::digest(unscoped.stable_hlo()).into();
-        assert_eq!(unscoped.location_free_digest(), &unscoped_digest);
-        assert_eq!(first.location_free_digest(), &unscoped_digest);
-        assert_eq!(second.location_free_digest(), &unscoped_digest);
+        assert_eq!(unscoped.digest(), &unscoped_digest);
+        assert_eq!(first.digest(), &unscoped_digest);
+        assert_eq!(second.digest(), &unscoped_digest);
 
         // The exact keys differ, so the in-memory cache keeps the locations of each lowering, while the persistent
         // keys agree, so the disk cache and the artifact exchange share one executable.

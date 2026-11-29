@@ -19,8 +19,6 @@ use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// StableHLO lowering and metadata of the call boundary produced before PJRT compilation. A [`Session`] lowers a
 /// staged program into this artifact with its effective compilation options and the mapping between logical values and
 /// executable slots. PJRT compilation produces a [`CompiledProgram`] retaining the same invocation contract. Native
@@ -50,6 +48,7 @@ impl LoweredProgram {
     /// Combines the MLIR `program` that lowering produced with its invocation contract and with the bindings of its
     /// session constants to the arrays that execution passes as captures. The result has no target identity until
     /// [`Self::with_target_identity`] adds one.
+    #[inline]
     pub(crate) fn new(
         program: MlirProgram,
         invocation: InvocationMetadata,
@@ -58,24 +57,19 @@ impl LoweredProgram {
         Self { program: Arc::new(program), invocation, session_constants, target_identity: None }
     }
 
-    /// Returns this program with the identity of `target` and of this build and process, which compiling this program
-    /// and reusing its executable need.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CompilationError::UnknownTargetDevice`] when `target` does not know a device of the mesh of this
-    /// program.
-    pub(crate) fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
-        self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
-        Ok(self)
+    /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
+    /// that force a compilation mode which lowering would not select.
+    #[inline]
+    pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
+        self.invocation.compilation_options = compilation_options;
+        self
     }
 
-    /// Returns this lowering with an opaque feedback-directed profile installed in its exact PJRT compilation
-    /// options.
-    ///
-    /// The StableHLO and runtime signature are unchanged. Because canonical compilation identity includes the
-    /// complete PJRT options, the returned lowering receives a distinct in-memory, persistent, and distributed cache
-    /// key from the baseline executable.
+    /// Returns this lowering with an opaque feedback-directed profile installed in its exact PJRT compilation options.
+    /// The StableHLO and runtime signature are unchanged. Because canonical compilation identity includes the complete
+    /// PJRT options, the returned lowering receives a distinct in-memory, persistent, and distributed cache key from
+    /// the baseline executable.
+    #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.invocation
             .compilation_options
@@ -86,23 +80,29 @@ impl LoweredProgram {
         self
     }
 
+    /// Returns this program with the identity of `target` and of this build and process, which compiling this program
+    /// and reusing its executable need.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError::UnknownTargetDevice`] when `target` does not know a device of the mesh of this
+    /// program.
+    #[inline]
+    pub fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
+        self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
+        Ok(self)
+    }
+
     /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module which
     /// lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
     #[cfg(test)]
+    #[inline]
     pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
         self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
         self
     }
 
-    /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
-    /// that force a compilation mode which lowering would not select.
-    #[cfg(test)]
-    pub(crate) fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.invocation.compilation_options = compilation_options;
-        self
-    }
-
-    /// Returns the textual StableHLO and Shardy module.
+    /// Returns the rendered StableHLO and Shardy module for the underlying [`MlirProgram`].
     #[inline]
     pub fn stable_hlo(&self) -> &str {
         self.program.stable_hlo()
@@ -113,9 +113,11 @@ impl LoweredProgram {
     /// executable, not its code, so the persistent compilation key uses this digest, and a persistent hit keeps the
     /// locations of the lowering that first wrote it.
     #[inline]
-    pub(super) fn location_free_digest(&self) -> &[u8; 32] {
+    pub(super) fn digest(&self) -> &[u8; 32] {
         self.program.digest()
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns the effective types of the flattened public outputs, including leaves of zero size erased from the
     /// executable ABI but excluding the hidden final state output suffix appended by reference discharge.

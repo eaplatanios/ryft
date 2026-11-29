@@ -46,7 +46,7 @@ use crate::execution::{validate_committed_input_devices, validate_input_clients,
 use crate::lowering::contexts::{PrivateFunctionBody, ProgramLoweringContext};
 use crate::lowering::programs::{
     CallTraversal, ProgramInlineLoweringExtension, ProgramSessionConstants, RegionLoweringExtension,
-    RegionPlacementRequestsExtension, UnreadLiftedCaptures,
+    RegionPlacementRequestsExtension,
 };
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
@@ -201,9 +201,9 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
     let Some(function) = function else {
         return Ok(None);
     };
-    let target_platform = lowering_context.target_platform();
-    let regions = callee.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter);
-    let session_constants = ProgramSessionConstants::from_regions(regions, target_platform);
+    let analysis = lowering_context.program().read_analysis();
+    let regions = analysis.emitted_regions(callee.entry_region_ref(), CallTraversal::Enter);
+    let session_constants = ProgramSessionConstants::from_regions(regions, analysis);
     let mut arguments = input_values.to_vec();
     for constant in session_constants.inputs() {
         arguments.push(lowering_context.lower_session_constant(constant)?);
@@ -760,11 +760,9 @@ impl LowerableOperation for CallOperation<Type> {
         // Both capture analysis and session constant partitioning use the same decision about those inputs.
         let unread = match self.capture_count() {
             0 => None,
-            capture_count => context.regions()[0].entry_region_ref().unread_lifted_captures(
-                capture_count,
-                context.target_platform(),
-                &mut UnreadLiftedCaptures::new(),
-            ),
+            capture_count => context.regions()[0]
+                .entry_region_ref()
+                .unread_lifted_captures(capture_count, &mut context.program().read_analysis()),
         };
         let input_values = input_values
             .iter()

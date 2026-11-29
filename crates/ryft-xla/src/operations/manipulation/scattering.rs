@@ -28,7 +28,8 @@ impl LowerableOperation for ScatterOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let values = self.lower(
+        let values = ScatterOperationLoweringExtension::lower(
+            self,
             input_values,
             input_types,
             output_types,
