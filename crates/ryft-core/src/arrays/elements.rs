@@ -11,6 +11,7 @@ pub use num_complex::Complex;
 use crate::arrays::addressing::ArrayAddressing;
 use crate::arrays::types::arrays::ArrayType;
 use crate::arrays::types::data::DataType;
+use crate::operations::rounding::RoundingMethod;
 use crate::programs::{ProgramError, TypeError};
 
 /// Value type with exactly one portable array-element byte encoding. [`ArrayElement`] pairs each supported Rust type
@@ -103,7 +104,7 @@ pub trait ArrayElement: private::Codec {
     /// Converts one value carried by the signed integer interchange category into this [`ArrayElement`] type.
     /// The carrier holds the source value exactly, so this performs the conversion's only inexact step: integer
     /// destinations narrow with two's-complement truncation, floating-point destinations round to nearest, and
-    /// Boolean destinations test for a nonzero value.
+    /// Boolean destinations test for a non-zero value.
     fn from_signed(value: i64) -> Result<Self, ProgramError>;
 
     /// Converts one value carried by the unsigned integer interchange category, which also carries [`bool`] (i.e.,
@@ -215,7 +216,7 @@ pub trait NumericArrayElement: ArrayElement {
     /// Returns the sign of this element. Signed integers produce `-1`, `0`, or `1`. Real floating-point values preserve
     /// zeros and NaNs, including their exact encodings, and otherwise produce `-1` or `1`. Complex values preserve zero
     /// and otherwise divide by their Euclidean magnitude, using ordinary floating-point arithmetic for infinite and NaN
-    /// components. Unsigned integer elements return an error.
+    /// components. Unsigned integers return zero for zero and one for every positive value.
     fn sign(self) -> Result<Self, ProgramError>;
 }
 
@@ -230,10 +231,10 @@ pub trait RealArrayElement: NumericArrayElement {
 /// [`NumericArrayElement`] type that supports transcendental arithmetic operations on real floating-point and complex
 /// values. Integer and Boolean elements do not implement this trait. Native real elements compute in their own
 /// precision, half-precision elements compute in `f32`, and smaller formats compute in `f64` with results rounded back
-/// to the original element format. [`log_add_exp`](Self::log_add_exp) instead uses `f32` for all formats narrower than
-/// `f32`, and the error function uses a separate double-precision approximation. Complex functions use their component
-/// precision and principal branches where applicable. Results remain fallible because some formats cannot represent
-/// zero or NaN.
+/// to the original element format. [`log_add_exp`](Self::log_add_exp) uses `f64` for BF16 to preserve its subnormal
+/// tails and `f32` for the other narrower formats. The error function uses a separate double-precision approximation.
+/// Complex functions use their component precision and principal branches where applicable. Results remain fallible
+/// because some formats cannot represent zero or NaN.
 pub trait FloatingPointArrayElement: NumericArrayElement {
     /// Raises this element to `exponent`. Real inputs use real floating-point power semantics. Complex inputs use
     /// the principal complex power, whose branch is determined by the principal logarithm.
@@ -293,11 +294,9 @@ pub trait FloatingPointArrayElement: NumericArrayElement {
     /// Computes `log(exp(self) + exp(other))` without forming the potentially overflowing exponentials. Equal-sign
     /// infinities return that infinity, opposite-sign infinities return positive infinity, and NaNs propagate,
     /// subject to the destination format's representability rules. Complex inputs factor out the one `p` with the
-    /// larger real component, as `p + ln_1p(exp(q - p))` (which keeps small corrections exact), and form the ratio
-    /// `exp(q - p)` by rotating by `p`'s phase rather than by subtracting the imaginary components from each other
-    /// (which keeps both phases exact even when their magnitudes differ widely). Complex outputs have imaginary parts
-    /// in `[-π, π]`, reduced through `atan2` when they leave that range. Real formats narrower than `f32` compute the
-    /// composition in `f32` before conversion.
+    /// larger real component, as `p + ln_1p(exp(q - p))`. A compensated half-phase difference retains widely
+    /// separated phases and resolves nearly opposite exponentials. The imaginary output lies in `[-π, π]`.
+    /// BF16 evaluates the composition in `f64`, and the other real formats narrower than `f32` use `f32`.
     fn log_add_exp(self, other: Self) -> Result<Self, ProgramError>;
 
     /// Computes the logistic function `1 / (1 + exp(-self))`, extended to complex elements by the same expression.
@@ -322,7 +321,14 @@ pub trait RealFloatingPointArrayElement: FloatingPointArrayElement + RealArrayEl
     /// Rounds to the nearest integer, resolving exact half-way cases toward the even integer. Preserves signed
     /// zero when the rounded value is zero, subject to the destination format's representation. An unrepresentable
     /// zero becomes NaN for [`f8e8m0fnu`].
-    fn round(self) -> Result<Self, ProgramError>;
+    #[inline]
+    fn round(self) -> Result<Self, ProgramError> {
+        self.round_with_method(RoundingMethod::ToNearestEven)
+    }
+
+    /// Rounds to the nearest integer using `method` to resolve halfway ties. The result follows the same numerical
+    /// conversion and signed-zero rules as [`round`](Self::round).
+    fn round_with_method(self, method: RoundingMethod) -> Result<Self, ProgramError>;
 
     /// Computes the Gauss error function `2 / sqrt(pi) * integral_0^self exp(-t*t) dt`. Uses a double-precision
     /// rational approximation before converting to the destination format. Preserves signed zero and maps
@@ -615,7 +621,7 @@ impl_codec_for_integer_type!(u64, U64);
 #[derive(Copy, Clone, Debug)]
 enum LowPrecisionFloatingPointFormatClass {
     /// IEEE-style format that reserves its all-ones exponent field. It represents a signed infinity with a zero
-    /// mantissa, and a signed NaN with a nonzero mantissa. Overflowing conversions produce a signed infinity.
+    /// mantissa, and a signed NaN with a non-zero mantissa. Overflowing conversions produce a signed infinity.
     Ieee,
 
     /// Finite format whose only reserved pattern is the all-ones exponent and mantissa, denoting a signed NaN, so it
@@ -764,7 +770,7 @@ impl LowPrecisionFloatingPointFormat {
         }
     }
 
-    /// Encoding of the value nearest to one finite nonzero `magnitude`, with `negative` applied to the result.
+    /// Encoding of the value nearest to one finite non-zero `magnitude`, with `negative` applied to the result.
     /// Rounding scans every finite magnitude encoding of this format plus the virtual overflow candidate one step
     /// past its largest finite magnitude. Ties choose the even encoding except for exponent-only values, whose
     /// one-bit significand rounds a tie up to the next power of two. Results beyond the finite range follow this
@@ -797,7 +803,7 @@ impl LowPrecisionFloatingPointFormat {
             return self.overflow_bits(negative);
         }
 
-        // A nonzero input can still round down onto the zero encoding, which the `fnuz` formats leave unsigned.
+        // A non-zero input can still round down onto the zero encoding, which the `fnuz` formats leave unsigned.
         self.signed_bits(nearest as u8, negative)
     }
 
@@ -910,7 +916,7 @@ pub struct f6e3m2fn(u8);
 /// byte laid out as one sign bit, three exponent bits, and four mantissa bits with exponent bias 3. The largest finite
 /// value is `15.5`, the smallest positive normal value is `2^-2`, the smallest positive subnormal value is `2^-6`, and
 /// negative zero is `0x80`. This IEEE-style format reserves its all-ones exponent field. `0x70` and `0xf0` are the
-/// infinities, and any nonzero mantissa under that exponent is a NaN, whose canonical quiet encoding is `0x78` (`0xf8`
+/// infinities, and any non-zero mantissa under that exponent is a NaN, whose canonical quiet encoding is `0x78` (`0xf8`
 /// when negative). Infinities and values that round beyond `15.5` therefore convert to `±∞`. Conversions round to
 /// nearest with ties to even, following [`ml_dtypes`](https://github.com/jax-ml/ml_dtypes#float8_e3m4).
 #[allow(non_camel_case_types)]
@@ -921,7 +927,7 @@ pub struct f8e3m4(u8);
 /// byte laid out as one sign bit, four exponent bits, and three mantissa bits with exponent bias 7. The largest finite
 /// value is `240`, the smallest positive normal value is `2^-6`, the smallest positive subnormal value is `2^-9`, and
 /// negative zero is `0x80`. This IEEE-style format reserves its all-ones exponent field. `0x78` and `0xf8` are the
-/// infinities, and any nonzero mantissa under that exponent is a NaN, whose canonical quiet encoding is `0x7c` (`0xfc`
+/// infinities, and any non-zero mantissa under that exponent is a NaN, whose canonical quiet encoding is `0x7c` (`0xfc`
 /// when negative). Infinities and values that round beyond `240` therefore convert to `±∞`. Conversions round to
 /// nearest with ties to even, following [`ml_dtypes`](https://github.com/jax-ml/ml_dtypes#float8_e4m3).
 #[allow(non_camel_case_types)]
@@ -967,7 +973,7 @@ pub struct f8e4m3b11fnuz(u8);
 /// byte laid out as one sign bit, five exponent bits, and two mantissa bits with exponent bias 15, which is the
 /// truncation of [`f16`](struct@f16) to eight bits. The largest finite value is `57344`, the smallest positive normal
 /// value is `2^-14`, the smallest positive subnormal value is `2^-16`, and negative zero is `0x80`. This IEEE-style
-/// format reserves its all-ones exponent field. `0x7c` and `0xfc` are the infinities, and any nonzero mantissa under
+/// format reserves its all-ones exponent field. `0x7c` and `0xfc` are the infinities, and any non-zero mantissa under
 /// that exponent is a NaN, whose canonical quiet encoding is `0x7e` (`0xfe` when negative). Infinities and values that
 /// round beyond `57344` therefore convert to `±∞`. Conversions round to nearest with ties to even, following
 /// [`ml_dtypes`](https://github.com/jax-ml/ml_dtypes#float8_e5m2).
@@ -1280,8 +1286,8 @@ impl private::Codec for Complex<f64> {
 // how the type is built from the four interchange carriers and which carrier it widens into as a source, per the
 // `Conversions` section of the trait's documentation.
 
-// The Boolean element type carries `false` as `0` and `true` as `1`, and reads back as "the value is nonzero" from
-// every category. Complex sources are true when either component is nonzero, so the imaginary part is not discarded.
+// The Boolean element type carries `false` as `0` and `true` as `1`, and reads back as "the value is non-zero" from
+// every category. Complex sources are true when either component is non-zero, so the imaginary part is not discarded.
 impl ArrayElement for bool {
     #[inline]
     fn from_signed(value: i64) -> Result<Self, ProgramError> {
@@ -1538,11 +1544,7 @@ macro_rules! impl_array_element_for_unsigned_sub_byte_integer_types {
             }
 
             fn sign(self) -> Result<Self, ProgramError> {
-                Err(TypeError::invalid(format!(
-                    "cannot compute the sign of a scalar of data type `{}`",
-                    Self::data_type(),
-                ))
-                .into())
+                Ok(Self(u8::from(self.value() != 0)))
             }
         }
 
@@ -1662,7 +1664,7 @@ macro_rules! impl_array_element_for_integer_types {
             }
     };
 
-    // Rejects magnitude and sign for unsigned integer elements.
+    // Unsigned sign is the indicator of a non-zero value. Magnitude is outside the absolute-value contract.
     (@unsigned) => {
         fn abs(self) -> Result<Self::Magnitude, ProgramError> {
             Err(TypeError::invalid(format!(
@@ -1673,8 +1675,7 @@ macro_rules! impl_array_element_for_integer_types {
         }
 
         fn sign(self) -> Result<Self, ProgramError> {
-            Err(TypeError::invalid(format!("cannot compute the sign of a scalar of data type `{}`", Self::data_type()))
-                .into())
+            Ok(Self::from(self != 0))
         }
     };
 }
@@ -1790,7 +1791,7 @@ macro_rules! impl_floating_point_array_element_for_real_floating_point_types {
                 // encodings cannot turn its subtraction and negation into invalid values.
                 let left = ($to_f64)(self);
                 let right = ($to_f64)(other);
-                let output = if Self::data_type() == DataType::F64 {
+                let output = if matches!(Self::data_type(), DataType::BF16 | DataType::F64) {
                     let difference = left - right;
                     if difference.is_nan() {
                         left + right
@@ -1836,8 +1837,13 @@ macro_rules! impl_floating_point_array_element_for_real_floating_point_types {
             }
 
             #[inline]
-            fn round(self) -> Result<Self, ProgramError> {
-                Self::from_real(<$work>::round_ties_even(($decode)(self)) as f64)
+            fn round_with_method(self, method: RoundingMethod) -> Result<Self, ProgramError> {
+                let input = ($decode)(self);
+                let rounded = match method {
+                    RoundingMethod::ToNearestEven => <$work>::round_ties_even(input),
+                    RoundingMethod::AwayFromZero => <$work>::round(input),
+                };
+                Self::from_real(rounded as f64)
             }
 
             #[inline]
@@ -1962,6 +1968,18 @@ macro_rules! impl_floating_point_array_element_for_real_floating_point_types {
                 let negative = x.is_sign_negative();
                 let magnitude = x.abs();
 
+                if x.is_subnormal() {
+                    // In units of the smallest subnormal, erf(x) has magnitude k + round(k · (2/√π − 1)).
+                    // Use the first 128 fractional bits of the correction to round once, including when the
+                    // result crosses into the first normal exponent. Adding the increment retains either sign.
+                    let bits = x.to_bits();
+                    let k = u128::from(magnitude.to_bits());
+                    let high_product = k * 0x20dd_7504_29b6_d11a;
+                    let low_product = k * 0xe3a9_14fe_d7fd_8688;
+                    let increment = (high_product + (low_product >> 64) + (1u128 << 63)) >> 64;
+                    return ($from_f64)(f64::from_bits(bits + increment as u64));
+                }
+
                 if magnitude < 0.84375 {
                     if magnitude < 3.725290298461914e-09 {
                         // For |x| < 2⁻²⁸, evaluate the leading odd term `x · 2/√π` in a scaled form
@@ -2010,6 +2028,20 @@ macro_rules! impl_floating_point_array_element_for_complex_floating_point_types 
         impl FloatingPointArrayElement for Complex<$component> {
             #[inline]
             fn pow(self, exponent: Self) -> Result<Self, ProgramError> {
+                if exponent.im == 0.0 && exponent.re != 0.0 {
+                    // Positive real infinity has zero phase for every real exponent. The logarithmic formula
+                    // otherwise multiplies its infinite log magnitude by a zero imaginary exponent.
+                    if self.re == <$component>::INFINITY && self.im == 0.0 && !exponent.re.is_nan() {
+                        return Ok(Self::new(self.re.powf(exponent.re), 0.0));
+                    }
+                    // Native complex power returns NaNs for other infinite bases and for a pole at complex zero.
+                    if self.re.is_infinite()
+                        || self.im.is_infinite()
+                        || (self.re == 0.0 && self.im == 0.0 && exponent.re < 0.0)
+                    {
+                        return Ok(Self::new(<$component>::NAN, <$component>::NAN));
+                    }
+                }
                 Ok(Complex::powc(self, exponent))
             }
 
@@ -2166,88 +2198,161 @@ macro_rules! impl_floating_point_array_element_for_complex_floating_point_types 
 
             fn atan2(self, x: Self) -> Result<Self, ProgramError> {
                 let imaginary_unit = Complex::new(0.0, 1.0);
-                let radius = (x * x + self * self).sqrt();
-                Ok(-imaginary_unit * NumericArrayElement::div(x + imaginary_unit * self, radius)?.ln())
+                // The principal angle is invariant under a common positive real scaling. Normalize the components
+                // before squaring so extreme finite coordinates keep their angle and phase.
+                let largest = x.re.abs().max(x.im.abs()).max(self.re.abs()).max(self.im.abs());
+                // An exact power of two preserves the separation of inputs close to a branch singularity.
+                let scale = if largest.is_finite() {
+                    <$component>::from_bits(largest.to_bits() & <$component>::INFINITY.to_bits())
+                        .max(<$component>::MIN_POSITIVE)
+                } else {
+                    1.0
+                };
+                let x = x / scale;
+                let y = self / scale;
+                let radius = (x * x + y * y).sqrt();
+                Ok(-imaginary_unit * NumericArrayElement::div(x + imaginary_unit * y, radius)?.ln())
             }
 
             #[inline]
             fn exp(self) -> Result<Self, ProgramError> {
+                if self.im == 0.0 {
+                    return Ok(Complex::new(self.re.exp(), self.im));
+                }
+                if self.re.is_finite() && self.re >= <$component>::MAX.ln() {
+                    // The amplitude can overflow before multiplication by the sine or cosine makes a component
+                    // representable. Each quarter exponential is finite throughout that component's range.
+                    let scale = (self.re * 0.25).exp();
+                    let (sine, cosine) = self.im.sin_cos();
+                    let component = |factor| (((factor * scale) * scale) * scale) * scale;
+                    return Ok(Complex::new(component(cosine), component(sine)));
+                }
                 Ok(Complex::exp(self))
             }
 
             fn exp_m1(self) -> Result<Self, ProgramError> {
-                let (sine, cosine) = self.im.sin_cos();
-                let half_sine = (self.im / 2.0).sin();
-
-                // `cos(b) - 1 = -2 sin(b / 2)²` retains the real correction when `cos(b)` rounds to one.
-                Ok(Complex::new(self.re.exp_m1() * cosine - 2.0 * half_sine * half_sine, self.re.exp() * sine))
+                if self.im == 0.0 {
+                    return Ok(Complex::new(self.re.exp_m1(), self.im));
+                }
+                let exponential = FloatingPointArrayElement::exp(self)?;
+                let real = if self.re.abs() <= 0.5 {
+                    // `cos(b) - 1 = -2 sin(b / 2)²` retains the real correction when `cos(b)` rounds to one.
+                    let sine = (self.im / 2.0).sin();
+                    self.re.exp_m1() * self.im.cos() - 2.0 * sine * sine
+                } else {
+                    exponential.re - 1.0
+                };
+                Ok(Complex::new(real, exponential.im))
             }
 
-            #[inline]
             fn log(self) -> Result<Self, ProgramError> {
-                Ok(Complex::ln(self))
+                let angle = self.im.atan2(self.re);
+                let x = self.re.abs();
+                let y = self.im.abs();
+                let largest = x.max(y);
+                let smallest = x.min(y);
+                let magnitude = if x.is_infinite() || y.is_infinite() {
+                    <$component>::INFINITY
+                } else if x.is_nan() || y.is_nan() {
+                    <$component>::NAN
+                } else if largest == 0.0 {
+                    <$component>::NEG_INFINITY
+                } else if (0.5..1.5).contains(&largest) {
+                    // Near the unit circle the rounded squares can add to exactly one. Recover both rounding
+                    // errors with fused products before taking the logarithm of the displacement.
+                    let x2 = largest * largest;
+                    let y2 = smallest * smallest;
+                    let shifted = x2 - 1.0;
+                    let shift_error = x2 - (shifted + 1.0);
+                    let residual = largest.mul_add(largest, -x2) + smallest.mul_add(smallest, -y2) + shift_error;
+                    0.5 * ((shifted + y2) + residual).ln_1p()
+                } else {
+                    // log(max) + log1p((min/max)²)/2 never needs to represent the norm itself.
+                    let ratio = smallest / largest;
+                    largest.ln() + 0.5 * (ratio * ratio).ln_1p()
+                };
+                Ok(Complex::new(magnitude, angle))
             }
 
             fn ln_1p(self) -> Result<Self, ProgramError> {
                 if self.re.is_nan() || self.im.is_nan() {
                     return Ok(Complex::new(<$component>::NAN, <$component>::NAN));
                 }
-
+                if self.re.abs() < <$component>::MIN_POSITIVE && self.im.abs() < <$component>::MIN_POSITIVE {
+                    // Higher-order terms round to zero. A purely imaginary displacement has a nonnegative log norm.
+                    return Ok(Complex::new(if self.re == 0.0 { 0.0 } else { self.re }, self.im));
+                }
                 let shifted_real = 1.0 + self.re;
-
-                // Near zero, form `|1 + z|² - 1` without rounding away the real component. Away from
-                // zero, scale the magnitude before taking its logarithm to avoid overflow and underflow.
-                let real = if self.re.abs() < 0.5 && self.im.abs() < 0.5 {
-                    0.5 * (self.re * (2.0 + self.re) + self.im * self.im).ln_1p()
-                } else {
-                    let scale = shifted_real.abs().max(self.im.abs());
-                    if scale == 0.0 || scale.is_infinite() {
-                        scale.ln()
-                    } else {
-                        scale.ln() + (shifted_real / scale).hypot(self.im / scale).ln()
-                    }
-                };
-
-                Ok(Complex::new(real, self.im.atan2(shifted_real)))
+                if self.re.abs() < 0.5 && self.im.abs() <= 1.0 {
+                    // Arrange 2x + y² + x² so the large terms cancel first and retain both square rounding errors.
+                    let x2 = self.re * self.re;
+                    let y2 = self.im * self.im;
+                    let residual = self.re.mul_add(self.re, -x2) + self.im.mul_add(self.im, -y2);
+                    let perturbation = ((2.0 * self.re + y2) + x2) + residual;
+                    return Ok(Complex::new(0.5 * perturbation.ln_1p(), self.im.atan2(shifted_real)));
+                }
+                FloatingPointArrayElement::log(Complex::new(shifted_real, self.im))
             }
 
             fn log_add_exp(self, other: Self) -> Result<Self, ProgramError> {
-                // Factor out the argument `p` with the larger real component, so that `log_add_exp(p, q)` is
-                // `p + ln_1p(exp(q - p))` and keeps `ln_1p`'s accuracy for small corrections. The ratio `exp(q - p)`
-                // is formed as `exp(q - re(p)) · exp(-i im(p))`, which rotates by `p`'s phase instead of subtracting
-                // the imaginary components from each other, since that subtraction loses phase when their magnitudes
-                // differ.
                 let (larger, smaller) = if self.re > other.re || (self.re == other.re && self.im > other.im) {
                     (self, other)
                 } else {
                     (other, self)
                 };
-                let rotation = Complex::new(larger.im.cos(), larger.im.sin());
-                let ratio = (smaller - Complex::new(larger.re, 0.0)).exp() * rotation.conj();
-                let correction = FloatingPointArrayElement::ln_1p(ratio)?;
-
-                // A principal phase is kept as the plain sum, which preserves tiny corrections. Any other phase is
-                // reduced through `atan2` of the rotated sum, whose sine and cosine reduce even huge arguments exactly,
-                // unlike a floating-point remainder by `2π`.
+                // FastTwoSum retains the rounding residual of the half-phase difference, including phases with
+                // widely separated magnitudes. Halving before subtracting also avoids overflow.
+                let a = 0.5 * smaller.im;
+                let b = -0.5 * larger.im;
+                let (big, small) = if a.abs() >= b.abs() { (a, b) } else { (b, a) };
+                let high = big + small;
+                let low = small - (high - big);
+                let full = 2.0 * high;
+                let phase = if full.is_finite() {
+                    Complex::cis(full) * Complex::cis(2.0 * low)
+                } else {
+                    let half_phase = Complex::cis(high) * Complex::cis(low);
+                    half_phase * half_phase
+                };
+                let difference = smaller.re - larger.re;
+                let amplitude = difference.exp();
+                let ratio = phase * amplitude;
+                let (correction, unit) = if ratio.re < -0.5 {
+                    // 1 + r cos(d) = -expm1(log r) + r sin²(d)/(1 - cos(d)) resolves nearly opposite exponentials.
+                    let unit = Complex::new(ratio.im * (phase.im / (1.0 - phase.re)) - difference.exp_m1(), ratio.im);
+                    (FloatingPointArrayElement::log(unit)?, unit)
+                } else {
+                    (FloatingPointArrayElement::ln_1p(ratio)?, ratio + 1.0)
+                };
                 let imaginary = larger.im + correction.im;
                 let pi = std::f64::consts::PI as $component;
                 let imaginary = if (-pi..=pi).contains(&imaginary) {
                     imaginary
                 } else {
-                    let unit = rotation * (ratio + 1.0);
-                    unit.im.atan2(unit.re)
+                    let rotated = Complex::cis(larger.im) * unit;
+                    rotated.im.atan2(rotated.re)
                 };
                 Ok(Complex::new(larger.re + correction.re, imaginary))
             }
 
             #[inline]
             fn logistic(self) -> Result<Self, ProgramError> {
-                Ok(if self.re >= 0.0 {
-                    Complex::inv(&(Complex::exp(-self) + 1.0))
+                // With t = exp(-|x|), the squared denominator is (1 - t)² + 4t cos²(y/2).
+                // exp_m1 and the half angle retain both distances to a pole when x is small and cos(y) rounds to -1.
+                let negative = -self.re.abs();
+                let t = negative.exp();
+                let one_minus_t = -negative.exp_m1();
+                let cos_half = (0.5 * self.im).cos();
+                let phase = (2.0 * cos_half) * cos_half;
+                let weighted_phase = t * phase;
+                let denominator = one_minus_t * one_minus_t + 2.0 * weighted_phase;
+                let real = if self.re >= 0.0 {
+                    one_minus_t + weighted_phase
                 } else {
-                    let exponential = Complex::exp(self);
-                    exponential / (exponential + 1.0)
-                })
+                    let cosine = self.im.cos();
+                    t * if cosine < -0.5 { phase - one_minus_t } else { t + cosine }
+                };
+                Ok(Complex::new(real / denominator, t * self.im.sin() / denominator))
             }
         }
     };
@@ -2562,7 +2667,7 @@ impl_array_element_for_floating_point_type!(
 );
 
 /// Converts an unsigned integer into an intermediate `f64` using round-to-odd. When low bits must be discarded,
-/// truncates the significand and records any nonzero discarded bits in its least significant bit. Subsequent rounding
+/// truncates the significand and records any non-zero discarded bits in its least significant bit. Subsequent rounding
 /// to a floating-point format with fewer than 52 significand bits therefore preserves the original integer's position
 /// relative to every destination midpoint, avoiding double rounding through an ordinary nearest-rounded `f64`.
 fn integer_to_f64_round_to_odd(value: u64) -> f64 {
@@ -2828,7 +2933,7 @@ pub fn decode_elements<T: ArrayElement>(r#type: &ArrayType, bytes: &[u8]) -> Res
     }
     let addressing = ArrayAddressing::new(r#type.clone())?;
 
-    // Validation makes every subsequent codec call infallible and rejects nonzero holes or tile padding.
+    // Validation makes every subsequent codec call infallible and rejects non-zero holes or tile padding.
     addressing.validate_storage_bytes(bytes)?;
     debug_assert_eq!(T::BYTE_COUNT, addressing.element_byte_width());
     if addressing.is_dense_row_major() {
@@ -2853,7 +2958,7 @@ pub fn decode_elements<T: ArrayElement>(r#type: &ArrayType, bytes: &[u8]) -> Res
 pub fn decode_logical_bytes(r#type: &ArrayType, bytes: &[u8]) -> Result<Vec<u8>, ProgramError> {
     let addressing = ArrayAddressing::new(r#type.clone())?;
 
-    // Validate before dropping physical-layout information so malformed element encodings and nonzero padding cannot
+    // Validate before dropping physical-layout information so malformed element encodings and non-zero padding cannot
     // be hidden by the logical projection.
     addressing.validate_storage_bytes(bytes)?;
     if addressing.is_dense_row_major() {
@@ -2942,7 +3047,7 @@ mod tests {
         assert_eq!(Complex::<f32>::from_real(2.5), Ok(Complex::new(2.5, 0.0)));
         assert_eq!(Complex::<f64>::from_signed(-3), Ok(Complex::new(-3.0, 0.0)));
 
-        // Boolean destinations test for a nonzero value, so even NaN converts to `true` because it is not zero.
+        // Boolean destinations test for a non-zero value, so even NaN converts to `true` because it is not zero.
         assert_eq!(bool::from_signed(-5), Ok(true));
         assert_eq!(bool::from_unsigned(0), Ok(false));
         assert_eq!(bool::from_real(0.5), Ok(true));
@@ -3528,14 +3633,27 @@ mod tests {
     }
 
     #[test]
-    fn test_floating_point_array_element_pow() {
+    fn test_floating_point_array_element_pow() -> Result<(), ProgramError> {
         assert_eq!(FloatingPointArrayElement::pow(2.0f64, 3.0), Ok(8.0));
         assert_eq!(FloatingPointArrayElement::pow(-2.0f32, 3.0), Ok(-8.0));
         assert_eq!(FloatingPointArrayElement::pow(0.0f64, -1.0), Ok(f64::INFINITY));
-        assert!(FloatingPointArrayElement::pow(-1.0f64, 0.5).unwrap().is_nan());
-        let result = FloatingPointArrayElement::pow(Complex::new(-1.0f64, 0.0), Complex::new(0.5, 0.0)).unwrap();
+        assert!(FloatingPointArrayElement::pow(-1.0f64, 0.5)?.is_nan());
+        let result = FloatingPointArrayElement::pow(Complex::new(-1.0f64, 0.0), Complex::new(0.5, 0.0))?;
         assert_abs_diff_eq!(result.re, 0.0, epsilon = 1e-15);
         assert_eq!(result.im, 1.0);
+        let below_cut = FloatingPointArrayElement::pow(Complex::new(-1.0f64, -0.0), Complex::new(0.5, 0.0))?;
+        assert_eq!(below_cut.im, -1.0);
+        let pole = FloatingPointArrayElement::pow(Complex::new(0.0f64, -0.0), Complex::new(-1.0, 0.0))?;
+        assert!(pole.re.is_nan() && pole.im.is_nan());
+        let infinity = Complex::new(f64::INFINITY, -0.0);
+        let square = FloatingPointArrayElement::pow(infinity, Complex::new(2.0, 0.0))?;
+        assert_eq!(square.re, f64::INFINITY);
+        assert_eq!(square.im.to_bits(), 0);
+        assert_eq!(FloatingPointArrayElement::pow(infinity, Complex::new(-2.0, 0.0))?, Complex::new(0.0, 0.0));
+        let negative_infinity =
+            FloatingPointArrayElement::pow(Complex::new(f64::NEG_INFINITY, 0.0), Complex::new(2.0, 0.0))?;
+        assert!(negative_infinity.re.is_nan() && negative_infinity.im.is_nan());
+        Ok(())
     }
 
     #[test]
@@ -3749,62 +3867,118 @@ mod tests {
     }
 
     #[test]
-    fn test_floating_point_array_element_exp() {
+    fn test_floating_point_array_element_exp() -> Result<(), ProgramError> {
         assert_eq!(FloatingPointArrayElement::exp(0.0f64), Ok(1.0));
         assert_eq!(FloatingPointArrayElement::exp(f16::ZERO), Ok(f16::ONE));
-        assert_eq!(FloatingPointArrayElement::exp(f4e2m1fn::one().unwrap()).unwrap().to_bits(), 0x5);
+        assert_eq!(FloatingPointArrayElement::exp(f4e2m1fn::one()?)?.to_bits(), 0x5);
         assert_eq!(FloatingPointArrayElement::exp(f32::NEG_INFINITY), Ok(0.0));
         assert_eq!(FloatingPointArrayElement::exp(f64::INFINITY), Ok(f64::INFINITY));
-        assert!(FloatingPointArrayElement::exp(f64::NAN).unwrap().is_nan());
+        assert!(FloatingPointArrayElement::exp(f64::NAN)?.is_nan());
         assert_eq!(FloatingPointArrayElement::exp(Complex::new(0.0f32, 0.0)), Ok(Complex::new(1.0, 0.0)));
+        let large = FloatingPointArrayElement::exp(Complex::new(1400.0f64, -1e-300))?;
+        assert_eq!(large.re, f64::INFINITY);
+        assert_relative_eq!(large.im, -1.028_666_660_851_989_3e308, epsilon = 0.0, max_relative = 2e-15);
+        let axis = FloatingPointArrayElement::exp(Complex::new(1000.0f64, -0.0))?;
+        assert_eq!(axis.re, f64::INFINITY);
+        assert_eq!(axis.im.to_bits(), (-0.0f64).to_bits());
+        Ok(())
     }
 
     #[test]
-    fn test_floating_point_array_element_log() {
+    fn test_floating_point_array_element_exp_m1() -> Result<(), ProgramError> {
+        // The real-axis result uses the scalar expm1 rounding and retains the imaginary sign.
+        let axis = FloatingPointArrayElement::exp_m1(Complex::new(-2.8125f64, -0.0))?;
+        assert_eq!(axis.re.to_bits(), (-2.8125f64).exp_m1().to_bits());
+        assert_eq!(axis.im.to_bits(), (-0.0f64).to_bits());
+        let large = FloatingPointArrayElement::exp_m1(Complex::new(710.0f64, 0.75))?;
+        assert_relative_eq!(large.re, 1.634_589_103_522_898_2e308, epsilon = 0.0, max_relative = 2e-15);
+        assert_relative_eq!(large.im, 1.522_777_422_305_086_8e308, epsilon = 0.0, max_relative = 2e-15);
+
+        // A vanishing amplitude has a limit even if its phase is indeterminate.
+        assert_eq!(
+            FloatingPointArrayElement::exp_m1(Complex::new(f64::NEG_INFINITY, f64::NAN))?,
+            Complex::new(-1.0, 0.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_floating_point_array_element_log() -> Result<(), ProgramError> {
         assert_eq!(FloatingPointArrayElement::log(1.0f32), Ok(0.0));
         assert_eq!(FloatingPointArrayElement::log(0.0f64), Ok(f64::NEG_INFINITY));
-        assert!(FloatingPointArrayElement::log(-1.0f64).unwrap().is_nan());
+        assert!(FloatingPointArrayElement::log(-1.0f64)?.is_nan());
         assert_eq!(
             FloatingPointArrayElement::log(Complex::new(-1.0f64, 0.0)),
             Ok(Complex::new(0.0, std::f64::consts::PI)),
         );
+
+        // An unrepresentable modulus still has a finite logarithm, and a displacement from one survives rounding.
+        let maximum = FloatingPointArrayElement::log(Complex::new(f64::MAX, f64::MAX))?;
+        assert_abs_diff_eq!(maximum.re, 710.1292864836639, epsilon = 2e-13);
+        let near_unit = FloatingPointArrayElement::log(Complex::new(1.0f64, 1e-20))?;
+        assert_relative_eq!(near_unit.re, 5e-41, epsilon = 0.0, max_relative = 1e-15);
+        let near_unit = FloatingPointArrayElement::log(Complex::new(0.8f64, 0.6))?;
+        assert_relative_eq!(near_unit.re, 2.2204460492503132e-17, epsilon = 0.0, max_relative = 1e-15);
+        let diagonal = std::f32::consts::FRAC_1_SQRT_2;
+        let near_unit = FloatingPointArrayElement::log(Complex::new(diagonal, diagonal))?;
+        assert_relative_eq!(near_unit.re, -1.711_427_1e-8, epsilon = 0.0, max_relative = f32::EPSILON);
+        let tiny = f64::from_bits(1);
+        let minimum = FloatingPointArrayElement::log(Complex::new(tiny, tiny))?;
+        assert_abs_diff_eq!(minimum.re, -744.0934983311014, epsilon = 2e-13);
+        assert_eq!(minimum.im, std::f64::consts::FRAC_PI_4);
+
         // Numerical conversion represents an unencodable zero output as NaN.
-        assert!(FloatingPointArrayElement::log(f8e8m0fnu::one().unwrap()).unwrap().is_nan());
+        assert!(FloatingPointArrayElement::log(f8e8m0fnu::one()?)?.is_nan());
+        Ok(())
     }
 
     #[test]
-    fn test_floating_point_array_element_ln_1p() {
+    fn test_floating_point_array_element_ln_1p() -> Result<(), ProgramError> {
         // Small arguments retain information that forming 1 + x would lose.
         assert_eq!(FloatingPointArrayElement::ln_1p(1e-20f64), Ok(1e-20));
-        assert_eq!(FloatingPointArrayElement::ln_1p(-0.0f32).unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(FloatingPointArrayElement::ln_1p(-0.0f32)?.to_bits(), (-0.0f32).to_bits());
         assert_eq!(FloatingPointArrayElement::ln_1p(-1.0f64), Ok(f64::NEG_INFINITY));
-        assert!(FloatingPointArrayElement::ln_1p(-2.0f64).unwrap().is_nan());
+        assert!(FloatingPointArrayElement::ln_1p(-2.0f64)?.is_nan());
         assert_eq!(FloatingPointArrayElement::ln_1p(f64::INFINITY), Ok(f64::INFINITY));
+
         // Preserve tiny components and the two sides of the principal branch cut.
-        let output = FloatingPointArrayElement::ln_1p(Complex::new(1e-20f64, 1e-20)).unwrap();
+        let output = FloatingPointArrayElement::ln_1p(Complex::new(1e-20f64, 1e-20))?;
         assert_eq!(output, Complex::new(1e-20, 1e-20));
+        let tiny = f64::from_bits(1);
+        let output = FloatingPointArrayElement::ln_1p(Complex::new(-0.0, -tiny))?;
+        assert_eq!(output.re.to_bits(), 0.0f64.to_bits());
+        assert_eq!(output.im.to_bits(), (-tiny).to_bits());
         assert_eq!(
             FloatingPointArrayElement::ln_1p(Complex::new(-2.0f64, -0.0)),
             Ok(Complex::new(0.0, -std::f64::consts::PI)),
         );
-        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::NAN, 0.0)).unwrap();
+        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::NAN, 0.0))?;
         assert!(output.re.is_nan() && output.im.is_nan());
-        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::INFINITY, f64::NAN)).unwrap();
+        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::INFINITY, f64::NAN))?;
         assert!(output.re.is_nan() && output.im.is_nan());
-        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::MAX, f64::MAX)).unwrap();
+        let output = FloatingPointArrayElement::ln_1p(Complex::new(f64::MAX, f64::MAX))?;
         assert!(output.re.is_finite());
         assert_eq!(output.im, std::f64::consts::FRAC_PI_4);
+
+        // The two leading terms of |1+z|²-1 cancel, leaving a non-zero squared-real correction.
+        let near_circle = FloatingPointArrayElement::ln_1p(Complex::new(-5e-17f64, 1e-8))?;
+        assert_relative_eq!(near_circle.re, 4.3873667468111174e-33, epsilon = 0.0, max_relative = 1e-15);
+        let near_circle = FloatingPointArrayElement::ln_1p(Complex::new(-0.2f64, 0.6))?;
+        assert_relative_eq!(near_circle.re, -2.2204460492503132e-17, epsilon = 0.0, max_relative = 1e-15);
+        let near_cut = FloatingPointArrayElement::ln_1p(Complex::new(-2.0f64, 1e-10))?;
+        assert_relative_eq!(near_cut.re, 5e-21, epsilon = 0.0, max_relative = 1e-15);
+        Ok(())
     }
 
     #[test]
-    fn test_floating_point_array_element_log_add_exp() {
+    fn test_floating_point_array_element_log_add_exp() -> Result<(), ProgramError> {
         assert_eq!(FloatingPointArrayElement::log_add_exp(0.0f64, 0.0), Ok(std::f64::consts::LN_2));
         assert_eq!(FloatingPointArrayElement::log_add_exp(1000.0f64, -1000.0), Ok(1000.0));
         assert_eq!(FloatingPointArrayElement::log_add_exp(f64::INFINITY, f64::INFINITY), Ok(f64::INFINITY));
         assert_eq!(FloatingPointArrayElement::log_add_exp(f64::NEG_INFINITY, f64::NEG_INFINITY), Ok(f64::NEG_INFINITY),);
         assert_eq!(FloatingPointArrayElement::log_add_exp(f32::NEG_INFINITY, 2.0), Ok(2.0));
-        assert!(FloatingPointArrayElement::log_add_exp(f64::NAN, 1.0).unwrap().is_nan());
-        assert!(FloatingPointArrayElement::log_add_exp(1.0f64, f64::NAN).unwrap().is_nan());
+        assert!(FloatingPointArrayElement::log_add_exp(f64::NAN, 1.0)?.is_nan());
+        assert!(FloatingPointArrayElement::log_add_exp(1.0f64, f64::NAN)?.is_nan());
 
         // Narrow formats round the final composition, not its intermediate values.
         assert_eq!(
@@ -3816,34 +3990,42 @@ mod tests {
             Ok(f16::from_f32(-4.3085938)),
         );
 
-        let output = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 4.0), Complex::new(0.0, 4.0)).unwrap();
+        let output = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 4.0), Complex::new(0.0, 4.0))?;
         assert!((output.re - std::f64::consts::LN_2).abs() < 1e-15);
         assert!((output.im - (4.0 - 2.0 * std::f64::consts::PI)).abs() < 1e-15);
 
         // A small correction stays exact, like `ln_1p(exp(-40))` for real inputs.
-        let output =
-            FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 0.0), Complex::new(-40.0, 0.0)).unwrap();
+        let output = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 0.0), Complex::new(-40.0, 0.0))?;
         assert_eq!(output, Complex::new((-40.0f64).exp().ln_1p(), 0.0));
 
         // Phases outside the principal branch are reduced exactly, even for huge arguments.
         let output =
-            FloatingPointArrayElement::log_add_exp(Complex::new(1.0f64, 1e16), Complex::new(f64::NEG_INFINITY, 0.0))
-                .unwrap();
+            FloatingPointArrayElement::log_add_exp(Complex::new(1.0f64, 1e16), Complex::new(f64::NEG_INFINITY, 0.0))?;
         assert_eq!(output, Complex::new(1.0, 1e16f64.sin().atan2(1e16f64.cos())));
 
-        // The shift is real, so neither phase is rounded against the other: `exp(1e16 i)` and `exp(i)` keep their exact
-        // phases, where the lexicographic `max + ln_1p(exp(min - max))` form would subtract `1e16 - 1`, which rounds
-        // to a multiple of two and so shifts the smaller argument's phase by a full radian.
+        // The relative phase retains the smaller angle when the larger one has spacing greater than one radian.
         let (first, second) = (Complex::new(0.0f64, 1e16), Complex::new(-1.0f64, 1.0));
-        let output = FloatingPointArrayElement::log_add_exp(first, second).unwrap();
+        let output = FloatingPointArrayElement::log_add_exp(first, second)?;
         let expected = (first.exp() + second.exp()).ln();
         assert!((output - expected).norm() < 1e-15, "expected {expected} but got {output}");
-        let output =
-            FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 1e-20), Complex::new(0.0, 1e-20)).unwrap();
+        let output = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 1e-20), Complex::new(0.0, 1e-20))?;
         assert_eq!(output.im, 1e-20);
-        let output =
-            FloatingPointArrayElement::log_add_exp(Complex::new(f64::MAX, 0.0), Complex::new(f64::MAX, 0.0)).unwrap();
+        let output = FloatingPointArrayElement::log_add_exp(Complex::new(f64::MAX, 0.0), Complex::new(f64::MAX, 0.0))?;
         assert_eq!(output, Complex::new(f64::MAX, 0.0));
+
+        // Equal magnitudes separated by the floating-point approximation to π leave a small finite residual.
+        let pi = std::f64::consts::PI;
+        let output = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 1.0), Complex::new(0.0, 1.0 + pi))?;
+        assert_abs_diff_eq!(output.re, (2.0 * (0.5 * pi).cos()).ln(), epsilon = 1e-14);
+        assert_abs_diff_eq!(output.im, 1.0 + 0.5 * pi, epsilon = 1e-15);
+        let tail = FloatingPointArrayElement::log_add_exp(Complex::new(0.0f64, 0.0), Complex::new(-720.0, 0.0))?;
+        assert_eq!(tail, Complex::new(f64::from_bits(0x0000_0009_93b4_dc95), 0.0));
+        let tail = FloatingPointArrayElement::log_add_exp(
+            Complex::new(f32::from_bits(0x8008_ec29), 0.0),
+            Complex::new(-90.0, 0.0),
+        )?;
+        assert_eq!(tail, Complex::new(f32::from_bits(0x8000_0001), 0.0));
+        Ok(())
     }
 
     #[test]
@@ -3896,13 +4078,20 @@ mod tests {
     }
 
     #[test]
-    fn test_real_floating_point_array_element_erf() {
+    fn test_real_floating_point_array_element_erf() -> Result<(), ProgramError> {
         // Fixed points, non-finite values, and signed zero retain their scalar semantics.
         assert_eq!(RealFloatingPointArrayElement::erf(0.0f64), Ok(0.0));
-        assert_eq!(RealFloatingPointArrayElement::erf(-0.0f64).unwrap().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(RealFloatingPointArrayElement::erf(-0.0f64)?.to_bits(), (-0.0f64).to_bits());
         assert_eq!(RealFloatingPointArrayElement::erf(f64::INFINITY), Ok(1.0));
         assert_eq!(RealFloatingPointArrayElement::erf(f64::NEG_INFINITY), Ok(-1.0));
-        assert!(RealFloatingPointArrayElement::erf(f64::NAN).unwrap().is_nan());
+        assert!(RealFloatingPointArrayElement::erf(f64::NAN)?.is_nan());
+
+        // The tiny correction can round a subnormal up on either sign, including at the first normal exponent.
+        assert_eq!(RealFloatingPointArrayElement::erf(f64::from_bits(4))?.to_bits(), 5);
+        let negative = f64::from_bits(0x8004_83c0_2b11_ee56);
+        assert_eq!(RealFloatingPointArrayElement::erf(negative)?.to_bits(), 0x8005_181f_fda2_f99f);
+        let largest_subnormal = f64::from_bits(0x000f_ffff_ffff_ffff);
+        assert_eq!(RealFloatingPointArrayElement::erf(largest_subnormal)?.to_bits(), 0x0012_0dd7_5042_9b6c);
 
         // Known values cover the small series, both central rational approximations, both complementary tail
         // intervals, and saturation. The tiny input uses an exact rounded expectation rather than absolute tolerance.
@@ -3915,6 +4104,7 @@ mod tests {
         assert_eq!(RealFloatingPointArrayElement::erf(6.5f64), Ok(1.0));
         assert_eq!(RealFloatingPointArrayElement::erf(-6.5f64), Ok(-1.0));
         assert_eq!(RealFloatingPointArrayElement::erf(-1.0f32), Ok(-0.8427008));
+        Ok(())
     }
 
     #[test]

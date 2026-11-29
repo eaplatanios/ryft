@@ -2055,6 +2055,7 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
+    use crate::Error;
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference, ArrayReferenceTransform,
         ArraySliceAxis, ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, LogicalMesh,
@@ -6376,25 +6377,24 @@ mod tests {
     }
 
     #[test]
-    fn test_composite_with_broadcast_sensitive_batching_manual_variation() {
+    fn test_composite_with_broadcast_sensitive_batching_manual_variation() -> Result<(), Error> {
         // Inside a manual region, the batching rule derived for the JVP of `(x, y) ↦ x + y` stages every value that
         // it creates with the manual variation of the values that it combines. With `x` mapped and varying over the
         // manual axis `m`, and `y` replicated and invariant with a mapped tangent `ẏ`, the derivative of the rule
         // carries the transition of `y` into `ẏ` and the diagonal creates its integer indices with that variation,
         // so the contribution of `ẋ` and the contribution of `ẏ` that the rule adds have the same variation.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual)?])?;
         let placed = |data_type: DataType, dimensions: &[usize], varying: bool| {
             let sharding = Sharding::replicated(mesh.clone(), dimensions.len());
-            let sharding = if varying { sharding.with_varying_manual_axes(["m"]).unwrap() } else { sharding };
-            ArrayType::new_static(data_type, dimensions.to_vec()).with_sharding(sharding).unwrap()
+            let sharding = if varying { sharding.with_varying_manual_axes(["m"])? } else { sharding };
+            ArrayType::new_static(data_type, dimensions.to_vec()).with_sharding(sharding)
         };
-        let varying_scalar = placed(DataType::F64, &[], true);
-        let invariant_scalar = placed(DataType::F64, &[], false);
-        let varying_vector = placed(DataType::F64, &[3], true);
-        let invariant_vector = placed(DataType::F64, &[3], false);
-        let varying_matrix = placed(DataType::F64, &[3, 3], true);
-        let varying_indices = placed(DataType::I64, &[3, 1], true);
-        let varying_matrix_sharding = varying_matrix.sharding().unwrap();
+        let varying_scalar = placed(DataType::F64, &[], true)?;
+        let invariant_scalar = placed(DataType::F64, &[], false)?;
+        let varying_vector = placed(DataType::F64, &[3], true)?;
+        let invariant_vector = placed(DataType::F64, &[3], false)?;
+        let varying_matrix = placed(DataType::F64, &[3, 3], true)?;
+        let varying_indices = placed(DataType::I64, &[3, 1], true)?;
         let named_axes =
             vec![("m".to_string(), NamedAxis::Mesh { mesh, axis: 0, size: 2, checks_manual_variation: true })];
         let function = composite(|(x, y): (ArrayTracer, ArrayTracer)| Ok(x + y)).with_broadcast_sensitive_batching(
@@ -6408,20 +6408,19 @@ mod tests {
             |inputs| function.call(inputs),
             (varying_scalar.clone(), invariant_scalar.clone()),
             named_axes,
-        )
-        .unwrap();
+        )?;
         let (mapped, replicated) = (BatchAxis::new(0), BatchAxis::replicated());
         let (batched, output_axes) = program
             .into_flat_program()
             .jvp()
-            .unwrap()
+            .map_err(ProgramError::from)?
             .batched(
                 3,
                 ShardingDimension::Replicated,
                 &[mapped, replicated, mapped, mapped],
                 ProgramBatchingOutputAxesPolicy::Natural,
             )
-            .unwrap()
+            .map_err(ProgramError::from)?
             .into_parts();
         assert_eq!(output_axes, vec![mapped; 2]);
         assert_eq!(
@@ -6443,23 +6442,23 @@ mod tests {
                                 output_type={varying_matrix},
                                 output_axes=[0],
                             ] %6
-                            %8:{varying_matrix} = reshard [sharding={varying_matrix_sharding}] %7
-                            %9:{varying_indices} = iota [
+                            %8:{varying_indices} = iota [
                                 type={varying_indices},
                                 dimension=0,
                             ]
-                            %10:{varying_vector} = gather [
+                            %9:{varying_vector} = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %8 %9
-                            %11:{varying_vector} = add %2 %10
-                        in (%5, %11)
+                            ] %7 %8
+                            %10:{varying_vector} = add %2 %9
+                        in (%5, %10)
                     }},
                 ]
                 in (%4, %5)
             "}
             .trim_end(),
         );
+        Ok(())
     }
 
     #[test]

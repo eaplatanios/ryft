@@ -327,13 +327,12 @@ define_elementwise_operation!(
     /// Output overflow still follows the element format's numerical conversion rules.
     ///
     /// Real inputs use `max(a, b) + ln_1p(exp(-abs(a - b)))`. Equal-sign infinities return that infinity, mixed
-    /// infinities return positive infinity, and NaNs propagate. Half-precision and smaller formats use `f32`
-    /// intermediates and round only the final output back to their element type.
+    /// infinities return positive infinity, and NaNs propagate. BF16 uses `f64` intermediates to preserve subnormal
+    /// tails. Other formats narrower than `f32` use `f32` and round the final output back to their element type.
     ///
-    /// Complex inputs factor out the input `p` with the larger real component, as `p + ln_1p(exp(q - p))`, which keeps
-    /// small corrections exact, and form the ratio `exp(q - p)` by rotating by `p`'s phase rather than by subtracting
-    /// the imaginary components from each other, which keeps both phases exact even when their magnitudes differ
-    /// widely. The imaginary output lies in `[-π, π]`, reduced through `atan2` when it leaves that range. This selects
+    /// Complex inputs factor out the input `p` with the larger real component, as `p + ln_1p(exp(q - p))`, to retain
+    /// small corrections. A compensated half-phase difference preserves widely separated phases and resolves nearly
+    /// opposite exponentials. The imaginary output lies in `[-π, π]`, reduced through `atan2` when needed. This selects
     /// a principal logarithm branch; derivatives apply away from its cut, and their weights avoid subtracting
     /// imaginary components too. Inputs that carry partial sums are rejected, and reduced-axis markers must agree.
     LogAddExpOperation,
@@ -364,12 +363,7 @@ impl_differentiable_operation! {
             + ElementwiseDerivativeAlignment<C::Type>,
     {
         |_operation, context, _driver, inputs| {
-            // The partial derivative with respect to each input is the softmax weight `exp(x - log_add_exp(a, b))`, and
-            // so the tangent is `w_a · da + w_b · db`. Both weights are formed against the shared primal output, which
-            // is therefore computed once. Following JAX's `_logaddexp_jvp`, every input and the primal output pass
-            // through a `replace_infinity` guard that rewrites *positive* infinity to zero before the subtraction, so
-            // that a `+∞` input yields the finite weights `exp(a)` and `1` rather than `exp(∞ - ∞) = NaN`. Negative
-            // infinity is deliberately left in place, which is what makes the `(-∞, -∞)` tangent NaN.
+            // The tangent is the sum of the input tangents weighted by exp(x) / (exp(a) + exp(b)).
             check_count!("input", inputs, 2, ProgramError);
             let left = &inputs[0];
             let right = &inputs[1];
@@ -395,38 +389,47 @@ impl_differentiable_operation! {
             let output_primal = primal;
             let primal = context.primal_to_tangent(output_primal.clone())?;
 
-            // As with unary derivatives, evaluate coefficients in the differential representation
-            // instead of converting an already rounded output from a narrower primal format.
-            let aligned_primal = if output_primal.r#type().as_ref() == &target {
-                primal.align_tangent(&target, &primal)?
-            } else {
-                let left = context.primal_to_tangent(left.primal().clone())?.align_tangent(&target, &primal)?;
-                let right = context.primal_to_tangent(right.primal().clone())?.align_tangent(&target, &primal)?;
-                left.log_add_exp(&right)?
-            };
-
-            // Inspect the real component for complex values. Positive infinity is detected without any constant,
-            // because `x · 0` is NaN exactly when `x` is infinite or NaN, and `x > 0` then keeps only positive
-            // infinity. Formats without infinities never produce a NaN there (a saturated finite maximum times zero is
-            // zero), so their representable maximum is never mistaken for positive infinity. Building no constants also
-            // keeps the rule free of shape-typed fills, which cannot replicate a scalar into a dynamic axis.
+            let left_input = context.primal_to_tangent(left.primal().clone())?.align_tangent(&target, &primal)?;
+            let right_input = context.primal_to_tangent(right.primal().clone())?.align_tangent(&target, &primal)?;
             let real = |value: &C::Value| {
                 if target.is_complex() { value.real() } else { Ok(value.clone()) }
             };
-            let real_output = real(&aligned_primal)?;
+
+            // The weights are invariant to a common real offset. Subtract the larger real component before computing
+            // the normalization so an input as large as 2^25 in F32 can still retain the ln(2) correction. When the
+            // difference is nonfinite, use the original inputs to preserve the exceptional-value conventions below.
+            let left_real = real(&left_input)?;
+            let right_real = real(&right_input)?;
+            let zero = left_real.zero_like()?;
+            let difference = left_real.sub(&right_real)?;
+            let is_finite = difference.mul(&zero)?.compare(&zero, ComparisonDirection::Equal)?;
+            let maximum = left_real.compare(&right_real, ComparisonDirection::GreaterThanOrEqual)?
+                .select(&left_real, &right_real)?;
+            let shift = is_finite.select(&maximum, &zero)?;
+            let shift = if target.is_complex() { shift.complex(&zero)? } else { shift };
+            let left_input = left_input.sub(&shift)?;
+            let right_input = right_input.sub(&shift)?;
+            let normalization = left_input.log_add_exp(&right_input)?;
+
+            // Following JAX, replace positive infinity in each input and in the normalization with zero. In particular,
+            // a finite input paired with positive infinity has weight exp(input). The product `x · 0` is NaN exactly
+            // when `x` is infinite or NaN, and `x > 0` then keeps only positive infinity. Formats without infinities
+            // never produce a NaN there (a saturated finite maximum times zero is zero), so their representable maximum
+            // is never mistaken for positive infinity. Building no constants also keeps the rule free of shape-typed
+            // fills, which cannot replicate a scalar into a dynamic axis.
+            let real_output = real(&normalization)?;
             let replace_infinity = |value: C::Value, component: C::Value| -> Result<C::Value, DifferentiationError> {
-                let zero = component.zero_like()?;
                 let product = component.mul(&zero)?;
                 let is_non_finite = product.compare(&product, ComparisonDirection::NotEqual)?;
                 let is_positive = component.compare(&zero, ComparisonDirection::GreaterThan)?;
                 let is_positive_infinity = is_non_finite.and(&is_positive)?;
 
                 // A real value is its own component, so the zero it is compared against also replaces it.
-                let replacement = if target.is_complex() { value.zero_like()? } else { zero };
+                let replacement = if target.is_complex() { value.zero_like()? } else { zero.clone() };
                 Ok(is_positive_infinity.select(&replacement, &value)?)
             };
 
-            let output_exponent = replace_infinity(aligned_primal, real_output)?;
+            let output_exponent = replace_infinity(normalization, real_output)?;
 
             // Subtracting a complex output from a complex input also subtracts their imaginary components, which
             // loses the input's phase when the two differ widely in magnitude. Complex weights therefore split the
@@ -442,36 +445,26 @@ impl_differentiable_operation! {
                 (output_exponent, None)
             };
 
-            let weight = |input: C::Value| -> Result<C::Value, DifferentiationError> {
+            let term = |input: C::Value, tangent: Option<&C::Value>| -> Result<Option<C::Value>, DifferentiationError> {
+                let Some(tangent) = tangent else { return Ok(None) };
+                let component = real(&input)?;
+                let input = replace_infinity(input, component)?;
                 let weight = input.sub(&output_exponent)?.exp()?;
-                Ok(match &output_phase {
+                let weight = match &output_phase {
                     Some(phase) => weight.mul(phase)?,
-                    None => weight,
-                })
+                    None => {
+                        // Finite-only float8 formats encode a negative overflow in the subtraction as NaN.
+                        // Its exponential rounds to zero. Unordered inputs still propagate an actual NaN.
+                        let negative = input.compare(&output_exponent, ComparisonDirection::LessThan)?;
+                        let overflow = weight.compare(&weight, ComparisonDirection::NotEqual)?.and(&negative)?;
+                        overflow.select(&zero, &weight)?
+                    }
+                };
+                Ok(Some(weight.mul(&tangent.align_tangent(&target, &primal)?)?))
             };
 
-            let left_term = left
-                .tangent()
-                .as_value()
-                .map(|tangent| {
-                    let input = context.primal_to_tangent(left.primal().clone())?.align_tangent(&target, &primal)?;
-                    let component = real(&input)?;
-                    let input = replace_infinity(input, component)?;
-                    Ok::<_, DifferentiationError>(weight(input)?.mul(&tangent.align_tangent(&target, &primal)?)?)
-                })
-                .transpose()?;
-
-            let right_term = right
-                .tangent()
-                .as_value()
-                .map(|tangent| {
-                    let input = context.primal_to_tangent(right.primal().clone())?.align_tangent(&target, &primal)?;
-                    let component = real(&input)?;
-                    let input = replace_infinity(input, component)?;
-                    Ok::<_, DifferentiationError>(weight(input)?.mul(&tangent.align_tangent(&target, &primal)?)?)
-                })
-                .transpose()?;
-
+            let left_term = term(left_input, left.tangent().as_value())?;
+            let right_term = term(right_input, right.tangent().as_value())?;
             let tangent = match (left_term, right_term) {
                 (Some(left), Some(right)) => MaybeZero::Value(left.add(&right)?),
                 (Some(value), None) | (None, Some(value)) => MaybeZero::Value(value),
@@ -1563,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn test_log_add_exp_differentiation() {
+    fn test_log_add_exp_differentiation() -> Result<(), DifferentiationError> {
         // The tangent is the softmax-weighted combination of the input tangents.
         let (left, right) = (0.7f64, -0.3f64);
         let (left_tangent, right_tangent) = (0.4f64, -0.2f64);
@@ -1573,136 +1566,169 @@ mod tests {
             @approx(step = 1e-6, epsilon = 1e-6),
             operation = LogAddExpOperation::new(),
             cases = [{
-                primals = [Array::scalar(left).unwrap(), Array::scalar(right).unwrap()],
-                tangents = [Array::scalar(left_tangent).unwrap(), Array::scalar(right_tangent).unwrap()],
-                primal_outputs = [Array::scalar(output).unwrap()],
-                tangent_outputs = [Array::scalar(tangent).unwrap()],
+                primals = [Array::scalar(left)?, Array::scalar(right)?],
+                tangents = [Array::scalar(left_tangent)?, Array::scalar(right_tangent)?],
+                primal_outputs = [Array::scalar(output)?],
+                tangent_outputs = [Array::scalar(tangent)?],
                 jvp = indoc! {"
                     lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
                     let %4:f64[] = log_add_exp %0 %1
                         %5:f64[] = zero [type=f64[]]
-                        %6:f64[] = mul %4 %5
-                        %7:bool[] = compare [direction=NotEqual] %6 %6
-                        %8:bool[] = compare [direction=GreaterThan] %4 %5
-                        %9:bool[] = and %7 %8
-                        %10:f64[] = select %9 %5 %4
-                        %11:f64[] = zero [type=f64[]]
-                        %12:f64[] = mul %0 %11
-                        %13:bool[] = compare [direction=NotEqual] %12 %12
-                        %14:bool[] = compare [direction=GreaterThan] %0 %11
-                        %15:bool[] = and %13 %14
-                        %16:f64[] = select %15 %11 %0
-                        %17:f64[] = sub %16 %10
-                        %18:f64[] = exp %17
-                        %19:f64[] = mul %18 %2
-                        %20:f64[] = zero [type=f64[]]
-                        %21:f64[] = mul %1 %20
-                        %22:bool[] = compare [direction=NotEqual] %21 %21
-                        %23:bool[] = compare [direction=GreaterThan] %1 %20
-                        %24:bool[] = and %22 %23
-                        %25:f64[] = select %24 %20 %1
-                        %26:f64[] = sub %25 %10
-                        %27:f64[] = exp %26
-                        %28:f64[] = mul %27 %3
-                        %29:f64[] = add %19 %28
-                    in (%4, %29)
+                        %6:f64[] = sub %0 %1
+                        %7:f64[] = mul %6 %5
+                        %8:bool[] = compare [direction=Equal] %7 %5
+                        %9:bool[] = compare [direction=GreaterThanOrEqual] %0 %1
+                        %10:f64[] = select %9 %0 %1
+                        %11:f64[] = select %8 %10 %5
+                        %12:f64[] = sub %0 %11
+                        %13:f64[] = sub %1 %11
+                        %14:f64[] = log_add_exp %12 %13
+                        %15:f64[] = mul %14 %5
+                        %16:bool[] = compare [direction=NotEqual] %15 %15
+                        %17:bool[] = compare [direction=GreaterThan] %14 %5
+                        %18:bool[] = and %16 %17
+                        %19:f64[] = select %18 %5 %14
+                        %20:f64[] = mul %12 %5
+                        %21:bool[] = compare [direction=NotEqual] %20 %20
+                        %22:bool[] = compare [direction=GreaterThan] %12 %5
+                        %23:bool[] = and %21 %22
+                        %24:f64[] = select %23 %5 %12
+                        %25:f64[] = sub %24 %19
+                        %26:f64[] = exp %25
+                        %27:bool[] = compare [direction=LessThan] %24 %19
+                        %28:bool[] = compare [direction=NotEqual] %26 %26
+                        %29:bool[] = and %28 %27
+                        %30:f64[] = select %29 %5 %26
+                        %31:f64[] = mul %30 %2
+                        %32:f64[] = mul %13 %5
+                        %33:bool[] = compare [direction=NotEqual] %32 %32
+                        %34:bool[] = compare [direction=GreaterThan] %13 %5
+                        %35:bool[] = and %33 %34
+                        %36:f64[] = select %35 %5 %13
+                        %37:f64[] = sub %36 %19
+                        %38:f64[] = exp %37
+                        %39:bool[] = compare [direction=LessThan] %36 %19
+                        %40:bool[] = compare [direction=NotEqual] %38 %38
+                        %41:bool[] = and %40 %39
+                        %42:f64[] = select %41 %5 %38
+                        %43:f64[] = mul %42 %3
+                        %44:f64[] = add %31 %43
+                    in (%4, %44)
                 "},
             }],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_log_add_exp_differentiation_exceptional_tangents() {
+    fn test_log_add_exp_differentiation_large_common_offset() -> Result<(), DifferentiationError> {
+        // The primal rounds to the common input, but each partial derivative remains one half.
+        let input = Array::scalar(-1e20f64)?;
+        assert_eq!(
+            differentiate_at((input.clone(), input)).gradient(|(left, right)| left.log_add_exp(&right)),
+            Ok((Array::scalar(0.5f64)?, Array::scalar(0.5f64)?)),
+        );
+
+        // This one-unit difference remains representable even though the correction to the larger input does not.
+        let left = Array::scalar(16_777_216.0f32)?;
+        let right = Array::scalar(16_777_215.0f32)?;
+        let (left_weight, right_weight) =
+            differentiate_at((left, right)).gradient(|(left, right)| left.log_add_exp(&right))?;
+        assert_abs_diff_eq!(left_weight.elements::<f32>()?[0], 0.7310586, epsilon = f32::EPSILON);
+        assert_abs_diff_eq!(right_weight.elements::<f32>()?[0], 0.26894143, epsilon = f32::EPSILON);
+        Ok(())
+    }
+
+    #[test]
+    fn test_log_add_exp_differentiation_exceptional_tangents() -> Result<(), DifferentiationError> {
         // These results are conventions of the differentiation rule rather than mathematical extensions of the
         // primal, so they are pinned exactly. They follow from replacing only *positive* infinity with zero before
         // the weight subtraction, exactly as JAX's `_logaddexp_jvp` does.
-        let tangents = (Array::scalar(2.0).unwrap(), Array::scalar(3.0).unwrap());
+        let tangents = (Array::scalar(2.0)?, Array::scalar(3.0)?);
 
         // Both weights become `exp(0 - 0) = 1`, so the tangents simply add.
         assert_eq!(
-            differentiate_at((Array::scalar(f64::INFINITY).unwrap(), Array::scalar(f64::INFINITY).unwrap()))
+            differentiate_at((Array::scalar(f64::INFINITY)?, Array::scalar(f64::INFINITY)?))
                 .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))
                 .map(|(_, tangent)| tangent),
-            Ok(Array::scalar(5.0).unwrap()),
+            Ok(Array::scalar(5.0)?),
         );
 
         // Negative infinity is not replaced, so both weights are `exp(-∞ - -∞) = exp(NaN)`.
-        let (_, tangent) =
-            differentiate_at((Array::scalar(f64::NEG_INFINITY).unwrap(), Array::scalar(f64::NEG_INFINITY).unwrap()))
-                .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))
-                .unwrap();
-        assert!(tangent.elements::<f64>().unwrap()[0].is_nan());
+        let (_, tangent) = differentiate_at((Array::scalar(f64::NEG_INFINITY)?, Array::scalar(f64::NEG_INFINITY)?))
+            .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))?;
+        assert!(tangent.elements::<f64>()?[0].is_nan());
 
         // The replaced `+∞` output makes the finite input's weight `exp(a)` instead of zero.
         assert_eq!(
-            differentiate_at((Array::scalar(1.0).unwrap(), Array::scalar(f64::INFINITY).unwrap()))
+            differentiate_at((Array::scalar(1.0)?, Array::scalar(f64::INFINITY)?))
                 .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))
                 .map(|(_, tangent)| tangent),
-            Ok(Array::scalar(1.0f64.exp() * 2.0 + 3.0).unwrap()),
+            Ok(Array::scalar(1.0f64.exp() * 2.0 + 3.0)?),
         );
 
         // A `-∞` input contributes nothing, so the finite input carries the whole tangent.
         assert_eq!(
-            differentiate_at((Array::scalar(1.0).unwrap(), Array::scalar(f64::NEG_INFINITY).unwrap()))
+            differentiate_at((Array::scalar(1.0)?, Array::scalar(f64::NEG_INFINITY)?))
                 .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))
                 .map(|(_, tangent)| tangent),
-            Ok(Array::scalar(2.0).unwrap()),
+            Ok(Array::scalar(2.0)?),
         );
 
         // A NaN input propagates through both the primal and the weights, whichever side it is on.
-        let (_, tangent) = differentiate_at((Array::scalar(f64::NAN).unwrap(), Array::scalar(1.0).unwrap()))
-            .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))
-            .unwrap();
-        assert!(tangent.elements::<f64>().unwrap()[0].is_nan());
-        let (_, tangent) = differentiate_at((Array::scalar(1.0).unwrap(), Array::scalar(f64::NAN).unwrap()))
-            .jvp(tangents, |(left, right)| left.log_add_exp(&right))
-            .unwrap();
-        assert!(tangent.elements::<f64>().unwrap()[0].is_nan());
+        let (_, tangent) = differentiate_at((Array::scalar(f64::NAN)?, Array::scalar(1.0)?))
+            .jvp(tangents.clone(), |(left, right)| left.log_add_exp(&right))?;
+        assert!(tangent.elements::<f64>()?[0].is_nan());
+        let (_, tangent) = differentiate_at((Array::scalar(1.0)?, Array::scalar(f64::NAN)?))
+            .jvp(tangents, |(left, right)| left.log_add_exp(&right))?;
+        assert!(tangent.elements::<f64>()?[0].is_nan());
+        Ok(())
     }
 
     #[test]
-    fn test_log_add_exp_differentiation_finite_maximum() {
+    fn test_log_add_exp_differentiation_finite_maximum() -> Result<(), DifferentiationError> {
         // Infinity literals saturate in this format, so its finite maximum must retain the finite-input derivative.
-        let left = Array::scalar(f4e2m1fn::from_f64(6.0).unwrap()).unwrap();
-        let right = Array::scalar(f4e2m1fn::from_f64(0.0).unwrap()).unwrap();
-        let tangent = Array::scalar(f4e2m1fn::from_f64(1.0).unwrap()).unwrap();
+        let left = Array::scalar(f4e2m1fn::from_f64(6.0)?)?;
+        let right = Array::scalar(f4e2m1fn::from_f64(0.0)?)?;
+        let tangent = Array::scalar(f4e2m1fn::from_f64(1.0)?)?;
         assert_eq!(
             differentiate_at((left.clone(), right.clone()))
                 .jvp((right.clone(), tangent), |(left, right)| left.log_add_exp(&right)),
             Ok((left, right)),
         );
+
+        // The difference of opposite extrema overflows to NaN in F8E4M3FN, but their weights round to zero and one.
+        assert_eq!(
+            differentiate_at((Array::scalar(f8e4m3fn::MIN)?, Array::scalar(f8e4m3fn::MAX)?))
+                .gradient(|(left, right)| left.log_add_exp(&right)),
+            Ok((Array::scalar(f8e4m3fn::from_f64(0.0)?)?, Array::scalar(f8e4m3fn::from_f64(1.0)?)?)),
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_log_add_exp_differentiation_low_precision_uses_widened_tangents() {
+    fn test_log_add_exp_differentiation_low_precision_uses_widened_tangents() -> Result<(), DifferentiationError> {
         // The tangent of the left input is weighted by `exp(a - log_add_exp(a, b)) = 1 / (1 + exp(b - a))`,
         // evaluated in the widened `f32` representation.
-        let left = Array::scalar(f8e8m0fnu::from_f64(1.0).unwrap()).unwrap();
-        let right = Array::scalar(f8e8m0fnu::from_f64(0.5).unwrap()).unwrap();
+        let left = Array::scalar(f8e8m0fnu::from_f64(1.0)?)?;
+        let right = Array::scalar(f8e8m0fnu::from_f64(0.5)?)?;
         let (output, tangent) = differentiate_at((left.clone(), right))
-            .jvp((Array::scalar(1.0f32).unwrap(), Array::scalar(0.0f32).unwrap()), |(left, right)| {
-                left.log_add_exp(&right)
-            })
-            .unwrap();
+            .jvp((Array::scalar(1.0f32)?, Array::scalar(0.0f32)?), |(left, right)| left.log_add_exp(&right))?;
         assert_eq!(output, left);
-        assert_abs_diff_eq!(tangent.elements::<f32>().unwrap()[0], 1.0 / (1.0 + (-0.5f32).exp()), epsilon = 1e-7);
+        assert_abs_diff_eq!(tangent.elements::<f32>()?[0], 1.0 / (1.0 + (-0.5f32).exp()), epsilon = 1e-7);
+        Ok(())
     }
 
     #[test]
-    fn test_log_add_exp_differentiation_complex() {
-        // Equal complex inputs have two coefficients of one half, away from the principal branch cut.
-        let input = Array::scalar(ComplexNumber::new(1.0f64, 0.5)).unwrap();
-        let zero = Array::scalar(ComplexNumber::new(0.0f64, 0.0)).unwrap();
-        let two = Array::scalar(ComplexNumber::new(2.0f64, 0.0)).unwrap();
-        let (output, tangent) = differentiate_at((input.clone(), input))
-            .jvp((two, zero), |(left, right)| left.log_add_exp(&right))
-            .unwrap();
-        assert_abs_diff_eq!(
-            output,
-            Array::scalar(ComplexNumber::new(1.0 + std::f64::consts::LN_2, 0.5)).unwrap(),
-            epsilon = 1e-15,
-        );
-        assert_abs_diff_eq!(tangent, Array::scalar(ComplexNumber::new(1.0, 0.0)).unwrap(), epsilon = 1e-15);
+    fn test_log_add_exp_differentiation_complex() -> Result<(), DifferentiationError> {
+        // Equal complex inputs each have weight one half, even when the real component absorbs the ln(2) correction.
+        let input = Array::scalar(ComplexNumber::new(1e20f64, 0.5))?;
+        let zero = Array::scalar(ComplexNumber::new(0.0f64, 0.0))?;
+        let two = Array::scalar(ComplexNumber::new(2.0f64, 0.0))?;
+        let (output, tangent) =
+            differentiate_at((input.clone(), input)).jvp((two, zero), |(left, right)| left.log_add_exp(&right))?;
+        assert_abs_diff_eq!(output, Array::scalar(ComplexNumber::new(1e20f64, 0.5))?, epsilon = 1e-15);
+        assert_abs_diff_eq!(tangent, Array::scalar(ComplexNumber::new(1.0, 0.0))?, epsilon = 1e-15);
 
         // Inputs whose imaginary components differ widely in magnitude keep both phases in the output and in the
         // coefficients, which are the softmax weights of their exponentials. Subtracting `1e16` from `1` would round
@@ -1710,17 +1736,13 @@ mod tests {
         let first = ComplexNumber::new(0.0f64, 1e16);
         let second = ComplexNumber::new(-1.0f64, 1.0);
         let total = first.exp() + second.exp();
-        let (output, tangent) = differentiate_at((Array::scalar(first).unwrap(), Array::scalar(second).unwrap()))
-            .jvp(
-                (
-                    Array::scalar(ComplexNumber::new(0.0f64, 0.0)).unwrap(),
-                    Array::scalar(ComplexNumber::new(1.0, 0.0)).unwrap(),
-                ),
-                |(left, right)| left.log_add_exp(&right),
-            )
-            .unwrap();
-        assert_abs_diff_eq!(output, Array::scalar(total.ln()).unwrap(), epsilon = 1e-15);
-        assert_abs_diff_eq!(tangent, Array::scalar(second.exp() / total).unwrap(), epsilon = 1e-15);
+        let (output, tangent) = differentiate_at((Array::scalar(first)?, Array::scalar(second)?)).jvp(
+            (Array::scalar(ComplexNumber::new(0.0f64, 0.0))?, Array::scalar(ComplexNumber::new(1.0, 0.0))?),
+            |(left, right)| left.log_add_exp(&right),
+        )?;
+        assert_abs_diff_eq!(output, Array::scalar(total.ln())?, epsilon = 1e-15);
+        assert_abs_diff_eq!(tangent, Array::scalar(second.exp() / total)?, epsilon = 1e-15);
+        Ok(())
     }
 
     #[test]
@@ -2038,19 +2060,22 @@ mod tests {
     }
 
     #[test]
-    fn test_array_logistic_complex() {
+    fn test_array_logistic_complex() -> Result<(), ProgramError> {
         // Complex inputs compute the analytic continuation `1 / (1 + e^{-z})`.
         let input = ComplexNumber::new(0.7f64, -0.3);
         let expected = ComplexNumber::new(1.0, 0.0) / (ComplexNumber::new(1.0, 0.0) + (-input).exp());
-        assert_abs_diff_eq!(
-            Array::scalar(input).unwrap().logistic().unwrap(),
-            Array::scalar(expected).unwrap(),
-            epsilon = 1e-12,
-        );
+        assert_abs_diff_eq!(Array::scalar(input)?.logistic()?, Array::scalar(expected)?, epsilon = 1e-12,);
         assert_eq!(
-            Array::scalar(ComplexNumber::new(-1000.0f64, 0.0)).unwrap().logistic(),
-            Ok(Array::scalar(ComplexNumber::new(0.0f64, 0.0)).unwrap()),
+            Array::scalar(ComplexNumber::new(-1000.0f64, 0.0))?.logistic(),
+            Ok(Array::scalar(ComplexNumber::new(0.0f64, 0.0))?),
         );
+
+        // On the imaginary axis the real part is exactly one half, including next to a pole where cos(y) rounds to -1.
+        let phase = std::f64::consts::PI;
+        let value = Array::scalar(ComplexNumber::new(0.0, phase))?.logistic()?.elements::<ComplexNumber<f64>>()?[0];
+        assert_eq!(value.re, 0.5);
+        assert!((value.im / (0.5 * (phase * 0.5).tan()) - 1.0).abs() < 1e-14);
+        Ok(())
     }
 
     #[test]

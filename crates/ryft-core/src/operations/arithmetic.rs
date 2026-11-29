@@ -18,18 +18,20 @@
 //! require these input types and shapes to have already been aligned. Array inputs that carry partial sums over
 //! unreduced mesh axes are accepted only where the output remains a valid partial sum: negation preserves them, sums
 //! and differences require both inputs to be unreduced over the same axes, products pair each unreduced axis with a
-//! reduced peer while preserving shared reduced axes, and division requires a denominator reduced over every unreduced
-//! or reduced axis of its numerator. Every other operation rejects such inputs. Refer to the documentation of each
+//! reduced peer while preserving shared reduced axes, and division of a floating-point or complex numerator requires
+//! a denominator reduced over every unreduced or reduced axis of its numerator. Integer numerator sums must be
+//! completed before division. Every other operation rejects such inputs. Refer to the documentation of each
 //! operation for the element types it supports. [`Neg`], [`Add`], [`Sub`], [`Mul`], [`Div`], and [`Rem`] are the
 //! fallible counterparts of the corresponding [`std::ops`] operators, which values additionally implement as panicking
 //! sugar. Ordinary integer arithmetic wraps at the element width for eager arrays and reports overflow for host
 //! primitives. Saturating subtraction instead clamps integer arrays and host integers to their numeric bounds.
 //!
 //! Negation, addition, and subtraction are linear. Multiplication is linear in either input when the other one is
-//! known, and division is linear in its numerator when its denominator is known, so all of them can be transposed.
-//! [`Sign`] is piecewise constant and has zero derivatives. Saturating subtraction has discrete integer outputs with
-//! structural-zero tangents. The remaining operations are nonlinear, so reverse mode differentiation transposes their
-//! linearizations instead.
+//! known, and inexact division is linear in its numerator when its denominator is known, so all of them can be
+//! transposed. Real [`Sign`] has zero derivative. Its complex derivative projects onto the tangent of the unit circle
+//! and scales by the inverse magnitude, taking zero at the origin. Saturating subtraction has discrete integer outputs
+//! with structural-zero tangents. The remaining operations are nonlinear, so reverse mode differentiation transposes
+//! their linearizations instead.
 //!
 //! # Example
 //!
@@ -54,6 +56,7 @@ use crate::arrays::{
 use crate::contexts::StagingContext;
 use crate::differentiation::{
     DifferentiableType, DifferentiationDual, DifferentiationError, ElementwiseDerivativeAlignment,
+    binary_elementwise_jvp,
 };
 use crate::macros::{
     check_count, check_types, define_elementwise_capability, define_elementwise_operation,
@@ -80,20 +83,18 @@ pub const SIGN_OPERATION_NAME: &str = "sign";
 
 define_elementwise_operation!(
     @unary
-    /// [`Operation`] that computes the elementwise sign of one value while preserving its array metadata. Matching
-    /// the input constraints of StableHLO's [`sign`](https://openxla.org/stablehlo/spec#sign), signed-integer,
-    /// floating-point, and complex inputs are supported, while unsigned-integer, Boolean, token, and structural-zero
-    /// inputs are rejected (unsigned magnitudes carry no sign to extract). Signed integers map to `-1`, `0`, or `1`,
-    /// floating-point values map to `-1.0` or `1.0` away from zero while signed zeros and NaNs pass through unchanged,
-    /// and complex values map to `z / |z|`, with `0` mapping to `0`. Inputs that still carry partial sums are rejected
-    /// because the sign of a partial sum is not the sign of the total.
+    /// [`Operation`] that computes the elementwise sign of a numeric value while preserving its array metadata.
+    /// Unsigned integers map to `0` or `1`, and signed integers to `-1`, `0`, or `1`. Real floating-point values
+    /// preserve signed zeros and NaNs and otherwise return `-1` or `1`. Complex values return `z / |z|`, with zero
+    /// mapping to zero. Inputs that carry partial sums are rejected because the sign of each contribution need not
+    /// equal the sign of their sum.
     SignOperation,
     SIGN_OPERATION_NAME,
     Sign,
     sign,
     infer_data_types = |input_types: &[DataType]| {
         let input_type = input_types[0];
-        if input_type.is_signed() || input_type.is_floating_point() || input_type.is_complex() {
+        if input_type.is_numeric() {
             Ok(vec![input_type])
         } else {
             Err(TypeError::invalid(format!("cannot compute the sign of a value of data type `{input_type}`")))
@@ -102,7 +103,57 @@ define_elementwise_operation!(
     check_array_types = [@no_unreduced],
 );
 
-impl_differentiable_elementwise_operation!(@constant SignOperation);
+impl_differentiable_operation! {
+    <T> SignOperation<T>,
+    jvp<C>
+    where
+        T: Type,
+        C::Type: DifferentiableType,
+        C::Value: Sign + Abs + ZeroLike + OneLike + Mul + Div + Conjugate + Imaginary + Complex
+            + Compare<C::Value> + Select + ElementwiseDerivativeAlignment<C::Type>,
+    {
+        |_operation, context, _driver, inputs| {
+            check_count!("input", inputs, 1, ProgramError);
+            let input = &inputs[0];
+            let primal = input.primal().sign()?;
+            let target = primal.r#type().tangent()?;
+            let tangent = match input.tangent() {
+                MaybeZero::Value(tangent) if primal.r#type().is_complex() => {
+                    // For s = z / |z|, ds = i·s·dθ with dθ = Im(conj(s)·dz) / |z|. At the origin s is zero,
+                    // so replacing the denominator by one gives the chosen zero derivative in every direction.
+                    let phase = context.primal_to_tangent(primal.clone())?.align_coefficient(&target)?;
+                    let input = context.primal_to_tangent(input.primal().clone())?;
+                    let radius = input.abs()?;
+                    let zero = radius.zero_like()?;
+                    let at_origin = radius.compare(&zero, ComparisonDirection::Equal)?;
+                    let denominator = at_origin.select(&radius.one_like()?, &radius)?;
+                    let angular_velocity = phase.conjugate()?.mul(tangent)?.imaginary()?.div(&denominator)?;
+                    MaybeZero::Value(phase.mul(&angular_velocity.zero_like()?.complex(&angular_velocity)?)?)
+                }
+                _ => MaybeZero::Zero(target),
+            };
+            Ok(vec![DifferentiationDual::new(primal, tangent)?])
+        }
+    },
+    transpose<V, O>
+    where
+        T: Type,
+    {
+        |_operation, _context, _driver, inputs, outputs, accumulators| {
+            check_count!("input", inputs, 1, ProgramError);
+            check_count!("output", outputs, 1, ProgramError);
+            check_count!("accumulator", accumulators, 1, DifferentiationError);
+            // Real sign always has zero cotangent. Complex sign needs its primal phase and magnitude, so reverse
+            // mode transposes the staged linearization.
+            if inputs[0].r#type().is_complex() {
+                return Err(ProgramError::UnsupportedOperation {
+                    message: format!("operation `{SIGN_OPERATION_NAME}` is not transposable"),
+                }.into());
+            }
+            Ok(())
+        }
+    },
+}
 
 define_elementwise_capability!(
     @unary
@@ -117,33 +168,9 @@ define_elementwise_capability!(
 impl Sign for Array {
     fn sign(&self) -> Result<Self, ProgramError> {
         SignOperation::<ArrayType>::new().infer_output_types(&[self.r#type().into_owned()], &[])?;
-        if Self::element_count(self.r#type().as_ref())? == 0 {
-            let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
-            return Ok(Self::new_unchecked(
-                self.r#type().into_owned(),
-                Arc::new(vec![0; addressing.storage_byte_len()]),
-            ));
-        }
-        let data_type = self.r#type().data_type();
-        if data_type.is_signed() {
-            dispatch_on_array_element_type!(@signed data_type, |Element| {
-                self.map_elements::<Element, Element>(self.r#type().into_owned(), |value| {
-                    <Element as NumericArrayElement>::sign(value)
-                })
-            })
-        } else if data_type.is_complex() {
-            dispatch_on_array_element_type!(@complex data_type, |Element| {
-                self.map_elements::<Element, Element>(self.r#type().into_owned(), |value| {
-                    <Element as NumericArrayElement>::sign(value)
-                })
-            })
-        } else {
-            dispatch_on_array_element_type!(@float data_type, |Element| {
-                self.map_elements::<Element, Element>(self.r#type().into_owned(), |value| {
-                    <Element as NumericArrayElement>::sign(value)
-                })
-            })
-        }
+        dispatch_on_array_element_type!(@numeric self.r#type().data_type(), |Element| {
+            self.map_elements::<Element, Element>(self.r#type().into_owned(), NumericArrayElement::sign)
+        })
     }
 }
 
@@ -155,6 +182,16 @@ macro_rules! impl_sign_for_primitive {
             #[inline]
             fn sign(&self) -> Result<Self, ProgramError> {
                 Ok(<$type>::signum(*self))
+            }
+        }
+    };
+
+    // The unsigned sign is zero exactly at zero.
+    (@unsigned $type:ty) => {
+        impl Sign for $type {
+            #[inline]
+            fn sign(&self) -> Result<Self, ProgramError> {
+                Ok(<$type>::from(*self != 0))
             }
         }
     };
@@ -177,6 +214,12 @@ impl_sign_for_primitive!(@signed i32);
 impl_sign_for_primitive!(@signed i64);
 impl_sign_for_primitive!(@signed i128);
 impl_sign_for_primitive!(@signed isize);
+impl_sign_for_primitive!(@unsigned u8);
+impl_sign_for_primitive!(@unsigned u16);
+impl_sign_for_primitive!(@unsigned u32);
+impl_sign_for_primitive!(@unsigned u64);
+impl_sign_for_primitive!(@unsigned u128);
+impl_sign_for_primitive!(@unsigned usize);
 impl_sign_for_primitive!(@float f32);
 impl_sign_for_primitive!(@float f64);
 
@@ -1207,16 +1250,16 @@ define_elementwise_operation!(
     @binary
     /// [`Operation`] that divides two numeric values elementwise, promoting their element types and broadcasting their
     /// shapes. Integer division truncates toward zero. A zero integer divisor produces `-1` for signed integers or
-    /// the maximum value for unsigned integers; signed minimum divided by `-1` wraps to itself. A numerator carrying
-    /// partial sums requires a denominator reduced over those axes and every reduced axis of the numerator. The output
-    /// preserves both sets of numerator axes. Denominators carrying partial sums are rejected.
+    /// the maximum value for unsigned integers; signed minimum divided by `-1` wraps to itself. An integer numerator's
+    /// sum must be completed before division, even when the denominator promotes the quotient to floating point or
+    /// complex. A floating-point or complex numerator carrying partial sums requires a denominator reduced over those
+    /// axes and every reduced axis of the numerator. The output preserves both sets of numerator axes. Denominators
+    /// carrying partial sums are rejected.
     DivOperation,
     DIV_OPERATION_NAME,
     Div,
     div,
     infer_array_types = |input_types: &[ArrayType]| {
-        // Division is linear only in its numerator. Each partial-sum axis requires a reduced denominator, while every
-        // other reduced axis must agree. The denominator itself must never carry partial sums.
         let numerator = &input_types[0];
         let denominator = &input_types[1];
         if !denominator.unreduced_axes().is_empty() {
@@ -1225,6 +1268,15 @@ define_elementwise_operation!(
         check_types!(@sum_unreduced, DIV_OPERATION_NAME, [numerator]);
 
         let unreduced = numerator.unreduced_axes();
+
+        // Dividing integer contributions separately truncates each quotient. Even with an inexact denominator,
+        // promoting the contributions before their sum would bypass wrapping in the numerator's integer type.
+        if !unreduced.is_empty() && numerator.data_type().is_integer() {
+            return Err(TypeError::invalid(format!(
+                "`{DIV_OPERATION_NAME}` requires the sum of an integer numerator to be completed before division",
+            )));
+        }
+
         if !unreduced.is_subset(denominator.reduced_axes()) {
             return Err(TypeError::invalid(format!(
                 "`{DIV_OPERATION_NAME}` requires the denominator to be reduced over the axes the numerator \
@@ -1575,73 +1627,126 @@ pub const POW_OPERATION_NAME: &str = "pow";
 
 define_elementwise_operation!(
     @binary
-    /// [`Operation`] that raises one value to the power of another elementwise (i.e., `(x, y) ↦ x^y`, with the complex
-    /// power defined as the principal value `exp(y · log(x))`), promoting their element types and broadcasting their
-    /// shapes. Only floating-point and complex inputs are supported; integer inputs must first be explicitly converted
-    /// to a supported element type. Refer to the StableHLO [`power`](https://openxla.org/stablehlo/spec#power)
-    /// documentation for the floating-point and complex semantics. Array inputs that still carry partial sums are
-    /// rejected, and their reduced-axis markers must agree.
+    /// [`Operation`] that raises one value to the power of another elementwise (i.e., `(x, y) ↦ x^y`, with the
+    /// complex power defined as the principal value `exp(y · log(x))`), broadcasting their shapes. The base must
+    /// be floating-point or complex. An integer exponent converts to the base element type before evaluation, so a
+    /// large exponent can round in that type. Two floating-point or complex inputs promote to a common element type.
+    /// Refer to the StableHLO [`power`](https://openxla.org/stablehlo/spec#power) documentation for the floating-point
+    /// and complex semantics. Array inputs that still carry partial sums are rejected, and their reduced-axis markers
+    /// must agree.
     PowOperation,
     POW_OPERATION_NAME,
     Pow,
     pow,
-    check_data_types = [@float],
+    infer_data_types = |input_types: &[DataType]| {
+        check_types!(@float, POW_OPERATION_NAME, &input_types[..1]);
+        check_types!(@numeric, POW_OPERATION_NAME, &input_types[1..]);
+        if input_types[1].is_integer() {
+            Ok(vec![input_types[0]])
+        } else {
+            input_types[0].broadcast(&input_types[1]).map(|data_type| vec![data_type]).map_err(|_| {
+                TypeError::invalid(format!("`{POW_OPERATION_NAME}` input types are not broadcast-compatible"))
+            })
+        }
+    },
+    infer_array_types = |input_types: &[ArrayType]| {
+        let data_types = [input_types[0].data_type(), input_types[1].data_type()];
+        let result = PowOperation::<DataType>::new().infer_output_types(&data_types, &[])?[0];
+
+        // Broadcast the shapes and placement independently of dtype promotion. In particular, integer exponents
+        // also convert to base types such as FP6 that have no ordinary promotion with an integer.
+        let types = [input_types[0].clone().with_data_type(result), input_types[1].clone().with_data_type(result)];
+        Ok(vec![PowOperation::<ArrayType>::new().infer_elementwise_broadcast_type(&types)?])
+    },
     check_array_types = [@no_unreduced, @same_reduced_axes],
 );
 
-impl_differentiable_elementwise_operation! {
-    @binary
-    PowOperation,
+impl_differentiable_operation! {
+    <T> PowOperation<T>,
     jvp<C>
     where
-        C::Value: ZeroLike
-            + OneLike
-            + Sub
-            + Mul
-            + Pow
-            + Log
-            + Compare<C::Value>
-            + Select,
+        T: Type,
+        C::Type: DifferentiableType,
+        C::Operation: From<PowOperation<T>>,
+        C::Value: ZeroLike + OneLike + Add + Sub + Mul + Pow + Log + Compare<C::Value> + Select
+            + ElementwiseDerivativeAlignment<C::Type>,
     {
-        // `d(x^y) = y · x^{y-1} · dx + x^y · log(x) · dy`, with `log(x)` evaluated at a base of one when `x = 0`
-        // so that the exponent contribution vanishes instead of producing `log(0) = -∞`.
-        |(left, left_tangent), (right, _)| {
-            let exponent = right.sub(&right.one_like()?)?;
-            right.mul(&left.pow(&exponent)?)?.mul(&left_tangent)?
-        };
-        |(left, _), (right, right_tangent)| {
-            let base_is_zero = left.compare(&left.zero_like()?, ComparisonDirection::Equal)?;
-            let safe_base = base_is_zero.select(&left.one_like()?, &left)?;
-            left.pow(&right)?.mul(&safe_base.log()?)?.mul(&right_tangent)?
-        };
+        |operation, context, _driver, inputs| {
+            binary_elementwise_jvp(
+                context, operation, inputs,
+                |context, base, exponent| {
+                    let mut outputs = context.bind(operation.clone(), Vec::new(), &[base.clone(), exponent.clone()])?;
+                    check_count!("output", outputs, 1, ProgramError);
+                    Ok(outputs.remove(0))
+                },
+                |aligned, tangent| {
+                    let base = aligned.left_primal()?;
+                    let (base, exponent) = if inputs[1].primal().r#type().tangent()?.is_zero_space() {
+                        // Convert the integer exponent just as the primal did, before widening to the tangent
+                        // precision. In particular, exponent-only floats have a wider differential type.
+                        let exponent = context.primal_to_tangent(inputs[1].primal().clone())?
+                            .align_coefficient(inputs[0].primal().r#type().as_ref())?
+                            .align_tangent(base.r#type().as_ref(), &base)?;
+
+                        // x^0 is constant for every base, including zero. Use a safe base in x^(y-1) so both the
+                        // forward and transposed tangent avoid a product of zero with infinity.
+                        let is_zero = exponent.compare(&exponent.zero_like()?, ComparisonDirection::Equal)?;
+                        (is_zero.select(&exponent.one_like()?, &base)?, exponent)
+                    } else {
+                        (base, aligned.right_primal()?)
+                    };
+                    let previous = exponent.sub(&exponent.one_like()?)?;
+                    Ok(exponent.mul(&base.pow(&previous)?)?.mul(&tangent)?)
+                },
+                |aligned, tangent| {
+                    // Only an inexact exponent has a live tangent. Replace a zero base inside log so the exponent
+                    // contribution vanishes there.
+                    let base = aligned.left_primal()?;
+                    let exponent = aligned.right_primal()?;
+                    let is_zero = base.compare(&base.zero_like()?, ComparisonDirection::Equal)?;
+                    let safe_base = is_zero.select(&base.one_like()?, &base)?;
+                    Ok(base.pow(&exponent)?.mul(&safe_base.log()?)?.mul(&tangent)?)
+                },
+            )
+        }
     },
     transpose = @nonlinear,
 }
 
 define_elementwise_capability!(
     @binary
-    /// Value capability for elementwise powers on floating-point and complex inputs. Eager values compute directly
-    /// while contextual values bind [`PowOperation`]. Failures are returned as [`ProgramError`]s.
+    /// Value capability for elementwise powers with a floating-point or complex base and a numeric exponent.
+    /// Eager values compute directly while contextual values bind [`PowOperation`]. Failures are returned as
+    /// [`ProgramError`]s.
     Pow,
-    /// Raises this value to the power `exponent` elementwise, promoting both inputs to a common floating-point or
-    /// complex element type.
+    /// Raises this value to the power `exponent` elementwise. An integer exponent converts to the base element type.
     pow(exponent),
     PowOperation,
     dimension = DimensionPow::dimension_pow,
 );
 
-impl_array_elementwise_operation!(
-    @binary
-    Pow,
-    pow,
-    operation = "pow",
-    inputs = @float,
-    checks = [@no_unreduced, @same_reduced_axes],
-    |left, right| FloatingPointArrayElement::pow(left, right),
-);
+impl Pow for Array {
+    fn pow(&self, exponent: &Self) -> Result<Self, ProgramError> {
+        let output_type = PowOperation::<ArrayType>::new()
+            .infer_output_types(&[self.r#type().into_owned(), exponent.r#type().into_owned()], &[])?
+            .remove(0);
 
-/// Implements [`Pow`] for one host primitive type. Only floating-point primitives are supported, matching the
-/// reference backends' float-only power operation.
+        if Self::element_count(&output_type)? == 0 {
+            let addressing = ArrayAddressing::new(output_type.clone())?;
+            return Ok(Self::new_unchecked(output_type, Arc::new(vec![0; addressing.storage_byte_len()])));
+        }
+
+        let data_type = output_type.data_type();
+        let base = self.promoted_to(data_type)?;
+        let exponent = exponent.promoted_to(data_type)?;
+
+        dispatch_on_array_element_type!(@float_or_complex data_type, |Element| {
+            base.map_element_pairs::<Element, Element>(&exponent, output_type, FloatingPointArrayElement::pow)
+        })
+    }
+}
+
+/// Implements [`Pow`] for floating-point host primitives whose two inputs have the same type.
 macro_rules! impl_pow_for_primitive {
     ($type:ty) => {
         impl Pow for $type {
@@ -1912,7 +2017,7 @@ mod tests {
                 },
                 {
                     input_data_types = [DataType::U8],
-                    error = "cannot compute the sign of a value of data type `u8`",
+                    output_data_types = [DataType::U8],
                 },
                 {
                     input_data_types = [DataType::Boolean],
@@ -1928,160 +2033,183 @@ mod tests {
     }
 
     #[test]
-    fn test_sign_interpretation() {
+    fn test_sign_interpretation() -> Result<(), ProgramError> {
         assert_eq!(
             SignOperation::<ArrayType>::new().interpret(
                 &EagerContext::<Array>::new(),
                 &EmptyRegionDriver,
-                &[Array::scalar(-3.0f64).unwrap()],
+                &[Array::scalar(-3.0f64)?],
             ),
-            Ok(vec![Array::scalar(-1.0f64).unwrap()]),
+            Ok(vec![Array::scalar(-1.0f64)?]),
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sign_partial_evaluation() {
+    fn test_sign_partial_evaluation() -> Result<(), ProgramError> {
         check_operation_partial_evaluation!(
             operation = SignOperation::new(),
-            inputs = [Array::scalar(-0.7).unwrap()],
-            expected = Array::scalar(-1.0).unwrap(),
+            inputs = [Array::scalar(-0.7)?],
+            expected = Array::scalar(-1.0)?,
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sign_batching() {
+    fn test_sign_batching() -> Result<(), ProgramError> {
         check_operation_batching!(
             @exact,
             operation = SignOperation::new(),
             axis_size = 2,
             cases = [{
-                inputs = [(@mapped(axis = 0), Array::vector(vec![0.5, -1.0]).unwrap())],
-                outputs = [(@mapped(axis = 0), Array::vector(vec![1.0, -1.0]).unwrap())],
+                inputs = [(@mapped(axis = 0), Array::vector(vec![0.5, -1.0])?)],
+                outputs = [(@mapped(axis = 0), Array::vector(vec![1.0, -1.0])?)],
             }],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sign_differentiation() {
+    fn test_sign_differentiation() -> Result<(), ProgramError> {
         check_operation_differentiation!(
             @approx(step = 1e-6, epsilon = 1e-6),
             operation = SignOperation::new(),
             cases = [{
-                primals = [Array::scalar(-2.0).unwrap()],
-                tangents = [Array::scalar(1.0).unwrap()],
-                primal_outputs = [Array::scalar(-1.0).unwrap()],
-                tangent_outputs = [Array::scalar(0.0).unwrap()],
+                primals = [Array::scalar(-2.0)?],
+                tangents = [Array::scalar(1.0)?],
+                primal_outputs = [Array::scalar(-1.0)?],
+                tangent_outputs = [Array::scalar(0.0)?],
             }],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sign_transposition() {
+    fn test_sign_differentiation_complex() -> Result<(), DifferentiationError> {
+        // A radial perturbation leaves the phase unchanged. A perpendicular perturbation rotates it, scaled by
+        // the inverse magnitude. At the origin the chosen derivative is zero in every direction.
+        let point = ComplexNumber::new(0.0f64, 2.0);
+        let zero = ComplexNumber::new(0.0, 0.0);
+        let primals = Array::vector(vec![point, point, zero])?;
+        let directions = Array::vector(vec![point, ComplexNumber::new(1.0, 0.0), ComplexNumber::new(1.0, 2.0)])?;
+        let (_, tangents) = differentiate_at(primals).jvp(directions, |z| z.sign())?;
+        assert_eq!(tangents, Array::vector(vec![zero, ComplexNumber::new(0.5, 0.0), zero])?);
+
+        // Perturb both real coordinates to verify the transpose of the real-linear map at an oblique phase.
+        check_gradient!(
+            |z| z.sign()?.real(),
+            at = Array::scalar(ComplexNumber::new(3.0f64, 4.0))?,
+            step = 1e-6,
+            tolerance = 1e-8,
+        );
+        let origin = Array::scalar(zero)?;
+        let gradient = differentiate_at(origin.clone()).gradient(|z| z.sign()?.real())?;
+        assert_eq!(gradient, origin);
+        Ok(())
+    }
+
+    #[test]
+    fn test_sign_transposition() -> Result<(), ProgramError> {
         check_operation_transposition!(
             @exact,
             operation = SignOperation::<ArrayType>::new(),
             cases = [{
                 inputs = [(@linear(type = ArrayType::scalar(DataType::F64)))],
-                output_cotangents = [Array::scalar(3.0).unwrap()],
-                input_cotangents = [Array::scalar(0.0).unwrap()],
+                output_cotangents = [Array::scalar(3.0)?],
+                input_cotangents = [Array::scalar(0.0)?],
             }],
         );
+        check_operation_transposition!(
+            @rejected,
+            operation = SignOperation::<ArrayType>::new(),
+            input_types = [ArrayType::scalar(DataType::C128)],
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_array_sign() {
-        assert_eq!(Array::scalar(-3i32).unwrap().sign().unwrap(), Array::scalar(-1i32).unwrap());
-        assert_eq!(Array::scalar(0i32).unwrap().sign().unwrap(), Array::scalar(0i32).unwrap());
-        assert_eq!(Array::scalar(5i64).unwrap().sign().unwrap(), Array::scalar(1i64).unwrap());
-        assert_eq!(Array::scalar(-2.5f32).unwrap().sign().unwrap(), Array::scalar(-1.0f32).unwrap());
-        assert_eq!(Array::scalar(2.5f64).unwrap().sign().unwrap(), Array::scalar(1.0f64).unwrap());
-        assert_eq!(
-            Array::scalar(bf16::from_f32(-4.0)).unwrap().sign().unwrap(),
-            Array::scalar(bf16::from_f32(-1.0)).unwrap(),
-        );
-        assert_eq!(
-            Array::scalar(f16::from_f32(4.0)).unwrap().sign().unwrap(),
-            Array::scalar(f16::from_f32(1.0)).unwrap(),
-        );
+    fn test_array_sign() -> Result<(), ProgramError> {
+        assert_eq!(Array::scalar(-3i32)?.sign()?, Array::scalar(-1i32)?);
+        assert_eq!(Array::scalar(0i32)?.sign()?, Array::scalar(0i32)?);
+        assert_eq!(Array::scalar(5i64)?.sign()?, Array::scalar(1i64)?);
+        assert_eq!(Array::scalar(-2.5f32)?.sign()?, Array::scalar(-1.0f32)?);
+        assert_eq!(Array::scalar(2.5f64)?.sign()?, Array::scalar(1.0f64)?);
+        assert_eq!(Array::scalar(bf16::from_f32(-4.0))?.sign()?, Array::scalar(bf16::from_f32(-1.0))?,);
+        assert_eq!(Array::scalar(f16::from_f32(4.0))?.sign()?, Array::scalar(f16::from_f32(1.0))?,);
 
         // Complex signs normalize to `z / |z|` and map the origin to itself.
         let input = ComplexNumber::new(3.0f64, -4.0f64);
         assert_abs_diff_eq!(
-            Array::scalar(input).unwrap().sign().unwrap(),
-            Array::scalar(ComplexNumber::new(0.6, -0.8)).unwrap(),
+            Array::scalar(input)?.sign()?,
+            Array::scalar(ComplexNumber::new(0.6, -0.8))?,
             epsilon = 1e-12,
         );
         assert_eq!(
-            Array::scalar(ComplexNumber::new(0.0f64, 0.0f64)).unwrap().sign().unwrap(),
-            Array::scalar(ComplexNumber::new(0.0f64, 0.0f64)).unwrap(),
+            Array::scalar(ComplexNumber::new(0.0f64, 0.0f64))?.sign()?,
+            Array::scalar(ComplexNumber::new(0.0f64, 0.0f64))?,
         );
 
-        assert_eq!(
-            Array::vector(vec![-0.7, 0.0, 2.0]).unwrap().sign().unwrap(),
-            Array::vector(vec![-1.0, 0.0, 1.0]).unwrap(),
-        );
+        assert_eq!(Array::vector(vec![-0.7, 0.0, 2.0])?.sign()?, Array::vector(vec![-1.0, 0.0, 1.0])?,);
+        Ok(())
     }
 
     #[test]
-    fn test_array_sign_empty() {
+    fn test_array_sign_empty() -> Result<(), ProgramError> {
         // Empty arrays still obey the operation's element-type contract.
-        let invalid = Array::from_logical_bytes(ArrayType::new_static(DataType::Boolean, [0]), &[]).unwrap();
+        let invalid = Array::from_logical_bytes(ArrayType::new_static(DataType::Boolean, [0]), &[])?;
         assert_eq!(
             invalid.sign(),
             Err(TypeError::invalid("cannot compute the sign of a value of data type `bool`").into()),
         );
-        let valid = Array::from_logical_bytes(ArrayType::new_static(DataType::F32, [0]), &[]).unwrap();
+        let valid = Array::vector(Vec::<u64>::new())?;
         assert_eq!(valid.sign(), Ok(valid));
+        Ok(())
     }
 
     #[test]
-    fn test_array_sign_unreduced() {
+    fn test_array_sign_unreduced() -> Result<(), ProgramError> {
         // Nonlinear functions cannot preserve a partial sum's meaning by transforming each contribution.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let input_type = ArrayType::scalar(DataType::F32)
-            .with_sharding(Sharding::replicated(mesh, 0).with_unreduced_axes(["x"]).unwrap())
-            .unwrap();
-        let input = Array::from_elements(input_type, &[-1.0f32]).unwrap();
+        let axis = MeshAxis::new("x", 2, MeshAxisType::Explicit).map_err(TypeError::from)?;
+        let mesh = LogicalMesh::new(vec![axis]).map_err(TypeError::from)?;
+        let input = Array::from_elements(f64_reduction_type(&mesh, &["x"], &[]), &[-1.0f64])?;
         assert_eq!(input.sign(), Err(TypeError::invalid("`sign` does not support unreduced inputs").into()));
+        Ok(())
     }
 
     #[test]
-    fn test_array_sign_special_values() {
+    fn test_array_sign_special_values() -> Result<(), ProgramError> {
         // Sign preserves IEEE signed zero and NaN behavior and also covers signed sub-byte integers.
         let signs = Array::from_elements(
             ArrayType::new_static(DataType::F64, [4]),
             &[-2.0f64, -0.0, 0.0, f64::from_bits(0x7ff8_0000_0000_1234)],
-        )
-        .unwrap()
-        .sign()
-        .unwrap()
-        .elements::<f64>()
-        .unwrap();
+        )?
+        .sign()?
+        .elements::<f64>()?;
         assert_eq!(signs[0], -1.0);
         assert_eq!(signs[1].to_bits(), (-0.0f64).to_bits());
         assert_eq!(signs[2].to_bits(), 0.0f64.to_bits());
         assert_eq!(signs[3].to_bits(), 0x7ff8_0000_0000_1234);
-        let narrow =
-            Array::from_elements(ArrayType::new_static(DataType::I2, [3]), &[i2::MIN, i2::new(0).unwrap(), i2::MAX])
-                .unwrap();
+        let narrow = Array::from_elements(ArrayType::new_static(DataType::I2, [3]), &[i2::MIN, i2::new(0)?, i2::MAX])?;
+        assert_eq!(narrow.sign()?.elements::<i2>(), Ok(vec![i2::new(-1)?, i2::new(0)?, i2::new(1)?]),);
+        // Unsigned signs preserve their element width, including sub-byte values and U64's top bit.
         assert_eq!(
-            narrow.sign().unwrap().elements::<i2>(),
-            Ok(vec![i2::new(-1).unwrap(), i2::new(0).unwrap(), i2::new(1).unwrap()]),
+            Array::vector(vec![u2::MIN, u2::new(1)?, u2::MAX])?.sign()?,
+            Array::vector(vec![u2::MIN, u2::new(1)?, u2::new(1)?])?,
         );
-        assert!(matches!(
-            Array::scalar(1u8).unwrap().sign(),
-            Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == "cannot compute the sign of a value of data type `u8`",
-        ));
+        assert_eq!(Array::vector(vec![0u64, 1, u64::MAX])?.sign()?, Array::vector(vec![0u64, 1, 1])?);
+        Ok(())
     }
 
     #[test]
-    fn test_sign_primitives() {
+    fn test_sign_primitives() -> Result<(), ProgramError> {
         assert_eq!(Sign::sign(&-5i32), Ok(-1));
         assert_eq!(Sign::sign(&0i32), Ok(0));
+        assert_eq!(Sign::sign(&0u32), Ok(0));
+        assert_eq!(Sign::sign(&u128::MAX), Ok(1));
         assert_eq!(Sign::sign(&-2.5f64), Ok(-1.0));
-        assert_eq!(Sign::sign(&-0.0f64).unwrap().to_bits(), (-0.0f64).to_bits());
-        assert!(Sign::sign(&f64::NAN).unwrap().is_nan());
+        assert_eq!(Sign::sign(&-0.0f64)?.to_bits(), (-0.0f64).to_bits());
+        assert!(Sign::sign(&f64::NAN)?.is_nan());
+        Ok(())
     }
 
     #[test]
@@ -4592,6 +4720,36 @@ mod tests {
     }
 
     #[test]
+    fn test_div_type_inference_integer_reduction_axes() -> Result<(), TypeError> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let numerator = f64_reduction_type(&mesh, &["x"], &[]);
+        let denominator = f64_reduction_type(&mesh, &[], &["x"]);
+        let error =
+            format!("`{DIV_OPERATION_NAME}` requires the sum of an integer numerator to be completed before division");
+        check_operation_type_inference!(
+            operation = DivOperation::<ArrayType>::new(),
+            cases = [
+                {
+                    input_types = [
+                        numerator.clone().with_data_type(DataType::I32),
+                        denominator.clone().with_data_type(DataType::I32),
+                    ],
+                    error = error.clone(),
+                },
+                {
+                    input_types = [numerator.clone().with_data_type(DataType::U8), denominator.clone()],
+                    error = error,
+                },
+                {
+                    input_types = [numerator.clone(), denominator.with_data_type(DataType::I32)],
+                    output_types = [numerator],
+                },
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_div_type_inference_mixed_reduction_axes() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -5338,8 +5496,20 @@ mod tests {
                     output_data_types = [DataType::F64],
                 },
                 {
+                    input_data_types = [DataType::C64, DataType::U64],
+                    output_data_types = [DataType::C64],
+                },
+                {
+                    input_data_types = [DataType::F6E2M3FN, DataType::I32],
+                    output_data_types = [DataType::F6E2M3FN],
+                },
+                {
                     input_data_types = [DataType::I32, DataType::I32],
                     error = "`pow` does not support input data type `i32`",
+                },
+                {
+                    input_data_types = [DataType::F32, DataType::Boolean],
+                    error = "`pow` does not support input data type `bool`",
                 },
             ],
         );
@@ -5403,6 +5573,35 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_pow_differentiation_integer_exponent() -> Result<(), DifferentiationError> {
+        let base = Array::scalar(0.0f32)?;
+        let exponents = Array::vector(vec![0u8, 1, 2])?;
+        let zero_type = ArrayType::new_static(DataType::Zero, [3]);
+        let zero = Array::from_logical_bytes(zero_type.clone(), &[])?;
+
+        // At x=0, the derivatives of 1, x and x² are 0, 1 and 0. Only the base carries a tangent.
+        let (value, tangent) = differentiate_at((base.clone(), exponents.clone()))
+            .jvp((Array::scalar(3.0f32)?, zero), |(base, exponents)| base.pow(&exponents))?;
+        assert_eq!(value, Array::vector(vec![1.0f32, 0.0, 0.0])?);
+        assert_eq!(tangent, Array::vector(vec![0.0f32, 3.0, 0.0])?);
+        let (_, pullback) = differentiate_at((base, exponents)).vjp(|(base, exponents)| base.pow(&exponents))?;
+        assert_eq!(
+            pullback.apply(Array::vector(vec![2.0f32, 3.0, 4.0])?)?,
+            (MaybeZero::Value(Array::scalar(3.0f32)?), MaybeZero::Zero(zero_type)),
+        );
+
+        // The exponent 5 first rounds to 4 in the base's exponent-only representation. The F32 derivative must
+        // therefore use the coefficient 4, even though 5 itself is exactly representable in F32.
+        let base = Array::scalar(2.0f32)?.converted_to(DataType::F8E8M0FNU)?;
+        let zero = Array::from_logical_bytes(ArrayType::scalar(DataType::Zero), &[])?;
+        let (value, tangent) = differentiate_at((base, Array::scalar(5i32)?))
+            .jvp((Array::scalar(1.0f32)?, zero), |(base, exponent)| base.pow(&exponent))?;
+        assert_eq!(value, Array::scalar(16.0f32)?.converted_to(DataType::F8E8M0FNU)?);
+        assert_eq!(tangent, Array::scalar(32.0f32)?);
+        Ok(())
     }
 
     #[test]
@@ -5491,15 +5690,18 @@ mod tests {
     }
 
     #[test]
-    fn test_array_pow_promotion_and_broadcasting() {
+    fn test_array_pow_promotion_and_broadcasting() -> Result<(), ProgramError> {
         // Both inputs promote before broadcasting their independent axes.
-        let bases = Array::matrix(2, 1, vec![2.0f32, 3.0]).unwrap();
-        let exponents = Array::matrix(1, 3, vec![1.0f64, 2.0, 3.0]).unwrap();
+        let bases = Array::matrix(2, 1, vec![2.0f32, 3.0])?;
+        let exponents = Array::matrix(1, 3, vec![1.0f64, 2.0, 3.0])?;
         assert_eq!(bases.pow(&exponents), Array::matrix(2, 3, vec![2.0f64, 4.0, 8.0, 3.0, 9.0, 27.0]));
+
+        // Integer exponents convert to the base type, including when an odd exponent rounds to an even F32.
         assert_eq!(
-            Array::scalar(2.0f64).unwrap().pow(&Array::scalar(3i32).unwrap()),
-            Err(TypeError::invalid("`pow` does not support input data type `i32`").into()),
+            Array::vector(vec![-2.0f32, -1.0])?.pow(&Array::vector(vec![-3i64, (1 << 24) + 1])?),
+            Array::vector(vec![-0.125f32, 1.0]),
         );
+        Ok(())
     }
 
     #[test]

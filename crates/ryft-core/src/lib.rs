@@ -181,7 +181,7 @@ pub use operations::{
     RegionPlacementRequests, Rem, RemOperation, RematerializationOptimizationBarrier, RematerializeOperation,
     RequestedPlacement, Reshape, ReshapeOperation, Reshard, ReshardDispatch, ReshardOperation,
     ResidualStorageOperation, Reverse, ReverseOperation, RngBitGenerator, RngBitGeneratorOperation, Round,
-    RoundOperation, RoundingOperations, Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME,
+    RoundOperation, RoundingMethod, RoundingOperations, Rsqrt, RsqrtOperation, SATURATING_SUB_OPERATION_NAME,
     SCALED_DOT_OPERATION_NAME, SCAN_OPERATION_NAME, SCATTER_OPERATION_NAME, SELECT_OPERATION_NAME,
     SHARD_MAP_OPERATION_NAME, SIGN_OPERATION_NAME, SIN_OPERATION_NAME, SLICE_OPERATION_NAME, SOFTMAX_COMPOSITE_NAME,
     SOFTMAX_COMPOSITE_VERSION, SORT_OPERATION_NAME, SQRT_OPERATION_NAME, STOP_GRADIENT_OPERATION_NAME,

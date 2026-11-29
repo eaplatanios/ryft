@@ -4490,14 +4490,15 @@ pub(crate) mod tests {
     use crate::differentiation::{Differentiate, differentiate_at};
     use crate::macros::{check_count, check_types, impl_guardless_operation};
     use crate::operations::{
-        AddOperation, BroadcastOperation, CastOperation, CompareOperation, ConcatenateOperation, ConditionOperation,
-        Constant, ConstantOperation, ConvertElementTypeOperation, DivOperation, ExpOperation, Fill, Iota, MulOperation,
-        NegOperation, One, OneLikeOperation, PadOperation, ParallelReduceOperation, ParallelVaryOperation, Placed,
-        PrintOperation, ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation,
-        ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceSwap, ReferenceSwapOperation, ReferenceWrite, ReferenceWriteOperation,
-        ReshapeOperation, ReshardOperation, SelectOperation, Sin, SliceOperation, StopGradient, SubOperation,
-        TransposeOperation, UpdateSliceOperation, ZeroLikeOperation, ZeroOperation,
+        AddOperation, BroadcastLikeOperation, BroadcastOperation, CastOperation, CompareOperation,
+        ConcatenateOperation, ConditionOperation, Constant, ConstantOperation, ConvertElementTypeOperation,
+        DivOperation, ExpOperation, Fill, Iota, MulOperation, NegOperation, One, OneLikeOperation, PadOperation,
+        ParallelReduceOperation, ParallelVaryOperation, Placed, PrintOperation, ReduceOperation, ReductionKind,
+        ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew,
+        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwap, ReferenceSwapOperation,
+        ReferenceWrite, ReferenceWriteOperation, ReshapeOperation, ReshardOperation, SelectOperation, Sin,
+        SliceOperation, StopGradient, SubOperation, TransposeOperation, UpdateSliceOperation, ZeroLikeOperation,
+        ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
@@ -10270,6 +10271,7 @@ pub(crate) mod tests {
             Mul(MulOperation<ArrayType>),
             ConvertElementType(ConvertElementTypeOperation<ArrayType>),
             Broadcast(BroadcastOperation),
+            BroadcastLike(BroadcastLikeOperation),
             Transpose(TransposeOperation),
             Reshape(ReshapeOperation),
             Reduce(ReduceOperation),

@@ -371,7 +371,8 @@ macro_rules! dispatch_on_array_element_type {
 ///   - `$capability`: Capability trait path.
 ///   - `$method`: Name of its function to implement. A unary capability whose operation carries a result
 ///     [`Accuracy`](crate::Accuracy) names that function's accuracy parameter in parentheses (e.g.,
-///     `sin_with_accuracy(_accuracy)`). The reference kernels provide one implementation, so they ignore it.
+///     `sin_with_accuracy(_accuracy)`). A unary capability with another configuration parameter specifies its type
+///     (e.g., `round_with_method(method: RoundingMethod)`).
 ///   - `operation = $operation`: Name used in diagnostics, such as `"min"`.
 ///   - `inputs = $(@selector)+`: Composable predicates over numeric elements, using the same intersection rules as
 ///     [`check_types!`](crate::check_types). `@numeric` accepts all numeric types, `@integer` accepts signed and
@@ -501,12 +502,19 @@ macro_rules! impl_array_elementwise_operation {
         $crate::arrays::macros::dispatch_on_array_element_type!(@float $data_type, |$element| $body)
     };
 
+    // A unary accuracy parameter may omit its type.
+    (@unary $capability:path, $method:ident($accuracy:ident), $($tail:tt)*) => {
+        $crate::arrays::macros::impl_array_elementwise_operation!(
+            @unary $capability, $method($accuracy: $crate::operations::Accuracy), $($tail)*
+        );
+    };
+
     // Generates a unary capability preserving the input element type, shape, and layout.
     (
         @unary
         $capability:path,
         $method:ident
-        $(($accuracy:ident))?,
+        $(($argument:ident: $argument_type:ty))?,
         operation = $operation:expr,
         inputs = $(@$selector:ident)+,
         checks = [$(@$check:ident),* $(,)?],
@@ -515,7 +523,7 @@ macro_rules! impl_array_elementwise_operation {
         impl $capability for $crate::arrays::Array {
             fn $method(
                 &self
-                $(, $accuracy: $crate::operations::Accuracy)?
+                $(, $argument: $argument_type)?
             ) -> Result<Self, $crate::programs::ProgramError> {
                 use $crate::programs::Typed as _;
                 let operation = $operation;
