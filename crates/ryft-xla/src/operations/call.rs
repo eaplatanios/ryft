@@ -130,12 +130,13 @@ where
     Output: Parameterized<Constant>,
 {
     let target_platform = lowering_context.target_platform();
+    let lowering_rules = lowering_context.lowering_rules();
     let mut counts = HashMap::new();
     let mut order: Vec<CallProgramKey> = Vec::new();
     let mut memo: HashMap<(RegionId, usize), Option<CallProgramKey>> = HashMap::new();
     let mut named = HashMap::new();
     let mut names = HashMap::new();
-    count_calls(program, target_platform, &mut counts, &mut order, &mut memo, &mut named, &mut names)?;
+    count_calls(program, target_platform, lowering_rules, &mut counts, &mut order, &mut memo, &mut named, &mut names)?;
 
     let mut function_count = 0;
     let mut boundaries = HashMap::<CallProgramKey, (Vec<Type>, Vec<Type>)>::new();
@@ -1031,7 +1032,7 @@ fn structural_key<O: ProgramLoweringOperation>(
 /// intentionally skipped, because their `call`s lower with shard-local types and always inline.
 ///
 /// The bodies of named composite calls count like callees (refer to
-/// [`NamedComposite`](ryft_core::NamedComposite)), unless a backend implementation replaces the call on
+/// [`NamedComposite`](ryft_core::NamedComposite)), unless a rule of `lowering_rules` replaces the call on
 /// `target_platform`, so that each specialization lowers to one shared function. Their calls share one interned body
 /// region per specialization, so each body is rendered once. `named` records the semantic identity and boundary
 /// of the calls that each counted body implements, and `names` the name of their definition.
@@ -1040,9 +1041,11 @@ fn structural_key<O: ProgramLoweringOperation>(
 /// identity, `order` records
 /// keys in first-occurrence order, and `memo` caches the (possibly expensive) key computation per callee root
 /// [`RegionId`]. Interned shared callees repeat their root region id, so each shared callee is rendered once.
+#[allow(clippy::too_many_arguments)]
 fn count_calls<Input, Output, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, Input, Output>,
     target_platform: Option<&str>,
+    lowering_rules: &LoweringRules,
     counts: &mut HashMap<CallProgramKey, (usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
     order: &mut Vec<CallProgramKey>,
     memo: &mut HashMap<(RegionId, usize), Option<CallProgramKey>>,
@@ -1058,6 +1061,7 @@ where
         program: &Program<Constant, O, Input, Output>,
         region: RegionId,
         target_platform: Option<&str>,
+        lowering_rules: &LoweringRules,
         counts: &mut HashMap<CallProgramKey, (usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
         order: &mut Vec<CallProgramKey>,
         memo: &mut HashMap<(RegionId, usize), Option<CallProgramKey>>,
@@ -1078,14 +1082,15 @@ where
             if instruction.operation().projected_payload::<ShardMapOperation>().is_some() {
                 continue;
             }
-            if instruction.operation().omits_regions(target_platform, LoweringRules::builtin(), || {
-                region_ref.instruction_boundary_types(instruction)
-            }) {
+            if instruction
+                .operation()
+                .omits_regions(target_platform, lowering_rules, || region_ref.instruction_boundary_types(instruction))
+            {
                 continue;
             }
             for (index, &nested) in instruction.regions().iter().enumerate() {
                 if instruction.operation().region_role(index) == Some(RegionRole::Computation) {
-                    walk(program, nested, target_platform, counts, order, memo, named_calls, visited)?;
+                    walk(program, nested, target_platform, lowering_rules, counts, order, memo, named_calls, visited)?;
                 }
             }
 
@@ -1158,7 +1163,17 @@ where
     }
     let mut visited = HashSet::new();
     let mut named_calls = NamedRegionCalls::default();
-    walk(program, program.entry(), target_platform, counts, order, memo, &mut named_calls, &mut visited)?;
+    walk(
+        program,
+        program.entry(),
+        target_platform,
+        lowering_rules,
+        counts,
+        order,
+        memo,
+        &mut named_calls,
+        &mut visited,
+    )?;
 
     // Each named composite body region is rendered and counted once, with the number of calls that share it.
     for call in named_calls.calls {
