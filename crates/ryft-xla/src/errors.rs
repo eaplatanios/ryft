@@ -12,7 +12,7 @@ use ryft_core::{
 use ryft_mlir::Error as MlirError;
 use ryft_pjrt::Error as PjrtError;
 
-use crate::{ArrayError, CompilationError, ExecutionError, LoweringError, RuntimeError, SessionError};
+use crate::{ArrayError, CompilationError, ExecutionError, ExportError, LoweringError, RuntimeError, SessionError};
 
 /// Represents errors that can occur in the Ryft XLA backend. This type groups errors such as [`ArrayError`] and
 /// [`LoweringError`] in dedicated variants. Errors from `ryft-core`, PJRT, and MLIR retain their original types.
@@ -45,6 +45,9 @@ pub enum Error {
 
     #[error(transparent)]
     Execution(#[from] ExecutionError),
+
+    #[error(transparent)]
+    Export(#[from] ExportError),
 
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
@@ -102,6 +105,7 @@ impl PartialEq for Error {
             (Self::Lowering(left), Self::Lowering(right)) => left == right,
             (Self::Compilation(left), Self::Compilation(right)) => left == right,
             (Self::Execution(left), Self::Execution(right)) => left == right,
+            (Self::Export(left), Self::Export(right)) => left == right,
             (Self::Runtime(left), Self::Runtime(right)) => left == right,
             (Self::Session(left), Self::Session(right)) => left == right,
             (Self::Io(left), Self::Io(right)) => Arc::ptr_eq(left, right),
@@ -129,6 +133,7 @@ impl Hash for Error {
             Self::Lowering(error) => error.hash(state),
             Self::Compilation(error) => error.hash(state),
             Self::Execution(error) => error.hash(state),
+            Self::Export(error) => error.hash(state),
             Self::Runtime(error) => error.hash(state),
             Self::Session(error) => error.hash(state),
             Self::Io(error) => Arc::as_ptr(error).hash(state),
@@ -264,6 +269,7 @@ impl From<Error> for ProgramError {
             Error::Lowering(error) => Self::custom(error),
             Error::Compilation(error) => Self::custom(error),
             Error::Execution(error) => Self::custom(error),
+            Error::Export(error) => Self::custom(error),
             Error::Runtime(error) => Self::custom(error),
             Error::Session(error) => Self::custom(error),
             error @ (Error::Io(_) | Error::Custom(_)) => {

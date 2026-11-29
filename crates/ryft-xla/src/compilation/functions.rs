@@ -55,6 +55,12 @@
 //!     request devices keep their own rules, and a region operation whose input would change the type at which its
 //!     regions were traced is rejected with the remedy of placing that input on the session mesh first.
 //!
+//! These rules concern the public inputs that a function reads. By default, its executable does not take a public
+//! input of a static shape that the function never reads (refer to [`Options::with_keep_unused`]), so an execution
+//! of it does not move such an input, does not check it against the devices of the function, and does not commit
+//! its outputs because of it, whatever the placement of that input. A `call` of the function that a session applies
+//! still admits and moves every public input as stated above.
+//!
 //! # Calling Compiled Functions
 //!
 //! [`StagedFunction::call`], [`CompiledFunction::call`], and [`CompiledFunctionDispatcher::call`] bind a `call`
@@ -247,12 +253,12 @@ use ryft_core::{
     ArrayIrBatchingPolicy, ArrayType, Batch, BatchAxis, BatchAxisSpecification, BatchingError, BatchingTracer,
     CallOperation, CapturePlacementContext, ClosedProgram, Compile, CompiledFunction as CoreCompiledFunction,
     CompiledFunctionDispatcher as CoreCompiledFunctionDispatcher, ConstrainSharding, Context, ContextProjection,
-    DeviceMesh, DifferentiableType, Dimension, DimensionValue, DispatcherStatistics, DomainTracingContext,
-    ExecutableFunction as CoreExecutableFunction, ForwardModeDifferentiate, ImportingContext, MeshAxisType,
-    MeshContext, NamedAxes, Parameter, Parameterized, ParameterizedFamily, ProgramError, ProjectedContext,
-    ProjectedValue, Reshard, ReverseModeDifferentiate, Sharding, ShardingDimension,
-    StagedFunction as CoreStagedFunction, StatefulExecution, Tracer, TypeError, Typed, Value as CoreValue,
-    ValueProjection,
+    DeviceMesh, DifferentiableType, Dimension, DimensionValue, DispatchMissExplanation, DispatcherStatistics,
+    DomainTracingContext, ExecutableFunction as CoreExecutableFunction, ForwardModeDifferentiate, ImportingContext,
+    MeshAxisType, MeshContext, NamedAxes, Parameter, Parameterized, ParameterizedFamily, ProgramError,
+    ProjectedContext, ProjectedValue, Reshard, ReverseModeDifferentiate, Sharding, ShardingDimension,
+    StagedFunction as CoreStagedFunction, StagedProgram, StatefulExecution, Tracer, TypeError, Typed,
+    Value as CoreValue, ValueProjection,
 };
 use ryft_pjrt::Execution;
 
@@ -450,6 +456,15 @@ where
     Out: Parameterized<ArrayType>,
     Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
+    /// tracing (refer to [`CoreCompiledFunctionDispatcher::with_miss_reporter`]). Explanations of executable misses
+    /// describe how the [`DispatchKey`](crate::DispatchKey) of the request differs from that of the
+    /// closest retained specialization (e.g., in an input type or in a runtime placement over auto mesh axes).
+    #[inline]
+    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        Self { function: self.function.with_miss_reporter(reporter) }
+    }
+
     /// Returns a snapshot of this dispatcher's frontend activity (refer to [`DispatcherStatistics`]).
     #[inline]
     pub fn statistics(&self) -> DispatcherStatistics {
@@ -609,6 +624,13 @@ where
     Out: Parameterized<Type>,
     Out::Family: ParameterizedFamily<Constant>,
 {
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
+    /// tracing (refer to [`CompiledFunctionDispatcher::with_miss_reporter`]).
+    #[inline]
+    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        Self { function: self.function.with_miss_reporter(reporter) }
+    }
+
     /// Returns a snapshot of this dispatcher's frontend activity (refer to [`DispatcherStatistics`]).
     #[inline]
     pub fn statistics(&self) -> DispatcherStatistics {
@@ -906,6 +928,13 @@ where
         self.function.source_program()
     }
 
+    /// Returns the flat staging artifact of this function, which the export of staged functions lowers (refer to
+    /// [`export`](crate::export)).
+    #[inline]
+    pub(crate) fn staged_program(&self) -> &StagedProgram<Session> {
+        self.function.staged_program()
+    }
+
     /// Calls this function as a `call` operation in the array IR context `C` recovered from `inputs`.
     ///
     /// The call binds a boundary that carries this function's retained source program, so enclosing transforms
@@ -1030,6 +1059,20 @@ where
         self.function.compiled_program().mesh()
     }
 
+    /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
+    /// it never reads. Delegates to [`CompiledProgram::input_shardings`].
+    #[inline]
+    pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        self.function.compiled_program().input_shardings()
+    }
+
+    /// Returns the placement of each flat public output over all mesh axes. Delegates to
+    /// [`CompiledProgram::output_shardings`].
+    #[inline]
+    pub fn output_shardings(&self) -> &[Sharding] {
+        self.function.compiled_program().output_shardings()
+    }
+
     /// Executes this function through `session` on concrete [`Array`] inputs and reconstructs its structured outputs.
     /// A committed public input must already be on the executable's ordered physical devices. Its logical mesh
     /// name and sharding may differ. Captures and uncommitted inputs are placed on the executable's mesh.
@@ -1121,6 +1164,18 @@ where
         )
         .map_err(ProgramError::from)?;
         Ok(Execution::new(project_values::<Out, StatefulValue>(outputs)?, fence))
+    }
+}
+
+impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+    From<CoreExecutableFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>> for ExecutableFunction<In, Out>
+where
+    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    #[inline]
+    fn from(function: CoreExecutableFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>) -> Self {
+        Self { function }
     }
 }
 
@@ -1298,6 +1353,28 @@ where
         self.function.compiled_program().mesh()
     }
 
+    /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
+    /// it never reads. Delegates to [`CompiledProgram::input_shardings`].
+    #[inline]
+    pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        self.function.compiled_program().input_shardings()
+    }
+
+    /// Returns the placement of each flat public output over all mesh axes. Delegates to
+    /// [`CompiledProgram::output_shardings`].
+    #[inline]
+    pub fn output_shardings(&self) -> &[Sharding] {
+        self.function.compiled_program().output_shardings()
+    }
+
+    /// Returns, for each flat public input, whether it is donated but the executable cannot reuse its buffers, or an
+    /// empty slice when no input is donated. Delegates to
+    /// [`LoweredProgram::unusable_donations`](crate::compilation::LoweredProgram::unusable_donations).
+    #[inline]
+    pub fn unusable_donations(&self) -> &[bool] {
+        self.function.lowered().lowered_program().unusable_donations()
+    }
+
     /// Calls this compiled function as a `call` operation in the array IR context recovered from `inputs`, exactly
     /// as [`StagedFunction::call`] calls its retained staged function. Under a [`Session`], the call executes
     /// through eager dispatch rather than through the retained executable, so use [`ExecutableFunction::execute`] to
@@ -1350,25 +1427,30 @@ where
     }
 
     /// Returns the [`Options`] with which functions derived from this one (e.g., its gradient) are compiled. They keep
-    /// the options that select how programs lower (i.e., the mesh, the kernel compiler, and the ragged dot lowering
-    /// strategy) and drop the ones that describe this function's own executable (i.e., its donation flags, input bound
-    /// bucketing, and feedback-directed profile), which do not apply to a derived function. `input_shardings` and
-    /// `output_shardings` are the sharding overrides of the inputs and outputs of the derived function, which carries
-    /// the overrides of this function for the inputs and outputs that it shares with it (refer to
-    /// `repeated_boundary_shardings`), so that its executable receives each such input where an execution of this
-    /// function does, rather than gathering it at its entry to split it again at the call of this function.
+    /// the options that select how programs lower and compile (i.e., the mesh, the kernel compiler, the ragged dot
+    /// lowering strategy, whether unused inputs are kept, and the compiler option overrides) and drop the ones that
+    /// describe this function's own executable (i.e., its donation flags, input bound bucketing, and feedback-directed
+    /// profile), which do not apply to a derived function. `input_shardings` and `output_shardings` are the sharding
+    /// overrides of the inputs and outputs of the derived function, which carries the overrides of this function for
+    /// the inputs and outputs that it shares with it (refer to `repeated_boundary_shardings`), so that its executable
+    /// receives each such input where an execution of this function does, rather than gathering it at its entry to
+    /// split it again at the call of this function.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
         output_shardings: Option<Vec<Sharding>>,
     ) -> Options {
         let options = self.function.staged().options();
-        let derived =
-            Options::new(self.mesh().clone()).with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
+        let derived = Options::new(self.mesh().clone())
+            .with_keep_unused(options.keep_unused())
+            .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
         let derived = match options.kernel_compiler() {
             Some(compiler) => derived.with_kernel_compiler(compiler.clone()),
             None => derived,
         };
+        let derived = options
+            .compiler_options()
+            .fold(derived, |derived, (name, value)| derived.with_compiler_option(name, value.clone()));
         let derived = match input_shardings {
             Some(shardings) => derived.with_input_shardings(shardings),
             None => derived,
@@ -2179,6 +2261,7 @@ mod tests {
         shard_map, softmax_cross_entropy_with_target_logits, r#while,
     };
     use ryft_macros::Parameterized;
+    use ryft_pjrt::protos::{OptionOverride, OptionValue};
 
     use crate::compilation::CompilationError;
     use crate::compilation::options::Options;
@@ -2864,6 +2947,76 @@ mod tests {
         let output = compiled.execute_statefully(&session, Value::Array(input)).r#await().unwrap();
         let Value::Array(output) = output else { panic!("stateful all-array output must be an array") };
         assert_eq!(read_first_shard::<f32>(client, &output), vec![6.0]);
+    }
+
+    #[test]
+    fn test_jit_prunes_unread_inputs() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 3);
+        let x =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1f32, 2., 3.]))
+                .unwrap();
+        let unread =
+            Array::from_host_buffer(&session, input_type, mesh.clone(), None, values_to_bytes(&[4f32, 5., 6.]))
+                .unwrap();
+
+        // The executable of a retained specialization does not take the unread input either, so its donation is
+        // ignored and the array stays readable.
+        let dispatcher: CompiledFunctionDispatcher<_, (), (ArrayType, ArrayType), ArrayType> = jit(
+            |(), (x, _): (CompileTracer, CompileTracer)| Ok::<_, Error>(x.clone() + x),
+            &session,
+            Options::new(mesh).with_donate((false, true)),
+        );
+        let output = dispatcher.execute((), (x, unread.clone())).unwrap();
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+        assert_eq!(unread.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn test_compile_statefully_prunes_unread_inputs() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let array_type = replicated_vector_type(&mesh, 2);
+        let upload = |values: &[f32]| {
+            Array::from_host_buffer(&session, array_type.clone(), mesh.clone(), None, values_to_bytes(values)).unwrap()
+        };
+
+        // The unread array is not an input of the executable, while the external reference state, which the function
+        // does not read either, keeps its input.
+        let compiled = compile_statefully::<_, (Type, Type, Type), Type>(
+            |(_, _, update)| Ok(update),
+            (
+                Type::Reference(ReferenceType::new(array_type.clone())),
+                Type::Array(array_type.clone()),
+                Type::Array(array_type.clone()),
+            ),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let program = compiled.executable().compiled_program();
+        assert_eq!(program.invocation().boundary_mapping().unread_inputs(), &[false, true, false]);
+        assert_eq!(program.invocation().boundary_mapping().input_mapping(), &[Some(0), None, Some(1)]);
+
+        let reference = ArrayReference::new(upload(&[1.0, 2.0]));
+        let Value::Array(output) = compiled
+            .execute_statefully_and_wait(
+                &session,
+                (
+                    Value::Reference(Reference::new(reference.clone(), session.clone())),
+                    Value::Array(upload(&[3.0, 4.0])),
+                    Value::Array(upload(&[5.0, 6.0])),
+                ),
+            )
+            .unwrap()
+        else {
+            panic!("the function returns an array")
+        };
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![5.0, 6.0]);
+        assert_eq!(reference.read().unwrap().copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0]);
     }
 
     #[test]
@@ -6729,8 +6882,9 @@ mod tests {
         // axis that the input override of the callee states is completed at the boundary like the input (the maximum
         // by the collective, which drops a NaN), and so is the cotangent of a pending sum, which carries no reduction
         // state over the auto axis either (refer to `Sharding::without_auto_reduction_axes`), whereas the function that
-        // the callee was compiled from returns both with the pending reduction of the input. A pending maximum has
-        // no cotangent, and a compiled gradient rejects such an input where its caller receives it.
+        // the callee was compiled from returns both with the pending reduction of the input. The compiled gradient of
+        // the identity never reads its input, so its executable does not take the input with a pending sum and it
+        // agrees. A pending maximum has no cotangent.
         let differences = |fields: &[(&str, &str, &str)]| {
             let fields = fields
                 .iter()
@@ -6833,7 +6987,6 @@ mod tests {
             ("input override", "eager VJP cotangent", differences(&[("sharding", replicated, split)])),
             (pending, "eager JVP tangent", differences(&[("sharding", replicated, unreduced)])),
             (pending, "eager VJP cotangent", differences(&[("sharding", replicated, unreduced)])),
-            (pending, "compiled gradient", unreduced_input.to_string()),
             (
                 maximum,
                 "eager JVP tangent",
@@ -9148,6 +9301,38 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_gradient_keeps_compiler_options() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let engine = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // The gradient is compiled with the compiler option overrides of the function that it differentiates.
+        let function: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.clone() * x,
+            input_type,
+            &engine,
+            Options::new(mesh).with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
+        )
+        .unwrap();
+        let gradient = function.gradient(&engine).unwrap();
+        assert_eq!(
+            gradient.function.staged().options().compiler_options().collect::<Vec<_>>(),
+            vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
+        );
+        assert_eq!(
+            gradient
+                .function
+                .lowered()
+                .lowered_program()
+                .compilation_options()
+                .environment_option_overrides
+                .get("xla_cpu_enable_fast_math"),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(false)) }),
+        );
+    }
+
+    #[test]
     fn test_compiled_function_jvp() {
         // For `f = |x| x.sin()`, `f.jvp()` produces a compiled function that stages one fused `call`, and executing
         // it at `(primal, tangent)` returns `(sin(primal), cos(primal) * tangent)` within `1e-5`.
@@ -10836,6 +11021,127 @@ mod tests {
     }
 
     #[test]
+    fn test_compile_prunes_unread_inputs() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let single_device_mesh = |index: usize| {
+            DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&devices[index]).unwrap()]).unwrap()
+        };
+        let (mesh, other_mesh) = (single_device_mesh(0), single_device_mesh(1));
+        let input_type = ArrayType::new_static(DataType::F32, [3]);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(x, _)| x.clone() + x,
+            (input_type.clone(), input_type.clone()),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+
+        // The executable takes only the input that the function reads, as `jax.jit` drops unused arguments.
+        let lowered = compiled.function.lowered().lowered_program();
+        let main = lowered.stable_hlo().lines().find(|line| line.contains("@main(")).unwrap();
+        assert_eq!(main.matches("%arg").count(), 1);
+        assert_eq!(lowered.invocation().boundary_mapping().unread_inputs(), &[false, true]);
+        assert_eq!(compiled.input_shardings(), vec![Some(Sharding::replicated(mesh.logical_mesh().clone(), 1)), None]);
+
+        // An execution neither moves nor checks the unread input, which is committed to another device, and that
+        // input does not commit the output.
+        let x = Array::from_host_buffer(&session, input_type.clone(), None, None, values_to_bytes(&[1f32, 2., 3.]))
+            .unwrap();
+        let unread =
+            Array::from_host_buffer(&session, input_type, other_mesh, None, values_to_bytes(&[0f32; 3])).unwrap();
+        assert!(!x.is_committed());
+        assert!(unread.is_committed());
+        let output = compiled.executable().execute(&session, (x, unread)).unwrap();
+        assert!(!output.is_committed());
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn test_compile_keeps_unread_inputs_with_keep_unused() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let single_device_mesh = |index: usize| {
+            DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&devices[index]).unwrap()]).unwrap()
+        };
+        let (mesh, other_mesh) = (single_device_mesh(0), single_device_mesh(1));
+        let input_type = ArrayType::new_static(DataType::F32, [3]);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(x, _)| x.clone() + x,
+            (input_type.clone(), input_type.clone()),
+            &session,
+            Options::new(mesh.clone()).with_keep_unused(true),
+        )
+        .unwrap();
+
+        // The executable takes every input, so an execution checks the devices of the unread input too.
+        let lowered = compiled.function.lowered().lowered_program();
+        let main = lowered.stable_hlo().lines().find(|line| line.contains("@main(")).unwrap();
+        assert_eq!(main.matches("%arg").count(), 2);
+        assert_eq!(lowered.invocation().boundary_mapping().unread_inputs(), &[] as &[bool]);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        assert_eq!(compiled.input_shardings(), vec![Some(replicated.clone()), Some(replicated)]);
+        let x = Array::from_host_buffer(&session, input_type.clone(), None, None, values_to_bytes(&[1f32, 2., 3.]))
+            .unwrap();
+        let unread =
+            Array::from_host_buffer(&session, input_type, other_mesh, None, values_to_bytes(&[0f32; 3])).unwrap();
+        assert!(matches!(
+            compiled.executable().execute(&session, (x, unread)),
+            Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch { index: 1, actual, expected }))
+                if actual == [1] && expected == [0],
+        ));
+    }
+
+    #[test]
+    fn test_compile_does_not_consume_donated_unread_inputs() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 3);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(x, _)| x.clone() + x,
+            (input_type.clone(), input_type.clone()),
+            &session,
+            Options::new(mesh.clone()).with_donate((false, true)),
+        )
+        .unwrap();
+
+        // A donation of an input that the executable does not take is ignored, so the donated array stays readable.
+        assert_eq!(compiled.function.lowered().lowered_program().donation_flags(), &[false, false]);
+        let x =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1f32, 2., 3.]))
+                .unwrap();
+        let unread =
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[4f32, 5., 6.])).unwrap();
+        let output = compiled.executable().execute(&session, (x, unread.clone())).unwrap();
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+        assert_eq!(unread.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn test_compile_keeps_unread_dynamic_inputs() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let static_type = replicated_vector_type(&mesh, 3);
+        let extent = DimensionVariable::new("n", DimensionBounds::new(0, Some(4)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+
+        // An unread input of a dynamic shape keeps its input, whose padded buffer carries its runtime extent.
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
+            compile(|(x, _)| x.clone() + x, (static_type, dynamic_type), &session, Options::new(mesh.clone())).unwrap();
+        let mapping = compiled.function.lowered().lowered_program().invocation().boundary_mapping().clone();
+        assert_eq!(mapping.unread_inputs(), &[] as &[bool]);
+        assert_eq!(mapping.input_mapping(), &[Some(0), Some(1)]);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        assert_eq!(compiled.input_shardings(), vec![Some(replicated.clone()), Some(replicated)]);
+    }
+
+    #[test]
     fn test_compile_rematerialized_function_with_imported_session_constants() {
         type Body = Tracer<TracingContext<Constant, Operation>>;
         let client = execution_client();
@@ -11122,6 +11428,7 @@ mod tests {
             values_to_bytes::<f32>(&values).as_slice(),
         )
         .unwrap();
+        assert_eq!(compiled.unusable_donations(), &[false]);
         let output = compiled.executable().execute(&engine, source).unwrap();
 
         // The output remains independently readable after the donating call returns. Donation is opaque from the host
@@ -11131,6 +11438,49 @@ mod tests {
         for (got, &input) in observed.iter().zip(values.iter()) {
             assert!((got - input.sin()).abs() < 1e-5, "got {got}, expected ~{}", input.sin());
         }
+    }
+
+    #[test]
+    fn test_compile_ignores_unusable_donations() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let engine = Session::builder().client(client).build().unwrap();
+        let vector_type = replicated_vector_type(&mesh, 4);
+        let other_type = replicated_vector_type(&mesh, 3);
+
+        // The first input shares its buffers with the output of its type, the second finds no output of its type, and
+        // the third is never read, so the executable has no input for it.
+        let compiled: CompiledFunction<(ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            |(x, y, _)| (x.clone() + x, y.reduce(&[0], ReductionKind::Sum).unwrap()),
+            (vector_type.clone(), other_type, vector_type),
+            &engine,
+            Options::new(mesh).with_donate((true, true, true)),
+        )
+        .unwrap();
+        assert_eq!(compiled.unusable_donations(), &[false, true, true]);
+        assert_eq!(compiled.function.lowered().lowered_program().donation_flags(), &[true, true, false]);
+
+        // The compiler places an output that is left open on a mesh of several devices, so it cannot reuse the buffers
+        // of a donated input unless an output override closes that output.
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let engine = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::new_static(DataType::F32, [4]);
+        let unusable_donations = |options: Options| {
+            let compiled: CompiledFunction<ArrayType, ArrayType> =
+                compile(|x| x.clone() + x, input_type.clone(), &engine, options.with_donate(true)).unwrap();
+            compiled.unusable_donations().to_vec()
+        };
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        assert_eq!(unusable_donations(Options::new(mesh.clone())), vec![true]);
+        assert_eq!(
+            unusable_donations(
+                Options::new(mesh.clone())
+                    .with_input_shardings(vec![replicated.clone()])
+                    .with_output_shardings(vec![replicated]),
+            ),
+            vec![false],
+        );
     }
 
     #[test]

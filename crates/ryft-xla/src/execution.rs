@@ -27,8 +27,8 @@ use ryft_core::{
     TypeRefinements, Typed, UnreducedKind, ValueProjection, validate_reference_boundary,
 };
 use ryft_pjrt::{
-    Buffer, BufferSpecification, BufferType, Error as PjrtError, Execution, ExecutionDeviceInputs, ExecutionFence,
-    ExecutionInput, LoadedExecutable,
+    Buffer, BufferSpecification, BufferType, Client, Error as PjrtError, Execution, ExecutionDeviceInputs,
+    ExecutionFence, ExecutionInput, LoadedExecutable,
 };
 
 use crate::arrays::metadata::ArrayOutputPlan;
@@ -122,6 +122,13 @@ pub enum ExecutionError {
     #[error("execution and effect barriers cannot be entered from a managed callback")]
     ReentrantDispatch,
 
+    /// The executable takes the index of its target platform, but its program was not given one.
+    #[error(
+        "the executable of a module lowered for several platforms takes a platform index, but its program was not \
+         given one"
+    )]
+    MissingPlatformIndex,
+
     /// Submitted work failed asynchronously, including invocations that have no external reference state.
     #[error("asynchronous XLA execution failed: {reason}")]
     AsynchronousFailure { reason: Arc<str> },
@@ -186,6 +193,11 @@ pub(super) struct ExecutionPlan {
     /// of every output, which [`Self::new`] compares with the declared one. The outputs of such programs are built
     /// directly from the returned buffers.
     output_plans: Option<Vec<ArrayOutputPlan>>,
+
+    /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
+    /// of an executable whose module was lowered for several platforms (refer to
+    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]), or [`None`] when no index was provided.
+    platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
 }
 
 impl ExecutionPlan {
@@ -364,7 +376,31 @@ impl ExecutionPlan {
             static_inputs,
             zero_space_inputs,
             output_plans,
+            platform_index_buffers: None,
         })
+    }
+
+    /// Returns this plan with `platform_index` as the index of the target platform that executes the executable, which
+    /// every execution passes after the ordered I/O token (refer to
+    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]) as one scalar `i32` buffer per addressable device.
+    /// The buffers are uploaded once through `client`, which must own the executable, and they are never donated.
+    pub(super) fn with_platform_index(
+        mut self,
+        client: &'static Client<'static>,
+        platform_index: i32,
+    ) -> Result<Self, Error> {
+        let bytes = platform_index.to_ne_bytes();
+        let buffers = self
+            .addressable_device_ids
+            .iter()
+            .map(|&device_id| {
+                let device = client.lookup_device(device_id)?;
+                let buffer = client.buffer(&bytes, BufferType::I32, [], None, device, None)?;
+                Ok(Arc::new(buffer))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.platform_index_buffers = Some(buffers);
+        Ok(self)
     }
 }
 
@@ -1341,7 +1377,7 @@ impl Session {
     ///
     ///   - `program`: Compiled program to execute.
     ///   - `arguments`: Physical array inputs grouped by device, to which this function appends the hidden effect
-    ///     tokens of ordered programs.
+    ///     tokens of ordered programs and then the platform index of programs lowered for several platforms.
     ///   - `input_fences`: Execution fences of the inputs that are pending or failed. The fence that this function
     ///     returns and passes to `after_submission` joins them with the completion of the execution, so that the
     ///     outputs and the reference states that it produces report a failure of the producer of an input. The session
@@ -1367,6 +1403,12 @@ impl Session {
     ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
         ensure_effect_dispatch_is_allowed()?;
         let addressable_device_count = arguments.addressable_device_ids().len();
+        let platform_index_buffers = match program.invocation().boundary_mapping().platform_index_input_index() {
+            Some(_) => {
+                Some(program.plan().platform_index_buffers.as_ref().ok_or(ExecutionError::MissingPlatformIndex)?)
+            }
+            None => None,
+        };
         let ordered = program.invocation().boundary_mapping().has_ordered_io();
         if ordered {
             if !self.target()?.is_fully_addressable_single_process_mesh(program.mesh()) {
@@ -1426,6 +1468,10 @@ impl Session {
                 }
             };
             arguments.push_input_buffers(tokens);
+        }
+        // The platform index is the last executable input, after the ordered I/O token.
+        if let Some(buffers) = platform_index_buffers {
+            arguments.push_input_buffers(buffers.clone());
         }
         debug_assert!(
             arguments
@@ -2600,6 +2646,59 @@ mod tests {
                 values.iter().map(|value| value * 2.0).collect::<Vec<_>>(),
             );
         }
+    }
+
+    #[test]
+    fn test_execution_plan_with_platform_index() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let staged = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+            |(left, right)| left + right,
+            (vector_type.clone(), vector_type),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let platforms = ["cuda".to_string(), "cpu".to_string()];
+        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
+        let inputs = vec![
+            f32_vector(&session, &mesh, &[1.0, 5.0, -3.0, 0.0]),
+            f32_vector(&session, &mesh, &[2.0, 4.0, -4.0, 0.5]),
+        ];
+
+        // The executable of a module for several platforms takes the platform index after its array inputs, which an
+        // execution cannot supply when the program was not given one.
+        let compiled = session.compile_program(&lowered).unwrap();
+        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), Some(2));
+        assert!(matches!(
+            session.execute_program(&compiled, inputs.clone()),
+            Err(Error::Execution(ExecutionError::MissingPlatformIndex)),
+        ));
+
+        // A program that was given the index of its platform executes, and its index never reaches persistent caches.
+        let compiled = compiled.with_platform_index(&session, 1).unwrap();
+        let outputs = session.execute_program(&compiled, inputs.clone()).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
+        let outputs = session.execute_program(&compiled, inputs).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
+        assert!(matches!(compiled.serialize(), Ok(None)));
+
+        // The index is uploaded into the plan of one program, so a program whose plan is shared cannot take one, and
+        // neither can a program that takes no platform index.
+        let shared = compiled.clone();
+        assert!(matches!(
+            shared.with_platform_index(&session, 1),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "the execution plan of a shared compiled program cannot take a platform index",
+        ));
+        let single_platform =
+            session.compile_program(&session.lower_staged_program(staged.staged_program(), None).unwrap());
+        assert!(matches!(
+            single_platform.unwrap().with_platform_index(&session, 0),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "the executable takes no platform index",
+        ));
     }
 
     #[test]
@@ -5307,7 +5406,7 @@ mod tests {
         let lowered = session.lower_program(&program, 1, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
-        let restored = session.deserialize_compiled_program(Some(&lowered), &bytes).unwrap().unwrap();
+        let restored = session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
 
         for program in [&compiled, &restored] {
             let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));

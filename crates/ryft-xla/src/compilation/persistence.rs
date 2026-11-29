@@ -7,10 +7,12 @@
 //! effects, runtime requirements, shardings, the device mesh and assignment, and the identity of the target and the
 //! compiler) in stable explicit encodings rather than Rust enum discriminants.
 //!
-//! `Session::deserialize_compiled_program` validates that metadata against the loading session before it loads the
-//! native bytes. Envelopes from other schemas, targets, compilers, or device assignments load as `None` so that
-//! callers can recompile, while malformed metadata of a supported schema is an error. Persistent cache directories
-//! must be trusted sources of executable code.
+//! `Session::restore_compiled_program` validates that metadata against the loading session and the requesting
+//! lowered program before it loads the native bytes, and binds the executable to the devices of that program when the
+//! platform identifies devices by position. `Session::load_compiled_program` loads an envelope with the contract and
+//! the devices that it was written with. Envelopes from other schemas, targets, compilers, meshes, or device
+//! assignments load as `None` so that callers can recompile, while malformed metadata of a supported schema is an
+//! error. Persistent cache directories must be trusted sources of executable code.
 //!
 //! `PersistentArraySignature::into_canonical` also provides the representation of program input and output types
 //! that compilation keys use, which omits the diagnostic names of dimension variables.
@@ -23,20 +25,23 @@ use ryft_core::{
     Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceSource, Shape, Sharding, ShardingDimension,
     StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind,
 };
-use ryft_pjrt::protos::CompilationOptions;
+use ryft_pjrt::protos::{CompilationOptions, DeviceAssignment};
 use ryft_pjrt::{BufferType, LoadOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::compilation::CompilationError;
 use crate::compilation::keys::COMPILER_IDENTITY;
-use crate::compilation::programs::{CompiledProgram, InvocationMetadata, OutputDeviceAssignment, TargetIdentity};
+use crate::compilation::options::persistent_compilation_options_bytes;
+use crate::compilation::programs::{
+    CompiledProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, TargetIdentity,
+};
 use crate::execution::{ExecutionPlan, flatten_device_assignment};
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::{Error, RuntimeRequirement, Session, Target, normalize_runtime_requirements};
 
 // TODO(eaplatanios): Review this module.
 
-/// Fixed header identifying the executable envelope.
+/// Fixed header identifying the executable envelope (refer to [`PersistentEnvelope`]).
 const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 
 /// Metadata schema emitted by executable serialization.
@@ -95,7 +100,7 @@ impl PersistentReferenceState {
 
 /// Persisted mapping from a logical axis to a hidden executable slot for one bounded dynamic dimension.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct PersistentBoundaryDimension {
+pub(crate) struct PersistentBoundaryDimension {
     /// Logical flattened input or output index containing the dynamic axis.
     logical_index: u64,
 
@@ -108,7 +113,7 @@ struct PersistentBoundaryDimension {
 
 impl PersistentBoundaryDimension {
     /// Encodes the hidden extent slots of the bounded dynamic inputs in the boundary mapping.
-    fn from_input_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
+    pub(crate) fn from_input_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
         boundary_mapping
             .input_dimensions()
             .iter()
@@ -121,7 +126,7 @@ impl PersistentBoundaryDimension {
     }
 
     /// Encodes the hidden extent slots of the bounded dynamic outputs in the boundary mapping.
-    fn from_output_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
+    pub(crate) fn from_output_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
         boundary_mapping
             .output_dimensions()
             .iter()
@@ -137,7 +142,7 @@ impl PersistentBoundaryDimension {
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
 #[derive(Serialize, Deserialize)]
-pub(super) struct PersistentArraySignature {
+pub(crate) struct PersistentArraySignature {
     /// Shared dynamic variables numbered by first occurrence across inputs and outputs.
     variables: Vec<PersistentDimensionVariable>,
 
@@ -150,7 +155,7 @@ pub(super) struct PersistentArraySignature {
 
 impl PersistentArraySignature {
     /// Encodes input and output types with shared dynamic dimension variables numbered by first occurrence.
-    pub(super) fn encode(input_types: &[ArrayType], output_types: &[ArrayType]) -> Self {
+    pub(crate) fn encode(input_types: &[ArrayType], output_types: &[ArrayType]) -> Self {
         let mut variables = Vec::<DimensionVariable>::new();
         let mut encode_type = |r#type: &ArrayType| {
             let shape = r#type
@@ -206,7 +211,7 @@ impl PersistentArraySignature {
     }
 
     /// Decodes input and output types while recreating each shared dynamic dimension variable exactly once.
-    fn decode(self) -> Result<(Vec<ArrayType>, Vec<ArrayType>), Error> {
+    pub(crate) fn decode(self) -> Result<(Vec<ArrayType>, Vec<ArrayType>), Error> {
         let variables = self
             .variables
             .into_iter()
@@ -297,7 +302,7 @@ pub(super) struct PersistentCanonicalArraySignature {
 
 /// Stable logical sharding record. Conversions retain the mesh, dimension assignments, and reduction state.
 #[derive(Serialize, Deserialize)]
-struct PersistentSharding {
+pub(crate) struct PersistentSharding {
     /// Logical mesh used by the sharding.
     mesh: PersistentLogicalMesh,
 
@@ -364,8 +369,8 @@ impl TryFrom<PersistentSharding> for Sharding {
     }
 }
 
-/// Logical mesh and ordered concrete device identities in the transport format.
-#[derive(Serialize, Deserialize)]
+/// Logical mesh and ordered device identities in the transport format, either concrete or positional.
+#[derive(PartialEq, Serialize, Deserialize)]
 struct PersistentDeviceMesh {
     /// Logical shape and axis kinds of the mesh.
     logical_mesh: PersistentLogicalMesh,
@@ -374,16 +379,34 @@ struct PersistentDeviceMesh {
     devices: Vec<PersistentDevice>,
 }
 
-impl From<&DeviceMesh> for PersistentDeviceMesh {
-    fn from(value: &DeviceMesh) -> Self {
-        Self {
-            logical_mesh: PersistentLogicalMesh::from(value.logical_mesh()),
-            devices: value
-                .devices()
-                .iter()
-                .map(|device| PersistentDevice { id: device.id() as u64, process_index: device.process_index() as u64 })
-                .collect(),
-        }
+impl PersistentDeviceMesh {
+    /// Encodes `mesh` with its concrete device identifiers and process indices, or, when `positional_devices` is set,
+    /// with the position of each device in the mesh in place of its identifier and with process indices renumbered by
+    /// first occurrence. The positional encoding keeps the logical mesh, the device count, and which positions share a
+    /// process (e.g., one process with eight devices and two processes with four devices each differ), but not which
+    /// devices and processes those are. Persistent compilation keys use it on the platforms whose executables do not
+    /// depend on which devices of the same kinds they run on (refer to
+    /// [`TargetIdentity::identifies_devices_by_position`]), and the loading of persisted executables compares meshes
+    /// through it.
+    fn new(mesh: &DeviceMesh, positional_devices: bool) -> Self {
+        let mut processes = Vec::<usize>::new();
+        let devices = mesh
+            .devices()
+            .iter()
+            .enumerate()
+            .map(|(position, device)| {
+                if !positional_devices {
+                    return PersistentDevice { id: device.id() as u64, process_index: device.process_index() as u64 };
+                }
+                let process =
+                    processes.iter().position(|process| *process == device.process_index()).unwrap_or_else(|| {
+                        processes.push(device.process_index());
+                        processes.len() - 1
+                    });
+                PersistentDevice { id: position as u64, process_index: process as u64 }
+            })
+            .collect();
+        Self { logical_mesh: PersistentLogicalMesh::from(mesh.logical_mesh()), devices }
     }
 }
 
@@ -481,7 +504,8 @@ pub(super) struct PersistentInvocation {
     /// as the identity but commits the output.
     committed_outputs: Vec<bool>,
 
-    /// Concrete compilation and execution mesh.
+    /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
+    /// compilation keys of the platforms that identify devices by position.
     mesh: PersistentDeviceMesh,
 
     /// Exact execution facts for selected kernels, absent for ordinary executables.
@@ -489,8 +513,9 @@ pub(super) struct PersistentInvocation {
 }
 
 impl PersistentInvocation {
-    /// Encodes the contract of `invocation` in its stable format.
-    pub(super) fn encode(invocation: &InvocationMetadata) -> Result<Self, Error> {
+    /// Encodes the contract of `invocation` in its stable format, with the positional encoding of its mesh when
+    /// `positional_devices` is set (refer to [`PersistentDeviceMesh::new`]).
+    pub(super) fn encode(invocation: &InvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
         let boundary_mapping = invocation.boundary_mapping();
         Ok(Self {
             input_mapping: persistent_mapping(boundary_mapping.input_mapping())?,
@@ -515,7 +540,7 @@ impl PersistentInvocation {
                 .collect(),
             output_shardings: invocation.output_shardings().iter().map(PersistentSharding::from).collect(),
             committed_outputs: invocation.committed_outputs().to_vec(),
-            mesh: PersistentDeviceMesh::from(invocation.mesh()),
+            mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
             kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
         })
     }
@@ -523,28 +548,45 @@ impl PersistentInvocation {
     /// Decodes this contract and validates it against the logical signature that was stored beside it and against
     /// the loading `target`, without trusting any of it, because executions trust the result. Returns `None` when
     /// the contract is valid for another target configuration than this one (i.e., other kernel execution facts,
-    /// device kinds, or devices), so that the caller compiles the program instead.
+    /// device kinds, or devices) or for another mesh than `requester_mesh`, so that the caller compiles the program
+    /// instead.
     ///
     /// # Parameters
     ///
+    ///   - `requester_mesh`: Mesh of the program that requests the executable, which replaces the stored mesh when the
+    ///     two have the same encoding in persistent compilation keys (refer to [`PersistentDeviceMesh::new`]), or
+    ///     [`None`] to keep the stored mesh. Every check below that involves the mesh uses the resulting mesh.
     ///   - `signature`: Logical input and output types of the executable.
-    ///   - `compilation_options`: Protobuf encoding of the options that the executable was compiled with.
+    ///   - `compilation_options`: Options that the executable is loaded with and that the result records.
     ///   - `output_device_assignment`: How an invocation of the executable assigns its output devices.
-    ///   - `device_kinds`: PJRT kinds of the mesh devices that the executable was compiled for, in mesh order.
+    ///   - `identity`: Identity of the target and of the compiler that the executable was compiled for.
     ///   - `target`: Target of the session that loads the executable.
     fn decode(
         self,
+        requester_mesh: Option<&DeviceMesh>,
         signature: PersistentArraySignature,
-        compilation_options: &[u8],
+        compilation_options: CompilationOptions,
         output_device_assignment: OutputDeviceAssignment,
-        device_kinds: &[String],
+        identity: &TargetIdentity,
         target: &Target,
     ) -> Result<Option<InvocationMetadata>, Error> {
         let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
         let to_usize =
             |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
 
-        let mesh = DeviceMesh::try_from(self.mesh)?;
+        let stored_mesh = DeviceMesh::try_from(self.mesh)?;
+        let mesh = match requester_mesh {
+            Some(requester_mesh) => {
+                let positional_devices = identity.identifies_devices_by_position();
+                if PersistentDeviceMesh::new(&stored_mesh, positional_devices)
+                    != PersistentDeviceMesh::new(requester_mesh, positional_devices)
+                {
+                    return Ok(None);
+                }
+                requester_mesh.clone()
+            }
+            None => stored_mesh,
+        };
         let runtime_requirements = normalize_runtime_requirements(self.runtime_requirements)?;
         if let Some(expected) = &self.kernel_execution_facts {
             let actual = crate::kernels::KernelExecutionFacts::from_target(target, &mesh)?.configuration_key()?;
@@ -558,7 +600,7 @@ impl PersistentInvocation {
         if !reference_states.is_empty() && !target.is_participating_mesh(&mesh) {
             return Err(invalid("reference-state mesh does not include an addressable device of this process".into()));
         }
-        if device_kinds != target.mesh_device_kinds(&mesh)? {
+        if identity.device_kinds() != target.mesh_device_kinds(&mesh)? {
             return Ok(None);
         }
         if mesh
@@ -710,8 +752,6 @@ impl PersistentInvocation {
             }
         }
 
-        let compilation_options = CompilationOptions::decode(compilation_options)
-            .map_err(|error| invalid(format!("failed to decode compilation options: {error}")))?;
         Ok(Some(InvocationMetadata::new(
             compilation_options,
             input_types.into(),
@@ -734,7 +774,7 @@ impl PersistentInvocation {
 }
 
 /// Converts executable slot indices from an in-memory boundary mapping to their stable persistent representation.
-fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option<u64>>, Error> {
+pub(crate) fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option<u64>>, Error> {
     mapping
         .iter()
         .map(|index| {
@@ -753,8 +793,13 @@ fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option<u64>>, Err
 
 impl CompiledProgram {
     /// Serializes the executable and its versioned invocation contract, or returns `None` when PJRT does not support
-    /// executable serialization. Persistent cache directories must be trusted sources of executable code.
+    /// executable serialization or when the executable takes a platform index (refer to
+    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]), whose value the envelope does not record.
+    /// Persistent cache directories must be trusted sources of executable code.
     pub(crate) fn serialize(&self) -> Result<Option<Vec<u8>>, Error> {
+        if self.invocation().boundary_mapping().platform_index_input_index().is_some() {
+            return Ok(None);
+        }
         let executable = match self.executable().executable() {
             Ok(executable) => executable,
             Err(ryft_pjrt::Error::Unimplemented { .. }) => return Ok(None),
@@ -771,7 +816,7 @@ impl CompiledProgram {
             schema_version: PERSISTENT_EXECUTABLE_SCHEMA_VERSION,
             compilation_options: invocation.compilation_options().encode_to_vec(),
             signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types()),
-            invocation: PersistentInvocation::encode(invocation)?,
+            invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.identity().clone(),
             replica_count: device_assignment.replica_count() as u64,
@@ -787,34 +832,120 @@ impl CompiledProgram {
 }
 
 impl Session {
-    /// Validates and loads a versioned executable envelope for this session. Unsupported schemas, target
-    /// configurations, or PJRT loading return `None`. Malformed supported metadata returns an error.
+    /// Restores the executable that `program` requests from an envelope that a persistent cache or an artifact
+    /// exchange found under the persistent compilation key of `program`. Unsupported schemas, target configurations,
+    /// PJRT loading, and contracts that cannot serve `program` return `None`. Malformed supported metadata returns an
+    /// error. Persistent cache directories must be trusted sources of executable code.
     ///
-    /// The envelope, target, runtime contracts, and mapping from logical values to executable slots are
-    /// validated before loading the native PJRT executable bytes. Persistent cache directories must be trusted sources
-    /// of executable code.
-    pub(crate) fn deserialize_compiled_program(&self, bytes: &[u8]) -> Result<Option<CompiledProgram>, Error> {
-        let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
-        let to_usize =
-            |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
+    /// The persistent compilation key identifies devices by their positions in the mesh on the platforms of
+    /// [`TargetIdentity::identifies_devices_by_position`], so the envelope may have been written for other devices of
+    /// the same kinds than those of `program`. The envelope keeps the concrete contract of its writer, and this
+    /// function compares everything that the key covers with `program` again before it takes anything from `program`.
+    /// The target identity (i.e., the platform and its version, the device kinds by position, the compiler identity,
+    /// and the canonical XLA flags) must equal that of `program`. The stored compilation options must have the same
+    /// persistent encoding as those of `program`, which keeps the replica and computation counts, the partitioning
+    /// mode, and every option that changes generated code. The stored mesh must have the same persistent encoding as
+    /// the mesh of `program`, which keeps the logical mesh, the device count, and which positions share a process, and
+    /// also the device identifiers on the other platforms. The logical signature, shardings, slot mapping, reference
+    /// states, effects, and runtime requirements come from the envelope and are validated as for any envelope, and the
+    /// cache compares them with `program` afterwards (refer to
+    /// [`CompilationCacheDomain::reuse_cached_program`](ryft_core::CompilationCacheDomain::reuse_cached_program)).
+    ///
+    /// Only the concrete devices and processes of the mesh and the compilation options are then taken from `program`.
+    /// Taking the devices is safe, because on these platforms an executable depends on its devices only through their
+    /// positions, kinds, and processes, which were compared, and PJRT loads it for the device assignment of the
+    /// options that it receives. The device checks of the stored contract (i.e., that the devices are live, have the
+    /// recorded kinds, and admit its reference states) and its kernel execution facts are evaluated for that mesh, and
+    /// the device assignment of the loaded executable must equal the one that the options of `program` request.
+    /// Taking the options is safe, because they differ from the stored ones only in which devices they assign and in
+    /// options that do not change generated code, so a restored executable also stops writing the diagnostics that its
+    /// writer requested. On the other platforms the compared meshes are equal, so nothing changes but the options.
+    pub(crate) fn restore_compiled_program(
+        &self,
+        program: &LoweredProgram,
+        bytes: &[u8],
+    ) -> Result<Option<CompiledProgram>, Error> {
+        let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
+            return Ok(None);
+        };
+        if *program.identity() != metadata.identity {
+            return Ok(None);
+        }
+        let positional_devices = metadata.identity.identifies_devices_by_position();
+        if persistent_compilation_options_bytes(&metadata.compilation_options()?, positional_devices)
+            != persistent_compilation_options_bytes(program.compilation_options(), positional_devices)
+        {
+            return Ok(None);
+        }
+        self.load_persisted_executable(
+            metadata,
+            executable_bytes,
+            Some(program.mesh()),
+            program.compilation_options().clone(),
+        )
+    }
 
+    /// Loads the executable of an envelope with the contract and the devices that it was written with, for callers
+    /// that have no lowering to bind it to and validate the result themselves (e.g.,
+    /// [`KernelAotBundle::load`](crate::KernelAotBundle::load)). Unsupported schemas, target configurations, and PJRT
+    /// loading return `None`. Malformed supported metadata returns an error. Persistent cache directories must be
+    /// trusted sources of executable code.
+    pub(crate) fn load_compiled_program(&self, bytes: &[u8]) -> Result<Option<CompiledProgram>, Error> {
+        let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
+            return Ok(None);
+        };
+        let compilation_options = metadata.compilation_options()?;
+        self.load_persisted_executable(metadata, executable_bytes, None, compilation_options)
+    }
+
+    /// Reads the metadata record and the serialized executable from the envelope `bytes`. Returns `None` for an
+    /// envelope of another format or schema, and for one that another platform, platform version, compiler, or set of
+    /// XLA flags wrote than those of this session.
+    fn read_persisted_executable<'b>(
+        &self,
+        bytes: &'b [u8],
+    ) -> Result<Option<(PersistentExecutableMetadata, &'b [u8])>, Error> {
         let Some((metadata, executable_bytes)) = PersistentExecutableMetadata::from_envelope(bytes)? else {
             return Ok(None);
         };
         let target = self.target()?;
-        let identity = metadata.identity;
+        let identity = &metadata.identity;
+        // The identity records canonical flags, so executables written under other diagnostic flags still load.
+        let xla_flags = TargetIdentity::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default());
         if identity.platform_name() != target.platform_name()
             || identity.platform_version() != target.platform_version()
             || identity.compiler_identity() != COMPILER_IDENTITY.as_str()
-            || identity.xla_flags() != std::env::var("XLA_FLAGS").unwrap_or_default()
+            || identity.xla_flags() != xla_flags
         {
             return Ok(None);
         }
+        Ok(Some((metadata, executable_bytes)))
+    }
+
+    /// Validates the contract of `metadata` and loads its executable from `executable_bytes` with
+    /// `compilation_options`, on the devices of `mesh` when one is provided and on the stored devices otherwise. The
+    /// target, the runtime contracts, and the mapping from logical values to executable slots are validated before
+    /// the native PJRT executable bytes are loaded. Returns `None` when the contract is valid for another target
+    /// configuration than this one.
+    fn load_persisted_executable(
+        &self,
+        metadata: PersistentExecutableMetadata,
+        executable_bytes: &[u8],
+        mesh: Option<&DeviceMesh>,
+        compilation_options: CompilationOptions,
+    ) -> Result<Option<CompiledProgram>, Error> {
+        let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
+        let to_usize =
+            |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
+
+        let target = self.target()?;
+        let identity = metadata.identity;
         let Some(invocation) = metadata.invocation.decode(
+            mesh,
             metadata.signature,
-            &metadata.compilation_options,
+            compilation_options,
             metadata.output_device_assignment,
-            identity.device_kinds(),
+            &identity,
             target,
         )?
         else {
@@ -846,10 +977,24 @@ impl Session {
         {
             return Err(invalid("effect signature does not match executable outputs".into()));
         }
+        // PJRT assigns the devices of the options that it loads with. Options without an assignment (i.e., those of
+        // portable executables) leave the assignment to PJRT, which assigns the devices that the writer recorded.
+        let expected_device_assignment = match invocation
+            .compilation_options()
+            .executable_build_options
+            .as_ref()
+            .and_then(|options| options.device_assignment.as_ref())
+        {
+            Some(assignment) => match flatten_requested_device_assignment(assignment) {
+                Some(assignment) => assignment,
+                None => return Ok(None),
+            },
+            None => metadata.device_assignment,
+        };
         let device_assignment = executable.device_assignment()?;
         if device_assignment.replica_count() != replica_count
             || device_assignment.computation_count() != partition_count
-            || flatten_device_assignment(&device_assignment)? != metadata.device_assignment
+            || flatten_device_assignment(&device_assignment)? != expected_device_assignment
         {
             return Ok(None);
         }
@@ -908,27 +1053,25 @@ impl PersistentExecutableMetadata {
     /// envelope of another format or schema.
     fn from_envelope(bytes: &[u8]) -> Result<Option<(Self, &[u8])>, Error> {
         let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
-        let header_size = PERSISTENT_EXECUTABLE_MAGIC.len() + size_of::<u64>();
-        if bytes.len() < header_size {
-            return Err(invalid("missing persistent executable header".into()));
-        }
-        if &bytes[..PERSISTENT_EXECUTABLE_MAGIC.len()] != PERSISTENT_EXECUTABLE_MAGIC {
-            return Ok(None);
-        }
-        let metadata_size =
-            u64::from_le_bytes(bytes[PERSISTENT_EXECUTABLE_MAGIC.len()..header_size].try_into().unwrap());
-        let metadata_size = usize::try_from(metadata_size)
-            .map_err(|_| invalid(format!("value {metadata_size} does not fit in `usize`")))?;
-        let metadata_end = header_size
-            .checked_add(metadata_size)
-            .filter(|metadata_end| *metadata_end <= bytes.len())
-            .ok_or_else(|| invalid("persistent executable metadata is truncated".into()))?;
-        let metadata: Self = serde_json::from_slice(&bytes[header_size..metadata_end])
+        let envelope = match PersistentEnvelope::read(PERSISTENT_EXECUTABLE_MAGIC, bytes) {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => return Ok(None),
+            Err(PersistentEnvelopeError::MissingHeader) => {
+                return Err(invalid("missing persistent executable header".into()));
+            }
+            Err(PersistentEnvelopeError::UnrepresentableRecordLength { length }) => {
+                return Err(invalid(format!("value {length} does not fit in `usize`")));
+            }
+            Err(PersistentEnvelopeError::TruncatedRecord) => {
+                return Err(invalid("persistent executable metadata is truncated".into()));
+            }
+        };
+        let metadata: Self = serde_json::from_slice(envelope.record())
             .map_err(|error| invalid(format!("failed to decode metadata: {error}")))?;
         if metadata.schema_version != PERSISTENT_EXECUTABLE_SCHEMA_VERSION {
             return Ok(None);
         }
-        Ok(Some((metadata, &bytes[metadata_end..])))
+        Ok(Some((metadata, envelope.payload())))
     }
 
     /// Writes the envelope of this metadata record and the serialized `executable`.
@@ -938,15 +1081,85 @@ impl PersistentExecutableMetadata {
                 reason: format!("failed to encode metadata: {error}"),
             })
         })?;
-        let mut bytes = Vec::with_capacity(
-            PERSISTENT_EXECUTABLE_MAGIC.len() + size_of::<u64>() + metadata.len() + executable.len(),
-        );
-        bytes.extend_from_slice(PERSISTENT_EXECUTABLE_MAGIC);
-        bytes.extend_from_slice(&(metadata.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(metadata.as_slice());
-        bytes.extend_from_slice(executable);
-        Ok(bytes)
+        Ok(PersistentEnvelope::write(PERSISTENT_EXECUTABLE_MAGIC, metadata.as_slice(), executable))
     }
+
+    /// Decodes the PJRT compilation options that the executable of this record was compiled with.
+    fn compilation_options(&self) -> Result<CompilationOptions, Error> {
+        CompilationOptions::decode(self.compilation_options.as_slice()).map_err(|error| {
+            Error::Compilation(CompilationError::InvalidPersistentExecutable {
+                reason: format!("failed to decode compilation options: {error}"),
+            })
+        })
+    }
+}
+
+/// Versioned envelope that the stored executables of this module and the exported functions of
+/// [`export`](crate::export) share. An envelope consists of a fixed magic header that identifies its format, the
+/// little-endian `u64` length of a JSON record, that record, and an opaque payload that extends to the end of the
+/// bytes. Each format decodes and validates its own record and payload.
+pub(crate) struct PersistentEnvelope<'b> {
+    /// Encoded JSON record that follows the header.
+    record: &'b [u8],
+
+    /// Opaque payload that follows the record.
+    payload: &'b [u8],
+}
+
+impl<'b> PersistentEnvelope<'b> {
+    /// Splits the envelope `bytes` of the format that `magic` identifies into its record and its payload. Returns
+    /// `None` when the bytes have a complete header with another magic, which is an envelope of another format.
+    pub(crate) fn read(magic: &[u8; 8], bytes: &'b [u8]) -> Result<Option<Self>, PersistentEnvelopeError> {
+        let header_size = magic.len() + size_of::<u64>();
+        if bytes.len() < header_size {
+            return Err(PersistentEnvelopeError::MissingHeader);
+        }
+        if &bytes[..magic.len()] != magic {
+            return Ok(None);
+        }
+        let length = u64::from_le_bytes(bytes[magic.len()..header_size].try_into().unwrap());
+        let record_size =
+            usize::try_from(length).map_err(|_| PersistentEnvelopeError::UnrepresentableRecordLength { length })?;
+        let record_end = header_size
+            .checked_add(record_size)
+            .filter(|record_end| *record_end <= bytes.len())
+            .ok_or(PersistentEnvelopeError::TruncatedRecord)?;
+        Ok(Some(Self { record: &bytes[header_size..record_end], payload: &bytes[record_end..] }))
+    }
+
+    /// Writes the envelope of the format that `magic` identifies with the encoded `record` and the `payload`.
+    pub(crate) fn write(magic: &[u8; 8], record: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(magic.len() + size_of::<u64>() + record.len() + payload.len());
+        bytes.extend_from_slice(magic);
+        bytes.extend_from_slice(&(record.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(record);
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// Returns the encoded JSON record of this envelope.
+    pub(crate) fn record(&self) -> &'b [u8] {
+        self.record
+    }
+
+    /// Returns the payload of this envelope.
+    pub(crate) fn payload(&self) -> &'b [u8] {
+        self.payload
+    }
+}
+
+/// Reason for which [`PersistentEnvelope::read`] cannot split bytes into an envelope. Each format reports it with
+/// its own error.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PersistentEnvelopeError {
+    /// The bytes are shorter than the magic header and the record length.
+    MissingHeader,
+
+    /// The record length does not fit in `usize`.
+    UnrepresentableRecordLength { length: u64 },
+
+    /// The record extends past the end of the bytes.
+    TruncatedRecord,
 }
 
 /// Persisted source descriptor for one external reference state of a program. It contains no runtime reference handle.
@@ -1174,8 +1387,8 @@ enum PersistentShardingDimension {
 }
 
 /// Ordered logical mesh axes in the transport format.
-#[derive(Serialize, Deserialize)]
-struct PersistentLogicalMesh {
+#[derive(PartialEq, Serialize, Deserialize)]
+pub(crate) struct PersistentLogicalMesh {
     /// Mesh axes in their declared order.
     axes: Vec<PersistentMeshAxis>,
 }
@@ -1241,7 +1454,7 @@ impl TryFrom<PersistentLogicalMesh> for LogicalMesh {
 }
 
 /// Named mesh axis and the stable tag of its partitioning kind.
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct PersistentMeshAxis {
     /// Name used to identify this mesh axis in shardings.
     name: String,
@@ -1253,13 +1466,15 @@ struct PersistentMeshAxis {
     r#type: u8,
 }
 
-/// Device identity used to reconstruct a concrete mesh without retaining live PJRT handles.
-#[derive(Serialize, Deserialize)]
+/// Device identity used to reconstruct a concrete mesh without retaining live PJRT handles, or the positional
+/// identity of a device in a mesh (refer to [`PersistentDeviceMesh::new`]).
+#[derive(PartialEq, Serialize, Deserialize)]
 struct PersistentDevice {
-    /// Global PJRT device identifier.
+    /// Global PJRT device identifier, or the position of the device in its mesh.
     id: u64,
 
-    /// Index of the process that owns this device.
+    /// Index of the process that owns this device, or the rank of that process among the processes of the mesh by
+    /// first occurrence.
     process_index: u64,
 }
 
@@ -1302,6 +1517,24 @@ fn encode_data_type(data_type: DataType) -> u8 {
         DataType::F6E3M2FN => 32,
         DataType::Zero => 33,
     }
+}
+
+/// Flattens the device assignment that compilation options request into device identifiers ordered by replica first
+/// and by computation second, which is the order of [`flatten_device_assignment`]. Returns `None` for an assignment
+/// whose counts do not match its devices or that names a negative device identifier.
+fn flatten_requested_device_assignment(assignment: &DeviceAssignment) -> Option<Vec<u64>> {
+    let replica_count = usize::try_from(assignment.replica_count).ok()?;
+    let computation_count = usize::try_from(assignment.computation_count).ok()?;
+    if assignment.computation_devices.len() != computation_count {
+        return None;
+    }
+    (0..replica_count)
+        .flat_map(|replica| {
+            assignment.computation_devices.iter().map(move |devices| {
+                devices.replica_device_ids.get(replica).and_then(|device| u64::try_from(*device).ok())
+            })
+        })
+        .collect()
 }
 
 /// Decodes an explicit persistent element type tag and rejects tags unknown to this schema.
@@ -1528,12 +1761,44 @@ mod tests {
     }
 
     #[test]
+    fn test_persistent_device_mesh_new() {
+        let logical_mesh = |name: &str| LogicalMesh::new(vec![MeshAxis::new(name, 4, MeshAxisType::Auto).unwrap()]);
+        let mesh = |name: &str, devices: [(usize, usize); 4]| {
+            let devices = devices.into_iter().map(|(id, process_index)| Device::new(id, process_index)).collect();
+            DeviceMesh::new(logical_mesh(name).unwrap(), devices).unwrap()
+        };
+        let first = mesh("x", [(0, 0), (1, 0), (2, 1), (3, 1)]);
+        let second = mesh("x", [(7, 3), (6, 3), (5, 2), (4, 2)]);
+
+        // The concrete encoding keeps device identifiers and process indices.
+        let concrete = PersistentDeviceMesh::new(&first, false);
+        assert_eq!(
+            concrete.devices.iter().map(|device| (device.id, device.process_index)).collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0), (2, 1), (3, 1)],
+        );
+        assert!(concrete != PersistentDeviceMesh::new(&second, false));
+
+        // The positional encoding numbers devices by position and processes by first occurrence.
+        let positional = PersistentDeviceMesh::new(&second, true);
+        assert_eq!(
+            positional.devices.iter().map(|device| (device.id, device.process_index)).collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0), (2, 1), (3, 1)],
+        );
+        assert!(positional == PersistentDeviceMesh::new(&first, true));
+
+        // It keeps the logical mesh and which positions share a process.
+        assert!(positional != PersistentDeviceMesh::new(&mesh("y", [(0, 0), (1, 0), (2, 1), (3, 1)]), true));
+        assert!(positional != PersistentDeviceMesh::new(&mesh("x", [(0, 0), (1, 0), (2, 0), (3, 0)]), true));
+        assert!(positional != PersistentDeviceMesh::new(&mesh("x", [(0, 0), (1, 1), (2, 0), (3, 1)]), true));
+    }
+
+    #[test]
     fn test_persistent_invocation_round_trips_the_platform_index() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let target = session.target().unwrap();
-        let device_kinds = target.mesh_device_kinds(&mesh).unwrap();
+        let identity = TargetIdentity::new(target, &mesh).unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let types = [array_type];
@@ -1562,14 +1827,15 @@ mod tests {
                 mesh.clone(),
                 None,
             );
-            let persistent = PersistentInvocation::encode(&invocation).unwrap();
+            let persistent = PersistentInvocation::encode(&invocation, false).unwrap();
             assert_eq!(persistent.platform_index, boundary_mapping.platform_index_input_index().is_some());
             let restored = persistent
                 .decode(
+                    Some(&mesh),
                     PersistentArraySignature::encode(&types, &types),
-                    &CompilationOptions::default().encode_to_vec(),
+                    CompilationOptions::default(),
                     OutputDeviceAssignment::Fixed,
-                    &device_kinds,
+                    &identity,
                     target,
                 )
                 .unwrap()
@@ -1616,12 +1882,14 @@ mod tests {
             Options::new(mesh.clone()).with_donate(true),
         )
         .unwrap();
-        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        let lowered = staged.lower(&session).unwrap();
+        let compiled = lowered.compile(&session).unwrap();
         let compiled_analysis = session.analyze(compiled.executable()).unwrap();
         assert_eq!(session.analyze(compiled.executable()).unwrap(), compiled_analysis);
 
         let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
-        let restored = session.deserialize_program(bytes.as_slice()).unwrap().unwrap();
+        let lowered = lowered.lowered_program();
+        let restored = session.deserialize_program(lowered, bytes.as_slice()).unwrap().unwrap();
         assert_eq!(restored.invocation().input_types(), compiled.compiled_program().invocation().input_types());
         assert_eq!(
             restored.invocation().all_output_types(),
@@ -1647,7 +1915,7 @@ mod tests {
         assert_eq!(matching.invocation.kernel_execution_facts, None);
         let facts = crate::kernels::KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
         matching.invocation.kernel_execution_facts = Some(facts.configuration_key().unwrap());
-        let matching = session.deserialize_program(&encode(matching)).unwrap().unwrap();
+        let matching = session.deserialize_program(lowered, &encode(matching)).unwrap().unwrap();
         assert_eq!(matching.invocation().kernel_execution_facts(), Some(facts.configuration_key().unwrap().as_slice()));
         let mut mismatch = decode_envelope(&bytes).0;
         // The key is a JSON array whose fifth element is the minor version of the PJRT C API, so incrementing that
@@ -1655,23 +1923,23 @@ mod tests {
         let mut changed_key: serde_json::Value = serde_json::from_slice(&facts.configuration_key().unwrap()).unwrap();
         changed_key[4] = serde_json::json!(facts.pjrt_version().minor + 1);
         mismatch.invocation.kernel_execution_facts = Some(serde_json::to_vec(&changed_key).unwrap());
-        assert!(session.deserialize_program(&encode(mismatch)).unwrap().is_none());
+        assert!(session.deserialize_program(lowered, &encode(mismatch)).unwrap().is_none());
         let mut corrupt = decode_envelope(&bytes).0;
         corrupt.invocation.kernel_execution_facts = Some(vec![255]);
-        assert!(session.deserialize_program(&encode(corrupt)).unwrap().is_none());
+        assert!(session.deserialize_program(lowered, &encode(corrupt)).unwrap().is_none());
         let baseline = serde_json::to_value(decode_envelope(&bytes).0).unwrap();
         assert_eq!(baseline["invocation"]["runtime_requirements"], serde_json::json!([]));
         let mut missing: PersistentExecutableMetadata = serde_json::from_value(baseline).unwrap();
         missing.invocation.runtime_requirements = vec![RuntimeRequirement::builtin("test.missing-runtime")];
         assert!(matches!(
-            session.deserialize_program(&encode(missing)),
+            session.deserialize_program(lowered, &encode(missing)),
             Err(Error::Runtime(crate::sessions::runtimes::RuntimeError::MissingProvider { identifier }))
                 if identifier == "test.missing-runtime"
         ));
         let mut explicit = decode_envelope(&bytes).0;
         explicit.invocation.runtime_requirements =
             vec![RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")];
-        let explicit = session.deserialize_program(&encode(explicit)).unwrap().unwrap();
+        let explicit = session.deserialize_program(lowered, &encode(explicit)).unwrap().unwrap();
         assert_eq!(
             explicit.runtime_requirements(),
             &[RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")],
@@ -1682,7 +1950,7 @@ mod tests {
         let mut invalid_signature_metadata = decode_envelope(&bytes).0;
         invalid_signature_metadata.invocation.input_mapping[0] = None;
         assert!(matches!(
-            session.deserialize_program(&encode(invalid_signature_metadata)),
+            session.deserialize_program(lowered, &encode(invalid_signature_metadata)),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "executable signature does not match logical input and output types",
         ));
@@ -1691,7 +1959,7 @@ mod tests {
         let platform_version = incompatible_metadata["identity"]["platform_version"].as_str().unwrap().to_string();
         incompatible_metadata["identity"]["platform_version"] = serde_json::json!(format!("{platform_version}-other"));
         let incompatible_metadata = serde_json::from_value(incompatible_metadata).unwrap();
-        assert!(session.deserialize_program(&encode(incompatible_metadata)).unwrap().is_none());
+        assert!(session.deserialize_program(lowered, &encode(incompatible_metadata)).unwrap().is_none());
 
         let input = Array::from_host_buffer(
             &session,
@@ -1754,9 +2022,10 @@ mod tests {
                 options,
             )
             .unwrap();
-            let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+            let lowered = staged.lower(&session).unwrap();
+            let compiled = lowered.compile(&session).unwrap();
             let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
-            (compiled, session.deserialize_program(&bytes).unwrap().unwrap())
+            (compiled, session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap())
         };
 
         // A program that is deserialized on its own commits the outputs that the program that was serialized commits
@@ -1857,6 +2126,72 @@ mod tests {
     }
 
     #[test]
+    fn test_compilation_cache_restores_native_code_across_devices() {
+        let client = cpu_client(4);
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| Device::from_pjrt(device).unwrap())
+            .collect::<Vec<_>>();
+        let directory = tempdir().unwrap();
+        let session = || {
+            let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+            Session::builder().client(client).disk_cache(disk_cache).build().unwrap()
+        };
+        let mesh = |axis: &str, devices: &[Device]| {
+            let axis = MeshAxis::new(axis, devices.len(), MeshAxisType::Explicit).unwrap();
+            DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap()
+        };
+        // Compiles `sin` over a vector split along the only axis of `mesh` in a fresh session that shares the disk
+        // cache, and returns its output for an input on `mesh` with the persistent hits and the compilations of that
+        // session.
+        let compile = |mesh: &DeviceMesh| {
+            let session = session();
+            let axis = mesh.logical_mesh().axes()[0].name().to_string();
+            let sharding =
+                Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded([axis])]).unwrap();
+            let vector_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
+            let function = crate::compile::<_, ArrayType, ArrayType>(
+                |x| x.sin().unwrap(),
+                vector_type.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            )
+            .unwrap();
+            let statistics = session.compilation_cache().statistics();
+            let input = Array::from_host_buffer(
+                &session,
+                vector_type,
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&[0.0, 1.0, 2.0, 3.0]).as_slice(),
+            )
+            .unwrap();
+            (function.call(input).unwrap(), statistics.persistent_hits, statistics.compilations)
+        };
+        let expected = [0f32, 1.0, 2.0, 3.0].map(f32::sin).to_vec();
+
+        // The first compilation writes the executable for the first two devices.
+        let (output, hits, compilations) = compile(&mesh("x", &devices[..2]));
+        assert_eq!((hits, compilations), (0, 1));
+        assert_eq!(output.mesh().devices(), &devices[..2]);
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), expected);
+
+        // The same program on the last two devices restores that executable without compiling and runs it there.
+        let (output, hits, compilations) = compile(&mesh("x", &devices[2..]));
+        assert_eq!((hits, compilations), (1, 0));
+        assert_eq!(output.mesh().devices(), &devices[2..]);
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), expected);
+
+        // Another logical mesh or another device count needs another executable.
+        let (_, hits, compilations) = compile(&mesh("y", &devices[2..]));
+        assert_eq!((hits, compilations), (0, 1));
+        let (_, hits, compilations) = compile(&mesh("x", &devices[..1]));
+        assert_eq!((hits, compilations), (0, 1));
+    }
+
+    #[test]
     fn test_compiled_program_serialize_round_trips_output_device_assignments() {
         let session = Session::builder().client(cpu_client(2)).build().unwrap();
         let fixture = OutputAssignmentFixture::new(&session);
@@ -1866,16 +2201,16 @@ mod tests {
             .unwrap()
             .with_default_device(fixture.device)
             .unwrap();
-        let explicit = fixture.stage(true).into_inner().lower(&fixture.shared).unwrap();
-        let explicit = fixture.shared.compile_program(explicit.lowered_program()).unwrap();
+        let explicit_lowered = fixture.stage(true).into_inner().lower(&fixture.shared).unwrap();
+        let explicit = fixture.shared.compile_program(explicit_lowered.lowered_program()).unwrap();
         let bytes = session.serialize_program(&explicit).unwrap().unwrap();
-        let restored = reader.deserialize_program(&bytes).unwrap().unwrap();
+        let restored = reader.deserialize_program(explicit_lowered.lowered_program(), &bytes).unwrap().unwrap();
         fixture.execute(&reader, &restored, false);
 
-        let relative = fixture.stage(false).into_inner().lower(&fixture.local).unwrap();
-        let relative = fixture.local.compile_program(relative.lowered_program()).unwrap();
+        let relative_lowered = fixture.stage(false).into_inner().lower(&fixture.local).unwrap();
+        let relative = fixture.local.compile_program(relative_lowered.lowered_program()).unwrap();
         let bytes = session.serialize_program(&relative).unwrap().unwrap();
-        let restored = reader.deserialize_program(&bytes).unwrap().unwrap();
+        let restored = reader.deserialize_program(relative_lowered.lowered_program(), &bytes).unwrap().unwrap();
         fixture.execute(&reader, &restored, true);
         fixture.execute(&fixture.shared, &restored, false);
     }
@@ -1906,9 +2241,10 @@ mod tests {
         )
         .unwrap()
         .into_inner();
-        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        let lowered = staged.lower(&session).unwrap();
+        let compiled = lowered.compile(&session).unwrap();
         let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
-        let restored = session.deserialize_program(&bytes).unwrap().unwrap();
+        let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().committed_outputs(), &[true]);
         let input =
             Array::from_host_buffer(&session, vector_type, None, None, values_to_bytes(&[1f32, 2., 3.])).unwrap();
@@ -1954,7 +2290,7 @@ mod tests {
         let lowered = session.lower_program(&program, 1, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
-        let restored = session.deserialize_compiled_program(bytes.as_slice()).unwrap().unwrap();
+        let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
         assert_eq!(compiled.invocation().output_count(), 1);
         assert_eq!(compiled.invocation().reference_states().len(), 2);
         assert_eq!(compiled.invocation().reference_states()[0].source(), ReferenceSource::Capture { index: 0 });
@@ -1996,7 +2332,7 @@ mod tests {
         metadata.invocation.reference_states[0].source = PersistentReferenceSource::PublicInput { index: 1 };
         let corrupted = corrupt(metadata);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == malformed("external reference states must follow strictly increasing logical input order"),
         ));
@@ -2006,7 +2342,7 @@ mod tests {
         invalid_outputs.invocation.output_count = 3;
         let corrupted = corrupt(invalid_outputs);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == malformed("output count 3 exceeds the complete discharged output count 2"),
         ));
@@ -2018,7 +2354,7 @@ mod tests {
         truncated_expected_shardings.invocation.expected_input_shardings.pop();
         let corrupted = corrupt(truncated_expected_shardings);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "expected input shardings do not match the executable array input count",
         ));
@@ -2027,16 +2363,21 @@ mod tests {
         reordered.invocation.reference_states.swap(0, 1);
         let corrupted = corrupt(reordered);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == malformed("external reference states must follow strictly increasing logical input order"),
         ));
 
+        // A mesh of one device of another process has the positional encoding of the mesh of the requesting program,
+        // so loading for that program binds the executable to its mesh, while loading the stored contract as written
+        // rejects the stored mesh, because this process owns none of its devices.
         let mut foreign_process_mesh = decode_envelope(&bytes).0;
         foreign_process_mesh.invocation.mesh.devices[0].process_index += 1;
         let corrupted = corrupt(foreign_process_mesh);
+        let rebound = session.restore_compiled_program(&lowered, corrupted.as_slice()).unwrap().unwrap();
+        assert_eq!(rebound.mesh(), &mesh);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.load_compiled_program(corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "reference-state mesh does not include an addressable device of this process",
         ));
@@ -2047,7 +2388,7 @@ mod tests {
             .push("x".to_string());
         let corrupted = corrupt(mismatched_expected_sharding);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "reference-state input 0 logical sharding does not match its expected input sharding",
         ));
@@ -2068,7 +2409,7 @@ mod tests {
         mismatched_input.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
         let corrupted = corrupt(mismatched_input);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "reference-state input 0 logical sharding does not match its expected input sharding",
         ));
@@ -2083,7 +2424,7 @@ mod tests {
         mismatched_output.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
         let corrupted = corrupt(mismatched_output);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "reference-state output 1 logical sharding does not match state input 0",
         ));
@@ -2093,7 +2434,7 @@ mod tests {
         mismatched_output_sharding.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
         let corrupted = corrupt(mismatched_output_sharding);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "output shardings do not match the output types or the executable mesh",
         ));
@@ -2102,7 +2443,7 @@ mod tests {
         zero_space.signature.input_types[0].data_type = encode_data_type(DataType::Zero);
         let corrupted = corrupt(zero_space);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == unsupported(
                     "external reference state at logical input 0 cannot use a zero-space type because it has no \
@@ -2114,7 +2455,7 @@ mod tests {
         host_memory.signature.input_types[0].memory = PersistentMemory::Host(true);
         let corrupted = corrupt(host_memory);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == unsupported("external reference state at logical input 0 must use device memory"),
         ));
@@ -2130,7 +2471,7 @@ mod tests {
             vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(unbounded_dynamic);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == unsupported(
                     "external reference state at logical input 1 has an unbounded dynamic dimension",
@@ -2148,7 +2489,7 @@ mod tests {
             vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(mutated_dynamic);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == unsupported(
                     "mutated bounded-dynamic external state input 0 is unsupported because backend alias \
@@ -2167,7 +2508,7 @@ mod tests {
             vec![PersistentShardingDimension::Sharded(vec!["x".to_string()])];
         let corrupted = corrupt(sharded_dynamic);
         assert!(matches!(
-            session.deserialize_compiled_program(corrupted.as_slice()),
+            session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "bounded-dynamic reference-state input 1 logical sharding is not replicated",
         ));
@@ -2187,7 +2528,7 @@ mod tests {
             .unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
-        let restored = session.deserialize_compiled_program(bytes.as_slice()).unwrap().unwrap();
+        let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
 
         assert_eq!(restored.invocation().input_types()[0].data_type(), state_type.data_type());
         assert_eq!(restored.invocation().input_types()[0].shape().to_string(), state_type.shape().to_string());
@@ -2257,7 +2598,7 @@ mod tests {
         );
         match compiled.serialize().unwrap() {
             Some(bytes) => {
-                let restored = session.deserialize_compiled_program(bytes.as_slice()).unwrap().unwrap();
+                let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
                 assert_eq!(restored.invocation().input_types(), compiled.invocation().input_types());
                 assert_eq!(restored.invocation().all_output_types(), compiled.invocation().all_output_types());
                 assert_eq!(restored.invocation().reference_states(), compiled.invocation().reference_states());
@@ -2281,7 +2622,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_deserialize_compiled_program_requires_runtime_contracts_for_effect_metadata() {
+    fn test_session_restore_compiled_program_requires_runtime_contracts_for_effect_metadata() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -2304,7 +2645,7 @@ mod tests {
         let baseline: PersistentExecutableMetadata = serde_json::from_slice(metadata).unwrap();
         assert!(baseline.invocation.requires_assertion_handler);
         assert!(baseline.invocation.ordered_io);
-        let restored = session.deserialize_program(&bytes).unwrap().unwrap();
+        let restored = session.deserialize_program(&lowered, &bytes).unwrap().unwrap();
         assert_eq!(restored.runtime_requirements(), baseline.invocation.runtime_requirements);
 
         // Only the identifier and ABI version of each requirement are written into the envelope.
@@ -2333,7 +2674,7 @@ mod tests {
                         .push(RuntimeRequirement::new(identifier, version).unwrap());
                 }
                 assert!(matches!(
-                    session.deserialize_program(&encode_envelope(&metadata, executable)),
+                    session.deserialize_program(&lowered, &encode_envelope(&metadata, executable)),
                     Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                         if reason == format!(
                             "effect metadata requires runtime extension `{identifier}` with ABI version 1",
@@ -2344,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_deserialize_compiled_program_validates_ordered_io_signature() {
+    fn test_session_restore_compiled_program_validates_ordered_io_signature() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -2360,7 +2701,7 @@ mod tests {
         assert!(compiled.invocation().boundary_mapping().has_ordered_io());
         let bytes = compiled.serialize().unwrap().unwrap();
 
-        let restored = session.deserialize_compiled_program(&bytes).unwrap().unwrap();
+        let restored = session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().boundary_mapping(), compiled.invocation().boundary_mapping());
         let (outputs, prints) = with_captured_prints(|| {
             let outputs = session.execute_program(&restored, vec![input]).unwrap();
@@ -2374,14 +2715,14 @@ mod tests {
         metadata.invocation.ordered_io = false;
         let corrupted = encode_envelope(&metadata, executable);
         assert!(matches!(
-            session.deserialize_compiled_program(&corrupted),
+            session.restore_compiled_program(&lowered, &corrupted),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "effect signature does not match executable outputs",
         ));
     }
 
     #[test]
-    fn test_session_deserialize_compiled_program_restores_into_a_fresh_compilation_cache() {
+    fn test_session_restore_compiled_program_restores_into_a_fresh_compilation_cache() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
@@ -2416,26 +2757,121 @@ mod tests {
     }
 
     #[test]
-    fn test_session_deserialize_compiled_program_rejects_malformed_and_incompatible_metadata() {
+    fn test_session_restore_compiled_program_ignores_diagnostic_xla_flags() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let program = external_reference_read_program(replicated_scalar_type(&mesh, DataType::F32));
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let bytes = session.serialize_program(&session.compile_program(&lowered).unwrap()).unwrap().unwrap();
+        let (metadata, executable) = decode_envelope(&bytes);
+        let xla_flags = std::env::var("XLA_FLAGS").unwrap_or_default();
+
+        // The envelope records the canonical flags of the process that wrote it, which is simulated here for a writer
+        // whose `XLA_FLAGS` extend those of this process.
+        let written_under = |xla_flags: String| {
+            let mut metadata = serde_json::to_value(&metadata).unwrap();
+            metadata["identity"]["xla_flags"] = serde_json::json!(TargetIdentity::canonical_xla_flags(&xla_flags));
+            encode_envelope(&serde_json::from_value(metadata).unwrap(), executable)
+        };
+
+        // An executable written by a process that also dumped its programs restores in this one, while an executable
+        // written under a flag that changes generated code does not.
+        let dumped = written_under(format!("{xla_flags} --xla_dump_to=/tmp/elsewhere --xla_dump_hlo_as_text"));
+        assert!(session.deserialize_program(&lowered, &dumped).unwrap().is_some());
+        let changed = written_under(format!("{xla_flags} --xla_cpu_enable_fast_math=true"));
+        assert!(session.deserialize_program(&lowered, &changed).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_session_restore_compiled_program_binds_the_requesting_mesh() {
+        let client = cpu_client(4);
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| Device::from_pjrt(device).unwrap())
+            .collect::<Vec<_>>();
+        let session = Session::builder().client(client).build().unwrap();
+        let lower = |axis: &str, devices: &[Device]| {
+            let axis = MeshAxis::new(axis, devices.len(), MeshAxisType::Explicit).unwrap();
+            let mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap();
+            let program = external_reference_read_program(replicated_vector_type(&mesh, 4));
+            session.lower_program(&program, 0, &Options::new(mesh)).unwrap()
+        };
+        let writer = lower("x", &devices[..2]);
+        let bytes = session.serialize_program(&session.compile_program(&writer).unwrap()).unwrap().unwrap();
+
+        // A program on two other devices loads the executable for its own devices with its own options.
+        let reader = lower("x", &devices[2..]);
+        let restored = session.deserialize_program(&reader, &bytes).unwrap().unwrap();
+        assert_eq!(restored.mesh(), reader.mesh());
+        assert_eq!(restored.compilation_options(), reader.compilation_options());
+        assert_eq!(
+            flatten_device_assignment(&restored.executable().device_assignment().unwrap()).unwrap(),
+            vec![devices[2].id() as u64, devices[3].id() as u64],
+        );
+
+        // The stored contract as written keeps the devices of its writer.
+        let stored = session.load_compiled_program(&bytes).unwrap().unwrap();
+        assert_eq!(stored.mesh(), writer.mesh());
+
+        // Another logical mesh, or another pattern of processes over the positions of the mesh, needs another
+        // executable.
+        assert!(session.deserialize_program(&lower("y", &devices[2..]), &bytes).unwrap().is_none());
+        let (mut metadata, executable) = decode_envelope(&bytes);
+        metadata.invocation.mesh.devices[1].process_index += 1;
+        assert!(session.deserialize_program(&reader, &encode_envelope(&metadata, executable)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_session_restore_compiled_program_rejects_malformed_and_incompatible_metadata() {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 1);
+        let program = external_reference_read_program(replicated_scalar_type(&mesh, DataType::F32));
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
 
         assert!(matches!(
-            session.deserialize_program(b"truncated"),
+            session.deserialize_program(&lowered, b"truncated"),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "missing persistent executable header",
         ));
         let mut legacy = b"RYFTXLA8".to_vec();
         legacy.extend_from_slice(&0u64.to_le_bytes());
-        assert!(session.deserialize_program(legacy.as_slice()).unwrap().is_none());
+        assert!(session.deserialize_program(&lowered, legacy.as_slice()).unwrap().is_none());
 
-        let mesh = domain_mesh(client, "x", 1);
-        let program = external_reference_read_program(replicated_scalar_type(&mesh, DataType::F32));
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
         let bytes = session.serialize_program(&session.compile_program(&lowered).unwrap()).unwrap().unwrap();
         let (mut metadata, executable) = decode_envelope(&bytes);
         metadata.schema_version = PERSISTENT_EXECUTABLE_SCHEMA_VERSION + 1;
-        assert!(session.deserialize_program(&encode_envelope(&metadata, executable)).unwrap().is_none());
+        assert!(session.deserialize_program(&lowered, &encode_envelope(&metadata, executable)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_persistent_envelope_read() {
+        let bytes = PersistentEnvelope::write(b"RYFTTEST", b"{}", b"payload");
+        assert_eq!(&bytes[..8], b"RYFTTEST");
+        assert_eq!(&bytes[8..16], &2u64.to_le_bytes());
+        let envelope = PersistentEnvelope::read(b"RYFTTEST", &bytes).unwrap().unwrap();
+        assert_eq!(envelope.record(), b"{}");
+        assert_eq!(envelope.payload(), b"payload");
+
+        // An envelope of another format is not an error, while a missing header and a truncated record are.
+        assert!(matches!(PersistentEnvelope::read(b"RYFTELSE", &bytes), Ok(None)));
+        assert!(matches!(
+            PersistentEnvelope::read(b"RYFTTEST", &bytes[..15]),
+            Err(PersistentEnvelopeError::MissingHeader),
+        ));
+        assert!(matches!(
+            PersistentEnvelope::read(b"RYFTTEST", &bytes[..17]),
+            Err(PersistentEnvelopeError::TruncatedRecord),
+        ));
+        let mut oversized = bytes.clone();
+        oversized[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            PersistentEnvelope::read(b"RYFTTEST", &oversized),
+            Err(PersistentEnvelopeError::TruncatedRecord),
+        ));
     }
 
     #[test]

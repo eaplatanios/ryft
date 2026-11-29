@@ -4,13 +4,22 @@
 //! the policy and lifecycle explicit. One caller at a time profiles the baseline executable. Other callers continue
 //! dispatching without waiting, and compilation occurs outside all adaptive state and dispatch locks. A compatible
 //! optimized executable is published only after compilation succeeds, and every failure path is bounded and observable.
+//!
+//! The processes of a distributed session that share compiled artifacts through an artifact exchange also share the
+//! aggregated profile, so that they all recompile the same program and can share its optimized executable as well.
+//! The exchange leader of the baseline program publishes its profile and the other processes recompile with it, as
+//! JAX shares its profiles between processes.
 
 // TODO(eaplatanios): Review this module.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-use ryft_core::{ArrayType, CompilationCacheDomain, Parameterized, ParameterizedFamily};
+use ryft_core::{
+    ArrayType, CompilationArtifactExchange, CompilationArtifactExchangePolicy, CompilationCacheDomain, Parameterized,
+    ParameterizedFamily, ProgramError,
+};
 use ryft_pjrt::extensions::profiler::FeedbackDirectedProfile as PjrtFeedbackDirectedProfile;
 use ryft_pjrt::protos::{ProfileDeviceType, ProfileOptions};
 
@@ -22,6 +31,10 @@ use crate::{Array, Constant, Error, Session, Type, Value};
 
 /// Namespace of the auxiliary disk cache entries that persist aggregated adaptive profiles.
 const ADAPTIVE_PROFILE_CACHE_NAMESPACE: &str = "xla-adaptive-profile-v1";
+
+/// Prefix of the artifact exchange keys under which exchange leaders publish aggregated adaptive profiles, which the
+/// sidecar keys of the profiles follow.
+const ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0";
 
 /// Policy for one adaptive profile-guided recompilation lifecycle.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -550,7 +563,14 @@ where
                 return;
             }
         };
-        match self.compile_profile(profile) {
+
+        // An exchange leader publishes the restored profile, because the other processes of a distributed session wait
+        // for it when they recompile after sampling profiles of their own.
+        let published = match self.profile_exchange() {
+            Some(exchange) if exchange.is_leader() => exchange.publish(&profile),
+            _ => Ok(()),
+        };
+        match published.and_then(|()| self.compile_profile(profile)) {
             Ok(candidate) => {
                 let mut state =
                     self.inner.state.lock().expect("adaptive profile-guided state mutex should not be poisoned");
@@ -571,7 +591,8 @@ where
         }
     }
 
-    /// Persists the aggregated `profile` in the disk cache, counting rather than propagating failures.
+    /// Persists the aggregated `profile` in the disk cache, counting rather than propagating failures. Among the
+    /// processes of a distributed session that share their profile, only the exchange leader persists it.
     fn persist_profile(&self, profile: &[u8]) {
         let Some(key) = self.inner.profile_sidecar_key.as_deref() else {
             return;
@@ -579,6 +600,9 @@ where
         let Some(disk_cache) = self.inner.session.compilation_cache().disk_cache() else {
             return;
         };
+        if self.profile_exchange().is_some_and(|exchange| !exchange.is_leader()) {
+            return;
+        }
         match disk_cache.put_auxiliary(ADAPTIVE_PROFILE_CACHE_NAMESPACE, key, profile) {
             Ok(()) => {
                 self.inner.statistics.profile_persistences.fetch_add(1, Ordering::Relaxed);
@@ -589,19 +613,24 @@ where
         }
     }
 
-    /// Aggregates `profiles`, compiles the optimized executable, and installs it, or stops adaptation permanently when
-    /// aggregation or compilation fails.
+    /// Aggregates `profiles`, converges on one profile with the other processes of a distributed session (refer to
+    /// [`AdaptiveProfileExchange::share`]), compiles the optimized executable, and installs it, or stops adaptation
+    /// permanently when aggregation, sharing, or compilation fails.
     fn recompile(&self, profiles: Vec<PjrtFeedbackDirectedProfile>) {
         self.inner.statistics.recompilations.fetch_add(1, Ordering::Relaxed);
-        let (profile, candidate) = match PjrtFeedbackDirectedProfile::aggregated(
-            profiles.as_slice(),
-            self.inner.options.aggregation_percentile,
-        ) {
+        let profile =
+            PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.inner.options.aggregation_percentile)
+                .map_err(Error::from)
+                .and_then(|profile| match self.profile_exchange() {
+                    Some(exchange) => exchange.share(profile.bytes().to_vec()),
+                    None => Ok(profile.bytes().to_vec()),
+                });
+        let (profile, candidate) = match profile {
             Ok(profile) => {
-                let candidate = self.compile_profile(profile.bytes().to_vec());
+                let candidate = self.compile_profile(profile.clone());
                 (Some(profile), candidate)
             }
-            Err(error) => (None, Err(Error::from(error))),
+            Err(error) => (None, Err(error)),
         };
         match candidate {
             Ok(candidate) => {
@@ -611,7 +640,7 @@ where
                 state.compilation_succeeded();
                 drop(state);
                 self.inner.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
-                self.persist_profile(profile.unwrap().bytes());
+                self.persist_profile(&profile.unwrap());
             }
             Err(error) => {
                 self.inner.statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
@@ -622,6 +651,16 @@ where
                     .compilation_failed(error.to_string());
             }
         }
+    }
+
+    /// Returns the exchange through which the processes of a distributed session share the aggregated profile, or
+    /// [`None`] when the compilation cache of the session has no active artifact exchange.
+    fn profile_exchange(&self) -> Option<AdaptiveProfileExchange<'_>> {
+        let key = self.inner.profile_sidecar_key.as_deref()?;
+        let session = &self.inner.session;
+        let cache = session.compilation_cache();
+        let leader = session.artifact_exchange_leader(&self.inner.lowered_program);
+        AdaptiveProfileExchange::new(cache.artifact_exchange(), cache.artifact_exchange_policy(), key, leader)
     }
 }
 
@@ -865,7 +904,8 @@ where
     /// Sampling and aggregation policy.
     options: AdaptiveProfileGuidedOptions,
 
-    /// Key of the persisted aggregated profile, or `None` when profiles are not persisted.
+    /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or `None` when
+    /// profiles are neither persisted nor exchanged.
     profile_sidecar_key: Option<Vec<u8>>,
 
     /// Lifecycle state and collected profiles.
@@ -873,6 +913,98 @@ where
 
     /// Activity counters.
     statistics: AtomicAdaptiveProfileGuidedStatistics,
+}
+
+/// Artifact exchange through which the processes of one distributed session converge on one aggregated adaptive
+/// profile. Each process aggregates the profiles that it collected itself, so the profiles of different processes
+/// differ, and so would the compilation keys of the executables that they recompile, which the exchange of compiled
+/// artifacts could then never share, because followers would wait for keys that the leader never publishes. Instead,
+/// the exchange leader of the baseline program (refer to [`CompilationCacheDomain::artifact_exchange_leader`])
+/// publishes its own profile and every other process recompiles with the profile that it receives, waiting for it as
+/// long as for compiled artifacts. This is how JAX shares its profiles, which the process that owns the lowest device
+/// publishes under a key derived from the cache key of the program without a profile (refer to `jax/_src/compiler.py`).
+struct AdaptiveProfileExchange<'o> {
+    /// Artifact exchange of the compilation cache of the session.
+    exchange: &'o dyn CompilationArtifactExchange,
+
+    /// Key of the profile in the exchange, which is [`ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX`] followed by the sidecar
+    /// key of the profile.
+    key: Vec<u8>,
+
+    /// Index of the process that leads the exchange and publishes its profile.
+    leader: usize,
+
+    /// Maximum time that a follower waits for the profile of the leader.
+    timeout: Duration,
+
+    /// Whether a process may recompile with its own profile after the exchange could not supply or publish the profile
+    /// of the leader.
+    permits_local_fallback: bool,
+}
+
+impl<'o> AdaptiveProfileExchange<'o> {
+    /// Returns the exchange of the profile whose sidecar key is `profile_key`, or [`None`] when there is no `exchange`,
+    /// when `policy` disables it, or when it has a single process, in which cases every process keeps its own profile.
+    ///
+    /// # Parameters
+    ///
+    ///   - `exchange`: Artifact exchange of the compilation cache of the session, if any.
+    ///   - `policy`: Artifact exchange policy of the compilation cache of the session.
+    ///   - `profile_key`: Sidecar key of the profile, which identifies the baseline program and the sampling policy.
+    ///   - `leader`: Index of the exchange leader of the baseline program.
+    fn new(
+        exchange: Option<&'o dyn CompilationArtifactExchange>,
+        policy: CompilationArtifactExchangePolicy,
+        profile_key: &[u8],
+        leader: usize,
+    ) -> Option<Self> {
+        let exchange = exchange.filter(|exchange| exchange.process_count() != 1)?;
+        let timeout = policy.timeout()?;
+        let mut key = ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX.to_vec();
+        key.extend_from_slice(profile_key);
+        Some(Self { exchange, key, leader, timeout, permits_local_fallback: policy.permits_local_fallback() })
+    }
+
+    /// Returns whether this process leads the exchange, which makes it publish and persist its profile.
+    fn is_leader(&self) -> bool {
+        self.exchange.process_index() == self.leader
+    }
+
+    /// Publishes `profile` as the profile of the leader. A failed publication is an error only when the policy requires
+    /// sharing, because the followers then cannot recompile, and is otherwise ignored, because the followers then fall
+    /// back to their own profiles.
+    fn publish(&self, profile: &[u8]) -> Result<(), Error> {
+        match self.exchange.publish(&self.key, profile) {
+            Ok(()) => Ok(()),
+            Err(_) if self.permits_local_fallback => Ok(()),
+            Err(error) => Err(Self::unsatisfied(format!("publishing the profile failed: {error}"))),
+        }
+    }
+
+    /// Returns the profile that this process recompiles with, given its own aggregated `profile`. The leader publishes
+    /// `profile` and returns it, and a follower returns the profile that it receives from the leader. A follower that
+    /// receives nothing within the timeout, or whose exchange fails, returns its own `profile` unless the policy
+    /// requires sharing, in which case this function returns an error, which fails the recompilation.
+    fn share(&self, profile: Vec<u8>) -> Result<Vec<u8>, Error> {
+        if self.is_leader() {
+            self.publish(&profile)?;
+            return Ok(profile);
+        }
+        let reason = match self.exchange.receive(&self.key, self.timeout) {
+            Ok(Some(shared)) => return Ok(shared),
+            Ok(None) => format!("process {} published no profile within {:?}", self.leader, self.timeout),
+            Err(error) => error.to_string(),
+        };
+        if self.permits_local_fallback { Ok(profile) } else { Err(Self::unsatisfied(reason)) }
+    }
+
+    /// Returns the error of a profile exchange that the policy requires but that failed for `reason`.
+    fn unsatisfied(reason: String) -> Error {
+        ProgramError::InvalidArgument {
+            message: format!("adaptive profile exchange requirement was not satisfied: {reason}"),
+        }
+        .into()
+    }
 }
 
 /// Validates that `platform_name` names a CUDA or ROCm platform, which are the platforms whose profiles OpenXLA can
@@ -890,16 +1022,17 @@ fn validate_adaptive_profile_guided_platform(platform_name: &str) -> Result<(), 
     }
 }
 
-/// Returns the key under which the aggregated profile of `lowered_program` is persisted, or `None` when the compilation
-/// context of `session` has no disk cache or no persistent key for the program. The key combines the persistent key of
-/// the baseline program with the sampling and aggregation policy of `options`.
+/// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or `None` when
+/// the compilation cache of `session` has neither a disk cache nor an artifact exchange, or no persistent key for the
+/// program. The key combines the persistent key of the baseline program with the sampling and aggregation policy of
+/// `options`.
 fn adaptive_profile_sidecar_key(
     session: &Session,
     lowered_program: &LoweredProgram,
     options: AdaptiveProfileGuidedOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
     let cache = session.compilation_cache();
-    if cache.disk_cache().is_none() {
+    if cache.disk_cache().is_none() && cache.artifact_exchange().is_none() {
         return Ok(None);
     }
     let compilation_key = session.compilation_key(lowered_program)?;
@@ -932,9 +1065,58 @@ fn adaptive_profile_sidecar_key(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use pretty_assertions::assert_eq;
+    use ryft_core::CompilationArtifactExchangeError;
+    use ryft_pjrt::{KeyValueStore, load_cpu_plugin};
+
+    use crate::DistributedRuntime;
+    use crate::distributed::tests::{run_cpu_processes, test_process};
 
     use super::*;
+
+    /// Artifact exchange handle of one simulated process, whose artifacts the handles of all simulated processes share.
+    /// Receiving an artifact that was not published times out right away, and publishing fails when `publish_fails` is
+    /// set.
+    struct TestExchange {
+        process_index: usize,
+        process_count: usize,
+        artifacts: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+        publish_fails: bool,
+    }
+
+    impl TestExchange {
+        /// Creates the handle of process `process_index` among `process_count` processes that share `artifacts`.
+        fn new(process_index: usize, process_count: usize, artifacts: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>) -> Self {
+            Self { process_index, process_count, artifacts, publish_fails: false }
+        }
+    }
+
+    impl CompilationArtifactExchange for TestExchange {
+        fn process_index(&self) -> usize {
+            self.process_index
+        }
+
+        fn process_count(&self) -> usize {
+            self.process_count
+        }
+
+        fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
+            if self.publish_fails {
+                return Err(CompilationArtifactExchangeError::Failed {
+                    message: "expected publish failure".to_string(),
+                });
+            }
+            self.artifacts.lock().unwrap().insert(key.to_vec(), artifact.to_vec());
+            Ok(())
+        }
+
+        fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
+            let _ = timeout;
+            Ok(self.artifacts.lock().unwrap().get(key).cloned())
+        }
+    }
 
     fn options(sample_count: usize, maximum_profile_attempts: usize) -> AdaptiveProfileGuidedOptions {
         AdaptiveProfileGuidedOptions::new(sample_count, maximum_profile_attempts).unwrap()
@@ -1120,6 +1302,150 @@ mod tests {
             },
         );
         assert_eq!(machine.claim_dispatch(options(1, 1)), AdaptiveDispatch::Profile);
+    }
+
+    #[test]
+    fn test_adaptive_profile_exchange_new() {
+        let artifacts = Arc::default();
+        let follower = TestExchange::new(1, 2, Arc::clone(&artifacts));
+        let single = TestExchange::new(0, 1, artifacts);
+        let timeout = Duration::from_secs(1);
+        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
+        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
+
+        // Without an exchange, under a disabled policy, and with a single process, every process keeps its own profile.
+        assert!(AdaptiveProfileExchange::new(None, prefer, b"profile", 0).is_none());
+        let disabled = CompilationArtifactExchangePolicy::Disabled;
+        assert!(AdaptiveProfileExchange::new(Some(&follower), disabled, b"profile", 0).is_none());
+        assert!(AdaptiveProfileExchange::new(Some(&single), prefer, b"profile", 0).is_none());
+
+        // An active exchange addresses the profile by its sidecar key after a prefix and follows the policy.
+        let exchange = AdaptiveProfileExchange::new(Some(&follower), prefer, b"profile", 0).unwrap();
+        assert_eq!(exchange.key, b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0profile".to_vec());
+        assert_eq!((exchange.leader, exchange.timeout, exchange.permits_local_fallback), (0, timeout, true));
+        let exchange = AdaptiveProfileExchange::new(Some(&follower), require, b"profile", 0).unwrap();
+        assert!(!exchange.permits_local_fallback);
+    }
+
+    #[test]
+    fn test_adaptive_profile_exchange_is_leader() {
+        let artifacts = Arc::default();
+        let first = TestExchange::new(0, 2, Arc::clone(&artifacts));
+        let second = TestExchange::new(1, 2, artifacts);
+        let policy = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) };
+        let is_leader = |handle: &TestExchange, leader: usize| {
+            AdaptiveProfileExchange::new(Some(handle), policy, b"profile", leader).unwrap().is_leader()
+        };
+        assert!(is_leader(&first, 0));
+        assert!(!is_leader(&second, 0));
+        assert!(!is_leader(&first, 1));
+        assert!(is_leader(&second, 1));
+    }
+
+    #[test]
+    fn test_adaptive_profile_exchange_publish() {
+        let artifacts = Arc::new(Mutex::new(HashMap::new()));
+        let leader = TestExchange::new(0, 2, Arc::clone(&artifacts));
+        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, Arc::clone(&artifacts)) };
+        let timeout = Duration::from_secs(1);
+        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
+        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
+        let publish = |handle: &TestExchange, policy, profile: &[u8]| {
+            AdaptiveProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().publish(profile)
+        };
+
+        // A published profile is stored under the exchange key of the profile.
+        assert_eq!(publish(&leader, require, &[1, 2]), Ok(()));
+        assert_eq!(
+            artifacts.lock().unwrap().clone(),
+            HashMap::from([(b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0p".to_vec(), vec![1, 2])]),
+        );
+
+        // A failed publication is ignored when the followers may fall back to their own profiles.
+        assert_eq!(publish(&failing, prefer, &[3]), Ok(()));
+        assert_eq!(
+            publish(&failing, require, &[3]),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "adaptive profile exchange requirement was not satisfied: publishing the profile failed: \
+                          compilation artifact exchange failed: expected publish failure"
+                    .to_string(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_adaptive_profile_exchange_share() {
+        let artifacts = Arc::default();
+        let leader = TestExchange::new(0, 2, Arc::clone(&artifacts));
+        let follower = TestExchange::new(1, 2, Arc::clone(&artifacts));
+        let timeout = Duration::from_secs(1);
+        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
+        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
+        let share = |handle: &TestExchange, policy, profile: Vec<u8>| {
+            AdaptiveProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().share(profile)
+        };
+
+        // A follower that receives no profile in time recompiles with its own profile when the policy prefers sharing,
+        // and fails when it requires sharing.
+        assert_eq!(share(&follower, prefer, vec![2]), Ok(vec![2]));
+        assert_eq!(
+            share(&follower, require, vec![2]),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "adaptive profile exchange requirement was not satisfied: process 0 published no profile \
+                          within 1s"
+                    .to_string(),
+            })),
+        );
+
+        // The leader recompiles with its own profile and publishes it, and followers then recompile with it as well.
+        assert_eq!(share(&leader, require, vec![1]), Ok(vec![1]));
+        assert_eq!(share(&follower, prefer, vec![2]), Ok(vec![1]));
+        assert_eq!(share(&follower, require, vec![2]), Ok(vec![1]));
+
+        // A leader whose publication fails still recompiles with its own profile unless the policy requires sharing.
+        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, artifacts) };
+        assert_eq!(share(&failing, prefer, vec![3]), Ok(vec![3]));
+        assert_eq!(
+            share(&failing, require, vec![3]),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "adaptive profile exchange requirement was not satisfied: publishing the profile failed: \
+                          compilation artifact exchange failed: expected publish failure"
+                    .to_string(),
+            })),
+        );
+    }
+
+    // Worker of `test_adaptive_profile_exchange_share_between_two_cpu_processes`, which returns immediately unless that
+    // test launched it as one of its two processes.
+    #[test]
+    #[ignore = "entry point of a process of a multi-process test"]
+    fn test_adaptive_profile_exchange_share_cpu_process_helper() {
+        let Some((process_index, address)) = test_process() else {
+            return;
+        };
+        let runtime = DistributedRuntime::initialize(&load_cpu_plugin().unwrap(), &address, 2, process_index).unwrap();
+        let exchange = runtime.new_compilation_artifact_exchange();
+        let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(10) };
+        let profile_exchange = AdaptiveProfileExchange::new(Some(exchange.as_ref()), policy, b"profile", 0).unwrap();
+
+        // Each process aggregated a different profile, and both recompile with the profile of process zero.
+        assert_eq!(profile_exchange.share(vec![process_index as u8; 4]), Ok(vec![0; 4]));
+
+        // The leader keeps the coordination service alive until the follower has received the profile.
+        let acknowledgement = b"ryft/test/adaptive-profile-received";
+        if process_index == 0 {
+            runtime.key_value_store().get(acknowledgement, Duration::from_secs(10)).unwrap();
+        } else {
+            runtime.key_value_store().put(acknowledgement, b"ready").unwrap();
+        }
+    }
+
+    #[test]
+    fn test_adaptive_profile_exchange_share_between_two_cpu_processes() {
+        run_cpu_processes(
+            "compilation::profile_guided::tests::test_adaptive_profile_exchange_share_cpu_process_helper",
+            2,
+        );
     }
 
     #[test]

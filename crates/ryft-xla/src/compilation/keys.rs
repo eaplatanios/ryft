@@ -11,17 +11,19 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
 use ryft_core::{
-    ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs, ProgramError,
-    RegionKey, Shape, Sharding, Typed,
+    ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs,
+    DispatchKeyDifference, ProgramError, RegionKey, Shape, Sharding, Typed,
 };
 use serde::Serialize;
 
 use crate::compilation::CompilationError;
-use crate::compilation::options::{InputBoundBucketing, Options, canonical_compilation_options_bytes};
+use crate::compilation::options::{
+    InputBoundBucketing, Options, canonical_compilation_options_bytes, persistent_compilation_options_bytes,
+};
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
-use crate::compilation::placements::{apply_input_shardings, relocated_input_type};
+use crate::compilation::placements::apply_input_shardings;
 use crate::compilation::programs::{LoweredProgram, TargetIdentity};
 use crate::{Constant, Error, Operation, Type, Value};
 
@@ -63,9 +65,154 @@ impl DispatchKey {
     fn new(kind: DispatchKeyKind) -> Self {
         Self { kind, placements: None }
     }
+
+    /// Describes the ways in which this key differs from a `retained` key, for the explanations of dispatch misses that
+    /// [`Session`](crate::Session) produces through
+    /// [`CompilationDomain::dispatch_key_differences`](ryft_core::CompilationDomain::dispatch_key_differences). Exact
+    /// keys report each input whose type differs, including types that render identically but differ in the identities
+    /// of their dimension variables, which [`ArrayType`] equality compares. Bucketed keys report the carriers, ranks,
+    /// and bucket bounds that differ for each input, and a different pattern of variable sharing. Keys under different
+    /// dispatch policies report only that difference. Each input whose runtime placement over auto mesh axes differs is
+    /// reported as well.
+    pub(super) fn differences(&self, retained: &Self) -> Vec<DispatchKeyDifference> {
+        let mut differences = Vec::new();
+        match (&self.kind, &retained.kind) {
+            (DispatchKeyKind::Exact(input_types), DispatchKeyKind::Exact(retained_input_types)) => {
+                for (index, (input_type, retained_input_type)) in
+                    input_types.iter().zip(retained_input_types.iter()).enumerate()
+                {
+                    if input_type == retained_input_type {
+                        continue;
+                    }
+                    let (rendered, retained_rendered) = (input_type.to_string(), retained_input_type.to_string());
+                    let description = if rendered == retained_rendered {
+                        format!(
+                            "the type is `{rendered}` now and before, but with different dimension variable identities"
+                        )
+                    } else {
+                        format!("the type is `{rendered}` now and `{retained_rendered}` before")
+                    };
+                    differences.push(DispatchKeyDifference::new(Some(index), description));
+                }
+                if input_types.len() != retained_input_types.len() {
+                    differences.push(DispatchKeyDifference::new(
+                        None,
+                        format!("there are {} inputs now and {} before", input_types.len(), retained_input_types.len()),
+                    ));
+                }
+            }
+            (DispatchKeyKind::Bucketed(signature), DispatchKeyKind::Bucketed(retained_signature)) => {
+                let render_dimension =
+                    |signature: &BucketedDispatchSignature, dimension: &BucketedDimensionKey| match dimension {
+                        BucketedDimensionKey::Static(extent) => format!("{extent}"),
+                        BucketedDimensionKey::Variable(index) => {
+                            let (lower, upper) = signature.variables[*index];
+                            DimensionBounds::new(lower, upper).unwrap().to_string()
+                        }
+                    };
+                let mut bounds_agree = true;
+                for (index, (input, retained_input)) in
+                    signature.input_types.iter().zip(&retained_signature.input_types).enumerate()
+                {
+                    if input.carrier != retained_input.carrier {
+                        bounds_agree = false;
+                        differences.push(DispatchKeyDifference::new(
+                            Some(index),
+                            format!(
+                                "the type without its shape is `{}` now and `{}` before",
+                                input.carrier, retained_input.carrier,
+                            ),
+                        ));
+                    }
+                    if input.dimensions.len() != retained_input.dimensions.len() {
+                        bounds_agree = false;
+                        differences.push(DispatchKeyDifference::new(
+                            Some(index),
+                            format!(
+                                "the rank is {} now and {} before",
+                                input.dimensions.len(),
+                                retained_input.dimensions.len(),
+                            ),
+                        ));
+                        continue;
+                    }
+                    for (axis, (dimension, retained_dimension)) in
+                        input.dimensions.iter().zip(&retained_input.dimensions).enumerate()
+                    {
+                        let (bounds, retained_bounds) = (
+                            render_dimension(signature, dimension),
+                            render_dimension(retained_signature, retained_dimension),
+                        );
+                        if bounds != retained_bounds {
+                            bounds_agree = false;
+                            differences.push(DispatchKeyDifference::new(
+                                Some(index),
+                                format!("axis {axis} is bucketed to `{bounds}` now and `{retained_bounds}` before"),
+                            ));
+                        }
+                    }
+                }
+                if signature.input_types.len() != retained_signature.input_types.len() {
+                    differences.push(DispatchKeyDifference::new(
+                        None,
+                        format!(
+                            "there are {} inputs now and {} before",
+                            signature.input_types.len(),
+                            retained_signature.input_types.len(),
+                        ),
+                    ));
+                } else if bounds_agree && signature != retained_signature {
+                    // Equal carriers and bounds leave only the variable indices, which record which axes share one
+                    // dimension variable.
+                    differences.push(DispatchKeyDifference::new(
+                        None,
+                        "the inputs share dimension variables across their axes differently now than before",
+                    ));
+                }
+            }
+            (DispatchKeyKind::Exact(_), DispatchKeyKind::Bucketed(_)) => {
+                differences
+                    .push(DispatchKeyDifference::new(None, "the dispatch policy is exact now and bucketed before"));
+            }
+            (DispatchKeyKind::Bucketed(_), DispatchKeyKind::Exact(_)) => {
+                differences
+                    .push(DispatchKeyDifference::new(None, "the dispatch policy is bucketed now and exact before"));
+            }
+        }
+        if self.placements != retained.placements {
+            let placement = |placements: &Option<Arc<[Option<Sharding>]>>, index: usize| {
+                placements.as_ref().and_then(|placements| placements.get(index).cloned().flatten())
+            };
+            let input_count = [&self.placements, &retained.placements]
+                .into_iter()
+                .flatten()
+                .map(|placements| placements.len())
+                .max()
+                .unwrap_or_default();
+            for index in 0..input_count {
+                let (placement, retained_placement) =
+                    (placement(&self.placements, index), placement(&retained.placements, index));
+                if placement != retained_placement {
+                    let render = |placement: Option<Sharding>| {
+                        placement.map_or_else(|| "none".to_string(), |placement| format!("`{placement}`"))
+                    };
+                    differences.push(DispatchKeyDifference::new(
+                        Some(index),
+                        format!(
+                            "the runtime placement over auto mesh axes is {} now and {} before",
+                            render(placement),
+                            render(retained_placement),
+                        ),
+                    ));
+                }
+            }
+        }
+        differences
+    }
 }
 
-/// Exact process-local compilation key for an XLA lowering.
+/// Exact process-local compilation key for an XLA lowering, together with the persistent key that addresses its
+/// executable across processes and runs.
 ///
 /// This key carries the complete StableHLO computation and the executable contract retained by [`LoweredProgram`].
 /// Equal keys share a native executable. Each invocation retains its own device assignment and dimension identities.
@@ -74,40 +221,82 @@ impl DispatchKey {
 /// Compilation options, shardings, the outputs that executions commit, target facts, runtime requirements, and effect
 /// metadata remain part of the key.
 /// This complete compilation identity is distinct from a [`DispatchKey`], which selects a retained specialization.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Keys compare and hash by their exact bytes only, because the compilation cache of a session rejects a cached
+/// program whose invocation contract does not match the requesting lowering, so that an in-memory hit must be exact.
+/// The persistent bytes, which the disk cache and the artifact exchange use, encode the same contract without what
+/// does not change generated code, which is the debug locations of the module, the debug options and compiler option
+/// overrides that only write diagnostics, name local paths, or set the device count of the host platform, and the
+/// same flags in `XLA_FLAGS`. Lowerings that differ only in those therefore share one persistent entry, whose
+/// executable keeps the debug metadata of the lowering that first wrote it. On the platforms whose executables do not
+/// depend on which devices of the same kinds they run on (refer to `TargetIdentity::identifies_devices_by_position`),
+/// the persistent bytes also identify the devices of the mesh and of the device assignment by their positions, so that
+/// lowerings for other devices of the same kinds, with the same logical mesh and the same pattern of processes over
+/// positions, share one persistent entry, which loading binds to the devices of each requesting lowering.
+#[derive(Clone, Debug)]
 pub struct CompilationKey {
     /// Complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
-    canonical_bytes: Arc<[u8]>,
+    exact_bytes: Arc<[u8]>,
+
+    /// Canonical compilation contract without debug locations and diagnostic options, which addresses the executable
+    /// in persistent caches and artifact exchanges. It holds the digest of the module without debug locations in
+    /// place of the module text.
+    persistent_bytes: Arc<[u8]>,
 }
 
 impl CompilationKey {
-    /// Returns the complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
+    /// Returns the canonical compilation contract that addresses the executable in persistent caches and artifact
+    /// exchanges.
     #[inline]
-    pub(super) fn canonical_bytes(&self) -> &[u8] {
-        &self.canonical_bytes
+    pub(super) fn persistent_bytes(&self) -> &[u8] {
+        &self.persistent_bytes
+    }
+}
+
+impl PartialEq for CompilationKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.exact_bytes == other.exact_bytes
+    }
+}
+
+impl Eq for CompilationKey {}
+
+impl Hash for CompilationKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.exact_bytes.hash(state);
     }
 }
 
 impl LoweredProgram {
-    /// Encodes the complete compilation contract as a deterministic cache key.
+    /// Encodes the complete compilation contract as a deterministic cache key, with its persistent encoding.
     pub(super) fn compilation_key(&self) -> Result<CompilationKey, Error> {
         let invocation = self.invocation();
-        let compilation_options = canonical_compilation_options_bytes(invocation.compilation_options());
-        let key = PersistentKey {
-            schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
-            stable_hlo: self.stable_hlo(),
-            compilation_options: compilation_options.as_slice(),
-            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types())
-                .into_canonical(),
-            invocation: PersistentInvocation::encode(invocation)?,
-            identity: self.identity(),
+        let encode = |module: &str, compilation_options: &[u8], positional_devices: bool| -> Result<Arc<[u8]>, Error> {
+            let key = PersistentKey {
+                schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
+                module,
+                compilation_options,
+                signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types())
+                    .into_canonical(),
+                invocation: PersistentInvocation::encode(invocation, positional_devices)?,
+                identity: self.identity(),
+            };
+            let bytes = serde_json::to_vec(&key).map_err(|error| {
+                Error::Compilation(CompilationError::InvalidPersistentExecutable {
+                    reason: format!("failed to encode persistent key: {error}"),
+                })
+            })?;
+            Ok(bytes.into())
         };
-        let canonical_bytes = serde_json::to_vec(&key).map_err(|error| {
-            Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                reason: format!("failed to encode persistent key: {error}"),
-            })
-        })?;
-        Ok(CompilationKey { canonical_bytes: canonical_bytes.into() })
+        let compilation_options = canonical_compilation_options_bytes(invocation.compilation_options());
+        let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
+        let positional_devices = self.identity().identifies_devices_by_position();
+        let persistent_compilation_options =
+            persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices);
+        let location_free_digest = hex::encode(self.location_free_digest());
+        let persistent_bytes =
+            encode(&location_free_digest, persistent_compilation_options.as_slice(), positional_devices)?;
+        Ok(CompilationKey { exact_bytes, persistent_bytes })
     }
 }
 
@@ -346,7 +535,7 @@ pub(super) fn dispatch_signature(
             // Available runtime values inform the staged types. The enclosing call determines actual placement.
             for (input_type, input) in &mut inputs {
                 if let (Type::Array(array_type), Some(Value::Array(array))) = (&*input_type, *input)
-                    && let Some(relocated_type) = relocated_input_type(array, array_type)
+                    && let Some(relocated_type) = array.relocatable_input_type(array_type)
                 {
                     *input_type = Type::Array(relocated_type);
                 }
@@ -362,7 +551,7 @@ pub(super) fn dispatch_signature(
     let mut placements = None::<Vec<Option<Sharding>>>;
     for (index, (input_type, input)) in inputs.iter_mut().enumerate() {
         let placement = match (*input, &*input_type) {
-            (Value::Array(array), Type::Array(array_type)) => match relocated_input_type(array, array_type) {
+            (Value::Array(array), Type::Array(array_type)) => match array.relocatable_input_type(array_type) {
                 Some(relocated_type) => {
                     *input_type = Type::Array(relocated_type);
                     None
@@ -453,10 +642,12 @@ struct PersistentKey<'o> {
     /// Version of this persistent record schema.
     schema_version: u32,
 
-    /// Exact textual StableHLO and Shardy module submitted to PJRT.
-    stable_hlo: &'o str,
+    /// Textual StableHLO and Shardy module submitted to PJRT, or the hexadecimal SHA-256 digest of that module
+    /// without debug locations for a persistent key.
+    module: &'o str,
 
-    /// Canonical encoding of the complete PJRT compilation options.
+    /// Canonical encoding of the complete PJRT compilation options, or of those that affect generated code for a
+    /// persistent key.
     compilation_options: &'o [u8],
 
     /// Logical array types with shared dynamic dimension variables, without the diagnostic names of the variables.
@@ -575,9 +766,10 @@ mod tests {
         DataType, Device, Dimension as CoreDimension, DimensionBounds, DimensionFromScalar, DimensionType,
         DimensionValue, DimensionVariable, DynamicBroadcastOperation, LogicalMesh, Memory, MeshAxis, MeshAxisType,
         PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder, ProgramBuilder,
-        ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding, ShardingDimension, Sin, StaticShape,
-        ValueProjection, batch_in_parent, differentiate_in_parent_at,
+        Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding, ShardingDimension,
+        Sin, StaticShape, ValueProjection, batch_in_parent, differentiate_in_parent_at,
     };
+    use sha2::{Digest, Sha256};
 
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
@@ -619,6 +811,71 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_key_differences() {
+        let exact = |input_types: Vec<ArrayType>| {
+            DispatchKey::new(DispatchKeyKind::Exact(input_types.into_iter().map(Type::Array).collect()))
+        };
+        let bucketed = |upper: usize| {
+            DispatchKey::new(DispatchKeyKind::Bucketed(BucketedDispatchSignature {
+                variables: vec![(0, Some(upper))],
+                input_types: vec![BucketedArrayTypeKey {
+                    carrier: ArrayType::scalar(DataType::F32),
+                    dimensions: vec![BucketedDimensionKey::Variable(0)],
+                }],
+            }))
+        };
+
+        // Equal keys have no differences, and exact keys report each input whose type differs.
+        let vector = exact(vec![ArrayType::new_static(DataType::F32, [2]), ArrayType::new_static(DataType::F32, [4])]);
+        assert_eq!(vector.differences(&vector), Vec::new());
+        assert_eq!(
+            vector.differences(&exact(vec![
+                ArrayType::new_static(DataType::F32, [3]),
+                ArrayType::new_static(DataType::F32, [4]),
+            ])),
+            vec![DispatchKeyDifference::new(Some(0), "the type is `f32[2]` now and `f32[3]` before")],
+        );
+
+        // Types that render identically can still differ in the identities of their dimension variables.
+        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let dynamic = || {
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(DimensionVariable::new("n", bounds))]))
+        };
+        let dynamic_type = dynamic();
+        assert_eq!(
+            exact(vec![dynamic_type.clone()]).differences(&exact(vec![dynamic()])),
+            vec![DispatchKeyDifference::new(
+                Some(0),
+                format!(
+                    "the type is `{dynamic_type}` now and before, but with different dimension variable identities"
+                ),
+            )],
+        );
+
+        // Bucketed keys report the bucket bounds of each axis, and keys under different policies report only that.
+        assert_eq!(
+            bucketed(3).differences(&bucketed(5)),
+            vec![DispatchKeyDifference::new(Some(0), "axis 0 is bucketed to `[0, 3)` now and `[0, 5)` before")],
+        );
+        assert_eq!(
+            vector.differences(&bucketed(3)),
+            vec![DispatchKeyDifference::new(None, "the dispatch policy is exact now and bucketed before")],
+        );
+
+        // Runtime placements over auto mesh axes are reported per input.
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let sharding = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let placed = DispatchKey { placements: Some(vec![None, Some(sharding.clone())].into()), ..vector.clone() };
+        assert_eq!(
+            placed.differences(&vector),
+            vec![DispatchKeyDifference::new(
+                Some(1),
+                format!("the runtime placement over auto mesh axes is `{sharding}` now and none before"),
+            )],
+        );
+    }
+
+    #[test]
     fn test_dispatch_signature_relocates_uncommitted_inputs() {
         // A `jit` dispatcher and a function compiled ahead of time for the type that the dispatcher specializes for
         // agree, at a direct execution and at an eager call, for every input and every mesh of the function, which
@@ -626,10 +883,9 @@ mod tests {
         // beyond replication moves there (the function compiled ahead of time is compiled for its type without a
         // sharding). A committed anonymous input is admitted on the same device. The mesh of the function still
         // rejects incompatible devices and a split over another logical mesh. Each observation includes the runtime
-        // sharding of the output, because an eager call and an
-        // execution of one dispatcher must view an uncommitted input alike (refer to `relocated_input_type`): before, an
-        // eager call specialized for its type on the canonical mesh of its device, so it rejected a placement onto a
-        // bare device that every other entry point accepted.
+        // sharding of the output, because eager calls and executions of one dispatcher must view an uncommitted input
+        // alike (refer to `Array::relocatable_input_type`). An eager call that specializes on the canonical mesh of
+        // the input device would reject a placement onto a bare device that the other entry points accept.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         let devices = client
@@ -926,6 +1182,28 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_signature_relocation_preserves_declared_dimensions() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let array = f32_vector(&session, &mesh, &[1.0, 2.0]).with_committed(false);
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
+        let declared = array.r#type().into_owned().with_shape(Shape::new(vec![extent.into()]));
+        let expected = Type::Array(declared.clone().with_sharding(None).unwrap());
+        let input = Value::Array(array);
+        let options = Options::new(mesh);
+
+        // Both paths strip the incidental sharding from the declaration and keep its symbolic extent.
+        for inputs in [
+            DispatchInputs::Call(vec![(Type::Array(declared.clone()), Some(&input))]),
+            DispatchInputs::Values(vec![(Type::Array(declared), &input)]),
+        ] {
+            let (_, input_types, _) = Session::dispatch_signature(inputs, &options).unwrap();
+            assert_eq!(input_types.as_ref(), std::slice::from_ref(&expected));
+        }
+    }
+
+    #[test]
     fn test_dispatch_signature_validates_declared_sharding_before_call_normalization() {
         let client = cpu_client(1);
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
@@ -991,8 +1269,13 @@ mod tests {
         let repeated = independent_session.compilation_key(compiled.lowered().lowered_program()).unwrap();
 
         assert_eq!(key, repeated);
-        assert_eq!(session.persistent_cache_key(&key), Some(key.canonical_bytes.to_vec()));
-        let decoded: serde_json::Value = serde_json::from_slice(&key.canonical_bytes).unwrap();
+        assert_eq!(session.persistent_cache_key(&key), Some(key.persistent_bytes.to_vec()));
+
+        // The exact key holds the module, and the persistent key holds the digest of the module without locations.
+        let persistent: serde_json::Value = serde_json::from_slice(&key.persistent_bytes).unwrap();
+        let module = compiled.lowered().lowered_program().stable_hlo();
+        assert_eq!(persistent["module"], hex::encode(Sha256::digest(module)));
+        let decoded: serde_json::Value = serde_json::from_slice(&key.exact_bytes).unwrap();
         assert_eq!(decoded["schema_version"], PERSISTENT_KEY_SCHEMA_VERSION);
         assert_eq!(decoded["invocation"]["runtime_requirements"], serde_json::json!([]));
         let identity = &decoded["identity"];
@@ -1001,7 +1284,88 @@ mod tests {
         assert!(identity["compiler_identity"].as_str().unwrap().contains(ryft_xla_sys::JAX_COMMIT));
         assert_eq!(identity["platform_name"], client.platform_name().unwrap().as_ref());
         assert!(decoded["compilation_options"].as_array().is_some_and(|bytes| !bytes.is_empty()));
-        assert!(decoded["stable_hlo"].as_str().is_some_and(|module| module.contains("stablehlo.sine")));
+        assert_eq!(decoded["module"], module);
+        assert!(module.contains("stablehlo.sine"));
+    }
+
+    #[test]
+    fn test_lowered_program_compilation_key_ignores_provenance_in_persistent_bytes() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let array_type = ArrayType::new_static(DataType::F32, [4])
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let lower = |provenance: Option<Provenance>| {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(array_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], provenance);
+            let output = output.unwrap()[0];
+            let program = builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+                .unwrap();
+            session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap()
+        };
+        let scope = |name: &str| Some(Provenance::scope(ProvenanceScope::new(name), Provenance::unknown()));
+        let unscoped = lower(None);
+        let first = lower(scope("first"));
+        let second = lower(scope("second"));
+
+        // Modules with provenance print their locations, and the digest of their text without debug information is
+        // the digest of the text of the module without provenance.
+        assert_ne!(first.stable_hlo(), second.stable_hlo());
+        let unscoped_digest: [u8; 32] = Sha256::digest(unscoped.stable_hlo()).into();
+        assert_eq!(unscoped.location_free_digest(), &unscoped_digest);
+        assert_eq!(first.location_free_digest(), &unscoped_digest);
+        assert_eq!(second.location_free_digest(), &unscoped_digest);
+
+        // The exact keys differ, so the in-memory cache keeps the locations of each lowering, while the persistent
+        // keys agree, so the disk cache and the artifact exchange share one executable.
+        let unscoped_key = session.compilation_key(&unscoped).unwrap();
+        let first_key = session.compilation_key(&first).unwrap();
+        let second_key = session.compilation_key(&second).unwrap();
+        assert_ne!(first_key, second_key);
+        assert_ne!(first_key, unscoped_key);
+        assert_eq!(first_key.persistent_bytes(), second_key.persistent_bytes());
+        assert_eq!(first_key.persistent_bytes(), unscoped_key.persistent_bytes());
+    }
+
+    #[test]
+    fn test_lowered_program_compilation_key_identifies_devices_by_position_in_persistent_bytes() {
+        let client = cpu_client(4);
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| Device::from_pjrt(device).unwrap())
+            .collect::<Vec<_>>();
+        let session = Session::builder().client(client).build().unwrap();
+        let key = |axis: &str, devices: &[Device]| {
+            let axis = MeshAxis::new(axis, devices.len(), MeshAxisType::Explicit).unwrap();
+            let mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap();
+            let array_type = ArrayType::new_static(DataType::F32, [4])
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+                .unwrap();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(array_type.into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+                .unwrap();
+            let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+            session.compilation_key(&lowered).unwrap()
+        };
+        let first = key("x", &devices[..2]);
+        let second = key("x", &devices[2..]);
+
+        // The exact keys name the devices, so the in-memory cache keeps one executable per pair of devices, while the
+        // persistent keys of CPU executables name positions, so the disk cache and the artifact exchange share one.
+        assert_ne!(first, second);
+        assert_eq!(first.persistent_bytes(), second.persistent_bytes());
+
+        // Another logical mesh or another device count changes the persistent key.
+        assert_ne!(first.persistent_bytes(), key("y", &devices[2..]).persistent_bytes());
+        assert_ne!(first.persistent_bytes(), key("x", &devices[..3]).persistent_bytes());
     }
 
     #[test]

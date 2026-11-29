@@ -12,7 +12,7 @@
 //! a dispatcher that selects and retains specializations of a function for its runtime inputs. [`Options`] configures
 //! them, and the [`compilation`] module documents the lifecycle in detail. [`Operation`] is the backend's operation
 //! family, the [`lowering`] module lowers programs of that family to MLIR, and the [`execution`] module executes
-//! compiled programs.
+//! compiled programs. The [`export`] module exports staged functions as portable artifacts that other processes load.
 //!
 //! The [`kernels`] module embeds natively compiled kernels into this lifecycle, and [`DistributedRuntime`] sets up
 //! multi-process jobs. Errors of every public entry point are reported as [`Error`].
@@ -23,6 +23,7 @@ pub mod devices;
 pub mod distributed;
 pub mod errors;
 pub mod execution;
+pub mod export;
 pub mod kernels;
 pub mod lowering;
 pub mod operations;
@@ -48,6 +49,7 @@ pub use compilation::{
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
 pub use execution::{ExecutionArguments, ExecutionError};
+pub use export::{ExportError, ExportOptions, ExportedFunction};
 #[cfg(feature = "cutile")]
 pub use kernels::CuTileEmbedding;
 #[cfg(feature = "mosaic-gpu")]

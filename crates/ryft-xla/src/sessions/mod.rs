@@ -9705,7 +9705,7 @@ pub(crate) mod tests {
         let outputs = session.execute_program(&compiled, vec![input.clone()]).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
         let restored_session = Session::builder().client(&client).build().unwrap();
-        let restored = restored_session.deserialize_compiled_program(Some(&lowered), &bytes).unwrap().unwrap();
+        let restored = restored_session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
         assert!(
             restored
                 .runtime_requirements()

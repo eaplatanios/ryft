@@ -13,20 +13,21 @@ use std::time::Instant;
 
 use ryft_core::{
     ArrayOperation, ArrayType, CallOperation, CapturePlacement, CompilationCacheDomain, CompilationDomain, Device,
-    DeviceMesh, DimensionFromScalarOperation, DispatchInputs, ExternalReferenceBinding, FlatProgram,
-    OperationPayloadProjection, ProgramError, SHARD_MAP_OPERATION_NAME, Sharding, ShardingError, StagedProgram,
-    Type as CoreType, Typed, TypedProgram,
+    DeviceMesh, DimensionFromScalarOperation, DispatchInputs, DispatchKeyDifference, ExternalReferenceBinding,
+    FlatProgram, OperationPayloadProjection, ProgramError, SHARD_MAP_OPERATION_NAME, Sharding, ShardingError,
+    StagedProgram, Type as CoreType, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
+use ryft_pjrt::protos::OptionOverride;
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::compilation::CompilationError;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
 use crate::compilation::options::{Options, jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::placements::{
-    admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, captured_type,
-    commits_public_outputs, placed_constant, receivable_input_sharding, requests_placement, resolve_output_shardings,
-    runtime_output_sharding, validate_even_sharding, validate_output_shardings, validate_placements,
+    admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
+    placed_constant, receivable_input_sharding, requests_placement, resolve_output_shardings, runtime_output_sharding,
+    validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatchProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, ProgramLowering,
@@ -38,7 +39,7 @@ use crate::lowering::programs::{
     ProgramLoweringOptions, ProgramSessionConstants, RegionLoweringExtension, UnreadLiftedCaptures,
     entry_output_shardings, entry_outputs_with_compiler_chosen_placement,
 };
-use crate::{Constant, Error, ExecutionError, Operation, RetainedArray, Session, Type, Value};
+use crate::{ArrayTypeExtension, Constant, Error, ExecutionError, Operation, RetainedArray, Session, Type, Value};
 
 // TODO(eaplatanios): Review this module.
 
@@ -56,21 +57,24 @@ impl CompilationDomain for Session {
         dispatch_signature(inputs, options)
     }
 
-    // Every compiled function places its captures where its call runs (refer to `captured_type`). The mesh on which it
-    // receives them comes from `options` when it is lowered.
+    fn dispatch_key_differences(key: &DispatchKey, retained: &DispatchKey) -> Vec<DispatchKeyDifference> {
+        key.differences(retained)
+    }
+
+    // Every compiled function places its captures where its call runs. Lowering takes the mesh from `options`.
     fn capture_placement(_options: &Options) -> CapturePlacement {
         CapturePlacement::FollowCall
     }
 
     // A capture follows the call of the function that captures it, so the function receives every capture whose type
-    // records nothing beyond replication with a type that names no mesh (refer to `captured_type`), as a session
-    // constant of that type, whose array lowering places only if the function uses it. Every runtime array that enters
+    // records nothing beyond replication with a type that names no mesh (refer to `ArrayTypeExtension::captured_type`),
+    // as a session constant whose array lowering places only if the function uses it. Every runtime array that enters
     // the trace of a compiled function takes this route, an explicit capture and an import alike. A capture whose type
     // records more (e.g., a split over explicit mesh axes) stays an ordinary capture with its own type, and one that the
     // function cannot receive on its mesh is rejected by lowering only if the function uses it.
     fn capture_constant(capture: &Value) -> Result<Option<Constant>, ProgramError> {
         let Value::Array(array) = capture else { return Ok(None) };
-        let Some(captured_type) = captured_type(&array.r#type()) else { return Ok(None) };
+        let Some(captured_type) = array.r#type().captured_type() else { return Ok(None) };
         Ok(Some(Constant::Session(RetainedArray::new(array).with_declared_type(captured_type))))
     }
 
@@ -106,7 +110,7 @@ impl CompilationDomain for Session {
     }
 
     fn lower(&self, staged: &StagedProgram<Self>) -> Result<LoweredProgram, Self::Error> {
-        self.lower_staged_program(staged)
+        self.lower_staged_program(staged, None)
     }
 
     // A cached executable contains no capture buffers. Materialize this lowering's hidden inputs on every
@@ -129,9 +133,14 @@ impl CompilationDomain for Session {
 
 impl Session {
     /// Lowers a staged program after validating that its boundary types carry the sharding overrides of its options and
-    /// that no reference crosses its output boundary. This function implements
-    /// [`CompilationDomain::lower`].
-    fn lower_staged_program(&self, staged: &StagedProgram<Self>) -> Result<LoweredProgram, Error> {
+    /// that no reference crosses its output boundary. This function implements [`CompilationDomain::lower`] with
+    /// [`None`] as its `target_platforms`, and the export of staged functions (refer to [`crate::export`]) lowers
+    /// for the platforms that it targets (refer to `lower_program_invocation` for that parameter).
+    pub(crate) fn lower_staged_program(
+        &self,
+        staged: &StagedProgram<Self>,
+        target_platforms: Option<&[String]>,
+    ) -> Result<LoweredProgram, Error> {
         let program = staged.lifted_program()?;
         let program = program.as_ref();
         let capture_count = staged.source_program().captures().len();
@@ -159,7 +168,11 @@ impl Session {
         // capture that only regions which lowering omits read (e.g., the body of a scan that admits no iteration) is
         // not checked either, because the executable never reads it, and lowering erases its input through the same
         // decision (refer to `used_captures`).
-        let target_platform = Some(self.target()?.platform_name());
+        let session_platform = [self.target()?.platform_name().to_string()];
+        let target_platform = match target_platforms.unwrap_or(&session_platform) {
+            [platform] => Some(platform.as_str()),
+            _ => None,
+        };
         let entry = staged.source_program().program().entry_region_ref();
         let is_read = entry.used_captures(capture_count, false, target_platform, &mut UnreadLiftedCaptures::new());
         let capture_placements = staged
@@ -192,7 +205,7 @@ impl Session {
         } else {
             options
         };
-        let lowering = self.lower_program_invocation(program, capture_count, options, true)?;
+        let lowering = self.lower_program_invocation(program, capture_count, options, target_platforms, true)?;
         let lowered_program = LoweredProgram::new(lowering, self.target()?)?;
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
         // types of its executable are those types, which lowering never changes.
@@ -229,7 +242,7 @@ impl Session {
         capture_count: usize,
         options: &Options,
     ) -> Result<LoweredProgram, Error> {
-        let lowering = self.lower_program_invocation(program, capture_count, options, false)?;
+        let lowering = self.lower_program_invocation(program, capture_count, options, None, false)?;
         LoweredProgram::new(lowering, self.target()?)
     }
 
@@ -241,7 +254,7 @@ impl Session {
         options: &Options,
         session_constants: &[RetainedArray],
     ) -> Result<(EagerDispatchProgram, Vec<usize>), ProgramError> {
-        let lowering = self.lower_program_invocation(program, 0, options, false)?;
+        let lowering = self.lower_program_invocation(program, 0, options, None, false)?;
         let target = self.target()?;
 
         // Record the first application slot of each hidden input's source constant.
@@ -286,6 +299,11 @@ impl Session {
     ///   - `program`: Capture-lifted program to lower.
     ///   - `capture_count`: Number of leading inputs of `program` that are its captures.
     ///   - `options`: Options of the compilation.
+    ///   - `target_platforms`: Case-sensitive PJRT names of the platforms that the module is lowered for (refer to
+    ///     [`ProgramLoweringOptions::with_target_platforms`]), or [`None`] for the platform of this session. The
+    ///     entry function of a module for several platforms takes a platform index as its last input, and the analyses
+    ///     that depend on the regions that lowering emits (e.g., which inputs the program reads, and whether it has
+    ///     only static array types) then analyze the regions of every platform, as they do without a platform.
     ///   - `function_mesh`: Whether the mesh of `options` is the mesh that the function of the program is compiled for
     ///     and runs on, rather than the devices of the inputs of an eager application, in which case a named mesh
     ///     commits the public outputs (refer to [`commits_public_outputs`]).
@@ -294,12 +312,23 @@ impl Session {
         program: &FlatProgram<Session>,
         capture_count: usize,
         options: &Options,
+        target_platforms: Option<&[String]>,
         function_mesh: bool,
     ) -> Result<ProgramLowering, Error> {
         validate_mesh_devices(self, options.mesh())?;
+        let session_platform = [self.target()?.platform_name().to_string()];
+        let target_platforms = target_platforms.unwrap_or(&session_platform);
+        let target_platform = match target_platforms {
+            [] => {
+                return Err(Error::Compilation(CompilationError::InvalidOptions {
+                    reason: "a module must be lowered for at least one target platform".to_string(),
+                }));
+            }
+            [platform] => Some(platform.as_str()),
+            _ => None,
+        };
         // Every step below sees the program that lowering emits, without its dead instructions (refer to
         // `ProgramLoweringAnalysisExtension::pruned_for_lowering`), as the analysis of its placement requests does.
-        let target_platform = Some(self.target()?.platform_name());
         let program = &program.pruned_for_lowering(target_platform)?;
         // Kernel selection validates the actual attached body and discharges only its owned local state before the
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
@@ -328,6 +357,7 @@ impl Session {
                 program.output_count(),
                 &[],
                 options,
+                Some(target_platforms),
                 function_mesh,
             );
         }
@@ -351,6 +381,7 @@ impl Session {
             discharged.output_count(),
             discharged.external_reference_bindings(),
             options,
+            Some(target_platforms),
             function_mesh,
         )
     }
@@ -366,6 +397,7 @@ impl Session {
         output_count: usize,
         reference_states: &[ExternalReferenceBinding],
         options: &Options,
+        target_platforms: Option<&[String]>,
         function_mesh: bool,
     ) -> Result<ProgramLowering, Error> {
         if program.contains_unresolved_state() {
@@ -377,9 +409,15 @@ impl Session {
         }
         // The target platform gates platform-specific lowerings such as fused attention, and so also the regions that
         // lowering emits. A client whose platform cannot be queried cannot compile the program either, so a failed
-        // query fails the lowering.
-        let target_platform = Some(self.target()?.platform_name());
-        self.validate_data_derived_dimensions(program)?;
+        // query fails the lowering. The analyses of a module for several platforms use no platform, which analyzes
+        // the regions of every platform.
+        let session_platform = [self.target()?.platform_name().to_string()];
+        let target_platforms = target_platforms.unwrap_or(&session_platform);
+        let target_platform = match target_platforms {
+            [platform] => Some(platform.as_str()),
+            _ => None,
+        };
+        self.validate_data_derived_dimensions(program, target_platform)?;
         self.validate_reference_state_options(reference_states, options)?;
         let public_input_count = program.input_count() - capture_count;
         if let Some(donation_flags) = &options.donation_flags()
@@ -392,9 +430,28 @@ impl Session {
         }
         let mut donation_flags =
             options.donation_flags().map_or_else(|| vec![false; public_input_count], <[bool]>::to_vec);
+        // The executable does not take the public inputs that the program never reads, as `jax.jit` drops unused
+        // arguments, unless the options keep them, and it never takes the inputs that the caller states to be unread.
+        // `unread_logical_inputs` keeps those of a dynamic shape and the external reference states anyway.
+        let read_inputs = program.entry_region_ref().used_inputs(target_platform, &mut UnreadLiftedCaptures::new());
+        let unread_inputs = (0..public_input_count)
+            .map(|index| {
+                options.unread_inputs().and_then(|unread_inputs| unread_inputs.get(index)).copied().unwrap_or(false)
+                    || (!options.keep_unused() && !read_inputs[capture_count + index])
+            })
+            .collect::<Vec<_>>();
         let supports_shardy = supports_shardy(self.client())?;
-        let use_shardy_partitioner = self.uses_shardy_partitioner(program, options.mesh(), supports_shardy)?;
-        let inputs = self.resolve_input_boundary(program, capture_count, output_count, reference_states, options)?;
+        let use_shardy_partitioner =
+            self.uses_shardy_partitioner(program, options.mesh(), supports_shardy, target_platform)?;
+        let inputs = self.resolve_input_boundary(
+            program,
+            capture_count,
+            output_count,
+            reference_states,
+            &unread_inputs,
+            options,
+            target_platform,
+        )?;
         let outputs = self.resolve_output_boundary(
             program,
             output_count,
@@ -403,6 +460,7 @@ impl Session {
             options,
             function_mesh,
             use_shardy_partitioner,
+            target_platform,
         )?;
         let input_annotations = inputs.annotations();
         // The effective placements of the inputs and outputs (i.e., their annotations) are checked rather than their
@@ -424,6 +482,14 @@ impl Session {
             use_shardy_partitioner,
             options.feedback_directed_profile(),
         );
+        // The compiler option overrides of `options` win over the overrides of the same names in the options that the
+        // compilation starts from, which `jit_compilation_options` leaves unchanged. They are added before the Shardy
+        // debug options are resolved, because that resolution reads them.
+        compilation_options.environment_option_overrides.extend(
+            options
+                .compiler_options()
+                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value.clone()) })),
+        );
         resolve_shardy_debug_options(self.client(), &mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
@@ -434,13 +500,9 @@ impl Session {
             .with_input_types(&inputs.types[lowered_capture_count..].to_vec())
             .with_output_types(&outputs.types)
             .with_open_outputs(outputs.open.clone())
-            .with_target_platform(target_platform)
+            .with_target_platforms(target_platforms.iter().cloned())
             .with_shardy_support(supports_shardy)
-            .with_reference_bindings(
-                reference_states.to_vec(),
-                donation_flags.clone(),
-                options.unread_inputs().unwrap_or(&[]).to_vec(),
-            )
+            .with_reference_bindings(reference_states.to_vec(), donation_flags.clone(), unread_inputs)
             .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
         let lowering_options = if use_shardy_partitioner {
             lowering_options
@@ -463,7 +525,10 @@ impl Session {
             }
             .into());
         }
+        let unusable_donations = lowered_module.unusable_donations().into();
+        let location_free_digest = *lowered_module.digest();
         let (stable_hlo, boundary_mapping, runtime_requirements) = lowered_module.into_parts();
+        let stable_hlo: Arc<str> = stable_hlo.into();
         for (mapping, donation) in
             boundary_mapping.input_mapping()[lowered_capture_count..].iter().zip(donation_flags.iter_mut())
         {
@@ -488,16 +553,25 @@ impl Session {
             outputs.committed.into(),
             outputs.device_assignment,
             options.mesh().clone(),
-            self.kernel_execution_facts(program, options.mesh())?,
+            self.kernel_execution_facts(program, options.mesh(), target_platform)?,
         );
-        Ok(ProgramLowering::new(stable_hlo.into(), invocation, inputs.session_constants.into()))
+        Ok(ProgramLowering::new(
+            stable_hlo,
+            location_free_digest,
+            invocation,
+            inputs.session_constants.into(),
+            unusable_donations,
+        ))
     }
 
     /// Validates the data-derived dimensions of `program`. Data-derived dimensions need finite bounds, and their
-    /// consumers must keep padding unobservable. Both are checked only in the regions emitted for the target of this
-    /// session, so dormant rules, zero-iteration scans, and composite bodies replaced on its platform are skipped.
-    fn validate_data_derived_dimensions(&self, program: &FlatProgram<Session>) -> Result<(), Error> {
-        let target_platform = Some(self.target()?.platform_name());
+    /// consumers must keep padding unobservable. Both are checked only in the regions emitted for `target_platform`, so
+    /// dormant rules, zero-iteration scans, and composite bodies replaced on that platform are skipped.
+    fn validate_data_derived_dimensions(
+        &self,
+        program: &FlatProgram<Session>,
+        target_platform: Option<&str>,
+    ) -> Result<(), Error> {
         let regions = program
             .entry_region_ref()
             .emitted_regions(target_platform, CallTraversal::Enter)
@@ -610,15 +684,15 @@ impl Session {
     /// has to take the replica path. This is why every lowered region is inspected instead of just the boundary types,
     /// which it already subsumes. A target whose plugin cannot compile with Shardy (i.e., `supports_shardy` is false)
     /// takes that path for every program, and only on a single device, where lowering can drop every sharding
-    /// constraint.
+    /// constraint. The regions are those that lowering emits for `target_platform`.
     fn uses_shardy_partitioner(
         &self,
         program: &FlatProgram<Session>,
         mesh: &DeviceMesh,
         supports_shardy: bool,
+        target_platform: Option<&str>,
     ) -> Result<bool, Error> {
         let target = self.target()?;
-        let target_platform = Some(target.platform_name());
         if !supports_shardy && mesh.devices().len() != 1 {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: format!(
@@ -663,17 +737,21 @@ impl Session {
     /// input arrives, keeps it (refer to `receivable_input_sharding`). An input that the executable never reads has no
     /// executable slot (refer to `unread_logical_inputs`), so its placement is neither resolved nor validated, whatever
     /// its runtime array is (e.g., split unevenly, or of another client), and it is annotated replicated, which
-    /// disappears from the signature with that input.
+    /// disappears from the signature with that input. `unread_inputs` flags the public inputs that the executable does
+    /// not take, and `target_platform` selects the regions that lowering emits (refer to
+    /// `lower_reference_free_program`).
+    #[allow(clippy::too_many_arguments)]
     fn resolve_input_boundary(
         &self,
         program: &FlatProgram<Session>,
         capture_count: usize,
         output_count: usize,
         reference_states: &[ExternalReferenceBinding],
+        unread_inputs: &[bool],
         options: &Options,
+        target_platform: Option<&str>,
     ) -> Result<InputBoundary, Error> {
         let target = self.target()?;
-        let target_platform = Some(target.platform_name());
         let mesh = options.mesh().logical_mesh();
         // Hidden input slots are assigned from the original constants in the program that lowering emits for the
         // target. Each constant supplies its declared type.
@@ -723,7 +801,7 @@ impl Session {
             &types,
             lowered_capture_count,
             session_constants.len(),
-            options.unread_inputs().unwrap_or(&[]),
+            unread_inputs,
             &reference_state_indices,
             target_platform,
         );
@@ -834,8 +912,8 @@ impl Session {
         options: &Options,
         function_mesh: bool,
         use_shardy_partitioner: bool,
+        target_platform: Option<&str>,
     ) -> Result<OutputBoundary, Error> {
-        let target_platform = Some(self.target()?.platform_name());
         let mesh = options.mesh().logical_mesh();
         let mut public_output_types = program.output_types()[..output_count].to_vec();
         apply_signature_shardings(public_output_types.iter_mut(), options.output_shardings(), "output")?;
@@ -851,8 +929,8 @@ impl Session {
             .iter()
             .map(|binding| (binding.source().identity(), binding.input().sharding()))
             .collect::<HashMap<_, _>>();
-        let sharding_sources = program
-            .output_sharding_sources(output_count, |constant| constant_shardings[constant.identity()].clone());
+        let sharding_sources =
+            program.output_sharding_sources(output_count, |constant| constant_shardings[constant.identity()].clone());
         let program_input_shardings = inputs.shardings[..inputs.source_capture_count]
             .iter()
             .chain(&inputs.shardings[inputs.capture_count()..])
@@ -938,14 +1016,14 @@ impl Session {
     }
 
     /// Returns the configuration key of the live execution facts of this session for `mesh` when the module that
-    /// lowering emits for `program` embeds kernels, and [`None`] otherwise.
+    /// lowering emits for `program` and `target_platform` embeds kernels, and [`None`] otherwise.
     fn kernel_execution_facts(
         &self,
         program: &FlatProgram<Session>,
         mesh: &DeviceMesh,
+        target_platform: Option<&str>,
     ) -> Result<Option<Vec<u8>>, Error> {
         let target = self.target()?;
-        let target_platform = Some(target.platform_name());
         let embeds_kernels =
             program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter).any(|region| {
                 region.instructions().iter().any(|instruction| match instruction.operation() {
@@ -1027,7 +1105,7 @@ impl CompilationCacheDomain for Session {
 
     #[inline]
     fn persistent_cache_key(&self, key: &Self::CacheKey) -> Option<Vec<u8>> {
-        Some(key.canonical_bytes().to_vec())
+        Some(key.persistent_bytes().to_vec())
     }
 
     /// Returns the lowest index of a process that owns a device of the mesh of `program`, which is the exchange leader
@@ -1045,8 +1123,12 @@ impl CompilationCacheDomain for Session {
     }
 
     #[inline]
-    fn deserialize_program(&self, bytes: &[u8]) -> Result<Option<Self::CompiledProgram>, Self::Error> {
-        self.deserialize_compiled_program(bytes)
+    fn deserialize_program(
+        &self,
+        program: &Self::LoweredProgram,
+        bytes: &[u8],
+    ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
+        self.restore_compiled_program(program, bytes)
     }
 }
 
@@ -1221,7 +1303,7 @@ mod tests {
         WhileOperation, differentiate_at, scan,
     };
     use ryft_pjrt::BufferType;
-    use ryft_pjrt::protos::{CompilationOptions, Precision};
+    use ryft_pjrt::protos::{CompilationOptions, OptionValue, Precision};
 
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
@@ -1571,6 +1653,47 @@ mod tests {
     }
 
     #[test]
+    fn test_session_lower_staged_program_for_several_target_platforms() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let staged =
+            crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh)).unwrap();
+        let staged = staged.staged_program();
+
+        // A module for several platforms takes the platform index as its last input, even when every platform shares
+        // one body.
+        let platforms = ["cuda".to_string(), "cpu".to_string()];
+        let lowered = session.lower_staged_program(staged, Some(&platforms)).unwrap();
+        assert_eq!(lowered.invocation().boundary_mapping().platform_index_input_index(), Some(1));
+        assert_eq!(
+            lowered.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<i32>) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = stablehlo.sine %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+
+        // The platform of the session is the default target, and a module for one platform takes no platform index.
+        let lowered = session.lower_staged_program(staged, None).unwrap();
+        assert_eq!(lowered.invocation().boundary_mapping().platform_index_input_index(), None);
+        let lowered = session.lower_staged_program(staged, Some(&platforms[..1])).unwrap();
+        assert_eq!(lowered.invocation().boundary_mapping().platform_index_input_index(), None);
+        assert!(matches!(
+            session.lower_staged_program(staged, Some(&[])),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "a module must be lowered for at least one target platform",
+        ));
+    }
+
+    #[test]
     fn test_session_lower_program_compilation_options() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
@@ -1591,6 +1714,39 @@ mod tests {
         assert!(lowered.compilation_options().compile_portable_executable);
         assert_eq!(lowered.compilation_options().matrix_unit_operand_precision, Precision::Default as i32);
         assert_eq!(lowered.compilation_options().executable_build_options.as_ref().unwrap().partition_count, 1);
+    }
+
+    #[test]
+    fn test_session_lower_program_compilation_options_with_compiler_options() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let option = |value| OptionOverride { value: Some(value) };
+        let mut compilation_options =
+            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        compilation_options
+            .environment_option_overrides
+            .insert("xla_cpu_enable_fast_math".to_string(), option(OptionValue::BoolField(true)));
+        compilation_options
+            .environment_option_overrides
+            .insert("xla_cpu_fast_math_honor_nans".to_string(), option(OptionValue::BoolField(false)));
+        let session = Session::builder().client(client).compilation_options(compilation_options).build().unwrap();
+        let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
+
+        // Compiler option overrides are added to the template of the session, and they win over the overrides of the
+        // same names that the template holds.
+        let options = Options::new(mesh)
+            .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
+            .with_compiler_option("xla_cpu_fast_math_honor_infs", OptionValue::BoolField(true));
+        let lowered = session.lower_program(&program, 0, &options).unwrap();
+        assert_eq!(lowered.compilation_options().matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(
+            lowered.compilation_options().environment_option_overrides,
+            HashMap::from([
+                ("xla_cpu_enable_fast_math".to_string(), option(OptionValue::BoolField(false))),
+                ("xla_cpu_fast_math_honor_infs".to_string(), option(OptionValue::BoolField(true))),
+                ("xla_cpu_fast_math_honor_nans".to_string(), option(OptionValue::BoolField(false))),
+            ]),
+        );
     }
 
     #[test]
@@ -2452,7 +2608,7 @@ mod tests {
         let program = build_program(&build_region(true), &build_region(false));
         assert_eq!(
             session
-                .lower_reference_free_program(&program, 0, program.output_count(), &[], &options, false)
+                .lower_reference_free_program(&program, 0, program.output_count(), &[], &options, None, false)
                 .unwrap_err()
                 .to_string(),
             "operation `reduce` cannot consume data-derived dimensions during XLA lowering because mean over a \
@@ -2560,7 +2716,7 @@ mod tests {
         };
         let lower = |program: &FlatProgram<Session>| {
             let (options, output_count) = (Options::new(mesh.clone()), program.output_count());
-            let lowered = session.lower_reference_free_program(program, 0, output_count, &[], &options, false);
+            let lowered = session.lower_reference_free_program(program, 0, output_count, &[], &options, None, false);
             lowered.map(|_| ()).map_err(|error| error.to_string())
         };
         assert_eq!(lower(&named_call("ryft.tests.xla_cpu_named_square")), Ok(()));
@@ -5235,7 +5391,7 @@ mod tests {
             let lowered = function.staged().into_inner().lower(&session).map_err(|error| error.to_string())?;
             let compiled = lowered.compile(&session).map_err(|error| error.to_string())?;
             let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
-            let restored = session.deserialize_program(&bytes).unwrap().unwrap();
+            let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
             let mut inputs = function.source_program().captures().to_vec();
             inputs.push(Value::Array(input));
             session
@@ -5400,7 +5556,7 @@ mod tests {
                 let lowered = function.staged().into_inner().lower(&session).map_err(|error| error.to_string())?;
                 let compiled = lowered.compile(&session).map_err(|error| error.to_string())?;
                 let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
-                let restored = session.deserialize_program(&bytes).unwrap().unwrap();
+                let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
                 let mut inputs = function.source_program().captures().to_vec();
                 inputs.extend([Value::Array(first), Value::Array(second)]);
                 session.execute(&restored, inputs).map(read_values).map_err(|error| error.to_string())

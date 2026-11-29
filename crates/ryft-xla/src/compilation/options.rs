@@ -1,11 +1,13 @@
 //! Compilation options of the XLA [`Session`](crate::Session).
 //!
 //! [`Options`] configures one compilation. It carries the device mesh, sharding overrides, donation flags, backend
-//! lowering choices, policies of retained dispatch, and optional PJRT compilation options that replace the template of
-//! the session, and it is retained by staged functions for their later lowering and compilation.
+//! lowering choices, policies of retained dispatch, optional PJRT compilation options that replace the template of the
+//! session, and compiler option overrides that are added to them, and it is retained by staged functions for their
+//! later lowering and compilation.
 //! [`FeedbackDirectedProfile`] holds an opaque XLA profile for profile-guided recompilation, and
 //! [`InputBoundBucketing`] groups concrete input extents into bounded specializations of retained JIT dispatchers.
 
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -16,13 +18,45 @@ use sha2::{Digest, Sha256};
 use ryft_core::{Device, DeviceMesh, Parameterized, Sharding};
 use ryft_pjrt::protos::{
     AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions, ComputationDeviceAssignment, DebugOptions,
-    DeviceAssignment, ExecutableCompilationOptions, OptionValue,
+    DeviceAssignment, ExecutableCompilationOptions, OptionOverride, OptionValue,
 };
 use ryft_pjrt::{Client, Error as PjrtError, Program};
 
 use crate::{Error, KernelCompilerBinding, RaggedDotLoweringStrategy};
 
 // TODO(eaplatanios): Review this module.
+
+/// Names of the XLA flags, without their leading `--`, that persistent compilation keys exclude both from the
+/// environment option overrides of the compilation options and from `XLA_FLAGS`. They only write diagnostics, name
+/// local paths, or set the device count of the host platform, which the device mesh of a program already covers, so
+/// they do not change generated code. This is the list that JAX excludes from its persistent cache keys in
+/// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py).
+pub(crate) const PERSISTENT_KEY_EXCLUDED_XLA_FLAGS: [&str; 24] = [
+    "xla_dump_compress_protos",
+    "xla_dump_module_metadata",
+    "xla_dump_max_hlo_modules",
+    "xla_dump_include_timestamp",
+    "xla_dump_hlo_pass_re",
+    "xla_dump_hlo_module_re",
+    "xla_dump_hlo_snapshots",
+    "xla_dump_fusion_visualization",
+    "xla_dump_hlo_as_url",
+    "xla_dump_hlo_as_proto",
+    "xla_dump_hlo_as_text",
+    "xla_dump_hlo_as_long_text",
+    "xla_dump_hlo_as_html",
+    "xla_dump_hlo_as_dot",
+    "xla_dump_to",
+    "xla_force_host_platform_device_count",
+    "xla_dump_disable_metadata",
+    "xla_dump_hlo_pipeline_re",
+    "xla_tpu_sdc_checker_streamz_metric",
+    "xla_tpu_sdc_checker_enable_sdc_event_callbacks",
+    "xla_tpu_sdc_checker_enable_coresweep_ng_callbacks",
+    "xla_tpu_sdc_checker_no_logging_if_callbacks_are_present",
+    "xla_gpu_cuda_data_dir",
+    "xla_gpu_experimental_autotune_cache_mode",
+];
 
 /// Opaque XLA feedback-directed optimization profile used for profile-guided latency estimation.
 ///
@@ -129,13 +163,45 @@ impl Hash for CompilationOptionsOverride {
     }
 }
 
+/// Compiler option overrides that one compilation adds to the environment option overrides of its PJRT compilation
+/// options, keyed by option name. An [`OptionOverride`] can hold a floating-point value, and so it implements neither
+/// [`Eq`] nor [`Hash`], which [`Options`] needs for its dispatch and cache identity. The overrides are therefore
+/// compared and hashed through their Protobuf encoding.
+#[derive(Clone, Debug, Default)]
+struct CompilerOptionOverrides {
+    /// Overrides in name order.
+    overrides: BTreeMap<String, OptionOverride>,
+}
+
+impl PartialEq for CompilerOptionOverrides {
+    fn eq(&self, other: &Self) -> bool {
+        self.overrides.len() == other.overrides.len()
+            && self.overrides.iter().zip(&other.overrides).all(|((name, option), (other_name, other_option))| {
+                name == other_name && option.encode_to_vec() == other_option.encode_to_vec()
+            })
+    }
+}
+
+impl Eq for CompilerOptionOverrides {}
+
+impl Hash for CompilerOptionOverrides {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.overrides.len().hash(state);
+        for (name, option) in &self.overrides {
+            name.hash(state);
+            option.encode_to_vec().hash(state);
+        }
+    }
+}
+
 /// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
 /// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
 /// donation flags for each input, backend lowering choices, and policies of retained dispatch.
 ///
 /// These settings supplement the PJRT options that the session supplies through
 /// [`Session::compilation_options`](crate::Session::compilation_options), which [`Self::with_compilation_options`]
-/// replaces for one compilation. Settings that affect compilation participate in its cache identity.
+/// replaces for one compilation and to which [`Self::with_compiler_option`] adds compiler option overrides. Settings
+/// that affect compilation participate in its cache identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Explicit compiler and typed embedding used to select retained portable kernel calls.
@@ -174,6 +240,10 @@ pub struct Options {
     /// program's flat public input arity exactly, which lowering validates.
     donation_flags: Option<Vec<bool>>,
 
+    /// Whether the executable takes every public input, including those that the program never reads (refer to
+    /// [`Self::with_keep_unused`]).
+    keep_unused: bool,
+
     /// Optional opaque feedback-directed optimization profile forwarded to XLA.
     feedback_directed_profile: Option<FeedbackDirectedProfile>,
 
@@ -185,6 +255,10 @@ pub struct Options {
 
     /// Optional PJRT compilation options that this compilation starts from in place of the template of its session.
     compilation_options: Option<CompilationOptionsOverride>,
+
+    /// Compiler option overrides that this compilation adds to the environment option overrides of its PJRT
+    /// compilation options (refer to [`Self::with_compiler_option`]).
+    compiler_options: CompilerOptionOverrides,
 }
 
 impl Options {
@@ -202,10 +276,12 @@ impl Options {
             capture_placements: None,
             unread_inputs: None,
             donation_flags: None,
+            keep_unused: false,
             feedback_directed_profile: None,
             input_bound_bucketing: None,
             ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
             compilation_options: None,
+            compiler_options: CompilerOptionOverrides::default(),
         }
     }
 
@@ -251,6 +327,19 @@ impl Options {
     #[inline]
     pub fn with_donate<P: Parameterized<bool>>(mut self, donate: P) -> Self {
         self.donation_flags = Some(donate.into_parameters().collect());
+        self
+    }
+
+    /// Sets whether the executable takes every public input, including those that the function never reads.
+    ///
+    /// By default, the executable of a compiled function does not take the public inputs that the function never
+    /// reads, as `jax.jit` drops unused arguments unless `keep_unused=True`. Such an input of a static shape is
+    /// therefore neither transferred to the devices of the function nor validated beyond its type, it does not commit
+    /// the outputs, and a donation of it is ignored. Inputs of a dynamic shape and external reference states are always
+    /// kept. `with_keep_unused(true)` keeps every public input.
+    #[inline]
+    pub fn with_keep_unused(mut self, keep_unused: bool) -> Self {
+        self.keep_unused = keep_unused;
         self
     }
 
@@ -301,6 +390,18 @@ impl Options {
     #[inline]
     pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
         self.compilation_options = Some(CompilationOptionsOverride::new(compilation_options));
+        self
+    }
+
+    /// Adds an override of the compiler option `name` (e.g., the XLA debug option `xla_cpu_enable_fast_math`) with
+    /// `value` to the environment option overrides of the PJRT compilation options of this compilation. Unlike
+    /// [`Self::with_compilation_options`], this keeps the rest of the options that the compilation starts from (i.e.,
+    /// those of [`Self::with_compilation_options`] or else the template of the session), and an override replaces
+    /// an override of the same name that those options hold. A later call for the same name replaces the value of the
+    /// earlier one. The overrides are part of every cache key of the compilation.
+    #[inline]
+    pub fn with_compiler_option(mut self, name: impl Into<String>, value: OptionValue) -> Self {
+        self.compiler_options.overrides.insert(name.into(), OptionOverride { value: Some(value) });
         self
     }
 
@@ -389,6 +490,13 @@ impl Options {
         self.donation_flags.as_deref()
     }
 
+    /// Returns whether the executable takes every public input, including those that the function never reads (refer
+    /// to [`Self::with_keep_unused`]).
+    #[inline]
+    pub fn keep_unused(&self) -> bool {
+        self.keep_unused
+    }
+
     /// Returns the optional opaque feedback-directed optimization profile forwarded to XLA.
     #[inline]
     pub fn feedback_directed_profile(&self) -> Option<&FeedbackDirectedProfile> {
@@ -414,6 +522,15 @@ impl Options {
     pub fn compilation_options(&self) -> Option<&CompilationOptions> {
         self.compilation_options.as_ref().map(|compilation_options| &compilation_options.options)
     }
+
+    /// Returns the compiler option overrides of [`Self::with_compiler_option`] in name order.
+    #[inline]
+    pub fn compiler_options(&self) -> impl Iterator<Item = (&str, &OptionValue)> {
+        self.compiler_options
+            .overrides
+            .iter()
+            .filter_map(|(name, option)| option.value.as_ref().map(|value| (name.as_str(), value)))
+    }
 }
 
 impl Hash for Options {
@@ -427,11 +544,13 @@ impl Hash for Options {
         self.input_placements.hash(state);
         self.capture_placements.hash(state);
         self.donation_flags.hash(state);
+        self.keep_unused.hash(state);
         self.feedback_directed_profile.hash(state);
         self.input_bound_bucketing.hash(state);
         self.ragged_dot_lowering_strategy.hash(state);
         self.kernel_compiler.hash(state);
         self.compilation_options.hash(state);
+        self.compiler_options.hash(state);
     }
 }
 
@@ -462,7 +581,7 @@ impl ClientCompilationProbes {
 
 /// Returns whether this client's compiler accepts a static Shardy module with the Shardy partitioner enabled.
 /// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
-pub(super) fn supports_shardy(client: &'static Client<'static>) -> Result<bool, PjrtError> {
+pub(crate) fn supports_shardy(client: &'static Client<'static>) -> Result<bool, PjrtError> {
     let entry = ClientCompilationProbes::for_client(client);
     let mut cached = entry.shardy.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(supported) = *cached {
@@ -795,6 +914,66 @@ pub(crate) fn canonical_compilation_options_bytes(options: &CompilationOptions) 
     bytes
 }
 
+/// Encodes compilation options for persistent compilation keys, which processes and runs that compile the same
+/// program share. The options are encoded as [`canonical_compilation_options_bytes`] encodes them, after clearing the
+/// debug options and removing the environment option overrides that only write diagnostics, name local paths, or set
+/// the device count of the host platform, which the device mesh of the program already covers. None of them changes
+/// generated code, so an executable compiled under one setting of them serves every other one, as JAX clears the same
+/// fields before it hashes compilation options in
+/// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py).
+///
+/// When `positional_devices` is set, the device of each replica and computation in the device assignment is replaced
+/// by its position in the assignment (i.e., `replica * computation_count + computation`), which keeps the replica and
+/// computation counts but not which devices they name, as JAX strips the device assignment from its GPU keys. This is
+/// sound because [`jit_compilation_options`] assigns the devices of the mesh in mesh order, so the assignment is
+/// determined by the mesh, which persistent keys identify by position as well, and by the partitioning mode, which
+/// the options still record.
+pub(crate) fn persistent_compilation_options_bytes(options: &CompilationOptions, positional_devices: bool) -> Vec<u8> {
+    let mut options = options.clone();
+    if positional_devices
+        && let Some(assignment) =
+            options.executable_build_options.as_mut().and_then(|options| options.device_assignment.as_mut())
+    {
+        let computation_count = i64::from(assignment.computation_count);
+        for (computation, devices) in assignment.computation_devices.iter_mut().enumerate() {
+            for (replica, device) in devices.replica_device_ids.iter_mut().enumerate() {
+                *device = replica as i64 * computation_count + computation as i64;
+            }
+        }
+    }
+    options
+        .environment_option_overrides
+        .retain(|name, _| !PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name.as_str()));
+    if let Some(debug_options) =
+        options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
+    {
+        debug_options.xla_force_host_platform_device_count = None;
+        debug_options.xla_dump_to = None;
+        debug_options.xla_dump_hlo_module_re = None;
+        debug_options.xla_dump_hlo_pass_re = None;
+        debug_options.xla_dump_hlo_as_text = None;
+        debug_options.xla_dump_hlo_as_proto = None;
+        debug_options.xla_dump_hlo_as_dot = None;
+        debug_options.xla_dump_hlo_as_url = None;
+        debug_options.xla_dump_hlo_as_html = None;
+        debug_options.xla_dump_hlo_as_long_text = None;
+        debug_options.xla_dump_fusion_visualization = None;
+        debug_options.xla_dump_hlo_snapshots = None;
+        debug_options.xla_dump_max_hlo_modules = None;
+        debug_options.xla_dump_module_metadata = None;
+        debug_options.xla_dump_compress_protos = None;
+        debug_options.xla_dump_disable_metadata = None;
+        debug_options.xla_dump_hlo_pipeline_re = None;
+        // The deprecated field remains a field of the proto, which a client can still set.
+        #[allow(deprecated)]
+        {
+            debug_options.xla_gpu_experimental_autotune_cache_mode = None;
+        }
+        debug_options.xla_gpu_cuda_data_dir = None;
+    }
+    canonical_compilation_options_bytes(&options)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::ErrorKind;
@@ -899,10 +1078,12 @@ mod tests {
         assert_eq!(options.input_placements(), None);
         assert_eq!(options.capture_placements(), None);
         assert_eq!(options.donation_flags(), None);
+        assert!(!options.keep_unused());
         assert_eq!(options.feedback_directed_profile(), None);
         assert_eq!(options.input_bound_bucketing(), None);
         assert_eq!(options.ragged_dot_lowering_strategy(), RaggedDotLoweringStrategy::Decomposition);
         assert_eq!(options.compilation_options(), None);
+        assert_eq!(options.compiler_options().count(), 0);
     }
 
     #[test]
@@ -927,6 +1108,13 @@ mod tests {
     fn test_options_with_donate() {
         let options = Options::new(device_mesh_2x2()).with_donate((true, (false, true)));
         assert_eq!(options.donation_flags(), Some([true, false, true].as_slice()));
+    }
+
+    #[test]
+    fn test_options_with_keep_unused() {
+        let options = Options::new(device_mesh_2x2()).with_keep_unused(true);
+        assert!(options.keep_unused());
+        assert!(!options.with_keep_unused(false).keep_unused());
     }
 
     #[test]
@@ -976,6 +1164,32 @@ mod tests {
         assert_eq!(hash_of(&with_overrides(["first", "second"])), hash_of(&with_overrides(["second", "first"])));
         assert_ne!(with_overrides(["first", "second"]), with_overrides(["first", "third"]));
         assert_ne!(with_overrides(["first", "second"]), configured);
+
+        // Compiler option overrides are kept separately from the compilation options that they are added to.
+        let overridden = configured.clone().with_compiler_option("first", OptionValue::BoolField(true));
+        assert_eq!(overridden.compilation_options(), Some(&compilation_options));
+        assert_ne!(overridden, configured);
+    }
+
+    #[test]
+    fn test_options_with_compiler_option() {
+        let options = Options::new(device_mesh_2x2())
+            .with_compiler_option("second", OptionValue::IntField(2))
+            .with_compiler_option("first", OptionValue::BoolField(true))
+            .with_compiler_option(String::from("second"), OptionValue::StringField("3".to_string()));
+
+        // The overrides are listed in name order, and a later override of a name replaces the earlier one.
+        assert_eq!(
+            options.compiler_options().collect::<Vec<_>>(),
+            vec![("first", &OptionValue::BoolField(true)), ("second", &OptionValue::StringField("3".to_string()))],
+        );
+        assert_eq!(options.compilation_options(), None);
+
+        // Overrides compare through their encoding, so that floating-point values compare by their bits.
+        let with_double =
+            |value: f64| Options::new(device_mesh_2x2()).with_compiler_option("x", OptionValue::DoubleField(value));
+        assert_eq!(with_double(f64::NAN), with_double(f64::NAN));
+        assert_ne!(with_double(0.0), with_double(-0.0));
     }
 
     #[test]
@@ -986,6 +1200,28 @@ mod tests {
         assert_eq!(hash_of(&donated), hash_of(&options.clone().with_donate(true)));
         assert_ne!(donated, options);
         assert_ne!(hash_of(&donated), hash_of(&options));
+
+        // Keeping unused inputs changes the executable, so it is part of the identity of the options.
+        let kept = options.clone().with_keep_unused(true);
+        assert_eq!(kept, options.clone().with_keep_unused(true));
+        assert_eq!(hash_of(&kept), hash_of(&options.clone().with_keep_unused(true)));
+        assert_ne!(kept, options);
+        assert_ne!(hash_of(&kept), hash_of(&options));
+
+        // Compiler option overrides hash in name order, whatever the order in which they were added.
+        let overridden = |names: [&str; 2]| {
+            names
+                .into_iter()
+                .fold(options.clone(), |options, name| options.with_compiler_option(name, OptionValue::BoolField(true)))
+        };
+        assert_eq!(overridden(["first", "second"]), overridden(["second", "first"]));
+        assert_eq!(hash_of(&overridden(["first", "second"])), hash_of(&overridden(["second", "first"])));
+        assert_ne!(overridden(["first", "second"]), options);
+        assert_ne!(hash_of(&overridden(["first", "second"])), hash_of(&options));
+        assert_ne!(
+            hash_of(&options.clone().with_compiler_option("first", OptionValue::BoolField(true))),
+            hash_of(&options.clone().with_compiler_option("first", OptionValue::BoolField(false))),
+        );
     }
 
     #[test]
@@ -1065,5 +1301,99 @@ mod tests {
 
         assert_eq!(left, right);
         assert_eq!(canonical_compilation_options_bytes(&left), canonical_compilation_options_bytes(&right));
+    }
+
+    #[test]
+    fn test_persistent_compilation_options_bytes() {
+        let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| CompilationOptions {
+            environment_option_overrides: overrides
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value) }))
+                .collect(),
+            executable_build_options: Some(ExecutableCompilationOptions {
+                debug_options: Some(debug_options),
+                ..ExecutableCompilationOptions::default()
+            }),
+            ..CompilationOptions::default()
+        };
+        let baseline = options(DebugOptions::default(), Vec::new());
+        let dumping = options(
+            DebugOptions {
+                xla_dump_to: Some("/tmp/first".to_string()),
+                xla_dump_hlo_as_text: Some(true),
+                xla_force_host_platform_device_count: Some(8),
+                xla_gpu_cuda_data_dir: Some("/usr/local/cuda".to_string()),
+                ..DebugOptions::default()
+            },
+            vec![
+                ("xla_dump_to", OptionValue::StringField("/tmp/second".to_string())),
+                ("xla_dump_include_timestamp", OptionValue::BoolField(true)),
+            ],
+        );
+
+        // Options that only write diagnostics, name local paths, or set the host device count change the exact
+        // encoding but not the persistent one, which otherwise equals the exact encoding.
+        assert_ne!(canonical_compilation_options_bytes(&baseline), canonical_compilation_options_bytes(&dumping));
+        assert_eq!(
+            persistent_compilation_options_bytes(&baseline, false),
+            persistent_compilation_options_bytes(&dumping, false),
+        );
+        assert_eq!(
+            persistent_compilation_options_bytes(&baseline, false),
+            canonical_compilation_options_bytes(&baseline),
+        );
+
+        // Options that change generated code change the persistent encoding, as debug options and as overrides.
+        let command_buffers =
+            options(DebugOptions { xla_gpu_enable_command_buffer: vec![1], ..DebugOptions::default() }, Vec::new());
+        let fast_math =
+            options(DebugOptions::default(), vec![("xla_cpu_enable_fast_math", OptionValue::BoolField(true))]);
+        assert_ne!(
+            persistent_compilation_options_bytes(&baseline, false),
+            persistent_compilation_options_bytes(&command_buffers, false),
+        );
+        assert_ne!(
+            persistent_compilation_options_bytes(&baseline, false),
+            persistent_compilation_options_bytes(&fast_math, false),
+        );
+    }
+
+    #[test]
+    fn test_persistent_compilation_options_bytes_positional_devices() {
+        let base = CompilationOptions::default();
+        let shardy = |devices: &[Device]| jit_compilation_options(&base, devices, true, None);
+        let replicas = |devices: &[Device]| jit_compilation_options(&base, devices, false, None);
+        let first = [Device::new(0, 0), Device::new(1, 0)];
+        let second = [Device::new(3, 0), Device::new(2, 0)];
+        let triple = [Device::new(0, 0), Device::new(1, 0), Device::new(2, 0)];
+
+        // Positional encodings identify the devices of an assignment by position, so that assignments to other
+        // devices share them while the identifiers that the exact encoding keeps tell them apart.
+        assert_ne!(
+            canonical_compilation_options_bytes(&shardy(&first)),
+            canonical_compilation_options_bytes(&shardy(&second)),
+        );
+        assert_ne!(
+            persistent_compilation_options_bytes(&shardy(&first), false),
+            persistent_compilation_options_bytes(&shardy(&second), false),
+        );
+        assert_eq!(
+            persistent_compilation_options_bytes(&shardy(&first), true),
+            persistent_compilation_options_bytes(&shardy(&second), true),
+        );
+        assert_eq!(
+            persistent_compilation_options_bytes(&replicas(&first), true),
+            persistent_compilation_options_bytes(&replicas(&second), true),
+        );
+
+        // The replica and computation structure and the device count remain part of the positional encoding.
+        assert_ne!(
+            persistent_compilation_options_bytes(&shardy(&first), true),
+            persistent_compilation_options_bytes(&replicas(&first), true),
+        );
+        assert_ne!(
+            persistent_compilation_options_bytes(&shardy(&first), true),
+            persistent_compilation_options_bytes(&shardy(&triple), true),
+        );
     }
 }

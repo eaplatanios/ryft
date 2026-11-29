@@ -331,7 +331,7 @@ impl KernelAotBundle {
         // A bundle has no lowering to bind the executable to, so it loads the stored contract with its own devices,
         // which the mesh check below compares with `mesh`.
         let program = session
-            .deserialize_compiled_program(None, &self.executable)?
+            .load_compiled_program(&self.executable)?
             .ok_or_else(|| Self::invalid("the plugin does not support executable deserialization"))?;
         let inputs = self
             .definition

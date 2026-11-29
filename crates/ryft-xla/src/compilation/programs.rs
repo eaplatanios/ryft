@@ -20,7 +20,7 @@ use crate::arrays::metadata::ArrayOutputPlan;
 use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
 use crate::compilation::keys::{COMPILER_IDENTITY, canonical_boundary_types};
-use crate::compilation::options::FeedbackDirectedProfile;
+use crate::compilation::options::{FeedbackDirectedProfile, PERSISTENT_KEY_EXCLUDED_XLA_FLAGS};
 use crate::execution::{ExecutionPlan, validate_input_reduction};
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
@@ -67,26 +67,38 @@ pub(crate) enum OutputDeviceAssignment {
 
 /// The StableHLO module and invocation contract shared by native compilation and remote eager dispatch.
 #[derive(Clone, Debug)]
-pub(super) struct ProgramLowering {
+pub(crate) struct ProgramLowering {
     /// Textual StableHLO and Shardy module accepted by PJRT.
     stable_hlo: Arc<str>,
+
+    /// SHA-256 digest of the textual module without debug information, which persistent compilation keys use (refer
+    /// to [`LoweredProgram::location_free_digest`]).
+    location_free_digest: [u8; 32],
 
     /// Invocation contract prior to native compilation.
     invocation: InvocationMetadata,
 
     /// Binding for each session constant of the program in hidden input order, following the staged capture table.
     session_constants: Arc<[SessionConstantBinding]>,
+
+    /// Whether the donation of each public input cannot be used, or empty when no public input is donated (refer to
+    /// [`LoweredProgram::unusable_donations`]). The other contents of the lowering determine these flags, so they are
+    /// not part of the invocation contract.
+    unusable_donations: Arc<[bool]>,
 }
 
 impl ProgramLowering {
-    /// Combines the StableHLO text of a lowered module with its invocation contract and with the bindings of its
-    /// session constants to the arrays that execution passes as captures.
-    pub(super) fn new(
+    /// Combines the StableHLO text of a lowered module and the digest of its rendering without debug information
+    /// with its invocation contract, with the bindings of its session constants to the arrays that execution passes as
+    /// captures, and with the flags of the public inputs whose donations it cannot use.
+    pub(crate) fn new(
         stable_hlo: Arc<str>,
+        location_free_digest: [u8; 32],
         invocation: InvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
+        unusable_donations: Arc<[bool]>,
     ) -> Self {
-        Self { stable_hlo, invocation, session_constants }
+        Self { stable_hlo, location_free_digest, invocation, session_constants, unusable_donations }
     }
 
     /// Returns the session constant bindings after the staged capture table, in hidden input order.
@@ -123,21 +135,7 @@ impl RemoteEagerProgram {
             .into());
         }
         // Erased zero arrays have a sharding and can carry a failed producer. Only unread inputs have no dependency.
-        let input_shardings = boundary_mapping
-            .input_mapping()
-            .iter()
-            .zip(program.input_types.iter())
-            .enumerate()
-            .map(|(index, (executable_index, input_type))| {
-                if boundary_mapping.is_unread_input(index) {
-                    return None;
-                }
-                Some(match executable_index {
-                    Some(index) => program.expected_input_shardings[*index].clone(),
-                    None => CallOperation::declared_input_sharding(input_type, program.mesh.logical_mesh()),
-                })
-            })
-            .collect();
+        let input_shardings = program.input_shardings();
         let outputs = output_types
             .iter()
             .zip(program.output_shardings.iter())
@@ -215,7 +213,7 @@ pub struct LoweredProgram {
 
 impl LoweredProgram {
     /// Adds the concrete target identity needed to compile this lowering and reuse its executable.
-    pub(super) fn new(lowering: ProgramLowering, target: &Target) -> Result<Self, Error> {
+    pub(crate) fn new(lowering: ProgramLowering, target: &Target) -> Result<Self, Error> {
         let identity = TargetIdentity::new(target, lowering.invocation.mesh())?;
         Ok(Self { lowering, identity: Arc::new(identity) })
     }
@@ -238,10 +236,12 @@ impl LoweredProgram {
     }
 
     /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module which
-    /// lowering itself would never produce.
+    /// lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
     #[cfg(test)]
     pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<Arc<str>>) -> Self {
         self.lowering.stable_hlo = stable_hlo.into();
+        self.lowering.location_free_digest =
+            <sha2::Sha256 as sha2::Digest>::digest(self.lowering.stable_hlo.as_bytes()).into();
         self
     }
 
@@ -257,6 +257,15 @@ impl LoweredProgram {
     #[inline]
     pub fn stable_hlo(&self) -> &str {
         &self.lowering.stable_hlo
+    }
+
+    /// Returns the SHA-256 digest of the textual module without debug information, which is the digest of
+    /// [`Self::stable_hlo`] itself unless the program has provenance. Locations only feed the metadata of the compiled
+    /// executable, not its code, so the persistent compilation key uses this digest, and a persistent hit keeps the
+    /// locations of the lowering that first wrote it.
+    #[inline]
+    pub(super) fn location_free_digest(&self) -> &[u8; 32] {
+        &self.lowering.location_free_digest
     }
 
     /// Returns the effective types of the flattened public outputs, including leaves of zero size erased from the
@@ -290,6 +299,42 @@ impl LoweredProgram {
         self.lowering.invocation.donation_flags()
     }
 
+    /// Returns, for each public input, whether it is donated but the executable cannot reuse its buffers, or an empty
+    /// slice when no public input is donated. Such a donation is ignored rather than rejected, which is what JAX warns
+    /// about for a donated argument without a matching output. A donation cannot be used when its input has no
+    /// executable input (e.g., because the function never reads it, refer to
+    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused), or because it is a static array of the zero
+    /// data type), when the input is an external reference state, and when no output can share its buffers (i.e., when
+    /// the input has a dynamic shape or is not in device memory, when no output that no other input is paired with
+    /// matches its type and sharding or the types of its shards, or when every such output is open on a mesh of more
+    /// than one device).
+    #[inline]
+    pub fn unusable_donations(&self) -> &[bool] {
+        &self.lowering.unusable_donations
+    }
+
+    /// Returns the sharding with which the executable receives each public input, in logical order, including the
+    /// placement over auto mesh axes that input types never record (e.g., that of an input sharding override). An input
+    /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
+    /// data type) has the sharding of its declared type, or replication when its type records none.
+    pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        let invocation = &self.lowering.invocation;
+        invocation.input_shardings().split_off(invocation.capture_count())
+    }
+
+    /// Returns the placement of each public output over all mesh axes, including the auto mesh axes that output types
+    /// never record, or [`None`] for an output whose placement over auto mesh axes the compiler chooses. The compiled
+    /// program reports the placement that the compiler chose for such an output (refer to
+    /// [`CompiledProgram::output_shardings`]).
+    pub fn output_shardings(&self) -> Vec<Option<Sharding>> {
+        let invocation = &self.lowering.invocation;
+        invocation.output_shardings()[..invocation.output_count()]
+            .iter()
+            .zip(self.open_outputs())
+            .map(|(sharding, is_open)| (!is_open).then(|| sharding.clone()))
+            .collect()
+    }
+
     /// Returns the name of the PJRT platform that this program was lowered for.
     #[inline]
     pub fn platform_name(&self) -> &str {
@@ -317,7 +362,7 @@ impl LoweredProgram {
     /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
     /// placement over them, as JAX does for outputs without `out_shardings`.
     #[inline]
-    pub(super) fn open_outputs(&self) -> &[bool] {
+    pub(crate) fn open_outputs(&self) -> &[bool] {
         self.lowering.invocation.open_outputs().unwrap()
     }
 
@@ -470,6 +515,29 @@ impl CompiledProgram {
         program
     }
 
+    /// Returns this program with `platform_index` as the index of the target platform that executes it, which an
+    /// executable of a module lowered for several platforms takes as its last input (refer to
+    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]). Executions of such a program without an index fail
+    /// with [`ExecutionError::MissingPlatformIndex`](crate::ExecutionError::MissingPlatformIndex). The index is
+    /// uploaded once through the PJRT client of `session`, which must own the executable.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError::IncompatibleExecutable`] when the executable takes no platform index, or when the
+    /// execution plan of this program is shared with a clone of it, and the PJRT errors of uploading the index.
+    pub(crate) fn with_platform_index(mut self, session: &Session, platform_index: i32) -> Result<Self, Error> {
+        let incompatible =
+            |reason: &str| Error::Compilation(CompilationError::IncompatibleExecutable { reason: reason.into() });
+        if self.invocation.boundary_mapping.platform_index_input_index().is_none() {
+            return Err(incompatible("the executable takes no platform index"));
+        }
+        let plan = Arc::into_inner(self.plan).ok_or_else(|| {
+            incompatible("the execution plan of a shared compiled program cannot take a platform index")
+        })?;
+        self.plan = Arc::new(plan.with_platform_index(session.client(), platform_index)?);
+        Ok(self)
+    }
+
     /// Returns this program with `kernel_execution_facts` in place of its recorded kernel execution facts, for tests
     /// of execution admission that need no kernel compiler.
     #[cfg(test)]
@@ -515,6 +583,22 @@ impl CompiledProgram {
     #[inline]
     pub fn compilation_options(&self) -> &CompilationOptions {
         self.invocation.compilation_options()
+    }
+
+    /// Returns the sharding with which the executable receives each public input, in logical order, including the
+    /// placement over auto mesh axes that input types never record (e.g., that of an input sharding override). An input
+    /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
+    /// data type) has the sharding of its declared type, or replication when its type records none.
+    pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        self.invocation.input_shardings().split_off(self.invocation.capture_count())
+    }
+
+    /// Returns the placement of each public output over all mesh axes, including the auto mesh axes that output types
+    /// never record and the placements that the compiler chose for the outputs that lowering left open. The hidden
+    /// final reference states are excluded.
+    #[inline]
+    pub fn output_shardings(&self) -> &[Sharding] {
+        &self.invocation.output_shardings()[..self.invocation.output_count()]
     }
 
     /// Returns whether the executable requires the host runtime assertion handler.
@@ -616,7 +700,7 @@ pub(crate) struct TargetIdentity {
     /// Exact Ryft, OpenXLA, and JAX build identity.
     compiler_identity: String,
 
-    /// XLA flags of the process.
+    /// Canonical XLA flags of the process (refer to [`Self::canonical_xla_flags`]).
     xla_flags: String,
 }
 
@@ -628,8 +712,28 @@ impl TargetIdentity {
             platform_version: target.platform_version().to_string(),
             device_kinds: target.mesh_device_kinds(mesh)?,
             compiler_identity: COMPILER_IDENTITY.as_str().to_string(),
-            xla_flags: std::env::var("XLA_FLAGS").unwrap_or_default(),
+            xla_flags: Self::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
         })
+    }
+
+    /// Returns the canonical form of the raw `XLA_FLAGS` value `xla_flags`, which compilation keys and the loading of
+    /// persisted executables compare. The flags are split on whitespace and sorted, and the flags in
+    /// [`PERSISTENT_KEY_EXCLUDED_XLA_FLAGS`] are dropped, which only write diagnostics, name local paths, or set the
+    /// device count of the host platform, which the device mesh already covers, so they do not change generated code.
+    /// A flag is matched by its name before any `=`, without its leading `--`, as JAX matches the flags that it
+    /// excludes from its persistent cache keys in
+    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py). The remaining flags
+    /// are joined with single spaces.
+    pub(crate) fn canonical_xla_flags(xla_flags: &str) -> String {
+        let mut flags = xla_flags
+            .split_whitespace()
+            .filter(|flag| {
+                let name = flag.split_once('=').map_or(*flag, |(name, _)| name);
+                !name.strip_prefix("--").is_some_and(|name| PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name))
+            })
+            .collect::<Vec<_>>();
+        flags.sort_unstable();
+        flags.join(" ")
     }
 
     /// Returns the PJRT platform name of the client.
@@ -656,10 +760,21 @@ impl TargetIdentity {
         &self.compiler_identity
     }
 
-    /// Returns the XLA flags of the process.
+    /// Returns the canonical XLA flags of the process (refer to [`Self::canonical_xla_flags`]).
     #[inline]
     pub(crate) fn xla_flags(&self) -> &str {
         &self.xla_flags
+    }
+
+    /// Returns whether an executable for this platform depends on the positions of its devices in the mesh rather than
+    /// on which devices of the same kinds they are, which is the case for the `cpu`, `cuda`, and `rocm` platforms.
+    /// Their PJRT clients apply the device assignment of the compilation options passed to deserialization, so an
+    /// executable that was compiled for some devices loads for others. Persistent compilation keys then identify
+    /// devices by position, as JAX strips the device assignment from its GPU keys in
+    /// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py), and loading binds
+    /// a persisted executable to the devices of the requesting program. Other platforms keep device identifiers.
+    pub(crate) fn identifies_devices_by_position(&self) -> bool {
+        ["cpu", "cuda", "rocm"].iter().any(|platform| self.platform_name.eq_ignore_ascii_case(platform))
     }
 }
 
@@ -749,7 +864,7 @@ impl InvocationMetadata {
     ///   - `mesh`: Device mesh that the program is compiled for and executes on.
     ///   - `kernel_execution_facts`: Configuration key of the live execution facts when the module embeds kernels.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
+    pub(crate) fn new(
         compilation_options: CompilationOptions,
         input_types: Arc<[ArrayType]>,
         output_types: Arc<[ArrayType]>,
@@ -856,6 +971,28 @@ impl InvocationMetadata {
     #[inline]
     pub(crate) fn expected_input_shardings(&self) -> &[Sharding] {
         &self.expected_input_shardings
+    }
+
+    /// Returns the sharding with which the program receives each of its inputs, in logical order with captures first,
+    /// including the placement over auto mesh axes that input types never record. An input that the executable never
+    /// reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero data type) has the
+    /// sharding of its declared type, or replication when its type records none.
+    pub(crate) fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        self.boundary_mapping
+            .input_mapping()
+            .iter()
+            .zip(self.input_types.iter())
+            .enumerate()
+            .map(|(index, (executable_index, input_type))| {
+                if self.boundary_mapping.is_unread_input(index) {
+                    return None;
+                }
+                Some(match executable_index {
+                    Some(index) => self.expected_input_shardings[*index].clone(),
+                    None => CallOperation::declared_input_sharding(input_type, self.mesh.logical_mesh()),
+                })
+            })
+            .collect()
     }
 
     /// Returns the runtime placement of every logical output over all mesh axes, including the auto mesh axes that
@@ -1073,18 +1210,117 @@ impl InvocationMetadata {
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayType, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
-        ReferenceSource, Shape,
+        LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead, ReferenceSource, ReferenceType, Shape,
+        ShardingDimension, Sin,
     };
 
-    use crate::compilation::functions::stage;
+    use crate::compilation::functions::{compile_statefully, stage};
     use crate::lowering::programs::MlirProgramBoundaryMapping;
-    use crate::sessions::tests::domain_mesh;
-    use crate::tests::{device_mesh_2x2, execution_client};
+    use crate::sessions::tests::{domain_mesh, two_device_mesh};
+    use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
     use crate::{Error, Options, Session};
 
     use super::*;
+
+    /// Lowers `f(x, z) = (sin(x), x, z)` on a mesh of two devices with an auto axis `x`, whose input override splits
+    /// `x` along that axis, which its type does not record, and replicates the bufferless `z` of the zero data type.
+    /// Returns the lowered function and the split sharding.
+    fn lower_auto_axis_function(
+        session: &Session,
+        mesh: &DeviceMesh,
+    ) -> (LoweredFunction<Session, (Type, Type), (Type, Type, Type)>, Sharding) {
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let input_types = (ArrayType::new_static(DataType::F32, [4]), ArrayType::scalar(DataType::Zero));
+        let options = Options::new(mesh.clone()).with_input_shardings(vec![split.clone(), replicated]);
+        let staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
+            |(x, z)| (x.sin().unwrap(), x, z),
+            input_types,
+            options,
+        )
+        .unwrap()
+        .into_inner();
+        (staged.lower(session).unwrap(), split)
+    }
+
+    #[test]
+    fn test_lowered_program_input_shardings() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, split) = lower_auto_axis_function(&session, &mesh);
+
+        // The split input keeps the placement of its override over the auto axis, and the bufferless input, which has
+        // no executable slot, reports the sharding of its declared type.
+        assert_eq!(
+            lowered.lowered_program().input_shardings(),
+            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+        );
+    }
+
+    #[test]
+    fn test_lowered_program_output_shardings() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, split) = lower_auto_axis_function(&session, &mesh);
+
+        // The compiler chooses the placement of `sin(x)` over the auto axis, while the output that returns `x` is placed
+        // where `x` enters the executable.
+        assert_eq!(
+            lowered.lowered_program().output_shardings(),
+            vec![None, Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+        );
+    }
+
+    #[test]
+    fn test_compiled_program_input_shardings() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, split) = lower_auto_axis_function(&session, &mesh);
+        let compiled: CompiledFunction<Session, (Type, Type), (Type, Type, Type)> = lowered.compile(&session).unwrap();
+        assert_eq!(
+            compiled.compiled_program().input_shardings(),
+            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+        );
+    }
+
+    #[test]
+    fn test_compiled_program_output_shardings() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, split) = lower_auto_axis_function(&session, &mesh);
+        let compiled: CompiledFunction<Session, (Type, Type), (Type, Type, Type)> = lowered.compile(&session).unwrap();
+
+        // The compiled program reports the placement that the compiler chose for the output that lowering left open.
+        assert_eq!(
+            compiled.compiled_program().output_shardings(),
+            &[split.clone(), split, Sharding::replicated(mesh.logical_mesh().clone(), 0)],
+        );
+
+        // The hidden final state of a mutated reference is not a public output.
+        let state_type = ArrayType::scalar(DataType::F32)
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))
+            .unwrap();
+        let stateful = compile_statefully::<_, (Type, Type), Type>(
+            |(reference, update)| {
+                reference.add_update(&update)?;
+                reference.read().map_err(Into::into)
+            },
+            (Type::Reference(ReferenceType::new(state_type.clone())), Type::Array(state_type)),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let program = stateful.executable().compiled_program();
+        assert_eq!(program.invocation().output_shardings().len(), 2);
+        assert_eq!(program.output_shardings(), &program.invocation().output_shardings()[..1]);
+    }
 
     #[test]
     fn test_compiled_program_matches_stateless_signature() {
@@ -1128,8 +1364,53 @@ mod tests {
         assert_eq!(identity.platform_version(), target.platform_version());
         assert_eq!(identity.device_kinds(), target.mesh_device_kinds(&mesh).unwrap());
         assert_eq!(identity.compiler_identity(), COMPILER_IDENTITY.as_str());
-        assert_eq!(identity.xla_flags(), std::env::var("XLA_FLAGS").unwrap_or_default());
+        assert_eq!(
+            identity.xla_flags(),
+            TargetIdentity::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default()),
+        );
         assert_eq!(identity, TargetIdentity::new(target, &mesh).unwrap());
+    }
+
+    #[test]
+    fn test_target_identity_canonical_xla_flags() {
+        // Flags are sorted, whitespace is normalized, and the flags that do not change generated code are dropped
+        // whatever their values, including those given without a value.
+        assert_eq!(TargetIdentity::canonical_xla_flags(""), "");
+        assert_eq!(
+            TargetIdentity::canonical_xla_flags(
+                "  --xla_gpu_autotune_level=0 --xla_dump_to=/tmp/dumps\n\t--xla_cpu_enable_fast_math=true \
+                 --xla_dump_hlo_as_text --xla_force_host_platform_device_count=8 --xla_gpu_cuda_data_dir=/opt/cuda",
+            ),
+            "--xla_cpu_enable_fast_math=true --xla_gpu_autotune_level=0",
+        );
+
+        // Only exact names are dropped, so a flag whose name merely starts with an excluded name is kept, and so is an
+        // excluded name that is not given as a `--` flag.
+        assert_eq!(
+            TargetIdentity::canonical_xla_flags("--xla_dump_to_other=1 xla_dump_to=/tmp"),
+            "--xla_dump_to_other=1 xla_dump_to=/tmp",
+        );
+    }
+
+    #[test]
+    fn test_target_identity_identifies_devices_by_position() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let identity = TargetIdentity::new(session.target().unwrap(), &mesh).unwrap();
+        let on_platform = |platform_name: &str| {
+            let mut identity = serde_json::to_value(&identity).unwrap();
+            identity["platform_name"] = serde_json::json!(platform_name);
+            serde_json::from_value::<TargetIdentity>(identity).unwrap()
+        };
+
+        // Executables on CPUs and GPUs depend only on the positions of their devices, while those of other platforms
+        // stay tied to their devices. Platform names are compared without regard to case.
+        assert!(identity.identifies_devices_by_position());
+        assert!(on_platform("cuda").identifies_devices_by_position());
+        assert!(on_platform("ROCM").identifies_devices_by_position());
+        assert!(!on_platform("tpu").identifies_devices_by_position());
+        assert!(!on_platform("metal").identifies_devices_by_position());
     }
 
     #[test]

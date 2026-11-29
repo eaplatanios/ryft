@@ -1,0 +1,1146 @@
+//! Exported functions and the functions of [`Session`] that export staged functions and load exported ones.
+//!
+//! [`Session::export_staged_function`] lowers a [`StagedFunction`] for the platforms of [`ExportOptions`] and returns
+//! an [`ExportedFunction`], and [`Session::load_exported_function`] validates an [`ExportedFunction`] against a mesh
+//! of the session and compiles it into an [`ExecutableFunction`]. The [module documentation](crate::export) describes
+//! the artifact, its calling convention, and what loading validates.
+
+// TODO(eaplatanios): Review this module.
+
+use std::sync::Arc;
+
+use ryft_core::{
+    ArrayType, DataType, DeviceMesh, ExecutableFunction as CoreExecutableFunction, LogicalMesh, Parameterized,
+    ParameterizedFamily, Placeholder, Sharding,
+};
+use ryft_mlir::dialects::func::FuncOperationRef;
+use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
+use ryft_mlir::{
+    Block, Context as MlirContext, DialectHandle, Function, HasCallableArgumentAndResultAttributes, Module, OpRef,
+    Operation as MlirOperation,
+};
+use ryft_pjrt::BufferType;
+use sha2::{Digest, Sha256};
+
+use crate::arrays::host::validate_mesh_devices;
+use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
+use crate::compilation::programs::{InvocationMetadata, OutputDeviceAssignment, ProgramLowering};
+use crate::{
+    ArrayTypeLoweringExtension, Constant, Error, ExecutableFunction, LogicalMeshExtension, LoweredProgram,
+    MlirProgramBoundaryMapping, OpenDimensions, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session,
+    ShardingExtension, StagedFunction, Type,
+};
+
+use super::ExportError;
+
+/// Options of the export of a staged function (refer to [`Session::export_staged_function`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Case-sensitive PJRT names of the platforms that the function is exported for, or empty for the platform of the
+    /// exporting session.
+    platforms: Vec<String>,
+}
+
+impl ExportOptions {
+    /// Creates options that export a function for the platform of the exporting session.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns these options with `platforms` as the platforms that the function is exported for. These are the
+    /// case-sensitive PJRT names that [`ryft_pjrt::Client::platform_name`] returns (e.g., `"cpu"`, `"cuda"`, or
+    /// `"rocm"`). A function exported for several platforms lowers to one module whose entry function takes the
+    /// position of the executing platform in `platforms` as its last input, and it loads only on these platforms. An
+    /// empty list selects the platform of the exporting session. Export rejects a list that names a platform more
+    /// than once.
+    #[inline]
+    pub fn with_platforms<P: Into<String>>(mut self, platforms: impl IntoIterator<Item = P>) -> Self {
+        self.platforms = platforms.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Returns the platforms that the function is exported for, or an empty slice for the platform of the exporting
+    /// session.
+    #[inline]
+    pub fn platforms(&self) -> &[String] {
+        &self.platforms
+    }
+}
+
+/// Staged function exported as a portable StableHLO module together with the contract by which callers invoke it,
+/// which [`Session::export_staged_function`] and [`ExportedFunction::deserialize`] return. It records no devices and no
+/// machine-specific state, so [`Session::load_exported_function`] can compile it in any process whose platform is
+/// among its platforms, for any mesh with its logical mesh. The [module documentation](crate::export) describes its
+/// serialized form and calling convention.
+///
+/// Every exported function satisfies the invariants that deserialization validates (refer to
+/// [`ExportedFunction::deserialize`]), because export derives it from a lowering and deserialization rejects any
+/// record that violates them.
+#[derive(Clone, Debug)]
+pub struct ExportedFunction {
+    /// Logical types of the public inputs.
+    input_types: Vec<ArrayType>,
+
+    /// Logical types of the public outputs.
+    output_types: Vec<ArrayType>,
+
+    /// Mapping between the logical values and the slots of the entry function of the module.
+    boundary_mapping: MlirProgramBoundaryMapping,
+
+    /// Canonical runtime contracts that executions of the module need.
+    runtime_requirements: Vec<RuntimeRequirement>,
+
+    /// Platforms that the module was lowered for, in the order that the platform index selects them.
+    platforms: Vec<String>,
+
+    /// Logical mesh over which the shardings of the module are expressed.
+    mesh: LogicalMesh,
+
+    /// Number of devices that the module runs on.
+    device_count: usize,
+
+    /// Sharding with which the module receives each array input, in executable order.
+    expected_input_shardings: Vec<Sharding>,
+
+    /// Placement of each logical output over all mesh axes.
+    output_shardings: Vec<Sharding>,
+
+    /// Whether the compiler chooses the placement of each logical output over auto mesh axes.
+    open_outputs: Vec<bool>,
+
+    /// Whether executions commit each logical output to its devices whatever the commitment of their inputs.
+    committed_outputs: Vec<bool>,
+
+    /// How an invocation assigns the devices of its outputs.
+    output_device_assignment: OutputDeviceAssignment,
+
+    /// Whether Shardy partitions the module, rather than one replica of it running on every device.
+    shardy_partitioner: bool,
+
+    /// Default donation flag of each public input.
+    donation_flags: Vec<bool>,
+
+    /// Whether the donation of each public input cannot be used, or empty when no public input is donated.
+    unusable_donations: Vec<bool>,
+
+    /// StableHLO version that the portable artifact of the module targets.
+    stable_hlo_version: String,
+
+    /// StableHLO portable artifact of the module, with its Shardy operations kept as MLIR bytecode.
+    module: Arc<[u8]>,
+}
+
+impl ExportedFunction {
+    /// Creates an exported function from its parts, which the caller must have validated (refer to
+    /// [`ExportedFunction::deserialize`] for the invariants).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        input_types: Vec<ArrayType>,
+        output_types: Vec<ArrayType>,
+        boundary_mapping: MlirProgramBoundaryMapping,
+        runtime_requirements: Vec<RuntimeRequirement>,
+        platforms: Vec<String>,
+        mesh: LogicalMesh,
+        device_count: usize,
+        expected_input_shardings: Vec<Sharding>,
+        output_shardings: Vec<Sharding>,
+        open_outputs: Vec<bool>,
+        committed_outputs: Vec<bool>,
+        output_device_assignment: OutputDeviceAssignment,
+        shardy_partitioner: bool,
+        donation_flags: Vec<bool>,
+        unusable_donations: Vec<bool>,
+        stable_hlo_version: String,
+        module: Arc<[u8]>,
+    ) -> Self {
+        Self {
+            input_types,
+            output_types,
+            boundary_mapping,
+            runtime_requirements,
+            platforms,
+            mesh,
+            device_count,
+            expected_input_shardings,
+            output_shardings,
+            open_outputs,
+            committed_outputs,
+            output_device_assignment,
+            shardy_partitioner,
+            donation_flags,
+            unusable_donations,
+            stable_hlo_version,
+            module,
+        }
+    }
+
+    /// Returns the logical types of the public inputs, which a loaded function takes in this order.
+    #[inline]
+    pub fn input_types(&self) -> &[ArrayType] {
+        &self.input_types
+    }
+
+    /// Returns the logical types of the public outputs, which a loaded function returns in this order.
+    #[inline]
+    pub fn output_types(&self) -> &[ArrayType] {
+        &self.output_types
+    }
+
+    /// Returns the platforms that the module was lowered for, in the order in which the platform index selects them.
+    #[inline]
+    pub fn platforms(&self) -> &[String] {
+        &self.platforms
+    }
+
+    /// Returns the logical mesh over which the shardings of the module are expressed, which the mesh that loads the
+    /// function must have.
+    #[inline]
+    pub fn mesh(&self) -> &LogicalMesh {
+        &self.mesh
+    }
+
+    /// Returns the number of devices that the module runs on, which the mesh that loads the function must have.
+    #[inline]
+    pub fn device_count(&self) -> usize {
+        self.device_count
+    }
+
+    /// Returns the sharding with which the module receives each public input, in logical order, or [`None`] for an
+    /// input that the module never reads.
+    pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
+        self.boundary_mapping
+            .input_mapping()
+            .iter()
+            .map(|index| index.map(|index| self.expected_input_shardings[index].clone()))
+            .collect()
+    }
+
+    /// Returns the placement of each public output over all mesh axes, including the auto mesh axes that output types
+    /// never record. The compiler chooses the placement of an output without a sharding override over auto mesh axes
+    /// when the function is loaded, so such an output has only the placement that its type records here.
+    #[inline]
+    pub fn output_shardings(&self) -> &[Sharding] {
+        &self.output_shardings
+    }
+
+    /// Returns the default donation flag of each public input.
+    #[inline]
+    pub fn donation_flags(&self) -> &[bool] {
+        &self.donation_flags
+    }
+
+    /// Returns the canonical runtime contracts that executions of the module need, which loading resolves against the
+    /// loading session.
+    #[inline]
+    pub fn runtime_requirements(&self) -> &[RuntimeRequirement] {
+        &self.runtime_requirements
+    }
+
+    /// Returns the StableHLO version (i.e., a string of the form `major.minor.patch`) that the portable artifact of the
+    /// module targets.
+    #[inline]
+    pub fn stable_hlo_version(&self) -> &str {
+        &self.stable_hlo_version
+    }
+
+    /// Returns the textual StableHLO and Shardy module of this function, as the StableHLO revision of this build reads
+    /// its portable artifact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExportError::MalformedArtifact`] when the portable artifact cannot be deserialized.
+    pub fn to_stable_hlo(&self) -> Result<String, Error> {
+        let mlir_context = Self::mlir_context()?;
+        Ok(self.deserialize_module(&mlir_context)?.to_string())
+    }
+
+    /// Returns the mapping between the logical values and the slots of the entry function of the module.
+    #[inline]
+    pub(super) fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
+        &self.boundary_mapping
+    }
+
+    /// Returns the sharding with which the module receives each array input, in executable order.
+    #[inline]
+    pub(super) fn expected_input_shardings(&self) -> &[Sharding] {
+        &self.expected_input_shardings
+    }
+
+    /// Returns whether the compiler chooses the placement of each logical output over auto mesh axes.
+    #[inline]
+    pub(super) fn open_outputs(&self) -> &[bool] {
+        &self.open_outputs
+    }
+
+    /// Returns whether executions commit each logical output whatever the commitment of their inputs.
+    #[inline]
+    pub(super) fn committed_outputs(&self) -> &[bool] {
+        &self.committed_outputs
+    }
+
+    /// Returns how an invocation assigns the devices of its outputs.
+    #[inline]
+    pub(super) fn output_device_assignment(&self) -> OutputDeviceAssignment {
+        self.output_device_assignment
+    }
+
+    /// Returns whether Shardy partitions the module.
+    #[inline]
+    pub(super) fn shardy_partitioner(&self) -> bool {
+        self.shardy_partitioner
+    }
+
+    /// Returns whether the donation of each public input cannot be used, or an empty slice when no public input is
+    /// donated.
+    #[inline]
+    pub(super) fn unusable_donations(&self) -> &[bool] {
+        &self.unusable_donations
+    }
+
+    /// Returns the StableHLO portable artifact of the module.
+    #[inline]
+    pub(super) fn module(&self) -> &[u8] {
+        &self.module
+    }
+
+    /// Creates an MLIR context with the dialects that the modules of exported functions use. Deserialization loads the
+    /// versioned StableHLO dialect itself, but the Shardy operations of a module are plain MLIR bytecode, which only a
+    /// context with the Shardy dialect can parse.
+    fn mlir_context() -> Result<MlirContext<'static>, Error> {
+        let mlir_context = MlirContext::new();
+        mlir_context.load_dialect(DialectHandle::func()?)?;
+        mlir_context.load_dialect(DialectHandle::stable_hlo()?)?;
+        mlir_context.load_dialect(DialectHandle::shardy()?)?;
+        Ok(mlir_context)
+    }
+
+    /// Deserializes the portable artifact of the module into `mlir_context`.
+    fn deserialize_module<'c, 't>(&self, mlir_context: &'c MlirContext<'t>) -> Result<Module<'c, 't>, Error> {
+        mlir_context.deserialize_stable_hlo_portable_artifact(&self.module).map_err(|error| {
+            ExportError::MalformedArtifact { reason: format!("the module cannot be deserialized: {error}") }.into()
+        })
+    }
+
+    /// Validates that `module` is a module whose public entry function `main` has the argument and result types, and
+    /// the boundary shardings when Shardy partitions it, that the contract of this function describes, so that the
+    /// buffers that executions pass and receive are those that the module takes and returns. The argument types are
+    /// the physical types of the array inputs, then the `i32` extents of bounded dynamic input dimensions, then the
+    /// ordered I/O token, and then the `i32` platform index, and the result types are the physical types of the array
+    /// outputs, then their `i64` extents, and then the ordered I/O token. The array arguments and results of a module
+    /// that Shardy partitions are annotated as their shardings with unconstrained dimensions replicated, with open
+    /// dimensions for the outputs whose placement over auto mesh axes the compiler chooses, and the mesh of these
+    /// annotations must be the logical mesh of this function. Other modules have no boundary shardings.
+    fn validate_module(&self, module: &Module<'_, '_>) -> Result<(), Error> {
+        let invalid = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
+        if !module.verify()? {
+            return Err(invalid("the module does not verify".to_string()));
+        }
+        let mlir_context = module.context();
+        let location = mlir_context.unknown_location();
+        let body = module.body()?;
+        let mut entry = None;
+        let mut mesh = None;
+        for operation in body.operations()? {
+            let operation = operation?;
+            let name = operation.name();
+            let name = name.as_str().map_err(|_| invalid("an operation name is not valid UTF-8".to_string()))?;
+            let symbol = if operation.has_attribute("sym_name") {
+                let symbol = operation.string_attribute("sym_name")?.string();
+                Some(symbol.as_str().map_err(|_| invalid("a symbol name is not valid UTF-8".to_string()))?.to_string())
+            } else {
+                None
+            };
+            match (name, symbol.as_deref()) {
+                // The operation is a `func.func`, which is the operation that `FuncOperationRef` refers to.
+                ("func.func", Some("main")) => entry = Some(unsafe { operation.cast::<FuncOperationRef>() }.unwrap()),
+                ("sdy.mesh", Some(SHARDY_MESH_SYMBOL_NAME)) => mesh = Some(operation.to_string()),
+                _ => {}
+            }
+        }
+        let entry = entry.ok_or_else(|| invalid("the module has no entry function `main`".to_string()))?;
+        if entry.has_attribute("sym_visibility") {
+            return Err(invalid("the entry function `main` of the module is not public".to_string()));
+        }
+
+        // The entry function takes and returns exactly the slots of the boundary mapping, with the physical types that
+        // executions supply and expect.
+        let boundary_mapping = &self.boundary_mapping;
+        let mut expected_argument_types = boundary_mapping
+            .executable_input_types(&self.input_types)?
+            .iter()
+            .map(|array_type| Ok(array_type.lower(mlir_context, location)?.to_string()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut expected_result_types = boundary_mapping
+            .executable_output_types(&self.output_types)?
+            .iter()
+            .map(|array_type| Ok(array_type.lower(mlir_context, location)?.to_string()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        if boundary_mapping.has_ordered_io() {
+            let token_type = mlir_context.stable_hlo_token_type()?.to_string();
+            expected_argument_types.push(token_type.clone());
+            expected_result_types.push(token_type);
+        }
+        if boundary_mapping.platform_index_input_index().is_some() {
+            expected_argument_types.push(ArrayType::scalar(DataType::I32).lower(mlir_context, location)?.to_string());
+        }
+        let function_type = entry.function_type()?;
+        let argument_types =
+            function_type.inputs().map(|r#type| Ok(r#type?.to_string())).collect::<Result<Vec<_>, Error>>()?;
+        let result_types =
+            function_type.outputs().map(|r#type| Ok(r#type?.to_string())).collect::<Result<Vec<_>, Error>>()?;
+        if argument_types != expected_argument_types || result_types != expected_result_types {
+            return Err(invalid(format!(
+                "the entry function `main` has the type `({}) -> ({})`, but the contract describes `({}) -> ({})`",
+                argument_types.join(", "),
+                result_types.join(", "),
+                expected_argument_types.join(", "),
+                expected_result_types.join(", "),
+            )));
+        }
+
+        // The boundary shardings of a module that Shardy partitions are those that its lowering emits for the
+        // shardings of the contract, and other modules have none.
+        let argument_shardings = entry
+            .callable_argument_attributes()?
+            .iter()
+            .map(|attributes| {
+                attributes
+                    .iter()
+                    .find_map(|(name, value)| (name.as_str() == Ok("sdy.sharding")).then(|| value.to_string()))
+            })
+            .collect::<Vec<_>>();
+        let result_shardings = entry
+            .callable_result_attributes()?
+            .iter()
+            .map(|attributes| {
+                attributes
+                    .iter()
+                    .find_map(|(name, value)| (name.as_str() == Ok("sdy.sharding")).then(|| value.to_string()))
+            })
+            .collect::<Vec<_>>();
+        let executable_output_shardings = boundary_mapping.select_output_entries(&self.output_shardings)?;
+        let executable_open_outputs = boundary_mapping.select_output_entries(&self.open_outputs)?;
+        for index in 0..boundary_mapping.input_array_count() {
+            let expected = self
+                .shardy_partitioner
+                .then(|| {
+                    self.expected_input_shardings[index]
+                        .with_unconstrained_dimensions_replicated()
+                        .lower(OpenDimensions::None, location)
+                        .map(|attribute| attribute.to_string())
+                })
+                .transpose()?;
+            if argument_shardings.get(index).cloned().flatten() != expected {
+                return Err(invalid(format!(
+                    "the sharding of argument {index} of the entry function `main` does not match the contract",
+                )));
+            }
+        }
+        for index in 0..boundary_mapping.output_array_count() {
+            let expected = match executable_output_shardings.get(index) {
+                Some(sharding) if self.shardy_partitioner => {
+                    let open_dimensions =
+                        if executable_open_outputs[index] { OpenDimensions::All } else { OpenDimensions::None };
+                    Some(
+                        sharding
+                            .with_unconstrained_dimensions_replicated()
+                            .lower(open_dimensions, location)?
+                            .to_string(),
+                    )
+                }
+                _ => None,
+            };
+            if result_shardings.get(index).cloned().flatten() != expected {
+                return Err(invalid(format!(
+                    "the sharding of result {index} of the entry function `main` does not match the contract",
+                )));
+            }
+        }
+        // The mesh that the boundary shardings and the sharding constraints of the module refer to must be the logical
+        // mesh of the contract. A detached operation prints in its generic form, so the expected mesh is printed inside
+        // a module, as the mesh of the module is.
+        let annotated = argument_shardings.iter().chain(&result_shardings).any(Option::is_some);
+        let expected_mesh = || -> Result<String, Error> {
+            let module = mlir_context.module(location)?;
+            Ok(module.body()?.append_operation(self.mesh.lower(location)?)?.to_string())
+        };
+        if (annotated || mesh.is_some()) && mesh != Some(expected_mesh()?) {
+            return Err(invalid(format!(
+                "the mesh `@{SHARDY_MESH_SYMBOL_NAME}` of the module is not the logical mesh `{}` of the contract",
+                self.mesh,
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    /// Exports `staged` for the platforms of `options` (refer to the [module documentation](crate::export)). The
+    /// function is lowered with the options that it retained when it was staged, for the mesh of those options, and
+    /// the result records the logical mesh and the device count of that mesh but none of its devices. The exported
+    /// function keeps the declared types of the inputs and outputs, and its module drops the inputs that the function
+    /// never reads unless the options of the function keep them (refer to
+    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused)).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExportError::InvalidPlatforms`] when `options` names a platform more than once or names an empty
+    /// platform, [`ExportError::UnsupportedCaptures`], [`ExportError::UnsupportedSessionConstants`],
+    /// [`ExportError::UnsupportedReferenceState`], [`ExportError::UnsupportedKernels`], and
+    /// [`ExportError::UnsupportedDynamicMultiDevice`] for the functions that cannot be exported in this version, and
+    /// the errors of lowering the function and of serializing its module.
+    pub fn export_staged_function<In, Out>(
+        &self,
+        staged: &StagedFunction<In, Out>,
+        options: &ExportOptions,
+    ) -> Result<ExportedFunction, Error>
+    where
+        In: Parameterized<ArrayType>,
+        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Out: Parameterized<ArrayType>,
+        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    {
+        let platforms = match options.platforms() {
+            [] => vec![self.target()?.platform_name().to_string()],
+            platforms => platforms.to_vec(),
+        };
+        for (index, platform) in platforms.iter().enumerate() {
+            if platform.is_empty() {
+                return Err(ExportError::InvalidPlatforms { reason: "a platform name is empty".to_string() }.into());
+            }
+            if platforms[..index].contains(platform) {
+                return Err(ExportError::InvalidPlatforms {
+                    reason: format!("platform `{platform}` is listed more than once"),
+                }
+                .into());
+            }
+        }
+        let capture_count = staged.source_program().captures().len();
+        if capture_count > 0 {
+            return Err(ExportError::UnsupportedCaptures { count: capture_count }.into());
+        }
+
+        let lowered = self.lower_staged_program(staged.staged_program(), Some(&platforms))?;
+        let invocation = lowered.invocation();
+        if !lowered.session_constants().is_empty() {
+            return Err(ExportError::UnsupportedSessionConstants { count: lowered.session_constants().len() }.into());
+        }
+        if !invocation.reference_states().is_empty() {
+            return Err(ExportError::UnsupportedReferenceState.into());
+        }
+        if invocation.kernel_execution_facts().is_some() {
+            return Err(ExportError::UnsupportedKernels.into());
+        }
+        let shardy_partitioner = invocation
+            .compilation_options()
+            .executable_build_options
+            .as_ref()
+            .is_some_and(|options| options.use_shardy_partitioner);
+        let device_count = invocation.mesh().device_count();
+        if !shardy_partitioner && device_count > 1 {
+            return Err(ExportError::UnsupportedDynamicMultiDevice { device_count }.into());
+        }
+
+        let mlir_context = ExportedFunction::mlir_context()?;
+        let module = mlir_context.parse_module(lowered.stable_hlo())?;
+        let stable_hlo_version = CompatibilityRequirement::FourWeeks.version()?;
+        let module = module.serialize_stable_hlo_portable_artifact(&stable_hlo_version, true)?;
+        Ok(ExportedFunction::new(
+            invocation.input_types().to_vec(),
+            invocation.output_types().to_vec(),
+            invocation.boundary_mapping().clone(),
+            invocation.runtime_requirements().to_vec(),
+            platforms,
+            invocation.mesh().logical_mesh().clone(),
+            device_count,
+            invocation.expected_input_shardings().to_vec(),
+            invocation.output_shardings().to_vec(),
+            lowered.open_outputs().to_vec(),
+            invocation.committed_outputs().to_vec(),
+            invocation.output_device_assignment(),
+            shardy_partitioner,
+            invocation.donation_flags().to_vec(),
+            lowered.unusable_donations().to_vec(),
+            stable_hlo_version,
+            module.into(),
+        ))
+    }
+
+    /// Loads `exported` for the devices of `mesh` and compiles it into a function that takes and returns flat vectors
+    /// of arrays (refer to the [module documentation](crate::export)). The mesh must have the device count and the
+    /// logical mesh of `exported`, and the platform of this session must be among its platforms. The module is
+    /// validated against the contract of `exported` before it is compiled with the compilation options of this session,
+    /// for the devices of `mesh`, and every execution of the result passes the position of the platform of this session
+    /// among the platforms of `exported` as the platform index. The compiler options and the feedback-directed profile
+    /// of the exporting session are not recorded, so they do not apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExportError::DeviceCountMismatch`], [`ExportError::MeshMismatch`],
+    /// [`ExportError::UnsupportedPlatform`], and [`ExportError::UnsupportedShardy`] when this session or `mesh` cannot
+    /// run `exported`, [`ExportError::MalformedArtifact`] when its module cannot be deserialized or does not match its
+    /// contract, the errors of validating the devices of `mesh`, and the errors of resolving its runtime requirements
+    /// and compiling its module.
+    pub fn load_exported_function(
+        &self,
+        exported: &ExportedFunction,
+        mesh: &DeviceMesh,
+    ) -> Result<ExecutableFunction<Vec<ArrayType>, Vec<ArrayType>>, Error> {
+        if mesh.device_count() != exported.device_count() {
+            return Err(ExportError::DeviceCountMismatch {
+                expected: exported.device_count(),
+                actual: mesh.device_count(),
+            }
+            .into());
+        }
+        if mesh.logical_mesh() != exported.mesh() {
+            return Err(ExportError::MeshMismatch {
+                expected: exported.mesh().clone(),
+                actual: mesh.logical_mesh().clone(),
+            }
+            .into());
+        }
+        validate_mesh_devices(self, mesh)?;
+        let target = self.target()?;
+        let platform = target.platform_name();
+        let platform_index =
+            exported.platforms().iter().position(|candidate| candidate == platform).ok_or_else(|| {
+                ExportError::UnsupportedPlatform {
+                    platform: platform.to_string(),
+                    platforms: exported.platforms().to_vec(),
+                }
+            })?;
+        if exported.shardy_partitioner() && !supports_shardy(self.client())? {
+            return Err(ExportError::UnsupportedShardy { platform: platform.to_string() }.into());
+        }
+
+        let mlir_context = ExportedFunction::mlir_context()?;
+        let module = exported.deserialize_module(&mlir_context)?;
+        exported.validate_module(&module)?;
+        let stable_hlo = module.to_string();
+        let location_free_digest = Sha256::digest(stable_hlo.as_bytes()).into();
+
+        let mut compilation_options =
+            jit_compilation_options(self.compilation_options(), mesh.devices(), exported.shardy_partitioner(), None);
+        resolve_shardy_debug_options(self.client(), &mut compilation_options);
+        let invocation = InvocationMetadata::new(
+            compilation_options,
+            exported.input_types().into(),
+            exported.output_types().into(),
+            exported.output_types().len(),
+            0,
+            Arc::new([]),
+            exported.boundary_mapping().clone(),
+            exported.runtime_requirements().into(),
+            exported.donation_flags().into(),
+            exported.expected_input_shardings().into(),
+            exported.output_shardings().into(),
+            Some(exported.open_outputs().into()),
+            exported.committed_outputs().into(),
+            exported.output_device_assignment(),
+            mesh.clone(),
+            None,
+        );
+        let lowering = ProgramLowering::new(
+            stable_hlo.into(),
+            location_free_digest,
+            invocation,
+            Arc::new([]),
+            exported.unusable_donations().into(),
+        );
+        let lowered = LoweredProgram::new(lowering, target)?;
+        let compiled = self.compile_program(&lowered)?;
+
+        // The output types of the entry function were validated above, which the outputs of the executable confirm.
+        let boundary_mapping = exported.boundary_mapping();
+        let output_element_types = compiled.executable().executable()?.output_element_types()?;
+        if output_element_types.len() != boundary_mapping.executable_output_count()
+            || boundary_mapping
+                .ordered_io_output_index()
+                .is_some_and(|index| output_element_types[index] != BufferType::Token)
+        {
+            return Err(ExportError::MalformedArtifact {
+                reason: "the outputs of the compiled module do not match the contract".to_string(),
+            }
+            .into());
+        }
+        let compiled = match boundary_mapping.platform_index_input_index() {
+            Some(_) => {
+                let platform_index = i32::try_from(platform_index).map_err(|_| ExportError::MalformedArtifact {
+                    reason: format!("platform index {platform_index} does not fit in `i32`"),
+                })?;
+                compiled.with_platform_index(self, platform_index)?
+            }
+            None => compiled,
+        };
+        let input_types = exported.input_types().iter().cloned().map(Type::from).collect();
+        let output_structure = vec![Placeholder; exported.output_types().len()];
+        Ok(ExecutableFunction::from(CoreExecutableFunction::new(
+            Arc::new(compiled),
+            Vec::new(),
+            input_types,
+            output_structure,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use indoc::indoc;
+    use pretty_assertions::assert_eq;
+    use ryft_core::{
+        CompilationTracer, DataType, Device, Dimension, DimensionBounds, DimensionVariable, Max, MeshAxis,
+        MeshAxisType, Print, ReferenceRead, ReferenceType, Shape, ShardingDimension,
+        StagedFunction as CoreStagedFunction, Typed,
+    };
+    use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
+
+    use crate::export::tests::sine_function;
+    use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
+    use crate::tests::{cpu_client, execution_client, values_to_bytes};
+    use crate::{Array, FromPjrt, Options, ensure_print_handler_registered, with_captured_prints};
+
+    use super::*;
+
+    #[test]
+    fn test_export_options_new() {
+        assert_eq!(ExportOptions::new().platforms(), &[] as &[String]);
+    }
+
+    #[test]
+    fn test_export_options_with_platforms() {
+        let options = ExportOptions::new().with_platforms(["cuda", "cpu"]);
+        assert_eq!(options.platforms(), ["cuda".to_string(), "cpu".to_string()]);
+        assert_eq!(options.with_platforms(Vec::<String>::new()).platforms(), &[] as &[String]);
+    }
+
+    #[test]
+    fn test_exported_function_to_stable_hlo() {
+        let (session, staged) = sine_function();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_eq!(
+            exported.to_stable_hlo().unwrap(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = stablehlo.sine %arg0 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_session_export_staged_function() {
+        let (session, staged) = sine_function();
+        let client = session.client();
+        let mesh = domain_mesh(client, "x", 1);
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+
+        // The exported function records the declared signature, the platform of the session, and the logical mesh and
+        // device count of the mesh of the staged function, but none of its devices.
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        assert_eq!(exported.input_types(), [input_type.clone()]);
+        assert_eq!(exported.output_types(), [input_type]);
+        assert_eq!(exported.platforms(), ["cpu".to_string()]);
+        assert_eq!(exported.mesh(), mesh.logical_mesh());
+        assert_eq!(exported.device_count(), 1);
+        assert_eq!(exported.input_shardings(), vec![Some(replicated.clone())]);
+        assert_eq!(exported.output_shardings(), [replicated]);
+        assert_eq!(exported.donation_flags(), [false]);
+        assert_eq!(exported.runtime_requirements(), &[] as &[RuntimeRequirement]);
+        assert_eq!(exported.stable_hlo_version(), CompatibilityRequirement::FourWeeks.version().unwrap());
+
+        // A loaded function computes what the compiled staged function computes, after a serialization round trip.
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let loaded = session.load_exported_function(&exported, &mesh).unwrap();
+        let compiled = session.compile_staged_function(staged).unwrap();
+        let input = f32_vector(&session, &mesh, &[0.0, 0.5, 1.0, 2.0]);
+        let expected = compiled.executable().execute(&session, input.clone()).unwrap();
+        let outputs = loaded.execute(&session, vec![input]).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].r#type(), expected.r#type());
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), read_first_shard::<f32>(client, &expected));
+        assert_eq!(loaded.mesh(), &mesh);
+    }
+
+    #[test]
+    fn test_session_export_staged_function_on_four_devices() {
+        let client = cpu_client(4);
+        let mesh = domain_mesh(client, "x", 4);
+        let session = Session::builder().client(client).build().unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
+        let staged = crate::stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() * input,
+            input_type.clone(),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![sharding.clone()])
+                .with_output_shardings(vec![sharding.clone()]),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_eq!(exported.device_count(), 4);
+        assert_eq!(exported.input_shardings(), vec![Some(sharding.clone())]);
+        assert_eq!(exported.output_shardings(), [sharding.clone()]);
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+
+        // The function runs on the devices of the mesh that loads it, which here are those of the exporting mesh in
+        // reverse order, and its shards are placed by their positions in that mesh.
+        let devices = mesh.devices().iter().rev().cloned().collect::<Vec<Device>>();
+        let reversed = DeviceMesh::new(mesh.logical_mesh().clone(), devices).unwrap();
+        let loaded = session.load_exported_function(&exported, &reversed).unwrap();
+        let compiled = session.compile_staged_function(staged).unwrap();
+        let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
+        let upload = |mesh: &DeviceMesh| {
+            Array::from_host_buffer(
+                &session,
+                input_type.clone(),
+                mesh.clone(),
+                Some(sharding.clone()),
+                values_to_bytes(values.as_slice()).as_slice(),
+            )
+            .unwrap()
+        };
+        let expected = compiled.executable().execute(&session, upload(&mesh)).unwrap();
+        let outputs = loaded.execute(&session, vec![upload(&reversed)]).unwrap();
+        assert_eq!(outputs[0].sharding(), expected.sharding());
+        assert_eq!(outputs[0].mesh(), &reversed);
+        assert_eq!(
+            outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(),
+            expected.copy_to_host().unwrap().elements::<f32>().unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_session_export_staged_function_for_several_platforms() {
+        // A floating-point maximum lowers differently on CUDA and on the CPU, so the module has a body for each of the
+        // two platforms and dispatches between them on the platform index, whose value a CPU session sets to 1.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let staged = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+            |(left, right)| left.max(&right).unwrap(),
+            (vector_type.clone(), vector_type),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let exported = session
+            .export_staged_function(&staged, &ExportOptions::new().with_platforms(["cuda", "cpu"]))
+            .unwrap();
+        assert_eq!(exported.platforms(), ["cuda".to_string(), "cpu".to_string()]);
+        assert_eq!(
+            exported.to_stable_hlo().unwrap(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func private @main.cuda(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.maximum %arg0, %arg1 : tensor<4xf32>
+                    %1 = stablehlo.compare NE, %arg0, %arg0, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %2 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %3 = stablehlo.select %2, %arg1, %0 : tensor<4xi1>, tensor<4xf32>
+                    %4 = stablehlo.select %1, %arg0, %3 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
+                  }
+                  func.func private @main.cpu(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.compare GT, %arg0, %arg1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %1 = stablehlo.select %0, %arg0, %arg1 : tensor<4xi1>, tensor<4xf32>
+                    %2 = stablehlo.negate %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare EQ, %arg0, %arg1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.compare EQ, %arg0, %2, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %5 = stablehlo.and %3, %4 : tensor<4xi1>
+                    %6 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+                    %7 = stablehlo.select %5, %6, %1 : tensor<4xi1>, tensor<4xf32>
+                    %8 = stablehlo.compare NE, %arg0, %arg0, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %9 = stablehlo.compare NE, %arg1, %arg1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %10 = stablehlo.select %9, %arg1, %7 : tensor<4xi1>, tensor<4xf32>
+                    %11 = stablehlo.select %8, %arg0, %10 : tensor<4xi1>, tensor<4xf32>
+                    return %11 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, %arg2: tensor<i32>) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = \"stablehlo.case\"(%arg2) ({
+                      %1 = func.call @main.cuda(%arg0, %arg1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                      stablehlo.return %1 : tensor<4xf32>
+                    }, {
+                      %1 = func.call @main.cpu(%arg0, %arg1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                      stablehlo.return %1 : tensor<4xf32>
+                    }) : (tensor<i32>) -> tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let loaded = session.load_exported_function(&exported, &mesh).unwrap();
+        let inputs = vec![
+            f32_vector(&session, &mesh, &[1.0, 5.0, -3.0, 0.0]),
+            f32_vector(&session, &mesh, &[2.0, 4.0, -4.0, 0.5]),
+        ];
+        let outputs = loaded.execute(&session, inputs).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![2.0, 5.0, -3.0, 0.5]);
+    }
+
+    #[test]
+    fn test_session_load_exported_function_on_the_execution_platform() {
+        // The module is exported for the CPU and for CUDA, and the session of the platform that the tests execute on
+        // loads it and selects its own body. The loaded function agrees with the function that the same session
+        // compiles directly, on whichever platform that is.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let staged = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+            |(left, right)| left.max(&right).unwrap(),
+            (vector_type.clone(), vector_type),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let exported = session
+            .export_staged_function(&staged, &ExportOptions::new().with_platforms(["cpu", "cuda"]))
+            .unwrap();
+        assert_eq!(exported.platforms(), ["cpu".to_string(), "cuda".to_string()]);
+
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let loaded = session.load_exported_function(&exported, &mesh).unwrap();
+        let compiled = session.compile_staged_function(staged).unwrap();
+        let left = f32_vector(&session, &mesh, &[1.0, 5.0, -3.0, 0.0]);
+        let right = f32_vector(&session, &mesh, &[2.0, 4.0, -4.0, 0.5]);
+        let expected = compiled.executable().execute(&session, (left.clone(), right.clone())).unwrap();
+        let outputs = loaded.execute(&session, vec![left, right]).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].r#type(), expected.r#type());
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![2.0, 5.0, -3.0, 0.5]);
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), read_first_shard::<f32>(client, &expected));
+    }
+
+    #[test]
+    fn test_session_export_staged_function_with_bounded_dynamic_extents() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let dynamic_type =
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)]));
+        let staged = crate::stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            dynamic_type.clone(),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_eq!(exported.input_types(), [dynamic_type]);
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let loaded = session.load_exported_function(&exported, &mesh).unwrap();
+        let compiled = session.compile_staged_function(staged).unwrap();
+
+        // Each call passes the extent of its input as a hidden scalar, and its output has the extent of its input.
+        for extent in [3, 5] {
+            let values = (0..2 * extent).map(|value| value as f32).collect::<Vec<_>>();
+            let input = Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [2, extent]),
+                mesh.clone(),
+                None,
+                values_to_bytes(values.as_slice()).as_slice(),
+            )
+            .unwrap();
+            let expected = compiled.executable().execute(&session, input.clone()).unwrap();
+            let outputs = loaded.execute(&session, vec![input]).unwrap();
+            assert_eq!(outputs[0].shape().as_slice(), [2, extent]);
+            assert_eq!(read_first_shard::<f32>(client, &outputs[0]), read_first_shard::<f32>(client, &expected));
+        }
+    }
+
+    #[test]
+    fn test_session_export_staged_function_with_ordered_effects() {
+        let client = cpu_client(1);
+        ensure_print_handler_registered(client).unwrap();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
+        let staged = crate::stage::<_, ArrayType, ArrayType>(
+            |input| {
+                let input = input.print("input").unwrap();
+                (input.clone() + input).print("doubled").unwrap()
+            },
+            input_type.clone(),
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert!(!exported.runtime_requirements().is_empty());
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let loaded = session.load_exported_function(&exported, &mesh).unwrap();
+
+        // The prints of the loaded function fire in program order, threaded through the ordered I/O token.
+        let input = Array::from_host_buffer(
+            &session,
+            input_type,
+            mesh.clone(),
+            None,
+            values_to_bytes::<f64>(&[1.5, 2.5]).as_slice(),
+        )
+        .unwrap();
+        let (outputs, lines) = with_captured_prints(|| loaded.execute(&session, vec![input]).unwrap());
+        assert_eq!(lines, vec!["input: [1.5, 2.5]".to_string(), "doubled: [3.0, 5.0]".to_string()]);
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), vec![3.0, 5.0]);
+    }
+
+    #[test]
+    fn test_session_export_staged_function_rejects_unsupported_functions() {
+        let (session, staged) = sine_function();
+
+        // Platform lists name each platform once.
+        assert!(matches!(
+            session.export_staged_function(&staged, &ExportOptions::new().with_platforms(["cpu", "cuda", "cpu"])),
+            Err(Error::Export(ExportError::InvalidPlatforms { reason }))
+                if reason == "platform `cpu` is listed more than once",
+        ));
+        assert!(matches!(
+            session.export_staged_function(&staged, &ExportOptions::new().with_platforms([""])),
+            Err(Error::Export(ExportError::InvalidPlatforms { reason })) if reason == "a platform name is empty",
+        ));
+
+        // Exported functions take no captures, which a captured array of a type that records its placement is, and
+        // which a captured array of a type that records nothing beyond replication becomes as a session constant.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 4);
+        let explicit_mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap(),
+            mesh.devices().to_vec(),
+        )
+        .unwrap();
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let add_capture = |capture: Array, mesh: &DeviceMesh| {
+            StagedFunction::<ArrayType, ArrayType>::stage(
+                |_, captures, input| Ok(captures[0].clone() + input),
+                vec![capture],
+                vector_type.clone(),
+                Options::new(mesh.clone()),
+            )
+            .unwrap()
+        };
+        let sharding =
+            Sharding::new(explicit_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Array::from_host_buffer(
+            &session,
+            vector_type.clone().with_sharding(sharding).unwrap(),
+            explicit_mesh.clone(),
+            None,
+            values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
+        )
+        .unwrap();
+        assert!(matches!(
+            session.export_staged_function(&add_capture(sharded, &explicit_mesh), &ExportOptions::new()),
+            Err(Error::Export(ExportError::UnsupportedCaptures { count: 1 })),
+        ));
+        let replicated = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        assert!(matches!(
+            session.export_staged_function(&add_capture(replicated, &mesh), &ExportOptions::new()),
+            Err(Error::Export(ExportError::UnsupportedSessionConstants { count: 1 })),
+        ));
+
+        // A reference input of the function is external reference state.
+        fn read(
+            _: Vec<Constant>,
+            _: Vec<CompilationTracer<Session>>,
+            input: CompilationTracer<Session>,
+        ) -> Result<CompilationTracer<Session>, Error> {
+            Ok(input.read()?)
+        }
+        let reference_type = Type::Reference(ReferenceType::new(ArrayType::scalar(DataType::F32)));
+        let staged = StagedFunction::<ArrayType, ArrayType>::from(
+            CoreStagedFunction::<Session, Type, Type>::stage(
+                read,
+                Vec::new(),
+                reference_type,
+                Options::new(mesh.clone()),
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            session.export_staged_function(&staged, &ExportOptions::new()),
+            Err(Error::Export(ExportError::UnsupportedReferenceState)),
+        ));
+
+        // Shardy cannot partition bounded dynamic shapes, which therefore run as one replica on one device only.
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let staged =
+            crate::stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh))
+                .unwrap();
+        assert!(matches!(
+            session.export_staged_function(&staged, &ExportOptions::new()),
+            Err(Error::Export(ExportError::UnsupportedDynamicMultiDevice { device_count: 4 })),
+        ));
+    }
+
+    #[test]
+    fn test_session_load_exported_function_rejects_incompatible_targets() {
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 4);
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
+        let staged = crate::stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            vector_type,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .iter()
+            .map(|device| Device::from_pjrt(device).unwrap())
+            .collect::<Vec<_>>();
+
+        // The mesh that loads the function has the device count and the logical mesh of the exported function.
+        let two_devices = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices[..2].to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(
+            session.load_exported_function(&exported, &two_devices),
+            Err(Error::Export(ExportError::DeviceCountMismatch { expected: 4, actual: 2 })),
+        ));
+        let other_axis = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("y", 4, MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices.clone(),
+        )
+        .unwrap();
+        assert!(matches!(
+            session.load_exported_function(&exported, &other_axis),
+            Err(Error::Export(ExportError::MeshMismatch { expected, actual }))
+                if &expected == mesh.logical_mesh() && &actual == other_axis.logical_mesh(),
+        ));
+
+        // The platform of the loading session is among the exported platforms.
+        let exported = session.export_staged_function(&staged, &ExportOptions::new().with_platforms(["cuda"])).unwrap();
+        let error = session.load_exported_function(&exported, &mesh).map(|_| ()).unwrap_err();
+        assert_eq!(
+            error,
+            Error::Export(ExportError::UnsupportedPlatform {
+                platform: "cpu".to_string(),
+                platforms: vec!["cuda".to_string()],
+            }),
+        );
+        assert_eq!(
+            error.to_string(),
+            "the function was exported for the platforms [`cuda`], which do not include platform `cpu` of this session",
+        );
+    }
+}

@@ -24,7 +24,9 @@ use crate::compilation::options::Options;
 use crate::compilation::programs::LoweredProgram;
 use crate::execution::validate_capture_reduction;
 use crate::lowering::programs::{CallTraversal, ProgramLoweringAnalysisExtension, RegionLoweringExtension};
-use crate::{Array, Constant, Error, LoweringError, OpShardingExtension, RetainedArray, Session, Type, Value};
+use crate::{
+    ArrayTypeExtension, Constant, Error, LoweringError, OpShardingExtension, RetainedArray, Session, Type, Value,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -96,9 +98,9 @@ pub(super) fn apply_input_shardings<T>(
 /// Returns the constant that a trace whose capture placement is `capture_placement` (refer to
 /// [`CapturePlacementContext::capture_placement`](ryft_core::CapturePlacementContext::capture_placement)) stages for
 /// `value`, a runtime value that it imports. An array becomes a [`Constant::Session`] declared with the type the function
-/// receives it under [`CapturePlacement::FollowCall`] (refer to [`captured_type`]), or with its own type under
-/// [`CapturePlacement::Preserve`] (e.g., in a plain trace or an eager region) or when its type records more than
-/// replication, in which case lowering checks it if the function uses it. Every other value becomes its ordinary
+/// receives it under [`CapturePlacement::FollowCall`] (refer to [`ArrayTypeExtension::captured_type`]), or with its own
+/// type under [`CapturePlacement::Preserve`] (e.g., in a plain trace or an eager region) or when its type records more
+/// than replication, in which case lowering checks it if the function uses it. Every other value becomes its ordinary
 /// constant.
 ///
 /// # Errors
@@ -109,7 +111,7 @@ pub(crate) fn imported_constant(value: Value, capture_placement: CapturePlacemen
     let (Constant::Session(retained), CapturePlacement::FollowCall) = (&constant, capture_placement) else {
         return Ok(constant);
     };
-    match captured_type(&retained.r#type()) {
+    match retained.r#type().captured_type() {
         Some(captured_type) => Ok(Constant::Session(retained.with_declared_type(captured_type))),
         None => Ok(constant),
     }
@@ -131,8 +133,8 @@ pub(crate) fn imported_constant(value: Value, capture_placement: CapturePlacemen
 /// placements were made before (refer to [`RetainedArray::completed_placement_on`]). The placement moves the capture
 /// with device work, except that a capture whose devices this process chose on its own is read back whole and uploaded,
 /// and a shard whose storage the PJRT plugin cannot change on its device is copied through host memory on its own
-/// (refer to [`Array::reshard_on_devices`]). It never takes the other host round trip to which [`Session::place`] can
-/// fall back, which only a process that owns every destination device can take, so a placement that only that round
+/// (refer to [`crate::Array::reshard_on_devices`]). It never takes the other host round trip to which [`Session::place`]
+/// can fall back, which only a process that owns every destination device can take, so a placement that only that round
 /// trip can make (e.g., of uneven column shards that a compiled reshard cannot produce) is an error for a capture. A
 /// capture that already lives on the devices of `mesh` with that placement is not copied, but it is still handed out as
 /// its placement onto the devices that the function names (refer to [`RetainedArray::on_named_devices`]), which shares
@@ -228,49 +230,6 @@ pub(crate) fn placed_constant(
     Ok(Some(placed))
 }
 
-/// Returns the type with which a function traced under [`CapturePlacement::FollowCall`] receives, and is traced with,
-/// an array whose type is `array_type`, or [`None`] when the function must keep the placement that the type records. A
-/// capture follows the call of the function. A type without sharding, including that of a capture on the anonymous mesh
-/// of one device, stays unsharded. When its type records only replication (refer to
-/// `Sharding::with_unconstrained_dimensions_replicated`), the function receives it without sharding,
-/// as it receives a public input whose type declares none. The types of the values that it computes from the capture
-/// then name no mesh of the capture. A call of a function that names no devices therefore runs where its caller runs
-/// whatever the devices of its captures, as JAX computes `jit(lambda x: x + c)` on the devices of `x` whether `c` is
-/// uncommitted or committed elsewhere. A capture whose type records more (i.e., a split, a pending reduction, or manual
-/// variation), or whose stored placement cannot be computed, keeps its own type, and lowering checks that the function
-/// can receive it on the mesh of its options (refer to [`capture_sharding`]). This is the single rule for the type of a
-/// captured array inside a compiled function, which every route by which an array enters the trace of a compiled
-/// function shares (refer to `Session::capture_constant` and [`imported_constant`]). Lowering binds a session constant
-/// to its placed input (refer to [`placed_constant`]). An uncommitted public input follows the call as a capture
-/// does, so a `jit` dispatcher specializes for such an input with the type that this function returns as well (refer
-/// to [`relocated_input_type`]).
-pub(crate) fn captured_type(array_type: &ArrayType) -> Option<ArrayType> {
-    let stored = array_type.sharding().map(Sharding::with_unconstrained_dimensions_replicated);
-    if !stored.as_ref().is_none_or(Sharding::is_replicated) {
-        return None;
-    }
-    array_type.clone().with_sharding(None).ok()
-}
-
-/// Returns the type for which a `jit` dispatcher specializes its function for `array`, an input of one of its
-/// executions or eager calls whose effective type is `array_type` (i.e., the type of `array` or the staged type that
-/// the dispatcher declares for it), when `array` is relocatable, and [`None`] when it is not, in which case the
-/// dispatcher specializes for `array_type` and the placement of `array`. An uncommitted input whose type records
-/// nothing beyond replication (e.g., an upload without a destination, which lives on the canonical mesh of its device)
-/// is relocatable: an execution moves it onto the devices of the function, as it moves an
-/// uncommitted input of a function compiled for a type without a sharding. The function is therefore specialized
-/// for its type without a sharding, by the rule that types a capture (refer to [`captured_type`]), rather than for the
-/// logical mesh where it happens to live, which another mesh of the same devices would reject. A committed input and
-/// one whose type records more keep their types, so the mesh of a function still rejects them when their logical
-/// meshes differ. The dispatch signature uses this rule for both executions and eager calls, so they trace the function
-/// alike. The rule also determines which inputs an eager call of a dispatcher
-/// leaves only an input that is not relocatable where it is (refer to `CallEagerExtension::eager_input_placement`).
-/// A relocatable input has no placement over auto mesh axes for the function to specialize on (e.g., an uncommitted
-/// split along an auto axis of one device), because an execution moves it.
-pub(crate) fn relocated_input_type(array: &Array, array_type: &ArrayType) -> Option<ArrayType> {
-    if array.is_committed() { None } else { captured_type(array_type) }
-}
-
 /// Admits `sharding`, the placement of the runtime array of an array that a function captures (i.e., an explicit
 /// capture or the array of a session constant), as the input at `index` of its executable, whose first `capture_count`
 /// inputs are captures. This is the rule by which an execution admits an input (refer to
@@ -302,8 +261,8 @@ pub(crate) fn admit_capture(sharding: &Sharding, index: usize, capture_count: us
 ///
 /// Only the captures that survive the pruning of the staged program are resolved, so that a capture that the
 /// function does not use places nothing and fails nothing. A capture over a logical mesh of another topology that the
-/// function receives replicated is traced with the type that [`captured_type`] gives it. For a session constant,
-/// lowering binds its hidden input to the placed array before resolving that input's sharding.
+/// function receives replicated is traced with the type that [`ArrayTypeExtension::captured_type`] gives it. For a
+/// session constant, lowering binds its hidden input to the placed array before resolving that input's sharding.
 ///
 /// # Errors
 ///
@@ -1498,7 +1457,7 @@ mod tests {
             let (r#type, source_mesh, sharding) = (r#type.clone(), source_mesh.clone(), Some(sharding.clone()));
             let capture = Array::from_addressable_buffers(&session, r#type, source_mesh, sharding, Vec::new()).unwrap();
             let retained = RetainedArray::new(&capture);
-            let retained = match captured_type(&capture.r#type()) {
+            let retained = match capture.r#type().captured_type() {
                 Some(captured_type) => retained.with_declared_type(captured_type),
                 None => retained,
             };
