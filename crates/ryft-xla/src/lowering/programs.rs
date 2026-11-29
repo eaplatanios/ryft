@@ -136,9 +136,9 @@ impl MlirProgram {
 
     /// Returns, for each public input, whether lowering ignored its requested donation, or an empty slice when no
     /// public input was donated. Only static device arrays with an executable input slot can be donated. External
-    /// reference states and inputs with no compatible output are excluded. When an available output with the same
-    /// element type, global shape, layout, and memory has open placement across several devices, lowering offers
-    /// the input to XLA, which decides whether to reuse its buffer after sharding.
+    /// reference states and inputs with no compatible output are excluded. When sharding is open across several
+    /// devices or just one side of a compatible pair requests automatic layout, lowering offers the input to XLA,
+    /// which decides whether to reuse its buffer after choosing the sharding and layout.
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
         &self.unusable_donations
@@ -1329,6 +1329,12 @@ pub struct ProgramLoweringOptions {
     /// Shardings of the outputs that replace those that the program and their global types give them.
     output_shardings: Option<Vec<Sharding>>,
 
+    /// Whether the compiler chooses the layout of each flat public input, or empty for no requests.
+    automatic_input_layouts: Vec<bool>,
+
+    /// Whether the compiler chooses the layout of each flat public output, or empty for no requests.
+    automatic_output_layouts: Vec<bool>,
+
     /// Shardings supplied directly for the program's entry inputs, including captures, in place of derived ones.
     exact_input_shardings: Option<EntryShardingOverride>,
 
@@ -1376,6 +1382,8 @@ impl ProgramLoweringOptions {
             output_types: None,
             input_shardings: None,
             output_shardings: None,
+            automatic_input_layouts: Vec::new(),
+            automatic_output_layouts: Vec::new(),
             exact_input_shardings: None,
             exact_output_shardings: None,
             prune: true,
@@ -1429,6 +1437,24 @@ impl ProgramLoweringOptions {
     #[inline]
     pub fn with_output_shardings(mut self, output_shardings: Vec<Sharding>) -> Self {
         self.output_shardings = Some(output_shardings);
+        self
+    }
+
+    /// Requests compiler-chosen layouts for the flat public inputs marked `true`. Supply one flag per public input
+    /// or an empty vector to clear every request. A marked input must have no explicit layout on its array type.
+    /// Inputs holding a mutated reference must retain the layout of their state.
+    #[inline]
+    pub fn with_automatic_input_layouts(mut self, automatic_input_layouts: Vec<bool>) -> Self {
+        self.automatic_input_layouts = automatic_input_layouts;
+        self
+    }
+
+    /// Requests compiler-chosen layouts for the flat public outputs marked `true`. Supply one flag per public output
+    /// or an empty vector to clear every request. A marked output must have no explicit layout on its array type.
+    /// Bounded-dynamic outputs support automatic layout only at rank one.
+    #[inline]
+    pub fn with_automatic_output_layouts(mut self, automatic_output_layouts: Vec<bool>) -> Self {
+        self.automatic_output_layouts = automatic_output_layouts;
         self
     }
 
@@ -1521,10 +1547,11 @@ impl ProgramLoweringOptions {
     /// `donated_inputs` flags the public inputs whose buffers the caller gives up to every execution (i.e., one flag
     /// per public input, or none at all). Lowering first pairs static device arrays of identical type and sharding,
     /// then pairs arrays whose shards have the same type on each device (e.g., a donated input with a pending sum and
-    /// an output that completes it). Both passes require a known output placement. When only a compatible open output
-    /// remains on a multi-device mesh, the input receives `jax.buffer_donor` so XLA can choose reuse after sharding.
-    /// Reuse also lets backends that cache launch state per buffer address (e.g., XLA GPU command buffers) retain
-    /// that state across executions of a program that updates its inputs in a loop.
+    /// an output that completes it). Both passes require a known output placement and matching layout requests. When
+    /// only a compatible open output on a multi-device mesh or a pair with an automatic layout on just one side
+    /// remains, the input receives `jax.buffer_donor` so XLA can choose reuse after placing the arrays. Reuse also lets
+    /// backends that cache launch state per buffer address (e.g., XLA GPU command buffers) retain that state across
+    /// executions of a program that updates its inputs in a loop.
     ///
     /// `unread_inputs` flags the public inputs that the executable does not take (i.e., one flag per public
     /// input, or none at all). Compilation flags the public inputs that the program never reads (refer to
@@ -1602,6 +1629,18 @@ impl ProgramLoweringOptions {
     #[inline]
     pub fn output_shardings(&self) -> Option<&[Sharding]> {
         self.output_shardings.as_deref()
+    }
+
+    /// Returns the automatic layout requests in flat public input order, or an empty slice for no requests.
+    #[inline]
+    pub fn automatic_input_layouts(&self) -> &[bool] {
+        &self.automatic_input_layouts
+    }
+
+    /// Returns the automatic layout requests in flat public output order, or an empty slice for no requests.
+    #[inline]
+    pub fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
     }
 
     /// Returns the exact entry input sharding override, if supplied, including any hidden captures first.
@@ -1730,6 +1769,12 @@ pub(crate) struct ProgramBoundary {
     /// Types of the executable's array results, including hidden extent scalars.
     executable_output_types: Vec<ArrayType>,
 
+    /// Executable array input slots whose layouts the compiler chooses.
+    automatic_input_layouts: HashSet<usize>,
+
+    /// Executable array output slots whose layouts the compiler chooses.
+    automatic_output_layouts: HashSet<usize>,
+
     /// Buffer reuse hints keyed by executable input index.
     aliases: HashMap<usize, InputAlias>,
 
@@ -1738,21 +1783,64 @@ pub(crate) struct ProgramBoundary {
 }
 
 impl ProgramBoundary {
+    /// Maps the public layout requests for one boundary side to executable array slots. Conflicting requests are
+    /// rejected even on an unread or erased value, whose executable slot is absent.
+    fn automatic_layout_slots(
+        side: ProgramBoundarySide,
+        requests: &[bool],
+        types: &[ArrayType],
+        mapping: &[Option<usize>],
+    ) -> Result<HashSet<usize>, Error> {
+        if requests.is_empty() {
+            return Ok(HashSet::new());
+        }
+
+        if requests.len() != types.len() {
+            return Err(Error::Compilation(CompilationError::InvalidOptions {
+                reason: format!(
+                    "expected {} automatic {} layout flags or an empty list, but got {}",
+                    types.len(),
+                    side,
+                    requests.len(),
+                ),
+            }));
+        }
+
+        let mut slots = HashSet::new();
+        for (index, (&requested, r#type)) in requests.iter().zip(types).enumerate() {
+            if !requested {
+                continue;
+            }
+            if let Some(layout) = r#type.layout() {
+                return Err(Error::Compilation(CompilationError::InvalidOptions {
+                    reason: format!("public {side} {index} requests both an automatic layout and `{layout}`"),
+                }));
+            }
+            slots.extend(mapping[index]);
+        }
+
+        Ok(slots)
+    }
+
     /// Returns the buffer reuse hint for each eligible executable input. Reference states get their prescribed outputs
-    /// first. Donated inputs prefer a compatible output with known placement. A remaining input with a compatible open
-    /// output is offered to XLA. The types and shardings are in logical boundary order, with `capture_count` captures
-    /// before the public inputs.
+    /// first. Donated inputs prefer a compatible output with known sharding and matching layout requests. If the
+    /// output sharding is open or only one side requests automatic layout, XLA decides whether to reuse the buffer.
+    /// The types and shardings are in logical boundary order, with `capture_count` captures before the public inputs.
+    /// The automatic layout sets name executable data slots.
     ///
     /// # Errors
     ///
     /// Returns [`LoweringError::InvalidReferenceStateAbi`] for a reference state whose input and output cannot alias,
     /// and [`ExecutionError::DonationFlagCountMismatch`] when `donated_inputs` does not have one flag for each public
-    /// input.
+    /// input. A mutated reference state that requests an automatic input layout returns
+    /// [`CompilationError::InvalidOptions`].
     #[allow(clippy::too_many_arguments)]
     fn aliases(
         reference_states: &[ExternalReferenceBinding],
         donated_inputs: &[bool],
         open_outputs: &[bool],
+        automatic_input_layouts: &HashSet<usize>,
+        automatic_output_layouts: &HashSet<usize>,
         capture_count: usize,
         boundary_mapping: &MlirProgramBoundaryMapping,
         input_types: &[ArrayType],
@@ -1764,7 +1852,7 @@ impl ProgramBoundary {
         enum DonationMatch {
             SameSharding,
             SameShardShape,
-            OpenOutput,
+            CompilerChosen,
         }
 
         let mut aliases = HashMap::with_capacity(reference_states.len());
@@ -1791,6 +1879,14 @@ impl ProgramBoundary {
                     ),
                 })
             })?;
+
+            if state.is_mutated() && automatic_input_layouts.contains(&executable_input_index) {
+                return Err(Error::Compilation(CompilationError::InvalidOptions {
+                    reason: format!(
+                        "mutated reference-state input {logical_input_index} cannot request an automatic layout"
+                    ),
+                }));
+            }
 
             if let Some(logical_output_index) = state.output_index() {
                 let output_type = output_types.get(logical_output_index).ok_or_else(|| {
@@ -1883,9 +1979,11 @@ impl ProgramBoundary {
                 .is_some_and(|sharding| sharding.mesh().device_count() > 1);
 
         // Finish each pass for all inputs so that a weaker match cannot claim another input's preferred output.
+        let has_compiler_choices =
+            has_open_outputs || !automatic_input_layouts.is_empty() || !automatic_output_layouts.is_empty();
         let passes = [DonationMatch::SameSharding, DonationMatch::SameShardShape]
             .into_iter()
-            .chain(has_open_outputs.then_some(DonationMatch::OpenOutput));
+            .chain(has_compiler_choices.then_some(DonationMatch::CompilerChosen));
         for pass in passes {
             for (input_index, _) in donated_inputs.iter().enumerate().filter(|(_, donated)| **donated) {
                 let logical_input_index = capture_count + input_index;
@@ -1907,69 +2005,69 @@ impl ProgramBoundary {
                     output_types.iter().enumerate().find_map(|(logical_output_index, output_type)| {
                         let executable_output_index = boundary_mapping.output_mapping()[logical_output_index]?;
                         let output_sharding = &output_shardings[logical_output_index];
-                        let compiler_placed = has_open_outputs && open_outputs[logical_output_index];
-                        if compiler_placed != matches!(pass, DonationMatch::OpenOutput)
+                        let open_output = has_open_outputs && open_outputs[logical_output_index];
+                        let automatic_layout_mismatch = automatic_input_layouts.contains(&executable_input_index)
+                            != automatic_output_layouts.contains(&executable_output_index);
+                        if (open_output || automatic_layout_mismatch) != matches!(pass, DonationMatch::CompilerChosen)
                             || aliased_outputs.contains(&executable_output_index)
                         {
                             return None;
                         }
 
-                        let same_storage_type = || {
-                            input_type.data_type() == output_type.data_type()
-                                && input_type.shape() == output_type.shape()
-                                && input_type.layout() == output_type.layout()
-                                && input_type.memory() == output_type.memory()
+                        if input_type.data_type() != output_type.data_type()
+                            || input_type.shape() != output_type.shape()
+                            || input_type.memory() != output_type.memory()
+                            || (!automatic_layout_mismatch && input_type.layout() != output_type.layout())
+                        {
+                            return None;
+                        }
+
+                        // Different shardings can still let every device reuse its input buffer when they split
+                        // each dimension into local shards of the same static extent.
+                        let same_shard_shape = || {
+                            let input_sharding = input_sharding.as_ref()?;
+                            let output_sharding = output_sharding.as_ref()?;
+                            let shape = input_type.static_shape()?;
+
+                            // The extent of the shards of each dimension, or `None` when a dimension is
+                            // unconstrained, names an axis that the mesh does not have, or is not split evenly.
+                            let shard_extents = |sharding: &Sharding| {
+                                if sharding.rank() != shape.rank() {
+                                    return None;
+                                }
+
+                                shape
+                                    .dimensions()
+                                    .iter()
+                                    .zip(sharding.dimensions())
+                                    .map(|(&extent, dimension)| match dimension {
+                                        ShardingDimension::Replicated => Some(extent),
+                                        ShardingDimension::Sharded(axes) => {
+                                            let count = axes
+                                                .iter()
+                                                .map(|axis| sharding.mesh().axis_size(axis))
+                                                .product::<Option<usize>>()?;
+                                            (count != 0 && extent % count == 0).then(|| extent / count)
+                                        }
+                                        ShardingDimension::Unconstrained => None,
+                                    })
+                                    .collect::<Option<Vec<_>>>()
+                            };
+
+                            Some(
+                                input_sharding.mesh() == output_sharding.mesh()
+                                    && shard_extents(input_sharding)
+                                        .is_some_and(|extents| Some(extents) == shard_extents(output_sharding)),
+                            )
                         };
                         let shares_buffers = match pass {
                             DonationMatch::SameSharding => {
                                 output_type == input_type && output_sharding == input_sharding
                             }
-                            DonationMatch::SameShardShape => {
-                                // Every device must hold shards of the same type of the input and of the output,
-                                // although the two shardings may differ (e.g., when the output completes a pending sum
-                                // of the input along a mesh axis, or splits a dimension along another axis of the same
-                                // size). The output can then take the buffers of the donated input on every device.
-                                // That is the case when both shardings are on the same mesh, the types are identical
-                                // apart from their shardings (i.e., in data type, shape, layout, and memory), and both
-                                // shardings split each dimension into shards of the same static extent.
-                                let input_sharding = input_sharding.as_ref()?;
-                                let output_sharding = output_sharding.as_ref()?;
-                                let shape = input_type.static_shape()?;
-
-                                // The extent of the shards of each dimension, or `None` when a dimension is
-                                // unconstrained, names an axis that the mesh does not have, or is not split evenly.
-                                let shard_extents = |sharding: &Sharding| {
-                                    if sharding.rank() != shape.rank() {
-                                        return None;
-                                    }
-
-                                    shape
-                                        .dimensions()
-                                        .iter()
-                                        .zip(sharding.dimensions())
-                                        .map(|(&extent, dimension)| match dimension {
-                                            ShardingDimension::Replicated => Some(extent),
-                                            ShardingDimension::Sharded(axes) => {
-                                                let count = axes
-                                                    .iter()
-                                                    .map(|axis| sharding.mesh().axis_size(axis))
-                                                    .product::<Option<usize>>()?;
-                                                (count != 0 && extent % count == 0).then(|| extent / count)
-                                            }
-                                            ShardingDimension::Unconstrained => None,
-                                        })
-                                        .collect::<Option<Vec<_>>>()
-                                };
-
-                                same_storage_type()
-                                    && input_sharding.mesh() == output_sharding.mesh()
-                                    && shard_extents(input_sharding)
-                                        .is_some_and(|extents| Some(extents) == shard_extents(output_sharding))
-                            }
-                            DonationMatch::OpenOutput => {
-                                // XLA decides whether the local shard shapes allow reuse once it places
-                                // the open output.
-                                same_storage_type()
+                            DonationMatch::SameShardShape => same_shard_shape()?,
+                            DonationMatch::CompilerChosen => {
+                                // XLA resolves an open output's shard shape or a layout chosen on just one side.
+                                open_output || input_sharding == output_sharding || same_shard_shape()?
                             }
                         };
 
@@ -1977,7 +2075,7 @@ impl ProgramBoundary {
                     });
 
                 if let Some(executable_output_index) = executable_output_index {
-                    let alias = if matches!(pass, DonationMatch::OpenOutput) {
+                    let alias = if matches!(pass, DonationMatch::CompilerChosen) {
                         InputAlias::BufferDonor
                     } else {
                         aliased_outputs.insert(executable_output_index);
@@ -2111,8 +2209,12 @@ impl ProgramBoundary {
                 }
 
                 if let Some(array_type) = executable_input_types.get(index)
-                    && let Some(layout) =
-                        Self::lower_layout_attribute(array_type, ProgramBoundarySide::Input, mlir_context)?
+                    && let Some(layout) = Self::lower_layout_attribute(
+                        array_type,
+                        ProgramBoundarySide::Input,
+                        self.automatic_input_layouts.contains(&index),
+                        mlir_context,
+                    )?
                 {
                     attributes.insert("mhlo.layout_mode".into(), layout.as_ref());
                 }
@@ -2143,8 +2245,12 @@ impl ProgramBoundary {
                 }
 
                 if let Some(array_type) = executable_output_types.get(index)
-                    && let Some(layout) =
-                        Self::lower_layout_attribute(array_type, ProgramBoundarySide::Output, mlir_context)?
+                    && let Some(layout) = Self::lower_layout_attribute(
+                        array_type,
+                        ProgramBoundarySide::Output,
+                        self.automatic_output_layouts.contains(&index),
+                        mlir_context,
+                    )?
                 {
                     attributes.insert("mhlo.layout_mode".into(), layout.as_ref());
                 }
@@ -2157,24 +2263,32 @@ impl ProgramBoundary {
         Ok((function_arguments, function_results))
     }
 
-    // TODO(eaplatanios): Support automatic layouts, where the compiler chooses the layout of an input or output (JAX
-    //  lowers `mhlo.layout_mode = "auto"` and reads the chosen layouts back from the executable). This needs a request
-    //  in `Options`, a query of the compiled layouts that feeds the output types and the expected inputs, and a
-    //  relayout of mismatched inputs at dispatch. The CPU and CUDA plugins choose default layouts, so validating more
-    //  than the plumbing needs a platform that honors other layouts.
-    /// Encodes the layout of an executable input or output as the PJRT `mhlo.layout_mode` attribute. An array
-    /// without a requested layout leaves the attribute unset. Internal layout constraints apply to intermediate
-    /// values, so executable inputs and outputs need their own layout attributes.
+    /// Encodes the layout of an executable input or output as the PJRT `mhlo.layout_mode` attribute. An automatic
+    /// request lets the compiler choose the layout. Otherwise the array's explicit layout, if any, determines the
+    /// attribute. Internal layout constraints apply to intermediate values.
     ///
     /// # Errors
     ///
     /// Returns [`LoweringError::UnsupportedOperation`] for a strided layout or a bounded dynamic output whose
-    /// layout is not row-major.
+    /// layout is not row-major or whose automatic layout could select a non-row-major order.
     fn lower_layout_attribute<'c, 't>(
         array_type: &ArrayType,
         side: ProgramBoundarySide,
+        automatic: bool,
         mlir_context: &'c MlirContext<'t>,
     ) -> Result<Option<StringAttributeRef<'c, 't>>, Error> {
+        // The pinned XLA SliceToDynamic emitter requires row-major source/result layouts. A rank-one array has
+        // only one dimension order, so allowing the compiler to choose it is safe.
+        if automatic {
+            if side == ProgramBoundarySide::Output && array_type.rank() > 1 && array_type.static_shape().is_none() {
+                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: "executable boundary layout".to_string(),
+                    reason: "automatic bounded-dynamic output layout requires rank one".to_string(),
+                }));
+            }
+            return Ok(Some(mlir_context.string_attribute("auto")));
+        }
+
         let Some(layout) = array_type.layout() else {
             return Ok(None);
         };
@@ -2185,8 +2299,6 @@ impl ProgramBoundary {
             }));
         };
 
-        // The pinned XLA SliceToDynamic emitter assumes row-major source/result layouts. Requesting a different
-        // dynamic result layout can abort compilation.
         if side == ProgramBoundarySide::Output
             && array_type.static_shape().is_none()
             && !tiled.minor_to_major().iter().copied().eq((0..array_type.rank()).rev())
@@ -3105,12 +3217,32 @@ where
             }
         }
 
+        let automatic_input_layouts = ProgramBoundary::automatic_layout_slots(
+            ProgramBoundarySide::Input,
+            options.automatic_input_layouts(),
+            input_types,
+            &boundary_mapping.input_mapping()[capture_types.len()..],
+        )?;
+
+        // Reference discharge appends one hidden output for each mutated external state.
+        let public_output_count = output_types
+            .len()
+            .saturating_sub(reference_states.iter().filter(|state| state.is_mutated()).count());
+        let automatic_output_layouts = ProgramBoundary::automatic_layout_slots(
+            ProgramBoundarySide::Output,
+            options.automatic_output_layouts(),
+            &output_types[..public_output_count],
+            &boundary_mapping.output_mapping()[..public_output_count],
+        )?;
+
         // Reference states and donated inputs let the executable reuse the buffers of an input for an output. The
         // pairs are resolved here, before anything is emitted, so that an invalid pairing fails without a module.
         let aliases = ProgramBoundary::aliases(
             reference_states,
             donated_inputs,
             open_outputs,
+            &automatic_input_layouts,
+            &automatic_output_layouts,
             capture_types.len(),
             &boundary_mapping,
             &logical_input_types,
@@ -3147,6 +3279,8 @@ where
             logical_input_types,
             executable_input_types,
             executable_output_types,
+            automatic_input_layouts,
+            automatic_output_layouts,
             aliases,
             unusable_donations,
         })
@@ -6439,6 +6573,102 @@ mod tests {
     }
 
     #[test]
+    fn test_program_to_rendered_mlir_maps_automatic_layouts_to_data_slots() {
+        let capture_type = test_vector_type(4);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let zero = builder.add_input(ArrayType::new_static(DataType::Zero, [3]).into());
+        let dynamic =
+            builder.add_input(ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("n", Some(4))])).into());
+        let capture = builder.add_constant(Constant::Captured(CaptureReference::new(0, capture_type.clone().into())));
+        let printed = builder
+            .add_instruction(PrintOperation::<ArrayType>::new("zero"), Vec::new(), vec![zero], None)
+            .unwrap()[0];
+        let program: FlatProgram<Session> =
+            builder.build(vec![printed, dynamic, capture], vec![Placeholder; 2], vec![Placeholder; 3]).unwrap();
+        let options = ProgramLoweringOptions::new()
+            .without_pruning()
+            .with_capture_types(vec![capture_type])
+            .with_reference_bindings(Vec::new(), Vec::new(), Vec::new())
+            .with_automatic_input_layouts(vec![true, true])
+            .with_automatic_output_layouts(vec![true, true, false]);
+        let module = program.to_rendered_mlir("main", &options).unwrap();
+
+        // The erased zeros have no slots. The capture, its result, the hidden extents, and the I/O tokens retain
+        // their ordinary layouts. Only the bounded rank-one input and result carry the request.
+        assert_eq!(
+            module.lines().find(|line| line.contains("func.func @main")).unwrap().trim(),
+            "func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<3xf32> {mhlo.layout_mode = \"auto\"}, \
+             %arg2: tensor<i32>, %arg3: !stablehlo.token) -> \
+             (tensor<?xf32, #stablehlo.bounds<3>> {mhlo.layout_mode = \"auto\"}, tensor<4xf32>, tensor<i64>, \
+             !stablehlo.token) {",
+        );
+    }
+
+    #[test]
+    fn test_program_to_mlir_validates_automatic_layouts_before_erasure() {
+        let explicit = ArrayType::new_static(DataType::Zero, [2, 3])
+            .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let zero = builder.add_input(explicit.into());
+        let program: FlatProgram<Session> = builder.build(vec![zero], vec![Placeholder], vec![Placeholder]).unwrap();
+        let options = ProgramLoweringOptions::new();
+        for (options, reason) in [
+            (
+                options.clone().with_automatic_input_layouts(vec![true]),
+                "public input 0 requests both an automatic layout and `tiled{0,1}`",
+            ),
+            (
+                options.clone().with_automatic_output_layouts(vec![true]),
+                "public output 0 requests both an automatic layout and `tiled{0,1}`",
+            ),
+            (
+                options.clone().with_automatic_input_layouts(vec![false; 2]),
+                "expected 1 automatic input layout flags or an empty list, but got 2",
+            ),
+            (
+                options.with_automatic_output_layouts(vec![false; 2]),
+                "expected 1 automatic output layout flags or an empty list, but got 2",
+            ),
+        ] {
+            assert_eq!(
+                program.to_mlir("main", &options).err(),
+                Some(Error::Compilation(CompilationError::InvalidOptions { reason: reason.to_string() })),
+            );
+        }
+    }
+
+    #[test]
+    fn test_program_to_rendered_mlir_automatic_layouts_preserve_reference_aliases() {
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let read = builder.add_input(test_vector_type(4).into());
+        let mutated = builder.add_input(test_vector_type(4).into());
+        let program: FlatProgram<Session> =
+            builder.build(vec![read, mutated], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap();
+        let states = vec![
+            ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None),
+            ExternalReferenceBinding::new(ReferenceSource::Input { index: 1 }, Some(1)),
+        ];
+        let options = ProgramLoweringOptions::new()
+            .with_reference_bindings(states, Vec::new(), Vec::new())
+            .with_automatic_input_layouts(vec![true, false])
+            .with_automatic_output_layouts(vec![true]);
+        let module = program.to_rendered_mlir("main", &options).unwrap();
+        assert_eq!(
+            module.lines().find(|line| line.contains("func.func @main")).unwrap().trim(),
+            "func.func @main(%arg0: tensor<4xf32> {mhlo.layout_mode = \"auto\"}, \
+             %arg1: tensor<4xf32> {tf.aliasing_output = 1 : i64}) -> \
+             (tensor<4xf32> {mhlo.layout_mode = \"auto\"}, tensor<4xf32>) {",
+        );
+        let options = options.with_automatic_input_layouts(vec![false, true]);
+        assert_eq!(
+            program.to_mlir("main", &options).err(),
+            Some(Error::Compilation(CompilationError::InvalidOptions {
+                reason: "mutated reference-state input 1 cannot request an automatic layout".to_string(),
+            })),
+        );
+    }
+
+    #[test]
     fn test_program_to_rendered_mlir_lowers_captures_as_hidden_inputs() {
         let array_type = test_vector_type(4);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -7256,6 +7486,8 @@ mod tests {
                 &[],
                 donated_inputs,
                 &[],
+                &HashSet::new(),
+                &HashSet::new(),
                 1,
                 &boundary_mapping,
                 &input_types,
@@ -7280,6 +7512,36 @@ mod tests {
     }
 
     #[test]
+    fn test_program_boundary_aliases_automatic_layouts() {
+        let types = [test_vector_type(4)];
+        let mapping = MlirProgramBoundaryMapping::new(&types, &types);
+        let automatic = HashSet::from([0]);
+        let default = HashSet::new();
+        for (inputs, outputs, alias) in [
+            (&automatic, &default, InputAlias::BufferDonor),
+            (&default, &automatic, InputAlias::BufferDonor),
+            (&automatic, &automatic, InputAlias::Output(0)),
+        ] {
+            assert_eq!(
+                ProgramBoundary::aliases(
+                    &[],
+                    &[true],
+                    &[],
+                    inputs,
+                    outputs,
+                    0,
+                    &mapping,
+                    &types,
+                    &types,
+                    &[None],
+                    &[None],
+                ),
+                Ok(HashMap::from([(0, alias)])),
+            );
+        }
+    }
+
+    #[test]
     fn test_program_boundary_aliases_rejects_invalid_reference_states() {
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let other_type = ArrayType::new_static(DataType::F32, [2]);
@@ -7291,6 +7553,8 @@ mod tests {
                 states,
                 &[],
                 &[],
+                &HashSet::new(),
+                &HashSet::new(),
                 0,
                 &MlirProgramBoundaryMapping::new(input_types, output_types),
                 input_types,
@@ -7388,7 +7652,8 @@ mod tests {
     #[test]
     fn test_program_boundary_lower_layout_attribute() {
         let context = MlirContext::new();
-        let lower = |array_type: &ArrayType, side| ProgramBoundary::lower_layout_attribute(array_type, side, &context);
+        let lower =
+            |array_type: &ArrayType, side| ProgramBoundary::lower_layout_attribute(array_type, side, false, &context);
         let plain = ArrayType::new_static(DataType::F32, [2, 3]);
         assert_eq!(lower(&plain, ProgramBoundarySide::Input), Ok(None));
 
@@ -7405,6 +7670,16 @@ mod tests {
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
                 reason: "non-row-major bounded-dynamic output layout `tiled{0,1}`".to_string(),
+            })),
+        );
+
+        let dynamic_matrix =
+            plain.clone().with_shape(Shape::new(vec![dynamic_dimension("rows", Some(3)), Dimension::Static(3)]));
+        assert_eq!(
+            ProgramBoundary::lower_layout_attribute(&dynamic_matrix, ProgramBoundarySide::Output, true, &context),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: "executable boundary layout".to_string(),
+                reason: "automatic bounded-dynamic output layout requires rank one".to_string(),
             })),
         );
 
