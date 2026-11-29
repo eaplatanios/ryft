@@ -474,10 +474,20 @@ pub(crate) mod tests {
         let input_type = ArrayType::new_static(data_type, dimensions);
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type);
-        let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(operation, Vec::new(), vec![input], None)?[0];
+        let program = builder.build(vec![output], vec![Placeholder], vec![Placeholder])?;
+        unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+    }
+
+    /// Lowers a binary operation over the given input data types and shapes to a rendered StableHLO module.
+    pub(crate) fn lowered_binary_module(
+        operation: impl Into<ArrayOperation<ArrayConstant>>,
+        inputs: [(DataType, &[usize]); 2],
+    ) -> Result<String, Error> {
+        let mut builder = ProgramBuilder::new();
+        let inputs = inputs.map(|(data_type, shape)| builder.add_input(ArrayType::new_static(data_type, shape)));
+        let output = builder.add_instruction(operation, Vec::new(), inputs.to_vec(), None)?[0];
+        let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
     }
 
