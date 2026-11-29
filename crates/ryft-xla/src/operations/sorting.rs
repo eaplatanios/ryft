@@ -1,10 +1,9 @@
+use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, DataType, ProgramError, SORT_OPERATION_NAME, SortDirection, SortOperation, SortOrdering};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Region, Value as MlirValue, ValueRef};
 
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for SortOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -23,10 +22,13 @@ impl LowerableOperation for SortOperation {
             }
             .into());
         }
+
+        check_count!("input", input_values, output_types.len(), ProgramError);
+
         // The comparator receives two scalars per input. Only the key prefix contributes to its result.
         let mut comparator_arguments = Vec::with_capacity(2 * output_types.len());
         for output_type in output_types {
-            let scalar_type = (ArrayType::scalar(output_type.data_type())).lower(mlir_context, location)?;
+            let scalar_type = ArrayType::scalar(output_type.data_type()).lower(mlir_context, location)?;
             comparator_arguments.push((scalar_type, location));
             comparator_arguments.push((scalar_type, location));
         }
@@ -54,15 +56,20 @@ impl LowerableOperation for SortOperation {
                 | DataType::U16
                 | DataType::U32
                 | DataType::U64 => stable_hlo::ComparisonType::Unsigned,
-                DataType::I1
-                | DataType::I2
-                | DataType::I4
-                | DataType::I8
-                | DataType::I16
-                | DataType::I32
-                | DataType::I64 => stable_hlo::ComparisonType::Signed,
+                DataType::I2 | DataType::I4 | DataType::I8 | DataType::I16 | DataType::I32 | DataType::I64 => {
+                    stable_hlo::ComparisonType::Signed
+                }
                 _ => stable_hlo::ComparisonType::TotalOrder,
             };
+
+            if data_type == DataType::I1 {
+                // StableHLO compares `i1` values as predicates even when the comparison type is signed, while the set
+                // bit of a signed one-bit key means -1. Comparing the swapped bits as unsigned values reverses the
+                // predicate order to the signed one, and equality is unaffected by the swap.
+                components.push((right_key, left_key, stable_hlo::ComparisonType::Unsigned));
+                continue;
+            }
+
             if !data_type.is_complex() {
                 if data_type.is_floating_point() && self.ordering() == SortOrdering::Canonical {
                     components.push((
@@ -75,6 +82,7 @@ impl LowerableOperation for SortOperation {
                 }
                 continue;
             }
+
             // Type inference rejects complex keys under the total ordering, so complex keys are canonical here.
             let part_data_type = if data_type == DataType::C64 { DataType::F32 } else { DataType::F64 };
             let left_real = comparator_block.append_operation(stable_hlo::real(left_key, location)?)?;
@@ -82,8 +90,8 @@ impl LowerableOperation for SortOperation {
             let left_imaginary = comparator_block.append_operation(stable_hlo::imag(left_key, location)?)?;
             let right_imaginary = comparator_block.append_operation(stable_hlo::imag(right_key, location)?)?;
             for (left_part, right_part) in [
-                (left_real.result(0).unwrap().as_ref(), right_real.result(0).unwrap().as_ref()),
-                (left_imaginary.result(0).unwrap().as_ref(), right_imaginary.result(0).unwrap().as_ref()),
+                (left_real.result(0)?.as_ref(), right_real.result(0)?.as_ref()),
+                (left_imaginary.result(0)?.as_ref(), right_imaginary.result(0)?.as_ref()),
             ] {
                 components.push((
                     lower_canonical_sort_key(left_part, part_data_type, &mut comparator_block, location)?,
@@ -104,7 +112,7 @@ impl LowerableOperation for SortOperation {
                 comparison_type,
                 location,
             )?)?;
-            let directed = directed.result(0).unwrap().as_ref();
+            let directed = directed.result(0)?.as_ref();
             compared = Some(match compared {
                 None => directed,
                 Some(tail) => {
@@ -115,17 +123,20 @@ impl LowerableOperation for SortOperation {
                         comparison_type,
                         location,
                     )?)?;
-                    let equal = equal.result(0).unwrap().as_ref();
+                    let equal = equal.result(0)?.as_ref();
                     let tied = comparator_block.append_operation(stable_hlo::and(equal, tail, location)?)?;
-                    let tied = tied.result(0).unwrap().as_ref();
+                    let tied = tied.result(0)?.as_ref();
                     let chained = comparator_block.append_operation(stable_hlo::or(directed, tied, location)?)?;
-                    chained.result(0).unwrap().as_ref()
+                    chained.result(0)?.as_ref()
                 }
             });
         }
-        // A `SortOperation` always carries at least one key, so the chain is never empty.
+
+        // A `SortOperation` always carries at least one key and there is at least one input, so every key contributes
+        // at least one component and the chain is never empty.
         let compared = compared.unwrap();
         comparator_block.append_operation(stable_hlo::r#return(&[compared], location)?)?;
+
         // A stable sort keeps tied inputs in their original order.
         let sorted = context.block().append_operation(stable_hlo::sort(
             input_values,
@@ -134,7 +145,8 @@ impl LowerableOperation for SortOperation {
             comparator,
             location,
         )?)?;
-        Ok((0..output_types.len()).map(|index| sorted.result(index).unwrap().as_ref()).collect())
+
+        (0..output_types.len()).map(|index| Ok(sorted.result(index)?.as_ref())).collect()
     }
 }
 
@@ -154,8 +166,10 @@ fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
         DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ | DataType::F8E8M0FNU => (false, false),
         _ => (true, true),
     };
+
     let scalar_type = ArrayType::scalar(data_type);
     let mut canonical = value;
+
     if has_negative_zero {
         let zero = scalar_type.lower_f64_splat(0.0, block, location)?;
         let is_zero = block.append_operation(stable_hlo::compare(
@@ -165,14 +179,11 @@ fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Float,
             location,
         )?)?;
-        let selected = block.append_operation(stable_hlo::select(
-            is_zero.result(0).unwrap().as_ref(),
-            zero,
-            canonical,
-            location,
-        )?)?;
-        canonical = selected.result(0).unwrap().as_ref();
+        let selected =
+            block.append_operation(stable_hlo::select(is_zero.result(0)?.as_ref(), zero, canonical, location)?)?;
+        canonical = selected.result(0)?.as_ref();
     }
+
     if has_multiple_nan_encodings {
         let nan = scalar_type.lower_f64_splat(f64::NAN, block, location)?;
         let is_nan = block.append_operation(stable_hlo::compare(
@@ -182,14 +193,11 @@ fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
             stable_hlo::ComparisonType::Float,
             location,
         )?)?;
-        let selected = block.append_operation(stable_hlo::select(
-            is_nan.result(0).unwrap().as_ref(),
-            nan,
-            canonical,
-            location,
-        )?)?;
-        canonical = selected.result(0).unwrap().as_ref();
+        let selected =
+            block.append_operation(stable_hlo::select(is_nan.result(0)?.as_ref(), nan, canonical, location)?)?;
+        canonical = selected.result(0)?.as_ref();
     }
+
     Ok(canonical)
 }
 
@@ -200,11 +208,14 @@ mod tests {
     use indoc::indoc;
     use num_complex::Complex;
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, Dimension, Placeholder, Shape, Sort, TopK};
+
+    use ryft_core::{Array as CoreArray, Dimension, Placeholder, Shape, Sort, TopK};
     use ryft_mlir::{Context as MlirContext, Location};
 
     use crate::lowering::contexts::ProgramLoweringContext;
-    use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
+    use crate::lowering::tests::{
+        MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, unproject_plain_program,
+    };
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{ArrayConstant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
@@ -212,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sort_operation_lower() {
+    fn test_sort_operation_lower() -> Result<(), Error> {
         // A descending sort of two inputs in the total order (i.e., the top-k idiom) lowers to a stable
         // `stablehlo.sort` whose synthesized comparator compares the key pair with `GT` and `TOTALORDER` semantics,
         // and whose index passenger rides along unexamined.
@@ -227,14 +238,15 @@ mod tests {
                 Vec::new(),
                 vec![keys, indices],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            outputs,
+            vec![Placeholder; 2],
+            vec![Placeholder; 2],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -251,10 +263,26 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sort_operation_lower_multiple_keys() {
+    fn test_sort_operation_lower_without_inputs() {
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block = context.block_with_no_arguments();
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        assert_eq!(
+            SortOperation::new(0, SortDirection::Ascending).lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "`sort` needs at least one input".to_string(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_sort_operation_lower_multiple_keys() -> Result<(), Error> {
         // An ascending canonical sort with two keys lowers to a stable `stablehlo.sort` whose synthesized comparator
         // chains the key comparisons lexicographically as `cmp_0 OR (eq_0 AND cmp_1)`, while the passenger rides along
         // unexamined. Each key's comparison type derives from that key's data type, which is `TOTALORDER` for the
@@ -269,16 +297,15 @@ mod tests {
         let secondary = builder.add_input(secondary_type.clone());
         let passenger = builder.add_input(passenger_type.clone());
         let operation = SortOperation::new(0, SortDirection::Ascending).with_key_count(NonZeroUsize::new(2).unwrap());
-        let outputs = builder
-            .add_instruction(operation, Vec::new(), vec![primary, secondary, passenger], None)
-            .unwrap()
-            .to_vec();
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 3])
-            .unwrap();
+        let outputs =
+            builder.add_instruction(operation, Vec::new(), vec![primary, secondary, passenger], None)?.to_vec();
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            outputs,
+            vec![Placeholder; 3],
+            vec![Placeholder; 3],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -310,25 +337,100 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sort_operation_lower_complex_keys() {
+    fn test_sort_operation_lower_multiple_keys_execution() -> Result<(), Error> {
+        // Duplicates in the `i32` primary key fall through to the `f32` secondary key, full ties keep their original
+        // order because the sort is stable, and the passenger co-permutes.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let primary = replicated_array(&session, &mesh, DataType::I32, &[6], &values_to_bytes(&[2i32, 1, 2, 1, 2, 1]));
+        let secondary = replicated_array(
+            &session,
+            &mesh,
+            DataType::F32,
+            &[6],
+            &values_to_bytes(&[0.5f32, 3.0, -1.0, 1.0, 0.5, 2.0]),
+        );
+        let passenger = replicated_array(
+            &session,
+            &mesh,
+            DataType::F32,
+            &[6],
+            &values_to_bytes(&[10f32, 20.0, 30.0, 40.0, 50.0, 60.0]),
+        );
+        let cases = [
+            // In ascending order, primary 1s precede 2s, ties resolve by the secondary key, and the full `(2, 0.5)`
+            // tie keeps element 0 before element 4, as the passenger shows.
+            (
+                SortDirection::Ascending,
+                vec![1, 1, 1, 2, 2, 2],
+                vec![1f32, 2.0, 3.0, -1.0, 0.5, 0.5],
+                vec![40f32, 60.0, 20.0, 30.0, 10.0, 50.0],
+            ),
+            // Descending reverses both key comparisons while keeping the full tie in its original order.
+            (
+                SortDirection::Descending,
+                vec![2, 2, 2, 1, 1, 1],
+                vec![0.5f32, 0.5, -1.0, 3.0, 2.0, 1.0],
+                vec![10f32, 50.0, 30.0, 20.0, 60.0, 40.0],
+            ),
+        ];
+        for (direction, expected_primary, expected_secondary, expected_passenger) in cases {
+            let sorted =
+                Sort::sort_with_key_count(&[primary.clone(), secondary.clone(), passenger.clone()], 0, 2, direction)?;
+            assert_eq!(sorted.len(), 3);
+            assert_eq!(sorted[0].copy_to_host()?.elements::<i32>()?, expected_primary);
+            assert_eq!(sorted[1].copy_to_host()?.elements::<f32>()?, expected_secondary);
+            assert_eq!(sorted[2].copy_to_host()?.elements::<f32>()?, expected_passenger);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_operation_lower_one_bit_keys() -> Result<(), Error> {
+        // StableHLO carries every one-bit type as a predicate, while a set bit means -1 for `i1` and +1 for `u1` and
+        // Boolean keys, so the set bits sort first in an ascending `i1` sort and last in the other two.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let bits = [0u8, 1, 1, 0, 1];
+        let positions = [0i32, 1, 2, 3, 4];
+        for data_type in [DataType::Boolean, DataType::I1, DataType::U1] {
+            let keys = replicated_array(&session, &mesh, data_type, &[5], &bits);
+            let payloads = replicated_array(&session, &mesh, DataType::I32, &[5], &values_to_bytes(&positions));
+            let reference_keys = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [5]), &bits)?;
+            let reference_payloads = CoreArray::vector(positions.to_vec())?;
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let sorted = Sort::sort(&[keys.clone(), payloads.clone()], 0, direction)?;
+                let reference_sorted = Sort::sort(&[reference_keys.clone(), reference_payloads.clone()], 0, direction)?;
+                assert_eq!(
+                    sorted.iter().map(|output| output.copy_to_host_bytes()).collect::<Result<Vec<_>, _>>()?,
+                    reference_sorted.iter().map(CoreArray::logical_bytes).collect::<Vec<_>>(),
+                    "{data_type} {direction}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_operation_lower_complex_keys() -> Result<(), Error> {
         // A complex key contributes its real part and then its imaginary part as two lexicographic comparison
         // components, each canonicalized like a real floating-point key.
         let key_type = ArrayType::new(DataType::C64, Shape::new(vec![Dimension::Static(4)]));
         let mut builder = ProgramBuilder::new();
         let keys = builder.add_input(key_type.clone());
         let outputs = builder
-            .add_instruction(SortOperation::new(0, SortDirection::Ascending), Vec::new(), vec![keys], None)
-            .unwrap()
+            .add_instruction(SortOperation::new(0, SortDirection::Ascending), Vec::new(), vec![keys], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let program =
+            builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -376,111 +478,15 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sort_operation_lower_matches_reference_backend() {
-        // The canonical ordering ties signed zeros and all NaNs, while the total ordering separates them, so both the
-        // sorted keys (compared bit for bit) and the payloads expose any disagreement in tie handling.
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let key_values = [3f32, f32::NAN, 1.0, 3.0, -f32::NAN, -0.0, 0.0, 2.0];
-        let payload_values = [10f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
-        let keys = replicated_array(&session, &mesh, DataType::F32, &[8], &values_to_bytes(&key_values));
-        let payloads = replicated_array(&session, &mesh, DataType::F32, &[8], &values_to_bytes(&payload_values));
-        let reference_keys = Array::vector(key_values.to_vec()).unwrap();
-        let reference_payloads = Array::vector(payload_values.to_vec()).unwrap();
-        for ordering in [SortOrdering::Canonical, SortOrdering::Total] {
-            for direction in [SortDirection::Ascending, SortDirection::Descending] {
-                let sorted =
-                    Sort::sort_with_ordering(&[keys.clone(), payloads.clone()], 0, 1, direction, ordering).unwrap();
-                let reference_sorted = Sort::sort_with_ordering(
-                    &[reference_keys.clone(), reference_payloads.clone()],
-                    0,
-                    1,
-                    direction,
-                    ordering,
-                )
-                .unwrap();
-                assert_eq!(
-                    sorted.iter().map(|output| output.copy_to_host_bytes().unwrap()).collect::<Vec<_>>(),
-                    reference_sorted.iter().map(Array::logical_bytes).collect::<Vec<_>>(),
-                    "{ordering} {direction}",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_sort_operation_lower_top_k() {
-        // Ties select the lowest index, so both threes appear before the two and index 0 precedes index 2.
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let input =
-            replicated_array(&session, &mesh, DataType::F32, &[6], &values_to_bytes(&[3f32, 1.0, 3.0, -0.0, 0.0, 2.0]));
-        let (values, indices) = input.top_k(3, 0).unwrap();
-        assert_eq!(values.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0, 3.0, 2.0]);
-        assert_eq!(indices.copy_to_host().unwrap().elements::<i32>().unwrap(), vec![0, 2, 5]);
-    }
-
-    #[test]
-    fn test_sort_operation_lower_multiple_keys_execution() {
-        // Duplicates in the `i32` primary key fall through to the `f32` secondary key, full ties keep their original
-        // order because the sort is stable, and the passenger co-permutes.
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let primary = replicated_array(&session, &mesh, DataType::I32, &[6], &values_to_bytes(&[2i32, 1, 2, 1, 2, 1]));
-        let secondary = replicated_array(
-            &session,
-            &mesh,
-            DataType::F32,
-            &[6],
-            &values_to_bytes(&[0.5f32, 3.0, -1.0, 1.0, 0.5, 2.0]),
-        );
-        let passenger = replicated_array(
-            &session,
-            &mesh,
-            DataType::F32,
-            &[6],
-            &values_to_bytes(&[10f32, 20.0, 30.0, 40.0, 50.0, 60.0]),
-        );
-        let cases = [
-            // In ascending order, primary 1s precede 2s, ties resolve by the secondary key, and the full `(2, 0.5)` tie
-            // keeps element 0 before element 4, as the passenger shows.
-            (
-                SortDirection::Ascending,
-                vec![1, 1, 1, 2, 2, 2],
-                vec![1f32, 2.0, 3.0, -1.0, 0.5, 0.5],
-                vec![40f32, 60.0, 20.0, 30.0, 10.0, 50.0],
-            ),
-            // Descending reverses both key comparisons while keeping the full tie in its original order.
-            (
-                SortDirection::Descending,
-                vec![2, 2, 2, 1, 1, 1],
-                vec![0.5f32, 0.5, -1.0, 3.0, 2.0, 1.0],
-                vec![10f32, 50.0, 30.0, 20.0, 60.0, 40.0],
-            ),
-        ];
-        for (direction, expected_primary, expected_secondary, expected_passenger) in cases {
-            let sorted =
-                Sort::sort_with_key_count(&[primary.clone(), secondary.clone(), passenger.clone()], 0, 2, direction)
-                    .unwrap();
-            assert_eq!(sorted.len(), 3);
-            assert_eq!(sorted[0].copy_to_host().unwrap().elements::<i32>().unwrap(), expected_primary);
-            assert_eq!(sorted[1].copy_to_host().unwrap().elements::<f32>().unwrap(), expected_secondary);
-            assert_eq!(sorted[2].copy_to_host().unwrap().elements::<f32>().unwrap(), expected_passenger);
-        }
-    }
-
-    #[test]
-    fn test_sort_operation_lower_complex_keys_execution() {
+    fn test_sort_operation_lower_complex_keys_execution() -> Result<(), Error> {
         // Canonical complex keys order lexicographically by their canonicalized real and imaginary parts, so that
         // real parts that are signed zeros tie and NaN parts order last, as in JAX's `lax.sort`.
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let keys = replicated_array(
             &session,
@@ -498,24 +504,126 @@ mod tests {
         );
         let positions =
             replicated_array(&session, &mesh, DataType::F32, &[6], &values_to_bytes(&[0f32, 1.0, 2.0, 3.0, 4.0, 5.0]));
-        let sorted = Sort::sort(&[keys, positions], 0, SortDirection::Ascending).unwrap();
+        let sorted = Sort::sort(&[keys, positions], 0, SortDirection::Ascending)?;
         assert_eq!(sorted.len(), 2);
-        assert_eq!(sorted[1].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![4.0, 5.0, 3.0, 2.0, 0.0, 1.0]);
+        assert_eq!(sorted[1].copy_to_host()?.elements::<f32>()?, vec![4.0, 5.0, 3.0, 2.0, 0.0, 1.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_sort_operation_lower_without_inputs() {
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-        let mut lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
-        let error = SortOperation::new(0, SortDirection::Ascending)
-            .lower(&mut lowering_context, &[], &[], &[])
-            .unwrap_err();
+    fn test_sort_operation_lower_matches_reference_backend() -> Result<(), Error> {
+        // The canonical ordering ties signed zeros and all NaNs, while the total ordering separates them, so both the
+        // sorted keys (compared bit for bit) and the payloads expose any disagreement in tie handling.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let key_values = [3f32, f32::NAN, 1.0, 3.0, -f32::NAN, -0.0, 0.0, 2.0];
+        let payload_values = [10f32, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let keys = replicated_array(&session, &mesh, DataType::F32, &[8], &values_to_bytes(&key_values));
+        let payloads = replicated_array(&session, &mesh, DataType::F32, &[8], &values_to_bytes(&payload_values));
+        let reference_keys = CoreArray::vector(key_values.to_vec())?;
+        let reference_payloads = CoreArray::vector(payload_values.to_vec())?;
+        for ordering in [SortOrdering::Canonical, SortOrdering::Total] {
+            for direction in [SortDirection::Ascending, SortDirection::Descending] {
+                let sorted = Sort::sort_with_ordering(&[keys.clone(), payloads.clone()], 0, 1, direction, ordering)?;
+                let reference_sorted = Sort::sort_with_ordering(
+                    &[reference_keys.clone(), reference_payloads.clone()],
+                    0,
+                    1,
+                    direction,
+                    ordering,
+                )?;
+                assert_eq!(
+                    sorted.iter().map(|output| output.copy_to_host_bytes()).collect::<Result<Vec<_>, _>>()?,
+                    reference_sorted.iter().map(CoreArray::logical_bytes).collect::<Vec<_>>(),
+                    "{ordering} {direction}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_operation_lower_dynamic_axis() -> Result<(), Error> {
+        // Only the live prefix of a dynamically sized sorted axis is sorted, so the smaller value in the padding of
+        // its allocation never moves into the result.
+        let key_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5))]));
+        let mut builder = ProgramBuilder::new();
+        let keys = builder.add_input(key_type);
+        let outputs = builder
+            .add_instruction(SortOperation::new(0, SortDirection::Ascending), Vec::new(), vec![keys], None)?
+            .to_vec();
+        let program =
+            builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            error,
-            Error::from(ProgramError::UnsupportedOperation { message: "`sort` needs at least one input".to_string() }),
+            execute_mixed_program(
+                execution_client(),
+                &unproject_plain_program(program),
+                &[MixedValue::Array(vec![3.0, 1.0, 2.0, -100.0], vec![4])],
+                &[3],
+            )?,
+            [MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sort_operation_lower_top_k() -> Result<(), Error> {
+        // Ties select the lowest index, so both threes appear before the two and index 0 precedes index 2.
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let input =
+            replicated_array(&session, &mesh, DataType::F32, &[6], &values_to_bytes(&[3f32, 1.0, 3.0, -0.0, 0.0, 2.0]));
+        let (values, indices) = input.top_k(3, 0)?;
+        assert_eq!(values.copy_to_host()?.elements::<f32>()?, vec![3.0, 3.0, 2.0]);
+        assert_eq!(indices.copy_to_host()?.elements::<i32>()?, vec![0, 2, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_canonical_sort_key() -> Result<(), Error> {
+        // `f32` keys replace both signed zeros and every NaN, `f4e2m1fn` keys have no NaN to replace, and
+        // `f8e4m3fnuz` keys have neither a negative zero nor several NaN encodings, so they pass through unchanged.
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let data_types = [DataType::F32, DataType::F4E2M1FN, DataType::F8E4M3FNUZ];
+        let block = context.block(
+            &data_types
+                .iter()
+                .map(|data_type| Ok((ArrayType::scalar(*data_type).lower(&context, location)?, location)))
+                .collect::<Result<Vec<_>, Error>>()?,
+        );
+        let inputs = (0..3).map(|index| Ok(block.argument(index)?.as_ref())).collect::<Result<Vec<_>, Error>>()?;
+        let mut block_ref = block.as_ref();
+        let location = location.as_ref();
+        let outputs = data_types
+            .into_iter()
+            .zip(inputs.iter().copied())
+            .map(|(data_type, input)| lower_canonical_sort_key(input, data_type, &mut block_ref, location))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(outputs, vec![operations[5].result(0)?.as_ref(), operations[8].result(0)?.as_ref(), inputs[2]]);
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.compare EQ, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<f32>, \
+                 tensor<f32>) -> tensor<i1>",
+                "%0 = stablehlo.select <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : \
+                 tensor<i1>, tensor<f32>",
+                "%cst = stablehlo.constant dense<0x7FC00000> : tensor<f32>",
+                "%0 = stablehlo.compare NE, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<f32>, \
+                 tensor<f32>) -> tensor<i1>",
+                "%0 = stablehlo.select <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : \
+                 tensor<i1>, tensor<f32>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f4E2M1FN>",
+                "%0 = stablehlo.compare EQ, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<f4E2M1FN>, \
+                 tensor<f4E2M1FN>) -> tensor<i1>",
+                "%0 = stablehlo.select <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : \
+                 tensor<i1>, tensor<f4E2M1FN>",
+            ],
+        );
+        Ok(())
     }
 }
