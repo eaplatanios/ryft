@@ -41,7 +41,6 @@ use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::call::{NamedFunctionKey, plan_call_functions};
-use crate::operations::composites::NamedCompositeImplementation;
 use crate::{
     CompilationError, Constant, Error, ExecutionError, ProgramBoundarySide, RetainedArray, RuntimeRequirement, ToPjrt,
     Type, normalize_runtime_requirements,
@@ -741,7 +740,7 @@ where
         let pruned = match options.prune {
             true => platforms
                 .iter()
-                .map(|platform| self.pruned_for_lowering(*platform))
+                .map(|platform| self.pruned_for_lowering(*platform, &options.lowering_rules))
                 .collect::<Result<Vec<_>, _>>()?,
             false => Vec::new(),
         };
@@ -1597,7 +1596,30 @@ impl ProgramLoweringOptions {
     /// lowering of the family.
     #[inline]
     pub fn with_lowering_rule<R: LoweringRule + 'static>(mut self, operation_name: impl Into<String>, rule: R) -> Self {
-        self.lowering_rules = self.lowering_rules.with_rule(operation_name.into(), Rc::new(rule));
+        self.lowering_rules = self.lowering_rules.with_rule(operation_name.into(), Arc::new(rule));
+        self
+    }
+
+    /// Returns these options with `rule` replacing the calls of the named composite whose definition is named `name`
+    /// (i.e., [`CompositeKey::name`](ryft_core::CompositeKey::name)), in place of any rule that these options held
+    /// for that named composite, including a built-in one. The rule replaces a call unless its
+    /// [`LoweringRule::replacement`] returns [`CompositeReplacement::None`](crate::CompositeReplacement::None)
+    /// for the key, the boundary, and the target platform of the call, and every such call lowers its body. The body of
+    /// a replaced call is not lowered or analyzed, and a call for which the rule returns an error reports that error.
+    #[inline]
+    pub fn with_named_composite_lowering_rule<R: LoweringRule + 'static>(
+        mut self,
+        name: impl Into<String>,
+        rule: R,
+    ) -> Self {
+        self.lowering_rules = self.lowering_rules.with_named_composite_rule(name.into(), Arc::new(rule));
+        self
+    }
+
+    /// Returns these options with `lowering_rules` as all of their [`LoweringRule`]s.
+    #[inline]
+    pub(crate) fn with_lowering_rules(mut self, lowering_rules: LoweringRules) -> Self {
+        self.lowering_rules = lowering_rules;
         self
     }
 
@@ -1729,7 +1751,7 @@ impl ProgramLoweringOptions {
 
     /// Starts the input read analysis for a module lowered with these options.
     fn read_analysis<'a>(&'a self, target_platform: Option<&'a str>) -> RegionReadAnalysis<'a> {
-        RegionReadAnalysis::with_rules(target_platform, &self.lowering_rules)
+        RegionReadAnalysis::new(target_platform, &self.lowering_rules)
     }
 }
 
@@ -2662,7 +2684,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     ///
     /// Returns the errors of [`Program::into_pruned`] and [`Program::into_simplified`], and
     /// [`ProgramError::MalformedProgram`] when the family cannot hold a `call` that it holds without its mesh.
-    fn pruned_for_lowering(&self, target_platform: Option<&str>) -> Result<Self, ProgramError>;
+    fn pruned_for_lowering(&self, target_platform: Option<&str>, rules: &LoweringRules) -> Result<Self, ProgramError>;
 
     /// Returns whether an instruction in a region that lowering emits declares ordered state. XLA cannot represent
     /// state in any such region, including state omitted from the effect summary of the enclosing operation. This
@@ -2693,7 +2715,12 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     ///
     /// The program is analyzed for `target_platform`, so a request inside a body that lowering for that platform
     /// replaces is not counted, and with [`None`] no region is replaced.
-    fn has_placement_requests(&self, target_platform: Option<&str>, includes_memory_requests: bool) -> bool
+    fn has_placement_requests(
+        &self,
+        target_platform: Option<&str>,
+        rules: &LoweringRules,
+        includes_memory_requests: bool,
+    ) -> bool
     where
         Self::Operation: 'static;
 
@@ -2799,7 +2826,7 @@ where
 {
     type Operation = O;
 
-    fn pruned_for_lowering(&self, target_platform: Option<&str>) -> Result<Self, ProgramError> {
+    fn pruned_for_lowering(&self, target_platform: Option<&str>, rules: &LoweringRules) -> Result<Self, ProgramError> {
         let program = self.clone().into_pruned()?.into_simplified()?;
 
         // A call records the devices that its callee names when the callee is staged, from its whole program, so a call
@@ -2813,7 +2840,7 @@ where
             target_platform.is_some()
                 && instruction
                     .operation()
-                    .omits_regions(target_platform, || region.instruction_boundary_types(instruction))
+                    .omits_regions(target_platform, rules, || region.instruction_boundary_types(instruction))
         };
 
         let mut names_devices = RegionPlacementRequests::names_devices_predicate(program.entry_region_ref(), omitted);
@@ -2876,33 +2903,42 @@ where
 
     #[inline]
     fn contains_unresolved_state(&self) -> bool {
-        self.entry_region_ref().emitted_regions(None, CallTraversal::Enter).any(|region| {
-            region
-                .instructions()
-                .iter()
-                .any(|instruction| instruction.operation().effects().classes().contains(EffectClass::OrderedState))
-        })
+        self.entry_region_ref()
+            .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
+            .any(|region| {
+                region
+                    .instructions()
+                    .iter()
+                    .any(|instruction| instruction.operation().effects().classes().contains(EffectClass::OrderedState))
+            })
     }
 
     #[inline]
     fn contains_unresolved_references(&self) -> bool {
         // Checking declarations as well as atom types catches an incomplete discharge that retyped every atom but
         // left a reference operation behind.
-        self.entry_region_ref().emitted_regions(None, CallTraversal::Enter).any(|region| {
-            region.atoms().iter().any(|atom| atom.r#type().is_reference())
-                || region
-                    .instructions()
-                    .iter()
-                    .any(|instruction| instruction.operation().effects().has_reference_effects())
-        })
+        self.entry_region_ref()
+            .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
+            .any(|region| {
+                region.atoms().iter().any(|atom| atom.r#type().is_reference())
+                    || region
+                        .instructions()
+                        .iter()
+                        .any(|instruction| instruction.operation().effects().has_reference_effects())
+            })
     }
 
     #[inline]
-    fn has_placement_requests(&self, target_platform: Option<&str>, includes_memory_requests: bool) -> bool
+    fn has_placement_requests(
+        &self,
+        target_platform: Option<&str>,
+        rules: &LoweringRules,
+        includes_memory_requests: bool,
+    ) -> bool
     where
         Self::Operation: 'static,
     {
-        RegionPlacementRequests::for_lowering(self.entry_region_ref(), target_platform)
+        RegionPlacementRequests::for_lowering(self.entry_region_ref(), target_platform, rules)
             .has_requests(includes_memory_requests)
     }
 
@@ -3378,17 +3414,32 @@ where
                 let location = program_context.lower_provenance(context, instruction.provenance(), scope_location);
                 let operation = instruction.operation();
 
-                // A named composite with a backend implementation or a shared function needs no copy of its body.
-                let regions = if operation.composite_key().is_some_and(|key| {
-                    NamedCompositeImplementation::select(key, &input_types, &output_types, target_platform).is_some()
-                        || lowering_context
+                // A rule of the module lowers the instruction in place of its operation family, either
+                // because it is registered for the operation or because it replaces this call of a named
+                // composite (refer to `ProgramLoweringOptions::with_lowering_rule` and to
+                // `ProgramLoweringOptions::with_named_composite_lowering_rule`). A call of a named composite that
+                // requires an implementation that is unavailable for it reports that error instead of being lowered.
+                let composite_rule = match operation.composite_key() {
+                    Some(key) => program_context
+                        .lowering_rules()
+                        .replacing_named_composite_rule(key, &input_types, &output_types, target_platform)?
+                        .cloned(),
+                    None => None,
+                };
+                let replaces_composite = composite_rule.is_some();
+                let rule = program_context.lowering_rule(operation.name()).cloned().or(composite_rule);
+
+                // A named composite that a rule replaces or that has a shared function needs no copy of its body.
+                let regions = if replaces_composite
+                    || operation.composite_key().is_some_and(|key| {
+                        lowering_context
                             .shared_function(&NamedFunctionKey::new(
                                 key.clone(),
                                 input_types.clone(),
                                 output_types.clone(),
                             ))
                             .is_some()
-                }) {
+                    }) {
                     Vec::new()
                 } else {
                     instruction
@@ -3426,9 +3477,7 @@ where
                     None
                 };
 
-                // A rule of the module lowers the instruction in place of its operation family (refer to
-                // `ProgramLoweringOptions::with_lowering_rule`).
-                let mut outputs = match program_context.lowering_rule(operation.name()) {
+                let mut outputs = match &rule {
                     Some(rule) => rule.lower(&mut InstructionLoweringRuleContext::new(
                         lowering_context,
                         operation,
@@ -3840,24 +3889,19 @@ pub(crate) struct RegionReadAnalysis<'a> {
     /// Target used to decide which computation regions lowering emits.
     target_platform: Option<&'a str>,
 
-    /// Registered rules can read operands that the operation's built-in lowering skips.
-    lowering_rules: Option<&'a LoweringRules>,
+    /// Rules of the module. A rule for an operation can read operands that the built-in lowering of the operation
+    /// skips, and a rule that replaces a named composite call omits the body of the call.
+    lowering_rules: &'a LoweringRules,
 
     /// Unread lifted captures by callee region and capture count in the current program.
     unread_lifted_captures: HashMap<(RegionId, usize), Option<Arc<[bool]>>>,
 }
 
 impl<'a> RegionReadAnalysis<'a> {
-    /// Starts an analysis for the built-in lowering rules on `target_platform`.
+    /// Starts an analysis of what lowering for `target_platform` with `lowering_rules` emits and reads.
     #[inline]
-    pub(crate) fn new(target_platform: Option<&'a str>) -> Self {
-        Self { target_platform, lowering_rules: None, unread_lifted_captures: HashMap::new() }
-    }
-
-    /// Starts an analysis that also accounts for the registered lowering rules of a module.
-    #[inline]
-    pub(super) fn with_rules(target_platform: Option<&'a str>, lowering_rules: &'a LoweringRules) -> Self {
-        Self { lowering_rules: Some(lowering_rules), ..Self::new(target_platform) }
+    pub(crate) fn new(target_platform: Option<&'a str>, lowering_rules: &'a LoweringRules) -> Self {
+        Self { target_platform, lowering_rules, unread_lifted_captures: HashMap::new() }
     }
 
     /// Visits the computation regions that can contribute reads. A registered scan rule can enter the body even
@@ -3880,12 +3924,13 @@ impl<'a> RegionReadAnalysis<'a> {
                 let region = region.with_id(id).unwrap();
                 for instruction in region.instructions() {
                     let operation = instruction.operation();
-                    let custom_scan = lowering_rules.is_some_and(|rules| rules.get(operation.name()).is_some())
+                    let custom_scan = lowering_rules.get(operation.name()).is_some()
                         && operation.projected_payload::<ScanOperation<Type>>().is_some();
                     if (calls == CallTraversal::Skip && operation.projected_payload::<CallOperation<Type>>().is_some())
                         || (!custom_scan
-                            && operation
-                                .omits_regions(target_platform, || region.instruction_boundary_types(instruction)))
+                            && operation.omits_regions(target_platform, lowering_rules, || {
+                                region.instruction_boundary_types(instruction)
+                            }))
                     {
                         continue;
                     }
@@ -3912,7 +3957,12 @@ pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
     /// order of [`RegionRef::computation_regions`]. Dormant rules and bodies omitted by
     /// [`ProgramLoweringOperation::omits_regions`] are skipped. Use [`CallTraversal::Enter`] for
     /// whole-program analyses and [`CallTraversal::Skip`] when resolving captures in this region's scope.
-    fn emitted_regions(self, target_platform: Option<&str>, calls: CallTraversal) -> impl Iterator<Item = Self>;
+    fn emitted_regions<'a>(
+        self,
+        target_platform: Option<&'a str>,
+        rules: &'a LoweringRules,
+        calls: CallTraversal,
+    ) -> impl Iterator<Item = Self>;
 
     /// Returns one flag per capture, set when lowering reads that capture in this region or an emitted descendant in
     /// the same capture scope. A captured constant names its position through [`Value::capture_index`]. When `lifted`
@@ -3954,8 +4004,13 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         (types(instruction.inputs()), types(instruction.outputs()))
     }
 
-    fn emitted_regions(self, target_platform: Option<&str>, calls: CallTraversal) -> impl Iterator<Item = Self> {
-        RegionReadAnalysis::new(target_platform).emitted_regions(self, calls)
+    fn emitted_regions<'a>(
+        self,
+        target_platform: Option<&'a str>,
+        rules: &'a LoweringRules,
+        calls: CallTraversal,
+    ) -> impl Iterator<Item = Self> {
+        RegionReadAnalysis::new(target_platform, rules).emitted_regions(self, calls)
     }
 
     fn used_captures(self, capture_count: usize, lifted: bool, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool> {
@@ -4024,7 +4079,7 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         for instruction in self.instructions() {
             let operation = instruction.operation();
             let unread = instruction.regions().first().and_then(|&id| {
-                if analysis.lowering_rules.is_some_and(|rules| rules.get(operation.name()).is_some()) {
+                if analysis.lowering_rules.get(operation.name()).is_some() {
                     return None;
                 }
 
@@ -4082,6 +4137,7 @@ pub(crate) trait RegionPlacementRequestsExtension: Sized {
     fn for_lowering<O: 'static + ProgramLoweringOperation>(
         region: RegionRef<'_, Constant, O>,
         target_platform: Option<&str>,
+        rules: &LoweringRules,
     ) -> Self;
 
     /// Returns the devices that the placement requests of the program name (refer to
@@ -4103,14 +4159,18 @@ impl RegionPlacementRequestsExtension for RegionPlacementRequests {
     fn for_lowering<O: 'static + ProgramLoweringOperation>(
         region: RegionRef<'_, Constant, O>,
         target_platform: Option<&str>,
+        rules: &LoweringRules,
     ) -> Self {
+        // The summary is retained by its target key, which also names the rules that decide what lowering omits.
         match target_platform {
             None => Self::new(region),
-            Some(target_platform) => Self::for_target(region, target_platform, |region, instruction| {
-                instruction
-                    .operation()
-                    .omits_regions(Some(target_platform), || region.instruction_boundary_types(instruction))
-            }),
+            Some(target_platform) => {
+                Self::for_target(region, &rules.target_key(target_platform), |region, instruction| {
+                    instruction
+                        .operation()
+                        .omits_regions(Some(target_platform), rules, || region.instruction_boundary_types(instruction))
+                })
+            }
         }
     }
 
@@ -7862,8 +7922,8 @@ mod tests {
         // A constant with no reads remains a hidden input when the program has not been pruned.
         assert_eq!(
             ProgramSessionConstants::from_regions(
-                entry.emitted_regions(None, CallTraversal::Skip),
-                RegionReadAnalysis::new(None)
+                entry.emitted_regions(None, LoweringRules::builtin(), CallTraversal::Skip),
+                RegionReadAnalysis::new(None, LoweringRules::builtin())
             ),
             ProgramSessionConstants {
                 inputs: vec![unreferenced.clone()],
@@ -7872,8 +7932,8 @@ mod tests {
         );
         assert_eq!(
             ProgramSessionConstants::from_regions(
-                entry.emitted_regions(None, CallTraversal::Enter),
-                RegionReadAnalysis::new(None)
+                entry.emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter),
+                RegionReadAnalysis::new(None, LoweringRules::builtin())
             ),
             ProgramSessionConstants { inputs: vec![mixed, unreferenced], forwarded: vec![first, last] },
         );
@@ -7928,8 +7988,10 @@ mod tests {
                 .map(|array| builder.add_constant(Constant::Session(RetainedArray::new(array))))
                 .to_vec();
             let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![], vec![Placeholder; 5]).unwrap();
-            let regions = program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
-            let constants = ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None));
+            let regions =
+                program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
+            let constants =
+                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin()));
             assert_eq!(constants.inputs, [&scalar, &first, &second, &copy].map(RetainedArray::new));
             assert!(constants.forwarded.is_empty());
 
@@ -7946,9 +8008,13 @@ mod tests {
             let declared_program = declared_builder
                 .build::<Vec<Constant>, Vec<Constant>>(declared_outputs, vec![], vec![Placeholder; 3])
                 .unwrap();
-            let regions = declared_program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
+            let regions = declared_program.entry_region_ref().emitted_regions(
+                None,
+                LoweringRules::builtin(),
+                CallTraversal::Enter,
+            );
             assert_eq!(
-                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
+                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin())),
                 ProgramSessionConstants { inputs: vec![declared, RetainedArray::new(&first)], forwarded: vec![] },
             );
 
@@ -7998,16 +8064,16 @@ mod tests {
         let plain_region = with_constant(false);
         let constant_region = with_constant(true);
         let dormant = linear_call_program(&plain_region, &constant_region);
-        let regions = dormant.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
+        let regions = dormant.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
         assert_eq!(
-            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin())),
             ProgramSessionConstants { inputs: vec![], forwarded: vec![] }
         );
 
         let live = linear_call_program(&constant_region, &plain_region);
-        let regions = live.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
+        let regions = live.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
         assert_eq!(
-            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin())),
             ProgramSessionConstants { inputs: vec![constant], forwarded: vec![] }
         );
     }
@@ -8023,9 +8089,16 @@ mod tests {
         let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
         let program = named_square_program_with_session_constant(&constant);
         for (platform, expected) in [("cuda", vec![]), ("cpu", vec![constant])] {
-            let regions = program.entry_region_ref().emitted_regions(Some(platform), CallTraversal::Enter);
+            let regions = program.entry_region_ref().emitted_regions(
+                Some(platform),
+                LoweringRules::builtin(),
+                CallTraversal::Enter,
+            );
             assert_eq!(
-                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(Some(platform))),
+                ProgramSessionConstants::from_regions(
+                    regions,
+                    RegionReadAnalysis::new(Some(platform), LoweringRules::builtin())
+                ),
                 ProgramSessionConstants { inputs: expected, forwarded: vec![] }
             );
         }
@@ -8059,7 +8132,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            program(&[0, 1]).pruned_for_lowering(None).unwrap().to_string(),
+            program(&[0, 1]).pruned_for_lowering(None, LoweringRules::builtin()).unwrap().to_string(),
             indoc! {"
                 lambda %0:f32[4] .
                 let %1:f32[4], %2:f32[4] = call [devices=[1]] %0 [
@@ -8072,7 +8145,7 @@ mod tests {
                 in (%1, %2)"},
         );
         assert_eq!(
-            program(&[0]).pruned_for_lowering(None).unwrap().to_string(),
+            program(&[0]).pruned_for_lowering(None, LoweringRules::builtin()).unwrap().to_string(),
             indoc! {"
                 lambda %0:f32[4] .
                 let %1:f32[4] = call %0 [
@@ -8134,7 +8207,10 @@ mod tests {
         let (auto_sharding, explicit_sharding) = (sharding(MeshAxisType::Auto), sharding(MeshAxisType::Explicit));
         let device = Device::new(0, 0);
         let has_requests = |traced: TracedProgram<ArrayType, ArrayType>| {
-            (traced.has_placement_requests(None, true), traced.has_placement_requests(None, false))
+            (
+                traced.has_placement_requests(None, LoweringRules::builtin(), true),
+                traced.has_placement_requests(None, LoweringRules::builtin(), false),
+            )
         };
 
         // A `place` with a device target and a `constrain_sharding` always count.
@@ -8309,7 +8385,7 @@ mod tests {
                 1,
                 unread_public_inputs,
                 state_inputs,
-                RegionReadAnalysis::new(None),
+                RegionReadAnalysis::new(None, LoweringRules::builtin()),
             )
         };
 
@@ -8492,11 +8568,17 @@ mod tests {
         let shared = entry.instructions()[0].regions()[0];
         assert_eq!(entry.instructions()[1].regions(), &[shared]);
         assert_eq!(
-            entry.emitted_regions(None, CallTraversal::Enter).map(RegionRef::id).collect::<Vec<_>>(),
+            entry
+                .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
+                .map(RegionRef::id)
+                .collect::<Vec<_>>(),
             vec![entry.id(), shared],
         );
         assert_eq!(
-            entry.emitted_regions(None, CallTraversal::Skip).map(RegionRef::id).collect::<Vec<_>>(),
+            entry
+                .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Skip)
+                .map(RegionRef::id)
+                .collect::<Vec<_>>(),
             vec![entry.id()],
         );
     }
@@ -8507,14 +8589,20 @@ mod tests {
         let program = stateful_scan_program(0);
         let entry = program.entry_region_ref();
         assert_eq!(
-            entry.emitted_regions(None, CallTraversal::Enter).map(RegionRef::id).collect::<Vec<_>>(),
+            entry
+                .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
+                .map(RegionRef::id)
+                .collect::<Vec<_>>(),
             vec![entry.id()],
         );
         let program = stateful_scan_program(1);
         let entry = program.entry_region_ref();
         let body = entry.instructions()[0].regions()[0];
         assert_eq!(
-            entry.emitted_regions(None, CallTraversal::Enter).map(RegionRef::id).collect::<Vec<_>>(),
+            entry
+                .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
+                .map(RegionRef::id)
+                .collect::<Vec<_>>(),
             vec![entry.id(), body],
         );
     }
@@ -8534,7 +8622,11 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert_eq!(
-            program.entry_region_ref().used_captures(3, false, &mut RegionReadAnalysis::new(None)),
+            program.entry_region_ref().used_captures(
+                3,
+                false,
+                &mut RegionReadAnalysis::new(None, LoweringRules::builtin())
+            ),
             vec![true, false, false]
         );
 
@@ -8546,11 +8638,19 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![first], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
         assert_eq!(
-            program.entry_region_ref().used_captures(2, true, &mut RegionReadAnalysis::new(None)),
+            program.entry_region_ref().used_captures(
+                2,
+                true,
+                &mut RegionReadAnalysis::new(None, LoweringRules::builtin())
+            ),
             vec![true, false]
         );
         assert_eq!(
-            program.entry_region_ref().used_captures(2, false, &mut RegionReadAnalysis::new(None)),
+            program.entry_region_ref().used_captures(
+                2,
+                false,
+                &mut RegionReadAnalysis::new(None, LoweringRules::builtin())
+            ),
             vec![false, false]
         );
 
@@ -8576,7 +8676,11 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            program.entry_region_ref().used_captures(1, false, &mut RegionReadAnalysis::new(None))
+            program.entry_region_ref().used_captures(
+                1,
+                false,
+                &mut RegionReadAnalysis::new(None, LoweringRules::builtin()),
+            )
         };
         assert_eq!(used_captures(0), vec![false]);
         assert_eq!(used_captures(1), vec![true]);
@@ -8599,7 +8703,7 @@ mod tests {
             )
         };
         let region = callee.entry_region_ref();
-        let mut analysis = RegionReadAnalysis::new(None);
+        let mut analysis = RegionReadAnalysis::new(None, LoweringRules::builtin());
         let unread = region.unread_lifted_captures(3, &mut analysis);
         assert_eq!(unread.as_deref(), Some([true, false, true, false].as_slice()));
 
@@ -8619,7 +8723,9 @@ mod tests {
             let mut visits = Vec::new();
             program
                 .entry_region_ref()
-                .visit_atom_reads(&mut RegionReadAnalysis::new(None), |id, is_live| visits.push((id, is_live)));
+                .visit_atom_reads(&mut RegionReadAnalysis::new(None, LoweringRules::builtin()), |id, is_live| {
+                    visits.push((id, is_live))
+                });
             visits
         };
 
@@ -8679,7 +8785,7 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder]);
         let program = program.unwrap();
         let requests = |target_platform| {
-            RegionPlacementRequests::for_lowering(program.entry_region_ref(), target_platform)
+            RegionPlacementRequests::for_lowering(program.entry_region_ref(), target_platform, LoweringRules::builtin())
                 .requests()
                 .to_vec()
         };
@@ -8716,10 +8822,19 @@ mod tests {
                 }
                 let program = function.source_program().program();
                 let requested =
-                    RegionPlacementRequests::for_lowering(program.entry_region_ref(), None).requested_mesh();
+                    RegionPlacementRequests::for_lowering(program.entry_region_ref(), None, LoweringRules::builtin())
+                        .requested_mesh();
                 assert_eq!(requested.unwrap().map(|(requested, _)| requested), Some(mesh.clone()));
-                assert_eq!(program.pruned_for_lowering(None).unwrap().to_string(), program.to_string());
-                (mesh, RegionPlacementRequests::for_lowering(program.entry_region_ref(), None).requests().to_vec())
+                assert_eq!(
+                    program.pruned_for_lowering(None, LoweringRules::builtin()).unwrap().to_string(),
+                    program.to_string()
+                );
+                (
+                    mesh,
+                    RegionPlacementRequests::for_lowering(program.entry_region_ref(), None, LoweringRules::builtin())
+                        .requests()
+                        .to_vec(),
+                )
             })
             .unwrap()
             .join()
@@ -8756,9 +8871,13 @@ mod tests {
                 .unwrap()
         };
         let requests = |length, target_platform| {
-            RegionPlacementRequests::for_lowering(program(length).entry_region_ref(), target_platform)
-                .requests()
-                .to_vec()
+            RegionPlacementRequests::for_lowering(
+                program(length).entry_region_ref(),
+                target_platform,
+                LoweringRules::builtin(),
+            )
+            .requests()
+            .to_vec()
         };
         let device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![elsewhere]).unwrap();
         let placed = vec![(RequestedPlacement::Devices(device_mesh), PLACE_OPERATION_NAME)];
@@ -8787,7 +8906,7 @@ mod tests {
                 .unwrap()
         };
         let requested = |program: &FlatProgram<Session>| {
-            RegionPlacementRequests::for_lowering(program.entry_region_ref(), None)
+            RegionPlacementRequests::for_lowering(program.entry_region_ref(), None, LoweringRules::builtin())
                 .requested_mesh()
                 .map(|requested| requested.map(|(mesh, _)| mesh))
         };
