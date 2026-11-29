@@ -7,9 +7,7 @@ use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{Block, Operation as MlirOperation, Type as MlirType, Value as MlirValue, ValueRef};
 
 use crate::lowering::sharding::OpenDimensions;
-use crate::operations::constants::{
-    ArrayTypeLayoutConstraintLoweringExtension, dynamic_constructor_types, refine_dynamic_constructor_result,
-};
+use crate::operations::constants::{dynamic_constructor_types, refine_dynamic_constructor_result};
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
     PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension, lower_i64_vector, lower_index_constant,

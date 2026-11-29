@@ -1,7 +1,7 @@
 //! Lowering of [`SelectOperation`] to [StableHLO `select`](https://openxla.org/stablehlo/spec#select).
 //!
 //! StableHLO requires the condition and both branches of a `stablehlo.select` to match the output shape exactly, so
-//! [`normalize_select_inputs`] first broadcasts and converts them. The condition becomes a Boolean array of the
+//! lowering first broadcasts and converts them. The condition becomes a Boolean array of the
 //! output shape and each branch takes the output type, and an `I1` branch of a wider output type first recovers its
 //! sign. For several bounded dynamic axes, broadcasting uses physical storage and restores the logical extents. When
 //! any axis is unbounded, the broadcast takes a shape vector. Each dynamic extent comes from the input carrying it.
@@ -9,7 +9,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, DataType, SELECT_OPERATION_NAME, SelectOperation};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
+use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::normalize_elementwise_inputs;
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, ValueRefExtension};
@@ -24,13 +24,28 @@ impl LowerableOperation for SelectOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let [condition, on_true, on_false] = normalize_select_inputs(
-            input_values,
+        let block = &mut context.block();
+        let mlir_context = context.mlir_context();
+        let location = context.location();
+        check_count!("input", input_values, 3, ProgramError);
+        check_count!("input", input_types, 3, ProgramError);
+        check_count!("output", output_types, 1, ProgramError);
+        let output_type = &output_types[0];
+        let mut inputs = [input_values[0], input_values[1], input_values[2]];
+        // StableHLO stores I1 in a predicate carrier. Recover its signed value before promoting either branch.
+        for (branch, input_type) in inputs[1..].iter_mut().zip(&input_types[1..]) {
+            if input_type.data_type() == DataType::I1 && output_type.data_type() != DataType::I1 {
+                *branch = branch.widen_i1_to_i8(block, location)?;
+            }
+        }
+        let [condition, on_true, on_false] = normalize_elementwise_inputs(
+            SELECT_OPERATION_NAME,
+            inputs,
             input_types,
-            output_types,
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
+            [&output_type.clone().with_data_type(DataType::Boolean), output_type, output_type],
+            block,
+            mlir_context,
+            location,
         )?;
         let result =
             context
@@ -38,43 +53,6 @@ impl LowerableOperation for SelectOperation<ArrayType> {
                 .append_operation(stable_hlo::select(condition, on_true, on_false, context.location())?)?;
         Ok(vec![result.result(0)?.as_ref()])
     }
-}
-
-/// Normalizes the condition and both branches of a [`SelectOperation`] to the exact tensor descriptors that
-/// `stablehlo.select` requires, and returns them as `[condition, on_true, on_false]`. The condition is converted to a
-/// Boolean array of the output shape and each branch to the output type.
-fn normalize_select_inputs<'b, 'c: 'b, 't: 'c, B, L>(
-    input_values: &[ValueRef<'b, 'c, 't>],
-    input_types: &[ArrayType],
-    output_types: &[ArrayType],
-    block: &mut B,
-    mlir_context: &'c MlirContext<'t>,
-    location: L,
-) -> Result<[ValueRef<'b, 'c, 't>; 3], Error>
-where
-    B: Block<'b, 'c, 't>,
-    L: Copy + Location<'c, 't>,
-{
-    check_count!("input", input_values, 3, ProgramError);
-    check_count!("input", input_types, 3, ProgramError);
-    check_count!("output", output_types, 1, ProgramError);
-    let output_type = &output_types[0];
-    let mut inputs = [input_values[0], input_values[1], input_values[2]];
-    // StableHLO stores I1 in a predicate carrier. Recover its signed value before promoting either branch.
-    for (branch, input_type) in inputs[1..].iter_mut().zip(&input_types[1..]) {
-        if input_type.data_type() == DataType::I1 && output_type.data_type() != DataType::I1 {
-            *branch = branch.widen_i1_to_i8(block, location)?;
-        }
-    }
-    normalize_elementwise_inputs(
-        SELECT_OPERATION_NAME,
-        inputs,
-        input_types,
-        [&output_type.clone().with_data_type(DataType::Boolean), output_type, output_type],
-        block,
-        mlir_context,
-        location,
-    )
 }
 
 #[cfg(test)]

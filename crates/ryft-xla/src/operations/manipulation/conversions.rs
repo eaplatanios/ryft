@@ -13,7 +13,6 @@ use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{lower_dependency_barrier, lower_type_relationship_checks};
 use crate::operations::broadcast_scalar_like;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::constants::ArrayTypeLayoutConstraintLoweringExtension;
 use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
@@ -41,13 +40,374 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
         let output_type = output_types[0].lower(context.mlir_context(), context.location())?;
         let mut input = input_values[0];
         if self.bitcast() {
-            return Ok(vec![lower_bitcast_to_mlir(
+            let output_type = &output_types[0];
+            let block = &mut context.block();
+            let mlir_context = context.mlir_context();
+            let location = context.location();
+            let input_one_bit = matches!(input_type.data_type(), DataType::I1 | DataType::U1);
+            let output_one_bit = matches!(output_type.data_type(), DataType::I1 | DataType::U1);
+            if input_type.data_type() == output_type.data_type() || input_one_bit && output_one_bit {
+                return Ok(vec![input]);
+            }
+            // Equal-width bitcasts preserve every dimension and can operate directly on unbounded dynamic tensors.
+            // Type inference adds or removes one trailing axis for every width-changing bitcast.
+            if input_type.rank() == output_type.rank() {
+                let result = block.append_operation(stable_hlo::bitcast_convert(
+                    input,
+                    output_type.lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                return Ok(vec![result.result(0).unwrap().as_ref()]);
+            }
+            // Width-changing bitcasts need physical bounds for XLA's dynamic padding pass.
+            let physical_input_type = input_type.physical_bound_type().map_err(|error| match error {
+                Error::Lowering(LoweringError::UnsupportedOperation { .. }) => {
+                    Error::Lowering(LoweringError::UnsupportedOperation {
+                        operation: CONVERT_ELEMENT_TYPE_OPERATION_NAME.to_string(),
+                        reason: "width-changing bitcast with an unbounded dynamic dimension".to_string(),
+                    })
+                }
+                error => error,
+            })?;
+            let padding = if input_type.data_type() == DataType::F8E8M0FNU { 1.0 } else { 0.0 };
+            let carrier_input_type =
+                if input_one_bit { input_type.clone().with_data_type(DataType::Boolean) } else { input_type.clone() };
+            let physical_input = carrier_input_type.lower_padded_physical_storage(
                 input,
-                input_type,
-                &output_types[0],
-                &mut context.block(),
-                context.mlir_context(),
-                context.location(),
+                PhysicalStoragePadding::Constant(padding),
+                block,
+                mlir_context,
+                location,
+            )?;
+            let physical_output_type = output_type.physical_bound_type()?;
+            let output_tensor_type = physical_output_type.lower(mlir_context, location)?;
+            let result = if matches!(input_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
+                // XLA stores FP6 in a byte and native rank-changing bitcasts expose eight bits. Recover the six logical
+                // encoding bits explicitly before splitting them into one- or two-bit groups.
+                let bits = {
+                    // Extract the six-bit encoding through its exact F32 representation, preserving the sign of zero.
+                    let input = physical_input;
+                    let r#type = &physical_input_type;
+                    let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
+                    let integer_type = r#type.clone().with_data_type(DataType::U32);
+                    let integer_tensor_type = integer_type.lower(mlir_context, location)?;
+                    let float_type = r#type.clone().with_data_type(DataType::F32);
+                    let float_tensor_type = float_type.lower(mlir_context, location)?;
+                    // The native dependency patches the finite-only FP6 NaN predicate, making this exact widening conversion valid.
+                    let float = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
+                    let float = float.result(0).unwrap().as_ref();
+                    let bits =
+                        block.append_operation(stable_hlo::bitcast_convert(float, integer_tensor_type, location)?)?;
+                    let bits = bits.result(0).unwrap().as_ref();
+                    let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
+                    let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
+                    let exponent_shift = integer_type.lower_i64_splat(23, block, location)?;
+                    let exponent_mask = integer_type.lower_i64_splat(255, block, location)?;
+                    let mantissa_shift = integer_type.lower_i64_splat(23 - mantissa_bits, block, location)?;
+                    let mantissa_mask = integer_type.lower_i64_splat((1 << mantissa_bits) - 1, block, location)?;
+                    let bias_offset = integer_type.lower_i64_splat(127 - bias, block, location)?;
+                    let smallest_normal_exponent = integer_type.lower_i64_splat(128 - bias, block, location)?;
+                    let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
+                    let sign = block.append_operation(stable_hlo::shift_right_logical(bits, sign_shift, location)?)?;
+                    let sign = sign.result(0).unwrap().as_ref();
+                    let sign = block.append_operation(stable_hlo::and(sign, sign_mask, location)?)?;
+                    let sign = sign.result(0).unwrap().as_ref();
+                    let exponent =
+                        block.append_operation(stable_hlo::shift_right_logical(bits, exponent_shift, location)?)?;
+                    let exponent = exponent.result(0).unwrap().as_ref();
+                    let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
+                    let exponent = exponent.result(0).unwrap().as_ref();
+                    let mantissa =
+                        block.append_operation(stable_hlo::shift_right_logical(bits, mantissa_shift, location)?)?;
+                    let mantissa = mantissa.result(0).unwrap().as_ref();
+                    let mantissa = block.append_operation(stable_hlo::and(mantissa, mantissa_mask, location)?)?;
+                    let mantissa = mantissa.result(0).unwrap().as_ref();
+                    let biased = block.append_operation(stable_hlo::subtract(exponent, bias_offset, location)?)?;
+                    let biased = biased.result(0).unwrap().as_ref();
+                    let biased = block.append_operation(stable_hlo::shift_left(biased, encoding_shift, location)?)?;
+                    let biased = biased.result(0).unwrap().as_ref();
+                    let normal = block.append_operation(stable_hlo::or(biased, mantissa, location)?)?;
+                    let normal = normal.result(0).unwrap().as_ref();
+                    let scale =
+                        float_type.lower_f64_splat(2.0f64.powi((bias + mantissa_bits - 1) as i32), block, location)?;
+                    let magnitude = block.append_operation(stable_hlo::abs(float, location)?)?;
+                    let magnitude = magnitude.result(0).unwrap().as_ref();
+                    let scaled = block.append_operation(stable_hlo::multiply(magnitude, scale, location)?)?;
+                    let scaled = scaled.result(0).unwrap().as_ref();
+                    let subnormal =
+                        block.append_operation(stable_hlo::convert(scaled, integer_tensor_type, location)?)?;
+                    let subnormal = subnormal.result(0).unwrap().as_ref();
+                    let is_subnormal = block.append_operation(stable_hlo::compare(
+                        exponent,
+                        smallest_normal_exponent,
+                        stable_hlo::ComparisonDirection::LessThan,
+                        stable_hlo::ComparisonType::Unsigned,
+                        location,
+                    )?)?;
+                    let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
+                    let encoding =
+                        block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
+                    let encoding = encoding.result(0).unwrap().as_ref();
+                    let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
+                    let encoding = encoding.result(0).unwrap().as_ref();
+                    let result = block.append_operation(stable_hlo::convert(
+                        encoding,
+                        r#type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
+                        location,
+                    )?)?;
+                    let result = result.result(0).unwrap().as_ref();
+                    result
+                };
+                let group_width = if output_one_bit { 1 } else { 2 };
+                let expanded_type = physical_output_type.clone().with_data_type(DataType::U8);
+                let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
+                let expanded = block.append_operation(stable_hlo::broadcast(
+                    bits,
+                    expanded_tensor_type,
+                    &(0..input_type.rank()).collect::<Vec<_>>(),
+                    location,
+                )?)?;
+                let offsets = block.append_operation(stable_hlo::iota(
+                    expanded_tensor_type,
+                    output_type.rank() - 1,
+                    location,
+                )?)?;
+                let width = expanded_type.lower_i64_splat(group_width, block, location)?;
+                let offsets = block.append_operation(stable_hlo::multiply(
+                    offsets.result(0).unwrap().as_ref(),
+                    width,
+                    location,
+                )?)?;
+                let shifted = block.append_operation(stable_hlo::shift_right_logical(
+                    expanded.result(0).unwrap().as_ref(),
+                    offsets.result(0).unwrap().as_ref(),
+                    location,
+                )?)?;
+                let mask = expanded_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
+                let groups =
+                    block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), mask, location)?)?;
+                let result = block.append_operation(stable_hlo::convert(
+                    groups.result(0).unwrap().as_ref(),
+                    output_tensor_type,
+                    location,
+                )?)?;
+                result.result(0).unwrap().as_ref()
+            } else if matches!(output_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
+                let group_width = if input_one_bit { 1 } else { 2 };
+                let groups_type = physical_input_type.clone().with_data_type(DataType::U8);
+                let groups_tensor_type = groups_type.lower(mlir_context, location)?;
+                let groups =
+                    block.append_operation(stable_hlo::convert(physical_input, groups_tensor_type, location)?)?;
+                let mask = groups_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
+                let groups =
+                    block.append_operation(stable_hlo::and(groups.result(0).unwrap().as_ref(), mask, location)?)?;
+                let offsets =
+                    block.append_operation(stable_hlo::iota(groups_tensor_type, input_type.rank() - 1, location)?)?;
+                let width = groups_type.lower_i64_splat(group_width, block, location)?;
+                let offsets = block.append_operation(stable_hlo::multiply(
+                    offsets.result(0).unwrap().as_ref(),
+                    width,
+                    location,
+                )?)?;
+                let shifted = block.append_operation(stable_hlo::shift_left(
+                    groups.result(0).unwrap().as_ref(),
+                    offsets.result(0).unwrap().as_ref(),
+                    location,
+                )?)?;
+                let bits = ReductionKind::Sum.lower(
+                    &[input_type.rank() - 1],
+                    shifted.result(0).unwrap().as_ref(),
+                    &physical_output_type.clone().with_data_type(DataType::U8),
+                    FloatExtremumForm::TotalOrder,
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                // Decode six packed bits into an exactly representable F32 value before converting to FP6.
+                let input = bits;
+                let r#type = &physical_output_type;
+                let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
+                let integer_type = r#type.clone().with_data_type(DataType::U32);
+                let integer_tensor_type = integer_type.lower(mlir_context, location)?;
+                let float_type = r#type.clone().with_data_type(DataType::F32);
+                let float_tensor_type = float_type.lower(mlir_context, location)?;
+                let bits = block.append_operation(stable_hlo::convert(input, integer_tensor_type, location)?)?;
+                let bits = bits.result(0).unwrap().as_ref();
+                let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
+                let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
+                let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
+                let exponent_mask = integer_type.lower_i64_splat((1 << (5 - mantissa_bits)) - 1, block, location)?;
+                let mantissa_mask = integer_type.lower_i64_splat((1 << mantissa_bits) - 1, block, location)?;
+                let bias_offset = integer_type.lower_i64_splat(127 - bias, block, location)?;
+                let exponent_shift = integer_type.lower_i64_splat(23, block, location)?;
+                let mantissa_shift = integer_type.lower_i64_splat(23 - mantissa_bits, block, location)?;
+                let zero = integer_type.lower_i64_splat(0, block, location)?;
+                let sign = block.append_operation(stable_hlo::and(bits, sign_mask, location)?)?;
+                let sign = sign.result(0).unwrap().as_ref();
+                let sign = block.append_operation(stable_hlo::shift_left(sign, sign_shift, location)?)?;
+                let sign = sign.result(0).unwrap().as_ref();
+                let exponent =
+                    block.append_operation(stable_hlo::shift_right_logical(bits, encoding_shift, location)?)?;
+                let exponent = exponent.result(0).unwrap().as_ref();
+                let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
+                let exponent = exponent.result(0).unwrap().as_ref();
+                let mantissa = block.append_operation(stable_hlo::and(bits, mantissa_mask, location)?)?;
+                let mantissa = mantissa.result(0).unwrap().as_ref();
+                let biased = block.append_operation(stable_hlo::add(exponent, bias_offset, location)?)?;
+                let biased = biased.result(0).unwrap().as_ref();
+                let biased = block.append_operation(stable_hlo::shift_left(biased, exponent_shift, location)?)?;
+                let biased = biased.result(0).unwrap().as_ref();
+                let normal_mantissa =
+                    block.append_operation(stable_hlo::shift_left(mantissa, mantissa_shift, location)?)?;
+                let normal_mantissa = normal_mantissa.result(0).unwrap().as_ref();
+                let normal = block.append_operation(stable_hlo::or(biased, normal_mantissa, location)?)?;
+                let normal = normal.result(0).unwrap().as_ref();
+                let scale =
+                    float_type.lower_f64_splat(2.0f64.powi((1 - bias - mantissa_bits) as i32), block, location)?;
+                let subnormal = block.append_operation(stable_hlo::convert(mantissa, float_tensor_type, location)?)?;
+                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let subnormal = block.append_operation(stable_hlo::multiply(subnormal, scale, location)?)?;
+                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let subnormal =
+                    block.append_operation(stable_hlo::bitcast_convert(subnormal, integer_tensor_type, location)?)?;
+                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let is_subnormal = block.append_operation(stable_hlo::compare(
+                    exponent,
+                    zero,
+                    stable_hlo::ComparisonDirection::Equal,
+                    stable_hlo::ComparisonType::Unsigned,
+                    location,
+                )?)?;
+                let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
+                let encoding =
+                    block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
+                let encoding = encoding.result(0).unwrap().as_ref();
+                let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
+                let encoding = encoding.result(0).unwrap().as_ref();
+                let float =
+                    block.append_operation(stable_hlo::bitcast_convert(encoding, float_tensor_type, location)?)?;
+                let float = float.result(0).unwrap().as_ref();
+                let result = block.append_operation(stable_hlo::convert(
+                    float,
+                    r#type.lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                let result = result.result(0).unwrap().as_ref();
+                result
+            } else if output_one_bit {
+                // Split into two-bit groups first, because every supported numeric encoding wider than one bit has an even
+                // width, including six-bit floats. Expanding each group to two predicates avoids treating each predicate as
+                // eight bits.
+                let mut shape = physical_output_type.static_dimensions().unwrap();
+                let width = shape.pop().unwrap();
+                if width > 2 {
+                    shape.push(width / 2);
+                }
+                let groups_type =
+                    ArrayType::new(DataType::U2, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
+                let groups = block.append_operation(stable_hlo::bitcast_convert(
+                    physical_input,
+                    groups_type.lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                let groups = block.append_operation(stable_hlo::convert(
+                    groups.result(0).unwrap().as_ref(),
+                    groups_type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                let group_rank = shape.len();
+                shape.push(2);
+                let expanded_type =
+                    ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
+                let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
+                let expanded = block.append_operation(stable_hlo::broadcast(
+                    groups.result(0).unwrap().as_ref(),
+                    expanded_tensor_type,
+                    &(0..group_rank).collect::<Vec<_>>(),
+                    location,
+                )?)?;
+                let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, group_rank, location)?)?;
+                let shifted = block.append_operation(stable_hlo::shift_right_logical(
+                    expanded.result(0).unwrap().as_ref(),
+                    offsets.result(0).unwrap().as_ref(),
+                    location,
+                )?)?;
+                let one = expanded_type.lower_i64_splat(1, block, location)?;
+                let bits =
+                    block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), one, location)?)?;
+                let bits = block.append_operation(stable_hlo::convert(
+                    bits.result(0).unwrap().as_ref(),
+                    expanded_type.with_data_type(DataType::Boolean).lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                let result = block.append_operation(stable_hlo::reshape(
+                    bits.result(0).unwrap().as_ref(),
+                    &physical_output_type.static_dimensions().unwrap(),
+                    location,
+                )?)?;
+                result.result(0).unwrap().as_ref()
+            } else if input_one_bit {
+                // Pack neighboring predicates into two-bit groups with disjoint shifts, so their sum is their bitwise union.
+                let mut shape = physical_input_type.static_dimensions().unwrap();
+                let width = shape.pop().unwrap();
+                if width > 2 {
+                    shape.push(width / 2);
+                }
+                shape.push(2);
+                let reshaped = block.append_operation(stable_hlo::reshape(physical_input, &shape, location)?)?;
+                let expanded_type =
+                    ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
+                let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
+                let expanded = block.append_operation(stable_hlo::convert(
+                    reshaped.result(0).unwrap().as_ref(),
+                    expanded_tensor_type,
+                    location,
+                )?)?;
+                let bit_axis = shape.len() - 1;
+                let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, bit_axis, location)?)?;
+                let shifted = block.append_operation(stable_hlo::shift_left(
+                    expanded.result(0).unwrap().as_ref(),
+                    offsets.result(0).unwrap().as_ref(),
+                    location,
+                )?)?;
+                shape.pop();
+                let groups_type =
+                    ArrayType::new(DataType::U8, Shape::new(shape.into_iter().map(Dimension::Static).collect()));
+                let groups = ReductionKind::Sum.lower(
+                    &[bit_axis],
+                    shifted.result(0).unwrap().as_ref(),
+                    &groups_type,
+                    FloatExtremumForm::TotalOrder,
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                let groups = block.append_operation(stable_hlo::convert(
+                    groups,
+                    groups_type.with_data_type(DataType::U2).lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                let result = block.append_operation(stable_hlo::bitcast_convert(
+                    groups.result(0).unwrap().as_ref(),
+                    output_tensor_type,
+                    location,
+                )?)?;
+                result.result(0).unwrap().as_ref()
+            } else {
+                let result = block.append_operation(stable_hlo::bitcast_convert(
+                    physical_input,
+                    output_tensor_type,
+                    location,
+                )?)?;
+                result.result(0).unwrap().as_ref()
+            };
+            let sources = (0..output_type.rank()).map(|axis| (input, axis)).collect::<Vec<_>>();
+            return Ok(vec![output_type.restore_dynamic_dimensions(
+                result,
+                &sources,
+                block,
+                mlir_context,
+                location,
             )?]);
         }
 
@@ -406,18 +766,6 @@ trait CastOperationLoweringExtension<T> {
         input_types: &[T],
         output_types: &[T],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-
-    /// Lowers the runtime check of a [checked](CastOperation::is_checked) cast whose inputs are `input_values` of the
-    /// `input_types` (i.e., the value followed by the witnesses). The check requires that the value at the cast's
-    /// output type and the witnesses at their declared types satisfy their shared identity relationships. The source
-    /// and output declarations observe the same first input, preserving its original nominal bindings. Unchecked casts
-    /// emit nothing.
-    fn lower_check<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[T],
-    ) -> Result<(), Error>;
 }
 
 impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperation<T> {
@@ -440,91 +788,69 @@ impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperati
         // check is emitted, so the dependency barrier follows the mode rather than the emitted check. Binding
         // normalizes proven casts to unchecked ones, so this only affects casts staged directly through a program
         // builder.
-        self.lower_check(lowering_context, input_values, input_types)?;
+        if self.is_checked() && T::infer_cast_output_type(self, input_types).map_err(ProgramError::from)?.1.is_none() {
+            // Check the source and output declarations against the same first input to preserve its nominal bindings.
+            let declared_types = std::iter::once(self.output_type())
+                .chain(self.input_types())
+                .cloned()
+                .map(Into::into)
+                .collect::<Vec<_>>();
+            let values = std::iter::once(input_values[0]).chain(input_values.iter().copied()).collect::<Vec<_>>();
+            let actual_types = std::iter::once(input_types[0].clone())
+                .chain(input_types.iter().cloned())
+                .map(Into::into)
+                .collect::<Vec<_>>();
+            let (mut block, context, location) =
+                (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+            lower_type_relationship_checks(
+                CAST_OPERATION_NAME,
+                &format!("in `{CAST_OPERATION_NAME}`"),
+                &declared_types,
+                &values,
+                &actual_types,
+                lowering_context.effect_tokens_mut(),
+                &mut block,
+                context,
+                location,
+            )?;
+        }
         let values = lower_dependency_barrier(
             input_values,
             if self.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None },
             &mut lowering_context.block(),
             lowering_context.location(),
         )?;
-        Ok(vec![lower_cast(
-            lowering_context,
-            values[0],
-            &input_types[0].clone().into(),
-            &output_types[0].clone().into(),
-        )?])
-    }
-
-    fn lower_check<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[T],
-    ) -> Result<(), Error> {
-        if !self.is_checked() || T::infer_cast_output_type(self, input_types).map_err(ProgramError::from)?.1.is_some() {
-            return Ok(());
-        }
-        let declared_types = std::iter::once(self.output_type())
-            .chain(self.input_types())
-            .cloned()
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        let values = std::iter::once(input_values[0]).chain(input_values.iter().copied()).collect::<Vec<_>>();
-        let actual_types = std::iter::once(input_types[0].clone())
-            .chain(input_types.iter().cloned())
-            .map(Into::into)
-            .collect::<Vec<_>>();
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
-        lower_type_relationship_checks(
-            CAST_OPERATION_NAME,
-            &format!("in `{CAST_OPERATION_NAME}`"),
-            &declared_types,
-            &values,
-            &actual_types,
-            lowering_context.effect_tokens_mut(),
-            &mut block,
-            context,
-            location,
-        )
-        .map(|_| ())
-    }
-}
-
-/// Converts a cast's shape and enforces its requested physical layout and explicit sharding.
-fn lower_cast<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-    value: ValueRef<'b, 'c, 't>,
-    input_type: &Type,
-    output_type: &Type,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let value = input_type.lower_cast_shape(
-        value,
-        output_type,
-        &mut lowering_context.block(),
-        lowering_context.mlir_context(),
-        lowering_context.location(),
-    )?;
-    let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
-        return Ok(value);
-    };
-    let mut result = value;
-    if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
-        // An input that already declares the requested layout was constrained by its producer.
-        result = output_type.lower_layout_conversion(lowering_context, value)?;
-    }
-    if let Some(sharding) = output_type.sharding()
-        && cast_changes_explicit_placement(input_type, output_type)
-    {
-        result = lowering_context.lower_sharding_constraint(
-            sharding,
-            result,
-            OpenDimensions::All,
+        let value = values[0];
+        let input_type = &input_types[0].clone().into();
+        let output_type = &output_types[0].clone().into();
+        let value = input_type.lower_cast_shape(
+            value,
+            output_type,
             &mut lowering_context.block(),
+            lowering_context.mlir_context(),
             lowering_context.location(),
         )?;
+        let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
+            return Ok(vec![value]);
+        };
+        let mut result = value;
+        if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
+            // An input that already declares the requested layout was constrained by its producer.
+            result = output_type.lower_layout_conversion(lowering_context, value)?;
+        }
+        if let Some(sharding) = output_type.sharding()
+            && cast_changes_explicit_placement(input_type, output_type)
+        {
+            result = lowering_context.lower_sharding_constraint(
+                sharding,
+                result,
+                OpenDimensions::All,
+                &mut lowering_context.block(),
+                lowering_context.location(),
+            )?;
+        }
+        Ok(vec![result])
     }
-    Ok(result)
 }
 
 /// Returns whether a cast from `input_type` to `output_type` changes the placement that the type system tracks over
@@ -774,359 +1100,6 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     // power of two is nevertheless already the correct result for both destination formats, far from a midpoint.
     let result = block.append_operation(stable_hlo::bitcast_convert(rounded, float_type, location)?)?;
     Ok(result.result(0)?.as_ref())
-}
-
-/// Reinterprets physical encoding bits, including logical one-bit integers whose XLA predicate carrier occupies a
-/// full byte. Dynamic prefix extents are restored after operating on fixed physical bounds because XLA's padding
-/// pass does not support width-changing bitcasts of dynamic tensors.
-fn lower_bitcast_to_mlir<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    input_type: &ArrayType,
-    output_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let input_one_bit = matches!(input_type.data_type(), DataType::I1 | DataType::U1);
-    let output_one_bit = matches!(output_type.data_type(), DataType::I1 | DataType::U1);
-    if input_type.data_type() == output_type.data_type() || input_one_bit && output_one_bit {
-        return Ok(input);
-    }
-    // Equal-width bitcasts preserve every dimension and can operate directly on unbounded dynamic tensors.
-    // Type inference adds or removes one trailing axis for every width-changing bitcast.
-    if input_type.rank() == output_type.rank() {
-        let result = block.append_operation(stable_hlo::bitcast_convert(
-            input,
-            output_type.lower(mlir_context, location)?,
-            location,
-        )?)?;
-        return Ok(result.result(0).unwrap().as_ref());
-    }
-    // Width-changing bitcasts need physical bounds for XLA's dynamic padding pass.
-    let physical_input_type = input_type.physical_bound_type().map_err(|error| match error {
-        Error::Lowering(LoweringError::UnsupportedOperation { .. }) => {
-            Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CONVERT_ELEMENT_TYPE_OPERATION_NAME.to_string(),
-                reason: "width-changing bitcast with an unbounded dynamic dimension".to_string(),
-            })
-        }
-        error => error,
-    })?;
-    let padding = if input_type.data_type() == DataType::F8E8M0FNU { 1.0 } else { 0.0 };
-    let carrier_input_type =
-        if input_one_bit { input_type.clone().with_data_type(DataType::Boolean) } else { input_type.clone() };
-    let physical_input = carrier_input_type.lower_padded_physical_storage(
-        input,
-        PhysicalStoragePadding::Constant(padding),
-        block,
-        mlir_context,
-        location,
-    )?;
-    let physical_output_type = output_type.physical_bound_type()?;
-    let output_tensor_type = physical_output_type.lower(mlir_context, location)?;
-    let result = if matches!(input_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
-        // XLA stores FP6 in a byte and native rank-changing bitcasts expose eight bits. Recover the six logical
-        // encoding bits explicitly before splitting them into one- or two-bit groups.
-        let bits = lower_fp6_to_bits(physical_input, &physical_input_type, block, mlir_context, location)?;
-        let group_width = if output_one_bit { 1 } else { 2 };
-        let expanded_type = physical_output_type.clone().with_data_type(DataType::U8);
-        let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
-        let expanded = block.append_operation(stable_hlo::broadcast(
-            bits,
-            expanded_tensor_type,
-            &(0..input_type.rank()).collect::<Vec<_>>(),
-            location,
-        )?)?;
-        let offsets =
-            block.append_operation(stable_hlo::iota(expanded_tensor_type, output_type.rank() - 1, location)?)?;
-        let width = expanded_type.lower_i64_splat(group_width, block, location)?;
-        let offsets =
-            block.append_operation(stable_hlo::multiply(offsets.result(0).unwrap().as_ref(), width, location)?)?;
-        let shifted = block.append_operation(stable_hlo::shift_right_logical(
-            expanded.result(0).unwrap().as_ref(),
-            offsets.result(0).unwrap().as_ref(),
-            location,
-        )?)?;
-        let mask = expanded_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
-        let groups = block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), mask, location)?)?;
-        let result = block.append_operation(stable_hlo::convert(
-            groups.result(0).unwrap().as_ref(),
-            output_tensor_type,
-            location,
-        )?)?;
-        result.result(0).unwrap().as_ref()
-    } else if matches!(output_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
-        let group_width = if input_one_bit { 1 } else { 2 };
-        let groups_type = physical_input_type.clone().with_data_type(DataType::U8);
-        let groups_tensor_type = groups_type.lower(mlir_context, location)?;
-        let groups = block.append_operation(stable_hlo::convert(physical_input, groups_tensor_type, location)?)?;
-        let mask = groups_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
-        let groups = block.append_operation(stable_hlo::and(groups.result(0).unwrap().as_ref(), mask, location)?)?;
-        let offsets = block.append_operation(stable_hlo::iota(groups_tensor_type, input_type.rank() - 1, location)?)?;
-        let width = groups_type.lower_i64_splat(group_width, block, location)?;
-        let offsets =
-            block.append_operation(stable_hlo::multiply(offsets.result(0).unwrap().as_ref(), width, location)?)?;
-        let shifted = block.append_operation(stable_hlo::shift_left(
-            groups.result(0).unwrap().as_ref(),
-            offsets.result(0).unwrap().as_ref(),
-            location,
-        )?)?;
-        let bits = ReductionKind::Sum.lower(
-            &[input_type.rank() - 1],
-            shifted.result(0).unwrap().as_ref(),
-            &physical_output_type.clone().with_data_type(DataType::U8),
-            FloatExtremumForm::TotalOrder,
-            block,
-            mlir_context,
-            location,
-        )?;
-        lower_bits_to_fp6(bits, &physical_output_type, block, mlir_context, location)?
-    } else if output_one_bit {
-        // Split into two-bit groups first, because every supported numeric encoding wider than one bit has an even
-        // width, including six-bit floats. Expanding each group to two predicates avoids treating each predicate as
-        // eight bits.
-        let mut shape = physical_output_type.static_dimensions().unwrap();
-        let width = shape.pop().unwrap();
-        if width > 2 {
-            shape.push(width / 2);
-        }
-        let groups_type =
-            ArrayType::new(DataType::U2, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
-        let groups = block.append_operation(stable_hlo::bitcast_convert(
-            physical_input,
-            groups_type.lower(mlir_context, location)?,
-            location,
-        )?)?;
-        let groups = block.append_operation(stable_hlo::convert(
-            groups.result(0).unwrap().as_ref(),
-            groups_type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
-            location,
-        )?)?;
-        let group_rank = shape.len();
-        shape.push(2);
-        let expanded_type =
-            ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
-        let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
-        let expanded = block.append_operation(stable_hlo::broadcast(
-            groups.result(0).unwrap().as_ref(),
-            expanded_tensor_type,
-            &(0..group_rank).collect::<Vec<_>>(),
-            location,
-        )?)?;
-        let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, group_rank, location)?)?;
-        let shifted = block.append_operation(stable_hlo::shift_right_logical(
-            expanded.result(0).unwrap().as_ref(),
-            offsets.result(0).unwrap().as_ref(),
-            location,
-        )?)?;
-        let one = expanded_type.lower_i64_splat(1, block, location)?;
-        let bits = block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), one, location)?)?;
-        let bits = block.append_operation(stable_hlo::convert(
-            bits.result(0).unwrap().as_ref(),
-            expanded_type.with_data_type(DataType::Boolean).lower(mlir_context, location)?,
-            location,
-        )?)?;
-        let result = block.append_operation(stable_hlo::reshape(
-            bits.result(0).unwrap().as_ref(),
-            &physical_output_type.static_dimensions().unwrap(),
-            location,
-        )?)?;
-        result.result(0).unwrap().as_ref()
-    } else if input_one_bit {
-        // Pack neighboring predicates into two-bit groups with disjoint shifts, so their sum is their bitwise union.
-        let mut shape = physical_input_type.static_dimensions().unwrap();
-        let width = shape.pop().unwrap();
-        if width > 2 {
-            shape.push(width / 2);
-        }
-        shape.push(2);
-        let reshaped = block.append_operation(stable_hlo::reshape(physical_input, &shape, location)?)?;
-        let expanded_type =
-            ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
-        let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
-        let expanded = block.append_operation(stable_hlo::convert(
-            reshaped.result(0).unwrap().as_ref(),
-            expanded_tensor_type,
-            location,
-        )?)?;
-        let bit_axis = shape.len() - 1;
-        let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, bit_axis, location)?)?;
-        let shifted = block.append_operation(stable_hlo::shift_left(
-            expanded.result(0).unwrap().as_ref(),
-            offsets.result(0).unwrap().as_ref(),
-            location,
-        )?)?;
-        shape.pop();
-        let groups_type = ArrayType::new(DataType::U8, Shape::new(shape.into_iter().map(Dimension::Static).collect()));
-        let groups = ReductionKind::Sum.lower(
-            &[bit_axis],
-            shifted.result(0).unwrap().as_ref(),
-            &groups_type,
-            FloatExtremumForm::TotalOrder,
-            block,
-            mlir_context,
-            location,
-        )?;
-        let groups = block.append_operation(stable_hlo::convert(
-            groups,
-            groups_type.with_data_type(DataType::U2).lower(mlir_context, location)?,
-            location,
-        )?)?;
-        let result = block.append_operation(stable_hlo::bitcast_convert(
-            groups.result(0).unwrap().as_ref(),
-            output_tensor_type,
-            location,
-        )?)?;
-        result.result(0).unwrap().as_ref()
-    } else {
-        let result =
-            block.append_operation(stable_hlo::bitcast_convert(physical_input, output_tensor_type, location)?)?;
-        result.result(0).unwrap().as_ref()
-    };
-    let sources = (0..output_type.rank()).map(|axis| (input, axis)).collect::<Vec<_>>();
-    output_type.restore_dynamic_dimensions(result, &sources, block, mlir_context, location)
-}
-
-/// Extracts a finite FP6 encoding through its exact `f32` representation, preserving the sign of zero.
-fn lower_fp6_to_bits<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    r#type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
-    let integer_type = r#type.clone().with_data_type(DataType::U32);
-    let integer_tensor_type = integer_type.lower(mlir_context, location)?;
-    let float_type = r#type.clone().with_data_type(DataType::F32);
-    let float_tensor_type = float_type.lower(mlir_context, location)?;
-    // The native dependency patches the finite-only FP6 NaN predicate, making this exact widening conversion valid.
-    let float = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
-    let float = float.result(0).unwrap().as_ref();
-    let bits = block.append_operation(stable_hlo::bitcast_convert(float, integer_tensor_type, location)?)?;
-    let bits = bits.result(0).unwrap().as_ref();
-    let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
-    let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
-    let exponent_shift = integer_type.lower_i64_splat(23, block, location)?;
-    let exponent_mask = integer_type.lower_i64_splat(255, block, location)?;
-    let mantissa_shift = integer_type.lower_i64_splat(23 - mantissa_bits, block, location)?;
-    let mantissa_mask = integer_type.lower_i64_splat((1 << mantissa_bits) - 1, block, location)?;
-    let bias_offset = integer_type.lower_i64_splat(127 - bias, block, location)?;
-    let smallest_normal_exponent = integer_type.lower_i64_splat(128 - bias, block, location)?;
-    let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
-    let sign = block.append_operation(stable_hlo::shift_right_logical(bits, sign_shift, location)?)?;
-    let sign = sign.result(0).unwrap().as_ref();
-    let sign = block.append_operation(stable_hlo::and(sign, sign_mask, location)?)?;
-    let sign = sign.result(0).unwrap().as_ref();
-    let exponent = block.append_operation(stable_hlo::shift_right_logical(bits, exponent_shift, location)?)?;
-    let exponent = exponent.result(0).unwrap().as_ref();
-    let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
-    let exponent = exponent.result(0).unwrap().as_ref();
-    let mantissa = block.append_operation(stable_hlo::shift_right_logical(bits, mantissa_shift, location)?)?;
-    let mantissa = mantissa.result(0).unwrap().as_ref();
-    let mantissa = block.append_operation(stable_hlo::and(mantissa, mantissa_mask, location)?)?;
-    let mantissa = mantissa.result(0).unwrap().as_ref();
-    let biased = block.append_operation(stable_hlo::subtract(exponent, bias_offset, location)?)?;
-    let biased = biased.result(0).unwrap().as_ref();
-    let biased = block.append_operation(stable_hlo::shift_left(biased, encoding_shift, location)?)?;
-    let biased = biased.result(0).unwrap().as_ref();
-    let normal = block.append_operation(stable_hlo::or(biased, mantissa, location)?)?;
-    let normal = normal.result(0).unwrap().as_ref();
-    let scale = float_type.lower_f64_splat(2.0f64.powi((bias + mantissa_bits - 1) as i32), block, location)?;
-    let magnitude = block.append_operation(stable_hlo::abs(float, location)?)?;
-    let magnitude = magnitude.result(0).unwrap().as_ref();
-    let scaled = block.append_operation(stable_hlo::multiply(magnitude, scale, location)?)?;
-    let scaled = scaled.result(0).unwrap().as_ref();
-    let subnormal = block.append_operation(stable_hlo::convert(scaled, integer_tensor_type, location)?)?;
-    let subnormal = subnormal.result(0).unwrap().as_ref();
-    let is_subnormal = block.append_operation(stable_hlo::compare(
-        exponent,
-        smallest_normal_exponent,
-        stable_hlo::ComparisonDirection::LessThan,
-        stable_hlo::ComparisonType::Unsigned,
-        location,
-    )?)?;
-    let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
-    let encoding = block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
-    let encoding = encoding.result(0).unwrap().as_ref();
-    let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
-    let encoding = encoding.result(0).unwrap().as_ref();
-    let result = block.append_operation(stable_hlo::convert(
-        encoding,
-        r#type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
-        location,
-    )?)?;
-    let result = result.result(0).unwrap().as_ref();
-    Ok(result)
-}
-
-/// Decodes six packed logical bits into an exactly representable `f32` value before constructing the FP6 result.
-fn lower_bits_to_fp6<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    r#type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
-    let integer_type = r#type.clone().with_data_type(DataType::U32);
-    let integer_tensor_type = integer_type.lower(mlir_context, location)?;
-    let float_type = r#type.clone().with_data_type(DataType::F32);
-    let float_tensor_type = float_type.lower(mlir_context, location)?;
-    let bits = block.append_operation(stable_hlo::convert(input, integer_tensor_type, location)?)?;
-    let bits = bits.result(0).unwrap().as_ref();
-    let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
-    let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
-    let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
-    let exponent_mask = integer_type.lower_i64_splat((1 << (5 - mantissa_bits)) - 1, block, location)?;
-    let mantissa_mask = integer_type.lower_i64_splat((1 << mantissa_bits) - 1, block, location)?;
-    let bias_offset = integer_type.lower_i64_splat(127 - bias, block, location)?;
-    let exponent_shift = integer_type.lower_i64_splat(23, block, location)?;
-    let mantissa_shift = integer_type.lower_i64_splat(23 - mantissa_bits, block, location)?;
-    let zero = integer_type.lower_i64_splat(0, block, location)?;
-    let sign = block.append_operation(stable_hlo::and(bits, sign_mask, location)?)?;
-    let sign = sign.result(0).unwrap().as_ref();
-    let sign = block.append_operation(stable_hlo::shift_left(sign, sign_shift, location)?)?;
-    let sign = sign.result(0).unwrap().as_ref();
-    let exponent = block.append_operation(stable_hlo::shift_right_logical(bits, encoding_shift, location)?)?;
-    let exponent = exponent.result(0).unwrap().as_ref();
-    let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
-    let exponent = exponent.result(0).unwrap().as_ref();
-    let mantissa = block.append_operation(stable_hlo::and(bits, mantissa_mask, location)?)?;
-    let mantissa = mantissa.result(0).unwrap().as_ref();
-    let biased = block.append_operation(stable_hlo::add(exponent, bias_offset, location)?)?;
-    let biased = biased.result(0).unwrap().as_ref();
-    let biased = block.append_operation(stable_hlo::shift_left(biased, exponent_shift, location)?)?;
-    let biased = biased.result(0).unwrap().as_ref();
-    let normal_mantissa = block.append_operation(stable_hlo::shift_left(mantissa, mantissa_shift, location)?)?;
-    let normal_mantissa = normal_mantissa.result(0).unwrap().as_ref();
-    let normal = block.append_operation(stable_hlo::or(biased, normal_mantissa, location)?)?;
-    let normal = normal.result(0).unwrap().as_ref();
-    let scale = float_type.lower_f64_splat(2.0f64.powi((1 - bias - mantissa_bits) as i32), block, location)?;
-    let subnormal = block.append_operation(stable_hlo::convert(mantissa, float_tensor_type, location)?)?;
-    let subnormal = subnormal.result(0).unwrap().as_ref();
-    let subnormal = block.append_operation(stable_hlo::multiply(subnormal, scale, location)?)?;
-    let subnormal = subnormal.result(0).unwrap().as_ref();
-    let subnormal = block.append_operation(stable_hlo::bitcast_convert(subnormal, integer_tensor_type, location)?)?;
-    let subnormal = subnormal.result(0).unwrap().as_ref();
-    let is_subnormal = block.append_operation(stable_hlo::compare(
-        exponent,
-        zero,
-        stable_hlo::ComparisonDirection::Equal,
-        stable_hlo::ComparisonType::Unsigned,
-        location,
-    )?)?;
-    let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
-    let encoding = block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
-    let encoding = encoding.result(0).unwrap().as_ref();
-    let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
-    let encoding = encoding.result(0).unwrap().as_ref();
-    let float = block.append_operation(stable_hlo::bitcast_convert(encoding, float_tensor_type, location)?)?;
-    let float = float.result(0).unwrap().as_ref();
-    let result =
-        block.append_operation(stable_hlo::convert(float, r#type.lower(mlir_context, location)?, location)?)?;
-    let result = result.result(0).unwrap().as_ref();
-    Ok(result)
 }
 
 #[cfg(test)]

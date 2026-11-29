@@ -8,8 +8,7 @@ use ryft_core::{
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
 use ryft_mlir::{
-    Attribute, Block, BlockRef, LocationRef, Operation as MlirOperation, StringRef, Type as MlirType,
-    Value as MlirValue, ValueRef,
+    Attribute, Block, Operation as MlirOperation, StringRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
 use crate::lowering::NamedCompositionKey;
@@ -117,7 +116,36 @@ impl LowerableOperation for ScaledDotOperation {
         check_count!("input", input_values, expected_input_count, ProgramError);
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, 1, ProgramError);
-        let input_values = &lower_scaled_dot_input_barrier(input_values, input_types, block, location)?;
+        // Keep conversions to narrow floating-point inputs visible to XLA. The portable decomposition converts
+        // these inputs to BF16, and folding both conversions into one would erase quantization before contraction.
+        let narrow = input_types
+            .iter()
+            .map(|r#type| r#type.data_type().is_floating_point() && r#type.data_type().bit_width() <= 8)
+            .collect::<Vec<_>>();
+        let barrier_inputs = input_values
+            .iter()
+            .zip(&narrow)
+            .filter(|(_, narrow)| **narrow)
+            .map(|(value, _)| *value)
+            .collect::<Vec<_>>();
+        let input_values = &if barrier_inputs.is_empty() {
+            input_values.to_vec()
+        } else {
+            let barrier =
+                block.append_operation(stable_hlo::optimization_barrier(barrier_inputs.as_slice(), location)?)?;
+            let mut barrier_index = 0;
+            input_values
+                .iter()
+                .zip(narrow)
+                .map(|(value, narrow)| {
+                    if !narrow {
+                        return *value;
+                    }
+                    barrier_index += 1;
+                    barrier.result(barrier_index - 1).unwrap().as_ref()
+                })
+                .collect()
+        };
         if let Some(permutations) =
             block_scaled_dot_custom_call_permutations(self, input_types, context.target_platform())?
         {
@@ -280,46 +308,6 @@ impl LowerableOperation for ScaledDotOperation {
             location,
         )?]);
     }
-}
-
-/// Places an optimization barrier on the scaled dot inputs whose element types are narrow floating-point types. The
-/// decomposition converts these inputs to `bf16` before contracting them, and when no native kernel replaces the
-/// composite (e.g., on CPUs and on GPUs without block-scaled matrix units), XLA's floating-point conversion
-/// simplification can fold a producer's conversion to the narrow type into that conversion (e.g., `f32 → f4e2m1fn →
-/// bf16` into `f32 → bf16`), so the contraction would silently consume unquantized values. The barrier keeps both
-/// conversions, as the `optimization_barrier` around the outputs of JAX's `quantize` helper does.
-fn lower_scaled_dot_input_barrier<'b, 'c: 'b, 't: 'c>(
-    input_values: &[ValueRef<'b, 'c, 't>],
-    input_types: &[ArrayType],
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-    let narrow = input_types
-        .iter()
-        .map(|r#type| r#type.data_type().is_floating_point() && r#type.data_type().bit_width() <= 8)
-        .collect::<Vec<_>>();
-    let barrier_inputs = input_values
-        .iter()
-        .zip(&narrow)
-        .filter(|(_, narrow)| **narrow)
-        .map(|(value, _)| *value)
-        .collect::<Vec<_>>();
-    if barrier_inputs.is_empty() {
-        return Ok(input_values.to_vec());
-    }
-    let barrier = block.append_operation(stable_hlo::optimization_barrier(barrier_inputs.as_slice(), location)?)?;
-    let mut barrier_index = 0;
-    Ok(input_values
-        .iter()
-        .zip(narrow)
-        .map(|(value, narrow)| {
-            if !narrow {
-                return *value;
-            }
-            barrier_index += 1;
-            barrier.result(barrier_index - 1).unwrap().as_ref()
-        })
-        .collect())
 }
 
 /// Returns the input value and axis that carry the runtime extent of each scaled dot output dimension, in the

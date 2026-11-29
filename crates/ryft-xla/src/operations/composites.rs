@@ -7,11 +7,9 @@ use ryft_core::{
     DifferentiableType, Operation, Parameter, Placeholder, ProgramError, Typed,
 };
 use ryft_mlir::ValueRef;
-#[cfg(test)]
-use ryft_mlir::{Block as _, Operation as _, Value as _};
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::attention::{AttentionConfigurationLoweringExtension, select_attention_implementation};
+use crate::operations::attention::select_attention_implementation;
 use crate::operations::call::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
 use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
@@ -105,60 +103,6 @@ impl NamedCompositeImplementation {
             operation: name.to_string(),
             reason: format!("the fused attention implementation is unavailable because {reason}"),
         }))
-    }
-
-    /// Lowers one call with this implementation, whose boundary has the provided input and output types, returning
-    /// one MLIR value per output.
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let array_types = |types: &[Type]| {
-            types
-                .iter()
-                .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ProgramError::from)
-        };
-        match self {
-            Self::Attention { configuration, input_structure, return_residual } => (*configuration).lower_fused(
-                *input_structure,
-                *return_residual,
-                input_values,
-                array_types(input_types)?.as_slice(),
-                array_types(output_types)?.as_slice(),
-                &mut context.block(),
-                context.mlir_context(),
-                context.location(),
-            ),
-            Self::AttentionBackward { configuration, input_structure } => (*configuration).lower_fused_backward(
-                *input_structure,
-                input_values,
-                array_types(input_types)?.as_slice(),
-                array_types(output_types)?.as_slice(),
-                &mut context.block(),
-                context.mlir_context(),
-                context.location(),
-            ),
-            Self::FusedAttentionUnavailable { name, reason } => {
-                Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: name.to_string(),
-                    reason: format!("the fused attention implementation is unavailable because {reason}"),
-                }))
-            }
-            #[cfg(test)]
-            Self::TestSquare => {
-                let multiply = context.block().append_operation(ryft_mlir::dialects::stable_hlo::multiply(
-                    input_values[0],
-                    input_values[0],
-                    context.location(),
-                )?)?;
-                Ok(vec![multiply.result(0).unwrap().as_ref()])
-            }
-        }
     }
 }
 

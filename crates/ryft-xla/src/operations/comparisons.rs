@@ -6,7 +6,7 @@ use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Value 
 use crate::operations::{lower_promoted_inputs, normalize_binary_elementwise_inputs};
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
 
-/// Lowering of a [`ComparisonDirection`] to StableHLO.
+/// Provides lowering support for [`ComparisonDirection`]s to StableHLO.
 pub trait ComparisonDirectionLoweringExtension {
     /// Lowers this direction to the StableHLO comparison direction with the same meaning.
     fn lower(self) -> stable_hlo::ComparisonDirection;

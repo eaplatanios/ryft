@@ -13,7 +13,7 @@ use crate::lowering::LoweringError;
 use crate::lowering::values::DimensionExtension;
 use crate::{ArrayTypeExtension, Error, Type};
 
-/// Provides lowering support transfers to a [`Memory`] to StableHLO.
+/// Provides lowering support for transfers to a [`Memory`] to StableHLO.
 pub trait MemoryLoweringExtension {
     /// Lowers one staged [`TransferToMemoryOperation`](ryft_core::TransferToMemoryOperation)
     /// to the `stablehlo.custom_call @annotate_device_placement` annotation that the XLA

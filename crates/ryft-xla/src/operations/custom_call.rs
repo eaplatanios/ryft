@@ -310,7 +310,44 @@ impl CustomCallOperationLoweringExtension for CustomCallOperation {
             location,
         )?;
         let backend_config = mlir_context.dictionary_attribute(&attributes);
-        let memory_layouts = Some(lower_custom_call_memory_layouts(input_types, output_types, has_token)?);
+        // Supply complete layouts, with dense row-major storage for unspecified layouts.
+        let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
+            let Some(layout) = array_type.layout() else {
+                return Ok((0..array_type.rank()).rev().collect());
+            };
+            let Layout::Tiled(layout) = layout else {
+                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                    reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
+                }));
+            };
+            if !layout.tiles().is_empty() {
+                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                    reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
+                }));
+            }
+            if layout.rank() != array_type.rank()
+                || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
+                || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
+            {
+                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                    reason: format!(
+                        "`{CUSTOM_CALL_OPERATION_NAME}` with invalid array layout `{layout}` for rank-{} type `{array_type}`",
+                        array_type.rank(),
+                    ),
+                }));
+            }
+            Ok(layout.minor_to_major().to_vec())
+        };
+        let mut operands = input_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
+        let mut results = output_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
+        if has_token {
+            operands.push(Vec::new());
+            results.push(Vec::new());
+        }
+        let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
         #[cfg(feature = "mosaic-gpu")]
         let memory_layouts = if self.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET {
             let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "mosaic GPU")?;
@@ -426,60 +463,6 @@ fn custom_call_physical_type(r#type: &ArrayType, role: &str) -> Result<ArrayType
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(r#type.clone().with_shape(Shape::new(dimensions)))
-}
-
-/// Returns complete StableHLO custom call layout constraints, using dense row-major storage for unspecified layouts.
-fn lower_custom_call_memory_layouts(
-    input_types: &[ArrayType],
-    output_types: &[ArrayType],
-    has_effect_token: bool,
-) -> Result<CustomCallMemoryLayouts, Error> {
-    let mut operands = input_types.iter().map(ArrayType::lower_custom_call_layout).collect::<Result<Vec<_>, _>>()?;
-    let mut results = output_types.iter().map(ArrayType::lower_custom_call_layout).collect::<Result<Vec<_>, _>>()?;
-    if has_effect_token {
-        operands.push(Vec::new());
-        results.push(Vec::new());
-    }
-    Ok(CustomCallMemoryLayouts { operands, results })
-}
-
-/// Lowering of an [`ArrayType`] at the boundary of a custom call.
-trait ArrayTypeCustomCallLoweringExtension {
-    /// Returns the minor-to-major layout required by one custom call array type.
-    fn lower_custom_call_layout(&self) -> Result<Vec<usize>, Error>;
-}
-
-impl ArrayTypeCustomCallLoweringExtension for ArrayType {
-    fn lower_custom_call_layout(&self) -> Result<Vec<usize>, Error> {
-        let Some(layout) = self.layout() else {
-            return Ok((0..self.rank()).rev().collect());
-        };
-        let Layout::Tiled(layout) = layout else {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
-            }));
-        };
-        if !layout.tiles().is_empty() {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
-            }));
-        }
-        if layout.rank() != self.rank()
-            || layout.minor_to_major().iter().any(|axis| *axis >= self.rank())
-            || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != self.rank()
-        {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!(
-                    "`{CUSTOM_CALL_OPERATION_NAME}` with invalid array layout `{layout}` for rank-{} type `{self}`",
-                    self.rank(),
-                ),
-            }));
-        }
-        Ok(layout.minor_to_major().to_vec())
-    }
 }
 
 /// Lowers named custom call attributes to MLIR named attributes, in declaration order. Refer to

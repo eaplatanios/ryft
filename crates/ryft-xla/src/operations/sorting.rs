@@ -1,9 +1,6 @@
 use ryft_core::{ArrayType, DataType, ProgramError, SORT_OPERATION_NAME, SortDirection, SortOperation, SortOrdering};
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, LocationRef, Operation as MlirOperation, Region, Value as MlirValue,
-    ValueRef,
-};
+use ryft_mlir::{Block, BlockRef, LocationRef, Operation as MlirOperation, Region, Value as MlirValue, ValueRef};
 
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
@@ -130,9 +127,13 @@ impl LowerableOperation for SortOperation {
         let compared = compared.unwrap();
         comparator_block.append_operation(stable_hlo::r#return(&[compared], location)?)?;
         // A stable sort keeps tied inputs in their original order.
-        let sorted = context
-            .block()
-            .append_operation(stable_hlo::sort(input_values, self.axis(), true, comparator, location)?)?;
+        let sorted = context.block().append_operation(stable_hlo::sort(
+            input_values,
+            self.axis(),
+            true,
+            comparator,
+            location,
+        )?)?;
         Ok((0..output_types.len()).map(|index| sorted.result(index).unwrap().as_ref()).collect())
     }
 }

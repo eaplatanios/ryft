@@ -4,11 +4,9 @@ use ryft_core::{
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Type as MlirType,
-    Value as MlirValue, ValueRef,
+    Block, BlockRef, LocationRef, Operation as MlirOperation, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::effects::EffectTokens;
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_CONCATENATE_KIND, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE,
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
@@ -76,10 +74,29 @@ impl LowerableOperation for ConcatenateOperation<Type> {
                 };
                 input_extents.push(extent);
             }
-            lower_concatenate_extent_assertion(
-                self.axis(),
-                *output_extent,
-                input_extents.as_slice(),
+            // The explicit output extent must equal the sum of the input extents.
+            let actual = *output_extent;
+            let predicate = lower_deliberately_false_assertion_predicate(actual, block, location)?;
+            let axis = self.axis().to_string();
+            let backend_configuration = mlir_context.dictionary_attribute(&[
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                    mlir_context.string_attribute("concatenate"),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                    mlir_context.string_attribute(ASSERT_CONCATENATE_KIND),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
+                    mlir_context.string_attribute(axis.as_str()),
+                ),
+            ]);
+            let observed = std::iter::once(actual).chain(input_extents.iter().copied()).collect::<Vec<_>>();
+            lower_assertion_custom_call(
+                predicate,
+                observed.as_slice(),
+                backend_configuration,
                 effect_tokens,
                 block,
                 mlir_context,
@@ -183,45 +200,6 @@ fn lower_concatenate_tree<'b, 'c: 'b, 't: 'c>(
     Ok(values[0])
 }
 
-/// Lowers the runtime check that the explicit output extent of an array IR [`ConcatenateOperation`] along `axis`, given
-/// by `actual`, equals the sum of `input_extents`.
-fn lower_concatenate_extent_assertion<'b, 'c: 'b, 't: 'c>(
-    axis: usize,
-    actual: ValueRef<'b, 'c, 't>,
-    input_extents: &[ValueRef<'b, 'c, 't>],
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    let predicate = lower_deliberately_false_assertion_predicate(actual, block, location)?;
-    let axis = axis.to_string();
-    let backend_configuration = mlir_context.dictionary_attribute(&[
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-            mlir_context.string_attribute("concatenate"),
-        ),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-            mlir_context.string_attribute(ASSERT_CONCATENATE_KIND),
-        ),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-            mlir_context.string_attribute(axis.as_str()),
-        ),
-    ]);
-    let observed = std::iter::once(actual).chain(input_extents.iter().copied()).collect::<Vec<_>>();
-    lower_assertion_custom_call(
-        predicate,
-        observed.as_slice(),
-        backend_configuration,
-        effect_tokens,
-        block,
-        mlir_context,
-        location,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -235,7 +213,7 @@ mod tests {
         Placeholder, ProgramBuilder as ArrayIrProgramBuilder, Shape, Sharding, ShardingDimension, TypeError, Typed,
         TypedProgram,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::tests::{

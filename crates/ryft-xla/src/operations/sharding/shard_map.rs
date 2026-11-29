@@ -2,26 +2,23 @@ use std::collections::HashSet;
 
 use ryft_core::{
     ArrayType, Memory, PARALLEL_ALL_GATHER_OPERATION_NAME, ParallelAllGatherOperation, ParallelAllGatherOutputVariance,
-    Parameterized, Program, ProgramError, SHARD_MAP_OPERATION_NAME, ShardMapBoundary, ShardMapError, ShardMapOperation,
-    ShardMapValueKind, Sharding, ShardingDimension, Typed, TypedProgram,
+    ProgramError, SHARD_MAP_OPERATION_NAME, ShardMapError, ShardMapOperation, ShardMapValueKind, Sharding,
+    ShardingDimension, Typed, TypedProgram,
 };
 use ryft_mlir::dialects::shardy;
 use ryft_mlir::dialects::shardy::{
     DimensionShardingAttributeRef, TensorShardingAttributeRef, TensorShardingPerValueAttributeRef,
 };
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Region, Type as MlirType,
-    Value as MlirValue, ValueRef,
+    Block, Context as MlirContext, Operation as MlirOperation, Region, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
+use crate::lowering::effects::EffectClassesExtension;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::lowering::sharding::UnreducedKindExtension;
 use crate::lowering::{ArrayTypeLoweringExtension, MemoryLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
-use crate::{
-    Constant, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type,
-};
+use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type};
 
 // TODO(eaplatanios): Review this module.
 
@@ -57,224 +54,194 @@ impl LowerableOperation for ShardMapOperation {
             .map_err(ProgramError::from)?;
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let mut effect_tokens = *context.effect_tokens();
-        let outputs = lower_manual_computation(
-            context,
-            &mut block,
-            input_values,
-            self.boundary(),
-            &simplified_body,
-            local_input_types.as_slice(),
-            global_output_types.as_slice(),
+        let block = &mut block;
+        let outer_inputs = input_values;
+        let boundary = self.boundary();
+        let program = &simplified_body;
+        let global_output_types = global_output_types.as_slice();
+        // A manual computation threads per-device tokens. Core boundary validation rejects globally ordered I/O.
+        // Tracked variation adjoints would duplicate the conservative unchecked boundary's gradient reductions. Low-level
+        // programs can bypass the closure constructor, so enforce ordinary active-axis types before lowering their bodies.
+        if !boundary.checks_manual_variation() {
+            let body = program.entry_region_ref();
+            for region_id in body.region_ids_in_closure() {
+                let region = &body.arena()[region_id.index()];
+                for atom in region.atoms() {
+                    let r#type = atom.r#type();
+                    if let Ok(array_type) = <&ArrayType>::try_from(r#type.as_ref())
+                        && let Some(axis) = boundary.manual_axes().iter().find(|axis| {
+                            array_type.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(*axis))
+                        })
+                    {
+                        return Err(ProgramError::MalformedProgram(format!(
+                            "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires ordinary body types, \
+                             but its body tracks variation over active manual axis `{axis}`",
+                        ))
+                        .into());
+                    }
+                }
+                for instruction in region.instructions() {
+                    if let Some(gather) = instruction.operation().projected_payload::<ParallelAllGatherOperation>()
+                        && gather.output_variance() == ParallelAllGatherOutputVariance::Invariant
+                        && boundary.manual_axes().iter().any(|axis| gather.axes().contains(axis))
+                    {
+                        return Err(ProgramError::MalformedProgram(format!(
+                            "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires varying output \
+                             variance for `{PARALLEL_ALL_GATHER_OPERATION_NAME}` over active manual axis `{}`",
+                            gather.axes(),
+                        ))
+                        .into());
+                    }
+                }
+            }
+        }
+        // Shardy forbids a nested manual computation from listing an axis that an enclosing one already made manual. The
+        // closure entry points never construct such a nesting, and boundary validation rejects a nested map whose inputs
+        // vary along such an axis, but a checked or transformed program can still nest a map over invariant inputs this
+        // way, so it is rejected here instead of emitting an invalid manual computation.
+        if let Some(axis_name) = boundary.manual_axes().iter().find(|axis| context.bound_manual_axes().contains(*axis))
+        {
+            return Err(ProgramError::from(ShardMapError::AxisAlreadyManual { axis_name: axis_name.clone() }).into());
+        }
+        // For the same reason, an input or output sharding must not name such an axis, so it is rejected here rather than
+        // silently dropped from the Shardy shardings. The closure entry points reject these shardings too.
+        let shardings = [
+            (ShardMapValueKind::Input, boundary.input_shardings()),
+            (ShardMapValueKind::Output, boundary.output_shardings()),
+        ];
+        for (value_kind, shardings) in shardings {
+            for (value_index, sharding) in shardings.iter().enumerate() {
+                let axis_name = sharding
+                    .dimensions()
+                    .iter()
+                    .flat_map(|dimension| match dimension {
+                        ShardingDimension::Sharded(axis_names) => axis_names.as_slice(),
+                        ShardingDimension::Replicated | ShardingDimension::Unconstrained => &[],
+                    })
+                    .chain(sharding.unreduced_axes())
+                    .chain(sharding.reduced_axes())
+                    .find(|axis_name| context.bound_manual_axes().contains(*axis_name));
+                if let Some(axis_name) = axis_name {
+                    let error = ShardMapError::ShardingNamesEnclosingManualAxis {
+                        value_kind,
+                        value_index,
+                        axis_name: axis_name.clone(),
+                    };
+                    return Err(ProgramError::from(error).into());
+                }
+            }
+        }
+
+        // `OrderedIo` bodies never reach this point, because `shard_map` boundary validation rejects them when a body is
+        // traced or attached (refer to `ShardMapError::OrderedIoNotSupported`), so only `DeviceOrderedIo` and unordered
+        // effects are threaded through the manual computation.
+        let threaded_effects = lowered_effect_classes(program)?.threaded_token_classes().collect::<Vec<_>>();
+        let mut local_input_tensor_types = local_input_types
+            .iter()
+            .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut global_output_tensor_types = global_output_types
+            .iter()
+            .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut manual_inputs = outer_inputs.to_vec();
+        // The shardings of the boundary and of the effect tokens refer to the mesh of the boundary.
+        context.require_mesh(boundary.mesh())?;
+        let enclosing_manual_axes = context.bound_manual_axes();
+        let mut input_shardings = shardy_tensor_sharding_per_value(
+            boundary.input_shardings(),
+            boundary.manual_axes(),
+            enclosing_manual_axes,
             mlir_context,
+        )?
+        .shardings();
+        let mut output_shardings = shardy_tensor_sharding_per_value(
+            boundary.output_shardings(),
+            boundary.manual_axes(),
+            enclosing_manual_axes,
+            mlir_context,
+        )?
+        .shardings();
+        // Shardy rejects a manual computation whose result drops an unreduced axis of an input (e.g., a map that completes
+        // the pending sum of its unreduced input) unless a blessed operation marks that input unreduced, so every input
+        // with unreduced axes passes through a sharding constraint, as the output resharding of JAX's lowering emits.
+        for (index, sharding) in boundary.input_shardings().iter().enumerate() {
+            if !sharding.unreduced_axes().is_empty() {
+                let operation = shardy::sharding_constraint(manual_inputs[index], input_shardings[index], location)?;
+                let constraint = block.append_operation(operation)?;
+                manual_inputs[index] = constraint.result(0).unwrap().as_ref();
+            }
+        }
+        if !threaded_effects.is_empty() {
+            let token_type = mlir_context.stable_hlo_token_type()?.as_ref();
+            // Tokens are rank-0 and have no replicated or unreduced axes. Each device carries its own token, without
+            // imposing a total order between devices or attempting to shard a numeric array dimension.
+            let token_sharding = mlir_context.shardy_tensor_sharding(
+                mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME),
+                &[],
+                &[],
+                &[],
+                shardy::ReductionOperation::Sum,
+            )?;
+            for &effect in &threaded_effects {
+                manual_inputs.push(effect_tokens.get_or_create(effect, block, location)?);
+                local_input_tensor_types.push(token_type);
+                global_output_tensor_types.push(token_type);
+                input_shardings.push(token_sharding);
+                output_shardings.push(token_sharding);
+            }
+        }
+        let mut body_region = mlir_context.region();
+        let body_block = mlir_context
+            .block(local_input_tensor_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>().as_slice());
+        {
+            let mut body_block_ref = body_block.as_ref();
+            // Callees inside the shard-local body always inline. The fresh-root body has no enclosing capture namespace.
+            let mut body_lowering_context = context.enter_manual_region(boundary.clone(), body_block_ref);
+            for (index, &effect) in threaded_effects.iter().enumerate() {
+                let token = body_block.argument(local_input_types.len() + index).unwrap().as_ref();
+                body_lowering_context.effect_tokens_mut().set(effect, token);
+            }
+            let body_inputs = (0..local_input_types.len())
+                .map(|index| body_block.argument(index).unwrap().as_ref())
+                .collect::<Vec<_>>();
+            let mut body_outputs = program.lower_inline(&mut body_lowering_context, &body_inputs)?;
+            let body_effect_tokens = *body_lowering_context.effect_tokens();
+            body_outputs.extend(threaded_effects.iter().map(|&effect| body_effect_tokens.get(effect).unwrap()));
+            body_block_ref.append_operation(shardy::r#return(body_outputs.as_slice(), location)?)?;
+        }
+        body_region.append_block(body_block)?;
+        let manual_computation = block.append_operation(shardy::manual_computation(
+            manual_inputs.as_slice(),
+            global_output_tensor_types.as_slice(),
+            mlir_context.shardy_tensor_sharding_per_value(&input_shardings)?,
+            mlir_context.shardy_tensor_sharding_per_value(&output_shardings)?,
+            mlir_context.shardy_manual_axes(boundary.manual_axes())?,
+            body_region,
             location,
-            &mut effect_tokens,
-        )?;
+        )?)?;
+        for (index, &effect) in threaded_effects.iter().enumerate() {
+            effect_tokens.set(effect, manual_computation.result(global_output_types.len() + index).unwrap().as_ref());
+        }
+
+        // A body output in another memory than device memory (e.g., one that the body places in pinned host memory) gives
+        // the global output that memory, which the result of the manual computation does not record, so it is annotated
+        // after the manual computation as a transfer to that memory would be.
+        let outputs = manual_computation
+            .results()
+            .take(global_output_types.len())
+            .zip(global_output_types)
+            .map(|(result, output_type)| {
+                let result = result?.as_ref();
+                match output_type.memory() {
+                    Memory::Device => Ok(result),
+                    memory => Ok(memory.lower_transfer(&[result], block, mlir_context, location)?[0]),
+                }
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         *context.effect_tokens_mut() = effect_tokens;
         Ok(outputs)
     }
-}
-
-/// Lowers one `sdy.manual_computation` operation, threading per-device effect tokens across its boundary. Assertions
-/// remain local to an executable, and the only ordered I/O that reaches this function is per-device (i.e.,
-/// `DeviceOrderedIo`), because core `shard_map` boundary validation rejects bodies with the `OrderedIo` effect (refer
-/// to [`ShardMapError::OrderedIoNotSupported`]).
-#[allow(clippy::too_many_arguments)]
-fn lower_manual_computation<'b, 'c: 'b, 't: 'c, ProgramInput, ProgramOutput, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'_, 'c, 't, O>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    outer_inputs: &[ValueRef<'b, 'c, 't>],
-    boundary: &ShardMapBoundary,
-    program: &Program<Constant, O, ProgramInput, ProgramOutput>,
-    local_input_types: &[ArrayType],
-    global_output_types: &[ArrayType],
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
-where
-    ProgramInput: Parameterized<Constant>,
-    ProgramOutput: Parameterized<Constant>,
-{
-    // Tracked variation adjoints would duplicate the conservative unchecked boundary's gradient reductions. Low-level
-    // programs can bypass the closure constructor, so enforce ordinary active-axis types before lowering their bodies.
-    if !boundary.checks_manual_variation() {
-        let body = program.entry_region_ref();
-        for region_id in body.region_ids_in_closure() {
-            let region = &body.arena()[region_id.index()];
-            for atom in region.atoms() {
-                let r#type = atom.r#type();
-                if let Ok(array_type) = <&ArrayType>::try_from(r#type.as_ref())
-                    && let Some(axis) = boundary.manual_axes().iter().find(|axis| {
-                        array_type.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(*axis))
-                    })
-                {
-                    return Err(ProgramError::MalformedProgram(format!(
-                        "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires ordinary body types, \
-                         but its body tracks variation over active manual axis `{axis}`",
-                    ))
-                    .into());
-                }
-            }
-            for instruction in region.instructions() {
-                if let Some(gather) = instruction.operation().projected_payload::<ParallelAllGatherOperation>()
-                    && gather.output_variance() == ParallelAllGatherOutputVariance::Invariant
-                    && boundary.manual_axes().iter().any(|axis| gather.axes().contains(axis))
-                {
-                    return Err(ProgramError::MalformedProgram(format!(
-                        "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires varying output \
-                         variance for `{PARALLEL_ALL_GATHER_OPERATION_NAME}` over active manual axis `{}`",
-                        gather.axes(),
-                    ))
-                    .into());
-                }
-            }
-        }
-    }
-    // Shardy forbids a nested manual computation from listing an axis that an enclosing one already made manual. The
-    // closure entry points never construct such a nesting, and boundary validation rejects a nested map whose inputs
-    // vary along such an axis, but a checked or transformed program can still nest a map over invariant inputs this
-    // way, so it is rejected here instead of emitting an invalid manual computation.
-    if let Some(axis_name) =
-        boundary.manual_axes().iter().find(|axis| lowering_context.bound_manual_axes().contains(*axis))
-    {
-        return Err(ProgramError::from(ShardMapError::AxisAlreadyManual { axis_name: axis_name.clone() }).into());
-    }
-    // For the same reason, an input or output sharding must not name such an axis, so it is rejected here rather than
-    // silently dropped from the Shardy shardings. The closure entry points reject these shardings too.
-    let shardings = [
-        (ShardMapValueKind::Input, boundary.input_shardings()),
-        (ShardMapValueKind::Output, boundary.output_shardings()),
-    ];
-    for (value_kind, shardings) in shardings {
-        for (value_index, sharding) in shardings.iter().enumerate() {
-            let axis_name = sharding
-                .dimensions()
-                .iter()
-                .flat_map(|dimension| match dimension {
-                    ShardingDimension::Sharded(axis_names) => axis_names.as_slice(),
-                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => &[],
-                })
-                .chain(sharding.unreduced_axes())
-                .chain(sharding.reduced_axes())
-                .find(|axis_name| lowering_context.bound_manual_axes().contains(*axis_name));
-            if let Some(axis_name) = axis_name {
-                let error = ShardMapError::ShardingNamesEnclosingManualAxis {
-                    value_kind,
-                    value_index,
-                    axis_name: axis_name.clone(),
-                };
-                return Err(ProgramError::from(error).into());
-            }
-        }
-    }
-
-    // `OrderedIo` bodies never reach this point, because `shard_map` boundary validation rejects them when a body is
-    // traced or attached (refer to `ShardMapError::OrderedIoNotSupported`), so only `DeviceOrderedIo` and unordered
-    // effects are threaded through the manual computation.
-    let threaded_effects = lowered_effect_classes(program)?.threaded_token_classes().collect::<Vec<_>>();
-    let mut local_input_tensor_types = local_input_types
-        .iter()
-        .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut global_output_tensor_types = global_output_types
-        .iter()
-        .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut manual_inputs = outer_inputs.to_vec();
-    // The shardings of the boundary and of the effect tokens refer to the mesh of the boundary.
-    lowering_context.require_mesh(boundary.mesh())?;
-    let enclosing_manual_axes = lowering_context.bound_manual_axes();
-    let mut input_shardings = shardy_tensor_sharding_per_value(
-        boundary.input_shardings(),
-        boundary.manual_axes(),
-        enclosing_manual_axes,
-        mlir_context,
-    )?
-    .shardings();
-    let mut output_shardings = shardy_tensor_sharding_per_value(
-        boundary.output_shardings(),
-        boundary.manual_axes(),
-        enclosing_manual_axes,
-        mlir_context,
-    )?
-    .shardings();
-    // Shardy rejects a manual computation whose result drops an unreduced axis of an input (e.g., a map that completes
-    // the pending sum of its unreduced input) unless a blessed operation marks that input unreduced, so every input
-    // with unreduced axes passes through a sharding constraint, as the output resharding of JAX's lowering emits.
-    for (index, sharding) in boundary.input_shardings().iter().enumerate() {
-        if !sharding.unreduced_axes().is_empty() {
-            let operation = shardy::sharding_constraint(manual_inputs[index], input_shardings[index], location)?;
-            let constraint = block.append_operation(operation)?;
-            manual_inputs[index] = constraint.result(0).unwrap().as_ref();
-        }
-    }
-    if !threaded_effects.is_empty() {
-        let token_type = mlir_context.stable_hlo_token_type()?.as_ref();
-        // Tokens are rank-0 and have no replicated or unreduced axes. Each device carries its own token, without
-        // imposing a total order between devices or attempting to shard a numeric array dimension.
-        let token_sharding = mlir_context.shardy_tensor_sharding(
-            mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME),
-            &[],
-            &[],
-            &[],
-            shardy::ReductionOperation::Sum,
-        )?;
-        for &effect in &threaded_effects {
-            manual_inputs.push(effect_tokens.get_or_create(effect, block, location)?);
-            local_input_tensor_types.push(token_type);
-            global_output_tensor_types.push(token_type);
-            input_shardings.push(token_sharding);
-            output_shardings.push(token_sharding);
-        }
-    }
-    let mut body_region = mlir_context.region();
-    let body_block = mlir_context
-        .block(local_input_tensor_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>().as_slice());
-    {
-        let mut body_block_ref = body_block.as_ref();
-        // Callees inside the shard-local body always inline. The fresh-root body has no enclosing capture namespace.
-        let mut body_lowering_context = lowering_context.enter_manual_region(boundary.clone(), body_block_ref);
-        for (index, &effect) in threaded_effects.iter().enumerate() {
-            let token = body_block.argument(local_input_types.len() + index).unwrap().as_ref();
-            body_lowering_context.effect_tokens_mut().set(effect, token);
-        }
-        let body_inputs = (0..local_input_types.len())
-            .map(|index| body_block.argument(index).unwrap().as_ref())
-            .collect::<Vec<_>>();
-        let mut body_outputs = program.lower_inline(&mut body_lowering_context, &body_inputs)?;
-        let body_effect_tokens = *body_lowering_context.effect_tokens();
-        body_outputs.extend(threaded_effects.iter().map(|&effect| body_effect_tokens.get(effect).unwrap()));
-        body_block_ref.append_operation(shardy::r#return(body_outputs.as_slice(), location)?)?;
-    }
-    body_region.append_block(body_block)?;
-    let manual_computation = block.append_operation(shardy::manual_computation(
-        manual_inputs.as_slice(),
-        global_output_tensor_types.as_slice(),
-        mlir_context.shardy_tensor_sharding_per_value(&input_shardings)?,
-        mlir_context.shardy_tensor_sharding_per_value(&output_shardings)?,
-        mlir_context.shardy_manual_axes(boundary.manual_axes())?,
-        body_region,
-        location,
-    )?)?;
-    for (index, &effect) in threaded_effects.iter().enumerate() {
-        effect_tokens.set(effect, manual_computation.result(global_output_types.len() + index).unwrap().as_ref());
-    }
-
-    // A body output in another memory than device memory (e.g., one that the body places in pinned host memory) gives
-    // the global output that memory, which the result of the manual computation does not record, so it is annotated
-    // after the manual computation as a transfer to that memory would be.
-    manual_computation
-        .results()
-        .take(global_output_types.len())
-        .zip(global_output_types)
-        .map(|(result, output_type)| {
-            let result = result?.as_ref();
-            match output_type.memory() {
-                Memory::Device => Ok(result),
-                memory => Ok(memory.lower_transfer(&[result], block, mlir_context, location)?[0]),
-            }
-        })
-        .collect()
 }
 
 /// Builds the typed Shardy per-value tensor sharding attribute of a `sdy.manual_computation` boundary (i.e., its
@@ -402,10 +369,11 @@ pub(crate) mod tests {
         Program as CoreProgram, ProgramBatchingOutputAxesPolicy, ProgramBuilder as CoreProgramBuilder,
         ProjectedContext, ProjectedValue, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdateOperation,
         ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation,
-        ReferenceType, ReferenceWrite, Reshape, ReshapeOperation, Shape, ShardMap, ShardMapOptions, ShardingError, Sin,
-        Sort, SortDirection, StagingContext, TracingScope, Type as CoreType, Typed, TypedProgram, UnreducedKind,
-        Value as CoreValue, ValueProjection, WhileOperation, batch, composite, differentiable_dot_product_attention,
-        differentiate_at, explicit_axes, shard_map, shard_map_along, shard_map_with_inferred_input_shardings,
+        ReferenceType, ReferenceWrite, Reshape, ReshapeOperation, Shape, ShardMap, ShardMapBoundary, ShardMapOptions,
+        ShardingError, Sin, Sort, SortDirection, StagingContext, TracingScope, Type as CoreType, Typed, TypedProgram,
+        UnreducedKind, Value as CoreValue, ValueProjection, WhileOperation, batch, composite,
+        differentiable_dot_product_attention, differentiate_at, explicit_axes, shard_map, shard_map_along,
+        shard_map_with_inferred_input_shardings,
     };
     use ryft_pjrt::{
         BufferType, Client, ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput,
@@ -428,8 +396,8 @@ pub(crate) mod tests {
     use crate::sessions::tests::{read_sharded_f32_array, two_device_mesh};
     use crate::tests::{cpu_client, loopback_address, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayShard, ArrayTracer, DistributedRuntime, ExecutionArguments, FromPjrt, Options,
-        PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions, Reference, Session,
+        Array, ArrayConstant, ArrayShard, ArrayTracer, Constant, DistributedRuntime, ExecutionArguments, FromPjrt,
+        Options, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions, Reference, Session,
         TracedProgram, Tracer, Value, compile_statefully, trace, trace_with_context,
     };
 

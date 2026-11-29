@@ -1,6 +1,6 @@
 //! Execution of compiled XLA programs through PJRT.
 //!
-//! Every [`CompiledProgram`] carries an `ExecutionPlan` that is derived once when the program is compiled or loaded.
+//! Every [`CompiledProgram`] carries an `ProgramExecutionPlan` that is derived once when the program is compiled or loaded.
 //! The plan records the physical input types, the default donation requests, the addressable devices, and, when every
 //! output has a static type and a fixed placement, the output plans, so that each execution only reads it.
 //!
@@ -168,7 +168,7 @@ pub enum ExecutionError {
 /// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
 /// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
 /// physical types, device assignments, donation requests, and output placements, and instead of querying PJRT.
-pub(super) struct ExecutionPlan {
+pub(super) struct ProgramExecutionPlan {
     /// Logical input index of each physical array input, excluding hidden extent scalars and tokens.
     physical_input_logical_indices: Vec<usize>,
 
@@ -201,7 +201,7 @@ pub(super) struct ExecutionPlan {
     platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
 }
 
-impl ExecutionPlan {
+impl ProgramExecutionPlan {
     /// Computes the execution plan of a program loaded as `executable`. Returns its logical output types with the
     /// layouts selected by the compiler when at least one public output requests an automatic layout and has a
     /// physical output.
@@ -625,7 +625,7 @@ impl Session {
         )?;
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
-        if program.plan().output_plans.is_none() || cfg!(debug_assertions) {
+        if program.execution_plan().output_plans.is_none() || cfg!(debug_assertions) {
             validate_compiled_output_refinements(program, &input_refinements, program.all_output_types(), &outputs)?;
         }
         if physical_outputs.iter().any(Option::is_some) {
@@ -747,7 +747,7 @@ impl Session {
             OutputDeviceAssignment::FromCaller => self.uses_local_default_device(mesh),
             OutputDeviceAssignment::Fixed => false,
         };
-        let plan = program.plan();
+        let plan = program.execution_plan();
 
         // Static input types establish no refinements, so refining them reduces to comparing every component except
         // the sharding, which is normalized separately at the executable boundary. Inputs that differ, as well as
@@ -1434,9 +1434,13 @@ impl Session {
         ensure_effect_dispatch_is_allowed()?;
         let addressable_device_count = arguments.addressable_device_ids().len();
         let platform_index_buffers = match program.invocation().boundary_mapping().platform_index_input_index() {
-            Some(_) => {
-                Some(program.plan().platform_index_buffers.as_ref().ok_or(ExecutionError::MissingPlatformIndex)?)
-            }
+            Some(_) => Some(
+                program
+                    .execution_plan()
+                    .platform_index_buffers
+                    .as_ref()
+                    .ok_or(ExecutionError::MissingPlatformIndex)?,
+            ),
             None => None,
         };
         let ordered = program.invocation().boundary_mapping().has_ordered_io();
@@ -1864,7 +1868,7 @@ impl Session {
             |logical_index| assignment.locally_assigned && logical_index < program.output_types().len();
         // Programs with only static outputs build each output directly from its plan, without querying the returned
         // buffers or re-deriving their placement.
-        if let Some(output_plans) = &program.plan().output_plans {
+        if let Some(output_plans) = &program.execution_plan().output_plans {
             return logical_indices
                 .into_iter()
                 .map(|logical_index| {
@@ -2592,7 +2596,7 @@ mod tests {
         .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
-        assert_eq!(compiled.compiled_program().plan().output_plans.as_ref().map(Vec::len), Some(1));
+        assert_eq!(compiled.compiled_program().execution_plan().output_plans.as_ref().map(Vec::len), Some(1));
 
         // Outputs are built from the program's output plans, which place every shard like the validating
         // constructors do and are shared by the outputs of every execution.
@@ -2662,7 +2666,7 @@ mod tests {
             .into_inner();
             let compiled: CompiledFunction<Session, Type, Type> =
                 staged.lower(&session).unwrap().compile(&session).unwrap();
-            assert_eq!(compiled.compiled_program().plan().output_plans.as_ref().map(Vec::len), None);
+            assert_eq!(compiled.compiled_program().execution_plan().output_plans.as_ref().map(Vec::len), None);
 
             // Without output plans, the outputs are built from the returned buffers by the validating constructor.
             let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
@@ -3598,7 +3602,7 @@ mod tests {
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
         assert!(!executable_options.use_shardy_partitioner);
-        assert_eq!(compiled.compiled_program().plan().output_plans.as_ref().map(Vec::len), None);
+        assert_eq!(compiled.compiled_program().execution_plan().output_plans.as_ref().map(Vec::len), None);
 
         for shape in [[4usize, 2, 3, 5], [4, 3, 4, 6]] {
             let actual_type =
@@ -4003,7 +4007,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
 
         // Supply buffers in a different layout from the executable's, with no layout declared on the input type.
-        let expected = compiled.plan().physical_input_types[0].layout().unwrap();
+        let expected = compiled.execution_plan().physical_input_types[0].layout().unwrap();
         let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let layout = if expected == &row_major { column_major } else { row_major }.to_pjrt().unwrap();
@@ -4060,7 +4064,7 @@ mod tests {
         // Supply row shards in column-major order, which differs from the executable's, with no layout declared on the
         // input type, whose sharding does not record the split along the auto axis `x`. Each shard is converted on its
         // own, so the input keeps the split instead of being uploaded again as replicated.
-        let expected = compiled.plan().physical_input_types[0].layout().unwrap();
+        let expected = compiled.execution_plan().physical_input_types[0].layout().unwrap();
         assert_eq!(expected, &Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])).to_pjrt().unwrap();
         let buffers = client
@@ -4269,7 +4273,7 @@ mod tests {
                 .unwrap();
             let options = Options::new(mesh.clone()).with_input_shardings(vec![pending.clone()]);
             let compiled = session.compile_program(&session.lower_program(&program, 0, &options).unwrap()).unwrap();
-            assert_ne!(compiled.plan().physical_input_types[0].layout(), Some(&column_major));
+            assert_ne!(compiled.execution_plan().physical_input_types[0].layout(), Some(&column_major));
             let shards = mesh
                 .devices()
                 .iter()
@@ -4290,7 +4294,7 @@ mod tests {
             let prepared = session.prepare_compiled_execution(&compiled, vec![input.clone()], &[]).unwrap();
             let converted = &prepared.inputs[0];
             assert_eq!(converted.sharding(), &pending);
-            assert_eq!(converted.layout(), compiled.plan().physical_input_types[0].layout());
+            assert_eq!(converted.layout(), compiled.execution_plan().physical_input_types[0].layout());
             assert_eq!(
                 converted.addressable_shards().map(|shard| shard.copy_to_host_bytes().unwrap()).collect::<Vec<_>>(),
                 contributions.iter().map(|values| values_to_bytes(values.as_slice())).collect::<Vec<_>>(),
@@ -4378,7 +4382,7 @@ mod tests {
         let options = Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
-        let expected = compiled.plan().physical_input_types[0].layout().unwrap().clone();
+        let expected = compiled.execution_plan().physical_input_types[0].layout().unwrap().clone();
         assert_eq!(expected, Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
 
         // The first row shard is ready in column-major order, and the second one is still pending in the row-major

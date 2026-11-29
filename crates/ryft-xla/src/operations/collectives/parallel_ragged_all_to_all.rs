@@ -165,19 +165,6 @@ fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c, O: ProgramLow
     Ok(custom_call.result(0).unwrap().as_ref())
 }
 
-/// Rejects target platforms whose runtime does not register the accelerator ragged-collective custom call.
-fn validate_parallel_ragged_all_to_all_target<O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'_, '_, '_, O>,
-) -> Result<(), Error> {
-    if lowering_context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
-        return Err(ProgramError::UnsupportedOperation {
-            message: "`parallel_ragged_all_to_all` is not supported by the XLA CPU backend".to_string(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
 /// Lowering of a [`ParallelRaggedAllToAllOperation`] for its values.
 trait ParallelRaggedAllToAllOperationLoweringExtension {
     /// Lowers one named-axis ragged exchange to XLA's typed-FFI `ragged_all_to_all` custom call.
@@ -205,16 +192,6 @@ trait ParallelRaggedAllToAllOperationLoweringExtension {
     /// K)` metadata are transposed to `(K, B)` before they are flattened, so that the entries that one participant
     /// sends to or receives from another stay contiguous, and the flattened `output` is finally reshaped back into its
     /// batch items. This matches how JAX batches `ragged_all_to_all`. The rebased metadata are `u64`, so that they
-    /// cannot overflow a narrower metadata type, and the flattening requires static shapes.
-    fn lower_batched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 
     /// Lowers an exchange without batch dimensions, ignoring the
     /// [`batch_dimension_count`](ParallelRaggedAllToAllOperation::batch_dimension_count) of this operation.
@@ -247,134 +224,129 @@ impl ParallelRaggedAllToAllOperationLoweringExtension for ParallelRaggedAllToAll
             )
             .into());
         }
-        validate_parallel_ragged_all_to_all_target(lowering_context)?;
+        if lowering_context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "`parallel_ragged_all_to_all` is not supported by the XLA CPU backend".to_string(),
+            }
+            .into());
+        }
         check_count!("input", input_values, 6, ProgramError);
         check_count!("input", input_types, 6, ProgramError);
         if self.batch_dimension_count() > 0 {
-            return self.lower_batched(lowering_context, input_values, input_types, block, mlir_context, location);
+            // Flatten the batch into a single exchange and reshape its result back to the batched output.
+            let batch_dimension_count = self.batch_dimension_count();
+            let shapes = input_types
+                .iter()
+                .enumerate()
+                .map(|(index, r#type)| {
+                    r#type.static_shape().ok_or_else(|| ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "`parallel_ragged_all_to_all` lowering of batch dimensions requires static input shapes but input \
+                             {index} has type `{type}`",
+                        ),
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let overflow = || ProgramError::UnsupportedOperation {
+                message: "`parallel_ragged_all_to_all` lowering of batch dimensions overflowed its flattened extents"
+                    .to_string(),
+            };
+            let item_count = shapes[0].dimensions()[..batch_dimension_count]
+                .iter()
+                .try_fold(1usize, |count, &extent| count.checked_mul(extent))
+                .ok_or_else(overflow)?;
+            if item_count == 0 {
+                return Ok(vec![input_values[1]]);
+            }
+
+            let reshape = |value: ValueRef<'b, 'c, 't>,
+                           r#type: &ArrayType,
+                           block: &mut BlockRef<'b, 'c, 't>|
+             -> Result<ValueRef<'b, 'c, 't>, Error> {
+                let tensor_type = r#type.lower(mlir_context, location)?;
+                let reshaped =
+                    block.append_operation(stable_hlo::reshape_with_output_type(value, tensor_type, location)?)?;
+                Ok(reshaped.result(0).unwrap().as_ref())
+            };
+
+            // Each data input becomes `(B·R, A, ...)` for `R` rows per item.
+            let mut flat_types = Vec::with_capacity(6);
+            let mut flat_values = Vec::with_capacity(6);
+            let mut row_extents = [0; 2];
+            for index in 0..2 {
+                let dimensions = shapes[index].dimensions();
+                row_extents[index] = dimensions[batch_dimension_count];
+                let flat_extent = item_count.checked_mul(row_extents[index]).ok_or_else(overflow)?;
+                let flat_type = input_types[index].clone().with_shape(Shape::new(
+                    std::iter::once(flat_extent)
+                        .chain(dimensions[batch_dimension_count + 1..].iter().copied())
+                        .map(Dimension::Static)
+                        .collect(),
+                ));
+                flat_values.push(reshape(input_values[index], &flat_type, block)?);
+                flat_types.push(flat_type);
+            }
+
+            // Each metadata input becomes `(K·B)` with entry `k·B + b` holding entry `k` of item `b`.
+            let metadata_length = shapes[2].dimensions()[batch_dimension_count];
+            let flat_metadata_length = item_count.checked_mul(metadata_length).ok_or_else(overflow)?;
+            let item_metadata_type = ArrayType::new_static(DataType::U64, [item_count, metadata_length]);
+            let item_metadata_tensor_type = item_metadata_type.lower(mlir_context, location)?;
+            let flat_metadata_type = ArrayType::new_static(DataType::U64, [flat_metadata_length]);
+            for index in 2..6 {
+                let mut value = input_values[index];
+                if batch_dimension_count != 1 {
+                    let item_type = input_types[index].clone().with_shape(Shape::new(vec![
+                        Dimension::Static(item_count),
+                        Dimension::Static(metadata_length),
+                    ]));
+                    value = reshape(value, &item_type, block)?;
+                }
+                if input_types[index].data_type() != DataType::U64 {
+                    let converted =
+                        block.append_operation(stable_hlo::convert(value, item_metadata_tensor_type, location)?)?;
+                    value = converted.result(0).unwrap().as_ref();
+                }
+                let row_extent = match index {
+                    2 => Some(row_extents[0]),
+                    4 => Some(row_extents[1]),
+                    _ => None,
+                };
+                if let Some(row_extent) = row_extent {
+                    let row_extent = u64::try_from(row_extent).map_err(|_| overflow())?;
+                    let items = block.append_operation(stable_hlo::iota(item_metadata_tensor_type, 0, location)?)?;
+                    let items = items.result(0).unwrap().as_ref();
+                    let row_extent = lower_u64_scalar_constant(row_extent, block, location)?;
+                    let row_extent = block.append_operation(stable_hlo::broadcast(
+                        row_extent,
+                        item_metadata_tensor_type,
+                        &[],
+                        location,
+                    )?)?;
+                    let row_extent = row_extent.result(0).unwrap().as_ref();
+                    let bases = block.append_operation(stable_hlo::multiply(items, row_extent, location)?)?;
+                    let bases = bases.result(0).unwrap().as_ref();
+                    let rebased = block.append_operation(stable_hlo::add(value, bases, location)?)?;
+                    value = rebased.result(0).unwrap().as_ref();
+                }
+                let transposed = block.append_operation(stable_hlo::transpose(value, &[1, 0], location)?)?;
+                let transposed = transposed.result(0).unwrap().as_ref();
+                flat_values.push(reshape(transposed, &flat_metadata_type, block)?);
+                flat_types.push(flat_metadata_type.clone());
+            }
+
+            let mut outputs = self.lower_unbatched(
+                lowering_context,
+                flat_values.as_slice(),
+                flat_types.as_slice(),
+                block,
+                mlir_context,
+                location,
+            )?;
+            check_count!("output", outputs, 1, ProgramError);
+            return Ok(vec![reshape(outputs.remove(0), &input_types[1], block)?]);
         }
         self.lower_unbatched(lowering_context, input_values, input_types, block, mlir_context, location)
-    }
-
-    fn lower_batched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &LoweringContext<'_, '_, '_, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let batch_dimension_count = self.batch_dimension_count();
-        let shapes = input_types
-            .iter()
-            .enumerate()
-            .map(|(index, r#type)| {
-                r#type.static_shape().ok_or_else(|| ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "`parallel_ragged_all_to_all` lowering of batch dimensions requires static input shapes but input \
-                         {index} has type `{type}`",
-                    ),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let overflow = || ProgramError::UnsupportedOperation {
-            message: "`parallel_ragged_all_to_all` lowering of batch dimensions overflowed its flattened extents"
-                .to_string(),
-        };
-        let item_count = shapes[0].dimensions()[..batch_dimension_count]
-            .iter()
-            .try_fold(1usize, |count, &extent| count.checked_mul(extent))
-            .ok_or_else(overflow)?;
-        if item_count == 0 {
-            return Ok(vec![input_values[1]]);
-        }
-
-        let reshape = |value: ValueRef<'b, 'c, 't>,
-                       r#type: &ArrayType,
-                       block: &mut BlockRef<'b, 'c, 't>|
-         -> Result<ValueRef<'b, 'c, 't>, Error> {
-            let tensor_type = r#type.lower(mlir_context, location)?;
-            let reshaped =
-                block.append_operation(stable_hlo::reshape_with_output_type(value, tensor_type, location)?)?;
-            Ok(reshaped.result(0).unwrap().as_ref())
-        };
-
-        // Each data input becomes `(B·R, A, ...)` for `R` rows per item.
-        let mut flat_types = Vec::with_capacity(6);
-        let mut flat_values = Vec::with_capacity(6);
-        let mut row_extents = [0; 2];
-        for index in 0..2 {
-            let dimensions = shapes[index].dimensions();
-            row_extents[index] = dimensions[batch_dimension_count];
-            let flat_extent = item_count.checked_mul(row_extents[index]).ok_or_else(overflow)?;
-            let flat_type = input_types[index].clone().with_shape(Shape::new(
-                std::iter::once(flat_extent)
-                    .chain(dimensions[batch_dimension_count + 1..].iter().copied())
-                    .map(Dimension::Static)
-                    .collect(),
-            ));
-            flat_values.push(reshape(input_values[index], &flat_type, block)?);
-            flat_types.push(flat_type);
-        }
-
-        // Each metadata input becomes `(K·B)` with entry `k·B + b` holding entry `k` of item `b`.
-        let metadata_length = shapes[2].dimensions()[batch_dimension_count];
-        let flat_metadata_length = item_count.checked_mul(metadata_length).ok_or_else(overflow)?;
-        let item_metadata_type = ArrayType::new_static(DataType::U64, [item_count, metadata_length]);
-        let item_metadata_tensor_type = item_metadata_type.lower(mlir_context, location)?;
-        let flat_metadata_type = ArrayType::new_static(DataType::U64, [flat_metadata_length]);
-        for index in 2..6 {
-            let mut value = input_values[index];
-            if batch_dimension_count != 1 {
-                let item_type = input_types[index]
-                    .clone()
-                    .with_shape(Shape::new(vec![Dimension::Static(item_count), Dimension::Static(metadata_length)]));
-                value = reshape(value, &item_type, block)?;
-            }
-            if input_types[index].data_type() != DataType::U64 {
-                let converted =
-                    block.append_operation(stable_hlo::convert(value, item_metadata_tensor_type, location)?)?;
-                value = converted.result(0).unwrap().as_ref();
-            }
-            let row_extent = match index {
-                2 => Some(row_extents[0]),
-                4 => Some(row_extents[1]),
-                _ => None,
-            };
-            if let Some(row_extent) = row_extent {
-                let row_extent = u64::try_from(row_extent).map_err(|_| overflow())?;
-                let items = block.append_operation(stable_hlo::iota(item_metadata_tensor_type, 0, location)?)?;
-                let items = items.result(0).unwrap().as_ref();
-                let row_extent = lower_u64_scalar_constant(row_extent, block, location)?;
-                let row_extent = block.append_operation(stable_hlo::broadcast(
-                    row_extent,
-                    item_metadata_tensor_type,
-                    &[],
-                    location,
-                )?)?;
-                let row_extent = row_extent.result(0).unwrap().as_ref();
-                let bases = block.append_operation(stable_hlo::multiply(items, row_extent, location)?)?;
-                let bases = bases.result(0).unwrap().as_ref();
-                let rebased = block.append_operation(stable_hlo::add(value, bases, location)?)?;
-                value = rebased.result(0).unwrap().as_ref();
-            }
-            let transposed = block.append_operation(stable_hlo::transpose(value, &[1, 0], location)?)?;
-            let transposed = transposed.result(0).unwrap().as_ref();
-            flat_values.push(reshape(transposed, &flat_metadata_type, block)?);
-            flat_types.push(flat_metadata_type.clone());
-        }
-
-        let mut outputs = self.lower_unbatched(
-            lowering_context,
-            flat_values.as_slice(),
-            flat_types.as_slice(),
-            block,
-            mlir_context,
-            location,
-        )?;
-        check_count!("output", outputs, 1, ProgramError);
-        Ok(vec![reshape(outputs.remove(0), &input_types[1], block)?])
     }
 
     fn lower_unbatched<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -1469,7 +1441,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_ragged_all_to_all_operation_lower_batched_rejects_dynamic_shapes() {
+    fn test_parallel_ragged_all_to_all_operation_lower_rejects_dynamic_batch_shapes() {
         // Flattening the batch items of an exchange into one native exchange requires static input shapes.
         let operation = bind_batched_parallel_ragged_all_to_all("y");
         assert_eq!(operation.batch_dimension_count(), 1);
@@ -1481,12 +1453,14 @@ mod tests {
         let location = mlir_context.unknown_location();
         let module = mlir_context.module(location).unwrap();
         let mut block = module.body().unwrap();
+        // Only arity is checked on the incoming values before the input types are validated.
+        let input = ArrayType::scalar(DataType::F32).lower_f64_splat(0.0, &mut block, location.as_ref()).unwrap();
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block, location.as_ref());
         assert!(matches!(
-            operation.lower_batched(
+            operation.lower_to_mlir(
                 &lowering_context,
-                &[],
+                &[input; 6],
                 &[
                     operand_type,
                     ArrayType::new_static(DataType::F32, [2, 4]),

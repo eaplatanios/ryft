@@ -186,22 +186,205 @@ impl ReductionKindLoweringExtension for ReductionKind {
                 .as_ref());
         }
         if self == ReductionKind::LogSumExp {
-            return lower_log_sum_exp(axes, input_value, output_array_type, form, block, mlir_context, location);
+            // Shift by the maximum real component to keep the exponentials in range. Use zero for an
+            // infinite maximum so subtracting it cannot turn an all-infinite or empty slice into NaN.
+            let element_type = output_array_type.data_type();
+            if !matches!(
+                element_type,
+                DataType::BF16
+                    | DataType::F16
+                    | DataType::F32
+                    | DataType::F64
+                    | DataType::F8E3M4
+                    | DataType::F8E4M3
+                    | DataType::F8E5M2
+                    | DataType::C64
+                    | DataType::C128
+            ) {
+                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: REDUCE_OPERATION_NAME.to_string(),
+                    reason: format!(
+                        "`{REDUCE_OPERATION_NAME}` with kind `{}` requires a format with negative infinity but got \
+                         `{element_type}`",
+                        ReductionKind::LogSumExp,
+                    ),
+                }));
+            }
+
+            let input_type = input_value.r#type()?;
+            let input_tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: REDUCE_OPERATION_NAME.to_string(),
+                    reason: format!(
+                        "`{REDUCE_OPERATION_NAME}` with kind `{}` input has non-tensor MLIR type `{input_type}`",
+                        ReductionKind::LogSumExp,
+                    ),
+                })
+            })?;
+            let (shift_element_type, maximum_input) = match element_type {
+                DataType::C64 | DataType::C128 => (
+                    if element_type == DataType::C64 { DataType::F32 } else { DataType::F64 },
+                    block.append_operation(stable_hlo::real(input_value, location)?)?.result(0).unwrap().as_ref(),
+                ),
+                _ => (element_type, input_value),
+            };
+            let shift_type = output_array_type.clone().with_data_type(shift_element_type);
+            let maximum =
+                ReductionKind::Max.lower(axes, maximum_input, &shift_type, form, block, mlir_context, location)?;
+            let finite = block.append_operation(stable_hlo::is_finite(maximum, location)?)?;
+            let finite = finite.result(0).unwrap().as_ref();
+            let zero = shift_type.lower_f64_splat(0.0, block, location)?;
+            let shift = block.append_operation(stable_hlo::select(finite, maximum, zero, location)?)?;
+            let shift = shift.result(0).unwrap().as_ref();
+            let shift = match element_type.is_complex() {
+                true => {
+                    block.append_operation(stable_hlo::complex(shift, zero, location)?)?.result(0).unwrap().as_ref()
+                }
+                false => shift,
+            };
+            let kept_axes = (0..input_tensor_type.rank()).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
+            let broadcast_shift = block.append_operation(stable_hlo::broadcast(
+                shift,
+                input_tensor_type,
+                kept_axes.as_slice(),
+                location,
+            )?)?;
+            let broadcast_shift = broadcast_shift.result(0).unwrap().as_ref();
+            let shifted = block.append_operation(stable_hlo::subtract(input_value, broadcast_shift, location)?)?;
+            let shifted = shifted.result(0).unwrap().as_ref();
+            let exponentials =
+                block.append_operation(stable_hlo::exponential(shifted, Accuracy::Default, location)?)?;
+            let exponentials = exponentials.result(0).unwrap().as_ref();
+            let sum_initial_value =
+                build_reduction_identity_constant(ReductionKind::Sum, element_type, block, mlir_context, location)?;
+            let sum_body_region =
+                build_reduce_body_region(ReductionKind::Sum, element_type, form, mlir_context, location)?;
+            let total = block.append_operation(stable_hlo::reduce(
+                &[exponentials],
+                &[sum_initial_value],
+                axes,
+                sum_body_region,
+                location,
+            )?)?;
+            let total = total.result(0).unwrap().as_ref();
+            let logarithm = block.append_operation(stable_hlo::log(total, Accuracy::Default, location)?)?;
+            let logarithm = logarithm.result(0).unwrap().as_ref();
+            let result = block.append_operation(stable_hlo::add(logarithm, shift, location)?)?;
+            return Ok(result.result(0).unwrap().as_ref());
         }
         if matches!(self, ReductionKind::Max | ReductionKind::Min)
             && form == FloatExtremumForm::TotalOrder
             && let Some(keys) = TotalOrderKeys::of(element_type)
         {
-            return lower_total_order_extremum_reduce(
-                self == ReductionKind::Max,
-                axes,
-                input_value,
-                output_array_type,
-                keys,
-                block,
-                mlir_context,
+            // Reduce integer total-order keys with a single combiner that XLA can distribute. Give NaNs a
+            // key beyond the identity so they win the reduction without changing the identity for padding.
+            let maximum = self == ReductionKind::Max;
+            /// Returns the array of `value` that has the shape of `like`, whose elements have the data type of the keys.
+            fn splat_like<'b, 'c: 'b, 't: 'c>(
+                value: i64,
+                like: ValueRef<'b, 'c, 't>,
+                keys: TotalOrderKeys,
+                block: &mut BlockRef<'b, 'c, 't>,
+                mlir_context: &'c MlirContext<'t>,
+                location: LocationRef<'c, 't>,
+            ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+                let scalar_type = ArrayType::scalar(keys.data_type).lower(mlir_context, location)?;
+                let elements = keys.data_type.lower_i64_splat_attribute(scalar_type, value, mlir_context)?;
+                let scalar = block.append_operation(stable_hlo::constant(elements, location)?)?;
+                let scalar = scalar.result(0).unwrap().as_ref();
+                let splat = block.append_operation(stable_hlo::clamp(scalar, like, scalar, location)?)?;
+                Ok(splat.result(0).unwrap().as_ref())
+            }
+
+            /// Maps bit patterns to keys and keys to bit patterns, which are the same map.
+            fn convert<'b, 'c: 'b, 't: 'c>(
+                values: ValueRef<'b, 'c, 't>,
+                keys: TotalOrderKeys,
+                block: &mut BlockRef<'b, 'c, 't>,
+                mlir_context: &'c MlirContext<'t>,
+                location: LocationRef<'c, 't>,
+            ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+                let zero = splat_like(0, values, keys, block, mlir_context, location)?;
+                let mask = splat_like(keys.maximum, values, keys, block, mlir_context, location)?;
+                let negative = block.append_operation(stable_hlo::compare(
+                    values,
+                    zero,
+                    stable_hlo::ComparisonDirection::LessThan,
+                    stable_hlo::ComparisonType::Signed,
+                    location,
+                )?)?;
+                let negative = negative.result(0).unwrap().as_ref();
+                let flipped = block.append_operation(stable_hlo::xor(values, mask, location)?)?;
+                let flipped = flipped.result(0).unwrap().as_ref();
+                let converted = block.append_operation(stable_hlo::select(negative, flipped, values, location)?)?;
+                Ok(converted.result(0).unwrap().as_ref())
+            }
+
+            let input_type = input_value.r#type()?;
+            let input_tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: REDUCE_OPERATION_NAME.to_string(),
+                    reason: format!("`{REDUCE_OPERATION_NAME}` input has non-tensor MLIR type `{input_type}`"),
+                })
+            })?;
+            let input_keys_type = mlir_context.tensor_type(
+                keys.data_type.lower(mlir_context)?,
+                &input_tensor_type.dimensions().collect::<Vec<_>>(),
+                input_tensor_type.encoding()?,
                 location,
-            );
+            )?;
+            let bits = block.append_operation(stable_hlo::bitcast_convert(input_value, input_keys_type, location)?)?;
+            let bits = bits.result(0).unwrap().as_ref();
+            let input_keys = convert(bits, keys, block, mlir_context, location)?;
+
+            // The keys of the negative infinity and of the negative quiet NaN are the complements of the keys of their
+            // positive counterparts.
+            let (identity_key, nan_key) =
+                if maximum { (!keys.infinity, keys.quiet_nan) } else { (keys.infinity, !keys.quiet_nan) };
+            let is_nan = block.append_operation(stable_hlo::compare(
+                input_value,
+                input_value,
+                stable_hlo::ComparisonDirection::NotEqual,
+                stable_hlo::ComparisonType::Float,
+                location,
+            )?)?;
+            let is_nan = is_nan.result(0).unwrap().as_ref();
+            let nan_keys = splat_like(nan_key, input_keys, keys, block, mlir_context, location)?;
+            let input_keys = block.append_operation(stable_hlo::select(is_nan, nan_keys, input_keys, location)?)?;
+            let input_keys = input_keys.result(0).unwrap().as_ref();
+
+            let kind = if maximum { ReductionKind::Max } else { ReductionKind::Min };
+            let scalar_keys_type = ArrayType::scalar(keys.data_type).lower(mlir_context, location)?;
+            let identity = keys.data_type.lower_i64_splat_attribute(scalar_keys_type, identity_key, mlir_context)?;
+            let identity = block.append_operation(stable_hlo::constant(identity, location)?)?;
+            let identity = identity.result(0).unwrap().as_ref();
+            let body_region =
+                build_reduce_body_region(kind, keys.data_type, FloatExtremumForm::TotalOrder, mlir_context, location)?;
+            let reduced =
+                block.append_operation(stable_hlo::reduce(&[input_keys], &[identity], axes, body_region, location)?)?;
+            let reduced = reduced.result(0).unwrap().as_ref();
+
+            let bits = convert(reduced, keys, block, mlir_context, location)?;
+            let output_tensor_type = output_array_type.lower(mlir_context, location)?;
+            let result = block.append_operation(stable_hlo::bitcast_convert(bits, output_tensor_type, location)?)?;
+            let result = result.result(0).unwrap().as_ref();
+            if maximum {
+                return Ok(result);
+            }
+
+            // The NaN key of a minimum is that of the negative quiet NaN, whose sign is cleared here.
+            let is_nan = block.append_operation(stable_hlo::compare(
+                result,
+                result,
+                stable_hlo::ComparisonDirection::NotEqual,
+                stable_hlo::ComparisonType::Float,
+                location,
+            )?)?;
+            let is_nan = is_nan.result(0).unwrap().as_ref();
+            let positive = block.append_operation(stable_hlo::abs(result, location)?)?;
+            let positive = positive.result(0).unwrap().as_ref();
+            let result = block.append_operation(stable_hlo::select(is_nan, positive, result, location)?)?;
+            return Ok(result.result(0).unwrap().as_ref());
         }
         let initial_value = build_reduction_identity_constant(self, element_type, block, mlir_context, location)?;
         let body_region = build_reduce_body_region(self, element_type, form, mlir_context, location)?;
@@ -424,251 +607,6 @@ impl TotalOrderKeys {
     }
 }
 
-/// Lowers [`ReductionKind::LogSumExp`] using a guarded construction shifted by the maximum, since StableHLO has no
-/// `logsumexp` primitive:
-///
-/// ```text
-/// m      = reduce_max(real(x))                // with a -∞ initial value
-/// safe_m = select(is_finite(m), m, 0)
-/// result = log(reduce_sum(exp(x - broadcast(safe_m)))) + safe_m
-/// ```
-///
-/// Shifting by the maximum is what keeps the exponentials in range, and the `safe_m` substitution is what keeps the
-/// shift itself defined. A raw maximum of `-∞`, which is the maximum's identity and therefore the result for an
-/// all-`-∞` slice or an empty reduction, would compute `-∞ - -∞ = NaN`, while substituting zero there leaves
-/// `log(0) + 0`, which is the correct `-∞`. The `+∞` maximum is guarded the same way, and NaN propagates through the
-/// sum. Complex inputs take the maximum of their real components, which alone determine the magnitudes of their
-/// exponentials, and shift by it as a complex value with a zero imaginary component. The shift is broadcast back over
-/// the reduced axes with the identity map from the output's axes to the input's kept axes, so both reductions see the
-/// input's own shape. The maximum uses the provided [`FloatExtremumForm`].
-fn lower_log_sum_exp<'b, 'c: 'b, 't: 'c>(
-    axes: &[usize],
-    input_value: ValueRef<'b, 'c, 't>,
-    output_array_type: &ArrayType,
-    form: FloatExtremumForm,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let element_type = output_array_type.data_type();
-    if !matches!(
-        element_type,
-        DataType::BF16
-            | DataType::F16
-            | DataType::F32
-            | DataType::F64
-            | DataType::F8E3M4
-            | DataType::F8E4M3
-            | DataType::F8E5M2
-            | DataType::C64
-            | DataType::C128
-    ) {
-        return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: REDUCE_OPERATION_NAME.to_string(),
-            reason: format!(
-                "`{REDUCE_OPERATION_NAME}` with kind `{}` requires a format with negative infinity but got \
-                 `{element_type}`",
-                ReductionKind::LogSumExp,
-            ),
-        }));
-    }
-
-    let input_type = input_value.r#type()?;
-    let input_tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| {
-        Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: REDUCE_OPERATION_NAME.to_string(),
-            reason: format!(
-                "`{REDUCE_OPERATION_NAME}` with kind `{}` input has non-tensor MLIR type `{input_type}`",
-                ReductionKind::LogSumExp,
-            ),
-        })
-    })?;
-    let (shift_element_type, maximum_input) = match element_type {
-        DataType::C64 | DataType::C128 => (
-            if element_type == DataType::C64 { DataType::F32 } else { DataType::F64 },
-            block.append_operation(stable_hlo::real(input_value, location)?)?.result(0).unwrap().as_ref(),
-        ),
-        _ => (element_type, input_value),
-    };
-    let shift_type = output_array_type.clone().with_data_type(shift_element_type);
-    let maximum = ReductionKind::Max.lower(axes, maximum_input, &shift_type, form, block, mlir_context, location)?;
-    let finite = block.append_operation(stable_hlo::is_finite(maximum, location)?)?;
-    let finite = finite.result(0).unwrap().as_ref();
-    let zero = shift_type.lower_f64_splat(0.0, block, location)?;
-    let shift = block.append_operation(stable_hlo::select(finite, maximum, zero, location)?)?;
-    let shift = shift.result(0).unwrap().as_ref();
-    let shift = match element_type.is_complex() {
-        true => block.append_operation(stable_hlo::complex(shift, zero, location)?)?.result(0).unwrap().as_ref(),
-        false => shift,
-    };
-    let kept_axes = (0..input_tensor_type.rank()).filter(|axis| !axes.contains(axis)).collect::<Vec<_>>();
-    let broadcast_shift =
-        block.append_operation(stable_hlo::broadcast(shift, input_tensor_type, kept_axes.as_slice(), location)?)?;
-    let broadcast_shift = broadcast_shift.result(0).unwrap().as_ref();
-    let shifted = block.append_operation(stable_hlo::subtract(input_value, broadcast_shift, location)?)?;
-    let shifted = shifted.result(0).unwrap().as_ref();
-    let exponentials = block.append_operation(stable_hlo::exponential(shifted, Accuracy::Default, location)?)?;
-    let exponentials = exponentials.result(0).unwrap().as_ref();
-    let sum_initial_value =
-        build_reduction_identity_constant(ReductionKind::Sum, element_type, block, mlir_context, location)?;
-    let sum_body_region = build_reduce_body_region(ReductionKind::Sum, element_type, form, mlir_context, location)?;
-    let total = block.append_operation(stable_hlo::reduce(
-        &[exponentials],
-        &[sum_initial_value],
-        axes,
-        sum_body_region,
-        location,
-    )?)?;
-    let total = total.result(0).unwrap().as_ref();
-    let logarithm = block.append_operation(stable_hlo::log(total, Accuracy::Default, location)?)?;
-    let logarithm = logarithm.result(0).unwrap().as_ref();
-    let result = block.append_operation(stable_hlo::add(logarithm, shift, location)?)?;
-    Ok(result.result(0).unwrap().as_ref())
-}
-
-/// Lowers a floating-point [`ReductionKind::Max`] when `maximum` is set, or a [`ReductionKind::Min`] otherwise, over
-/// `axes` as a reduction of the integer [`TotalOrderKeys`] of the input, whose combiner is the single integer
-/// `stablehlo.maximum` or `stablehlo.minimum`:
-///
-/// ```text
-/// keys   = total_order_keys(bitcast(x))
-/// keys   = select(is_nan(x), nan_key, keys)
-/// result = bitcast(total_order_keys(reduce(keys)))    // with the key of the identity as the initial value
-/// ```
-///
-/// The result is the one of a reduction that compares in the total order and propagates NaNs in its combiner (i.e., the
-/// [`FloatExtremumForm::TotalOrder`] form of [`lower_extremum`]), but that combiner is not one that XLA can
-/// distribute. XLA partitions a reduction over a sharded dimension into a reduction of every shard that is followed by
-/// an all-reduce with the same combiner, and its backends implement all-reduce only for the combiners that consist of
-/// one operation that they recognize, as
-/// [`lower_to_all_reduce`](crate::operations::collectives::parallel_reduce::ParallelReduceOperationLoweringExtension::lower_to_all_reduce)
-/// describes. The comparisons move out of the combiner because the keys are computed once for every element, which
-/// costs what the expansion of the total order comparison inside of the combiner costs.
-///
-/// Every NaN takes one key beyond the key of the identity (i.e., that of the positive quiet NaN for a maximum and
-/// that of the negative quiet NaN for a minimum), so that it wins the reduction whatever its sign is and the initial
-/// value remains an identity of the keys that are reduced, which the padding of shards and of bounded dynamic
-/// dimensions relies on. The result of a reduction over a NaN is the positive quiet NaN without a payload. The
-/// constants take the shape of the keys from a `stablehlo.clamp` between two equal scalar bounds, which supports the
-/// dynamic shapes that a broadcast to the type of the keys does not.
-fn lower_total_order_extremum_reduce<'b, 'c: 'b, 't: 'c>(
-    maximum: bool,
-    axes: &[usize],
-    input_value: ValueRef<'b, 'c, 't>,
-    output_array_type: &ArrayType,
-    keys: TotalOrderKeys,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    /// Returns the array of `value` that has the shape of `like`, whose elements have the data type of the keys.
-    fn splat_like<'b, 'c: 'b, 't: 'c>(
-        value: i64,
-        like: ValueRef<'b, 'c, 't>,
-        keys: TotalOrderKeys,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let scalar_type = ArrayType::scalar(keys.data_type).lower(mlir_context, location)?;
-        let elements = keys.data_type.lower_i64_splat_attribute(scalar_type, value, mlir_context)?;
-        let scalar = block.append_operation(stable_hlo::constant(elements, location)?)?;
-        let scalar = scalar.result(0).unwrap().as_ref();
-        let splat = block.append_operation(stable_hlo::clamp(scalar, like, scalar, location)?)?;
-        Ok(splat.result(0).unwrap().as_ref())
-    }
-
-    /// Maps bit patterns to keys and keys to bit patterns, which are the same map.
-    fn convert<'b, 'c: 'b, 't: 'c>(
-        values: ValueRef<'b, 'c, 't>,
-        keys: TotalOrderKeys,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let zero = splat_like(0, values, keys, block, mlir_context, location)?;
-        let mask = splat_like(keys.maximum, values, keys, block, mlir_context, location)?;
-        let negative = block.append_operation(stable_hlo::compare(
-            values,
-            zero,
-            stable_hlo::ComparisonDirection::LessThan,
-            stable_hlo::ComparisonType::Signed,
-            location,
-        )?)?;
-        let negative = negative.result(0).unwrap().as_ref();
-        let flipped = block.append_operation(stable_hlo::xor(values, mask, location)?)?;
-        let flipped = flipped.result(0).unwrap().as_ref();
-        let converted = block.append_operation(stable_hlo::select(negative, flipped, values, location)?)?;
-        Ok(converted.result(0).unwrap().as_ref())
-    }
-
-    let input_type = input_value.r#type()?;
-    let input_tensor_type = input_type.cast::<TensorTypeRef>().ok_or_else(|| {
-        Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: REDUCE_OPERATION_NAME.to_string(),
-            reason: format!("`{REDUCE_OPERATION_NAME}` input has non-tensor MLIR type `{input_type}`"),
-        })
-    })?;
-    let input_keys_type = mlir_context.tensor_type(
-        keys.data_type.lower(mlir_context)?,
-        &input_tensor_type.dimensions().collect::<Vec<_>>(),
-        input_tensor_type.encoding()?,
-        location,
-    )?;
-    let bits = block.append_operation(stable_hlo::bitcast_convert(input_value, input_keys_type, location)?)?;
-    let bits = bits.result(0).unwrap().as_ref();
-    let input_keys = convert(bits, keys, block, mlir_context, location)?;
-
-    // The keys of the negative infinity and of the negative quiet NaN are the complements of the keys of their
-    // positive counterparts.
-    let (identity_key, nan_key) =
-        if maximum { (!keys.infinity, keys.quiet_nan) } else { (keys.infinity, !keys.quiet_nan) };
-    let is_nan = block.append_operation(stable_hlo::compare(
-        input_value,
-        input_value,
-        stable_hlo::ComparisonDirection::NotEqual,
-        stable_hlo::ComparisonType::Float,
-        location,
-    )?)?;
-    let is_nan = is_nan.result(0).unwrap().as_ref();
-    let nan_keys = splat_like(nan_key, input_keys, keys, block, mlir_context, location)?;
-    let input_keys = block.append_operation(stable_hlo::select(is_nan, nan_keys, input_keys, location)?)?;
-    let input_keys = input_keys.result(0).unwrap().as_ref();
-
-    let kind = if maximum { ReductionKind::Max } else { ReductionKind::Min };
-    let scalar_keys_type = ArrayType::scalar(keys.data_type).lower(mlir_context, location)?;
-    let identity = keys.data_type.lower_i64_splat_attribute(scalar_keys_type, identity_key, mlir_context)?;
-    let identity = block.append_operation(stable_hlo::constant(identity, location)?)?;
-    let identity = identity.result(0).unwrap().as_ref();
-    let body_region =
-        build_reduce_body_region(kind, keys.data_type, FloatExtremumForm::TotalOrder, mlir_context, location)?;
-    let reduced =
-        block.append_operation(stable_hlo::reduce(&[input_keys], &[identity], axes, body_region, location)?)?;
-    let reduced = reduced.result(0).unwrap().as_ref();
-
-    let bits = convert(reduced, keys, block, mlir_context, location)?;
-    let output_tensor_type = output_array_type.lower(mlir_context, location)?;
-    let result = block.append_operation(stable_hlo::bitcast_convert(bits, output_tensor_type, location)?)?;
-    let result = result.result(0).unwrap().as_ref();
-    if maximum {
-        return Ok(result);
-    }
-
-    // The NaN key of a minimum is that of the negative quiet NaN, whose sign is cleared here.
-    let is_nan = block.append_operation(stable_hlo::compare(
-        result,
-        result,
-        stable_hlo::ComparisonDirection::NotEqual,
-        stable_hlo::ComparisonType::Float,
-        location,
-    )?)?;
-    let is_nan = is_nan.result(0).unwrap().as_ref();
-    let positive = block.append_operation(stable_hlo::abs(result, location)?)?;
-    let positive = positive.result(0).unwrap().as_ref();
-    let result = block.append_operation(stable_hlo::select(is_nan, positive, result, location)?)?;
-    Ok(result.result(0).unwrap().as_ref())
-}
-
 /// Builds a dense elements attribute holding the identity element of the given reduction kind at the given element
 /// type. `Sum` and `Mean` use zero, `Product` uses one, and `Max` and `Min` use the bounds returned by
 /// [`float_reduction_identity_bounds`] at float element types and the bounds returned by
@@ -844,7 +782,62 @@ fn lower_index_reduction<'b, 'c: 'b, 't: 'c>(
         build_reduction_identity_constant(identity_kind, value_data_type, block, mlir_context, location)?;
     let scalar_index_type = ArrayType::scalar(index_data_type);
     let index_identity = scalar_index_type.lower_i64_splat(0, block, location)?;
-    let body = build_index_reduction_body_region(maximize, value_data_type, index_data_type, mlir_context, location)?;
+    // Reduce index/value pairs together so the combiner can break ties by index.
+    let body = {
+        let value_tensor_type = ArrayType::scalar(value_data_type).lower(mlir_context, location)?;
+        let index_tensor_type = ArrayType::scalar(index_data_type).lower(mlir_context, location)?;
+        let block = mlir_context.block(&[
+            (value_tensor_type, location),
+            (index_tensor_type, location),
+            (value_tensor_type, location),
+            (index_tensor_type, location),
+        ]);
+        let mut region = mlir_context.region();
+        let mut block_ref = region.append_block(block)?;
+        let left_value = block_ref.argument(0)?.as_ref();
+        let left_index = block_ref.argument(1)?.as_ref();
+        let right_value = block_ref.argument(2)?.as_ref();
+        let right_index = block_ref.argument(3)?.as_ref();
+        let direction = if maximize { ComparisonDirection::GreaterThan } else { ComparisonDirection::LessThan };
+        let mut better = direction.lower_comparison(left_value, right_value, &mut block_ref, location)?;
+        let mut equivalent =
+            ComparisonDirection::Equal.lower_comparison(left_value, right_value, &mut block_ref, location)?;
+        if value_data_type.is_floating_point() {
+            let left_is_nan =
+                ComparisonDirection::NotEqual.lower_comparison(left_value, left_value, &mut block_ref, location)?;
+            let right_is_nan =
+                ComparisonDirection::NotEqual.lower_comparison(right_value, right_value, &mut block_ref, location)?;
+            let right_is_ordered =
+                ComparisonDirection::Equal.lower_comparison(right_value, right_value, &mut block_ref, location)?;
+            let nan_beats_ordered =
+                block_ref.append_operation(stable_hlo::and(left_is_nan, right_is_ordered, location)?)?;
+            let nan_beats_ordered = nan_beats_ordered.result(0).unwrap().as_ref();
+            let both_nan = block_ref.append_operation(stable_hlo::and(left_is_nan, right_is_nan, location)?)?;
+            let both_nan = both_nan.result(0).unwrap().as_ref();
+            better = block_ref
+                .append_operation(stable_hlo::or(better, nan_beats_ordered, location)?)?
+                .result(0)
+                .unwrap()
+                .as_ref();
+            equivalent = block_ref
+                .append_operation(stable_hlo::or(equivalent, both_nan, location)?)?
+                .result(0)
+                .unwrap()
+                .as_ref();
+        }
+        let lower_index =
+            ComparisonDirection::LessThan.lower_comparison(left_index, right_index, &mut block_ref, location)?;
+        let tie = block_ref.append_operation(stable_hlo::and(equivalent, lower_index, location)?)?;
+        let tie = tie.result(0).unwrap().as_ref();
+        let pick_left = block_ref.append_operation(stable_hlo::or(better, tie, location)?)?;
+        let pick_left = pick_left.result(0).unwrap().as_ref();
+        let value = block_ref.append_operation(stable_hlo::select(pick_left, left_value, right_value, location)?)?;
+        let value = value.result(0).unwrap().as_ref();
+        let index = block_ref.append_operation(stable_hlo::select(pick_left, left_index, right_index, location)?)?;
+        let index = index.result(0).unwrap().as_ref();
+        block_ref.append_operation(stable_hlo::r#return(&[value, index], location)?)?;
+        region
+    };
     let reduced = block.append_operation(stable_hlo::reduce(
         &[value, indices],
         &[value_identity, index_identity],
@@ -859,75 +852,6 @@ fn lower_index_reduction<'b, 'c: 'b, 't: 'c>(
     let output_tensor_type = output_type.lower(mlir_context, location)?;
     let converted = block.append_operation(stable_hlo::convert(reduced_indices, output_tensor_type, location)?)?;
     Ok(converted.result(0).unwrap().as_ref())
-}
-
-/// Builds the comparator region of [`lower_index_reduction`], which combines two `(value, index)` pairs by
-/// picking the left pair when its value is strictly better than the right one, or equivalent to it with a lower index.
-/// For `argmax`, which `maximize` selects, a value is strictly better when it is greater, and for `argmin` when it is
-/// smaller. Floating-point values compare with `FLOAT` semantics, so that `-0.0` and `+0.0` are equivalent.
-/// A floating-point NaN is also strictly better than every ordered value for both directions, and two NaNs are
-/// equivalent. Unlike JAX's comparator, which picks the left pair whenever its value is a NaN, this one is commutative
-/// and associative, so every combination order selects the first NaN and the lowest index among ties.
-fn build_index_reduction_body_region<'c, 't>(
-    maximize: bool,
-    value_data_type: DataType,
-    index_data_type: DataType,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<DetachedRegion<'c, 't>, Error> {
-    let value_tensor_type = ArrayType::scalar(value_data_type).lower(mlir_context, location)?;
-    let index_tensor_type = ArrayType::scalar(index_data_type).lower(mlir_context, location)?;
-    let block = mlir_context.block(&[
-        (value_tensor_type, location),
-        (index_tensor_type, location),
-        (value_tensor_type, location),
-        (index_tensor_type, location),
-    ]);
-    let mut region = mlir_context.region();
-    let mut block_ref = region.append_block(block)?;
-    let left_value = block_ref.argument(0)?.as_ref();
-    let left_index = block_ref.argument(1)?.as_ref();
-    let right_value = block_ref.argument(2)?.as_ref();
-    let right_index = block_ref.argument(3)?.as_ref();
-    let direction = if maximize { ComparisonDirection::GreaterThan } else { ComparisonDirection::LessThan };
-    let mut better = direction.lower_comparison(left_value, right_value, &mut block_ref, location)?;
-    let mut equivalent =
-        ComparisonDirection::Equal.lower_comparison(left_value, right_value, &mut block_ref, location)?;
-    if value_data_type.is_floating_point() {
-        let left_is_nan =
-            ComparisonDirection::NotEqual.lower_comparison(left_value, left_value, &mut block_ref, location)?;
-        let right_is_nan =
-            ComparisonDirection::NotEqual.lower_comparison(right_value, right_value, &mut block_ref, location)?;
-        let right_is_ordered =
-            ComparisonDirection::Equal.lower_comparison(right_value, right_value, &mut block_ref, location)?;
-        let nan_beats_ordered =
-            block_ref.append_operation(stable_hlo::and(left_is_nan, right_is_ordered, location)?)?;
-        let nan_beats_ordered = nan_beats_ordered.result(0).unwrap().as_ref();
-        let both_nan = block_ref.append_operation(stable_hlo::and(left_is_nan, right_is_nan, location)?)?;
-        let both_nan = both_nan.result(0).unwrap().as_ref();
-        better = block_ref
-            .append_operation(stable_hlo::or(better, nan_beats_ordered, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        equivalent = block_ref
-            .append_operation(stable_hlo::or(equivalent, both_nan, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-    }
-    let lower_index =
-        ComparisonDirection::LessThan.lower_comparison(left_index, right_index, &mut block_ref, location)?;
-    let tie = block_ref.append_operation(stable_hlo::and(equivalent, lower_index, location)?)?;
-    let tie = tie.result(0).unwrap().as_ref();
-    let pick_left = block_ref.append_operation(stable_hlo::or(better, tie, location)?)?;
-    let pick_left = pick_left.result(0).unwrap().as_ref();
-    let value = block_ref.append_operation(stable_hlo::select(pick_left, left_value, right_value, location)?)?;
-    let value = value.result(0).unwrap().as_ref();
-    let index = block_ref.append_operation(stable_hlo::select(pick_left, left_index, right_index, location)?)?;
-    let index = index.result(0).unwrap().as_ref();
-    block_ref.append_operation(stable_hlo::r#return(&[value, index], location)?)?;
-    Ok(region)
 }
 
 #[cfg(test)]
@@ -2630,7 +2554,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_log_sum_exp_complex() {
+    fn test_reduce_operation_lower_log_sum_exp_complex() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);

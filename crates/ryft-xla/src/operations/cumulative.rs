@@ -2,13 +2,11 @@ use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, CUMULATIVE_OPERATION_NAME, CumulativeKind, CumulativeOperation, DataType, Dimension, ReductionKind,
 };
+use ryft_mlir::dialects::stable_hlo::Accuracy;
 use ryft_mlir::dialects::{chlo, stable_hlo};
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Region, Value as MlirValue,
-    ValueRef,
-};
+use ryft_mlir::{Block, Operation as MlirOperation, Region, Value as MlirValue, ValueRef};
 
-use crate::operations::complex::lower_principal_phase;
+use crate::operations::complex::lower_select_principal_phase;
 use crate::operations::exponential::lower_log_add_exp;
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::{
@@ -136,7 +134,29 @@ impl LowerableOperation for CumulativeOperation {
             ) => Some(DataType::U8),
             _ => None,
         };
-        let initial_value = build_cumulative_initial_value(kind, element_type, block, mlir_context, location)?;
+        // Seed the window with the reducer identity so the padding does not change the prefix.
+        let initial_value = match kind {
+            CumulativeKind::Sum => {
+                build_reduction_identity_constant(ReductionKind::Sum, element_type, block, mlir_context, location)
+            }
+            CumulativeKind::Product => ArrayType::scalar(element_type).lower_i64_splat(1, block, location),
+            CumulativeKind::Max => {
+                build_reduction_identity_constant(ReductionKind::Max, element_type, block, mlir_context, location)
+            }
+            CumulativeKind::Min => {
+                build_reduction_identity_constant(ReductionKind::Min, element_type, block, mlir_context, location)
+            }
+            // Complex types pair negative infinity with a zero imaginary component, whose exponential is exactly zero,
+            // rather than using their lowest value, whose imaginary component is infinite too.
+            CumulativeKind::LogSumExp if element_type.is_complex() => {
+                ArrayType::scalar(element_type).lower_f64_splat(f64::NEG_INFINITY, block, location)
+            }
+            // Real formats with infinity use negative infinity, while the supported formats without infinities use their
+            // lowest value, which remains an identity after each rounded pairwise combination regardless of prefix length.
+            CumulativeKind::LogSumExp => {
+                build_reduction_identity_constant(ReductionKind::Max, element_type, block, mlir_context, location)
+            }
+        }?;
         let (input_value, initial_value) = if let Some(carrier_type) = carrier_type {
             let input_type = output_array_type.clone().with_data_type(carrier_type).lower(mlir_context, location)?;
             let initial_type = ArrayType::scalar(carrier_type).lower(mlir_context, location)?;
@@ -147,7 +167,114 @@ impl LowerableOperation for CumulativeOperation {
         } else {
             (input_value, initial_value)
         };
-        let body_region = build_cumulative_body_region(kind, element_type, carrier_type, mlir_context, location)?;
+        let reduction_kind = match kind {
+            CumulativeKind::Sum => Some(ReductionKind::Sum),
+            CumulativeKind::Max => Some(ReductionKind::Max),
+            CumulativeKind::Min => Some(ReductionKind::Min),
+            CumulativeKind::Product | CumulativeKind::LogSumExp => None,
+        };
+        let body_region = if let Some(reduction_kind) = reduction_kind
+            && !matches!(element_type, DataType::I1 | DataType::U1)
+        {
+            build_reduce_body_region(
+                reduction_kind,
+                element_type,
+                FloatExtremumForm::TotalOrder,
+                mlir_context,
+                location,
+            )?
+        } else {
+            // Product, log-sum-exp, and one-bit integer combiners build their body over a pair of scalar block arguments.
+            let scalar_tensor_type = ArrayType::scalar(element_type).lower(mlir_context, location)?;
+            let argument_type = if let Some(carrier_type) = carrier_type {
+                ArrayType::scalar(carrier_type).lower(mlir_context, location)?
+            } else {
+                scalar_tensor_type
+            };
+            let block = mlir_context.block(&[(argument_type, location), (argument_type, location)]);
+            let mut region = mlir_context.region();
+            let mut block_ref = region.append_block(block)?;
+            let left = block_ref.argument(0)?.as_ref();
+            let right = block_ref.argument(1)?.as_ref();
+            let (left, right) = if carrier_type.is_some() {
+                let left =
+                    block_ref.append_operation(stable_hlo::bitcast_convert(left, scalar_tensor_type, location)?)?;
+                let right =
+                    block_ref.append_operation(stable_hlo::bitcast_convert(right, scalar_tensor_type, location)?)?;
+                (left.result(0)?.as_ref(), right.result(0)?.as_ref())
+            } else {
+                (left, right)
+            };
+            // One-bit integers use a predicate carrier. Addition wraps modulo two, which is XOR, and signed I1 extrema reverse
+            // the Boolean order because the set bit represents -1 rather than +1.
+            let body_value = match kind {
+                CumulativeKind::Sum if matches!(element_type, DataType::I1 | DataType::U1) => {
+                    block_ref.append_operation(stable_hlo::xor(left, right, location)?)?.result(0)?.as_ref()
+                }
+                CumulativeKind::Max | CumulativeKind::Min if matches!(element_type, DataType::I1 | DataType::U1) => {
+                    let use_or = (kind == CumulativeKind::Min) == (element_type == DataType::I1);
+                    let combined = if use_or {
+                        block_ref.append_operation(stable_hlo::or(left, right, location)?)?
+                    } else {
+                        block_ref.append_operation(stable_hlo::and(left, right, location)?)?
+                    };
+                    combined.result(0)?.as_ref()
+                }
+                CumulativeKind::LogSumExp if element_type.is_complex() => {
+                    // An operand whose real component is negative infinity has a zero exponential, so it leaves the other
+                    // operand unchanged. The complex expansion cannot see this when both operands are such values (e.g., the
+                    // `-∞ + 0i` initial values that pad every window), because its lexicographic difference is then NaN, so
+                    // the body selects around it, just like the eager kernel does.
+                    let scalar_type = ArrayType::scalar(element_type);
+                    let combined =
+                        lower_log_add_exp(left, right, &scalar_type, &mut block_ref, mlir_context, location)?;
+                    let part_type =
+                        ArrayType::scalar(if element_type == DataType::C64 { DataType::F32 } else { DataType::F64 });
+                    let negative_infinity = part_type.lower_f64_splat(f64::NEG_INFINITY, &mut block_ref, location)?;
+                    let mut negative_infinity_masks = Vec::with_capacity(2);
+                    for operand in [left, right] {
+                        let real =
+                            block_ref.append_operation(stable_hlo::real(operand, location)?)?.result(0)?.as_ref();
+                        let mask = block_ref.append_operation(stable_hlo::compare(
+                            real,
+                            negative_infinity,
+                            stable_hlo::ComparisonDirection::Equal,
+                            stable_hlo::ComparisonType::Float,
+                            location,
+                        )?)?;
+                        negative_infinity_masks.push(mask.result(0)?.as_ref());
+                    }
+                    let (left_is_negative_infinity, right_is_negative_infinity) =
+                        (negative_infinity_masks[0], negative_infinity_masks[1]);
+                    let guarded = block_ref
+                        .append_operation(stable_hlo::select(left_is_negative_infinity, right, combined, location)?)?
+                        .result(0)?
+                        .as_ref();
+                    block_ref
+                        .append_operation(stable_hlo::select(right_is_negative_infinity, left, guarded, location)?)?
+                        .result(0)?
+                        .as_ref()
+                }
+                CumulativeKind::LogSumExp => lower_log_add_exp(
+                    left,
+                    right,
+                    &ArrayType::scalar(element_type),
+                    &mut block_ref,
+                    mlir_context,
+                    location,
+                )?,
+                _ => lower_product_combiner(left, right, element_type, &mut block_ref, location)?,
+            };
+            let body_value = if carrier_type.is_some() {
+                let bits =
+                    block_ref.append_operation(stable_hlo::bitcast_convert(body_value, argument_type, location)?)?;
+                bits.result(0)?.as_ref()
+            } else {
+                body_value
+            };
+            block_ref.append_operation(stable_hlo::r#return(&[body_value], location)?)?;
+            region
+        };
         let rank = output_array_type.rank();
         // Use JAX's full-width window, padding one end to cover prefixes or suffixes. The reducer's identity makes
         // that padding inert. XLA's `TryOptimizeAssociativeScan` recognizes both padding directions and rewrites
@@ -177,158 +304,34 @@ impl LowerableOperation for CumulativeOperation {
             return Ok(vec![result.result(0).unwrap().as_ref()]);
         }
         let result = if kind == CumulativeKind::LogSumExp && element_type.is_complex() {
-            lower_principal_phase(result, output_array_type, block, location)?
+            // A window can return an input without combining it, so wrap its phase to match the principal
+            // logarithm used for other prefixes. Sine and cosine handle large phases more accurately than
+            // taking a floating-point remainder by 2π.
+            let value = result;
+            let output_type = output_array_type;
+            let part_type = output_type.clone().with_data_type(if output_type.data_type() == DataType::C64 {
+                DataType::F32
+            } else {
+                DataType::F64
+            });
+            let real = block.append_operation(stable_hlo::real(value, location)?)?.result(0)?.as_ref();
+            let imaginary = block.append_operation(stable_hlo::imag(value, location)?)?.result(0)?.as_ref();
+            let sine = block
+                .append_operation(stable_hlo::sine(imaginary, Accuracy::Default, location)?)?
+                .result(0)?
+                .as_ref();
+            let cosine = block
+                .append_operation(stable_hlo::cosine(imaginary, Accuracy::Default, location)?)?
+                .result(0)?
+                .as_ref();
+            let reduced = block.append_operation(stable_hlo::atan2(sine, cosine, location)?)?.result(0)?.as_ref();
+            let imaginary = lower_select_principal_phase(imaginary, reduced, &part_type, block, location)?;
+            block.append_operation(stable_hlo::complex(real, imaginary, location)?)?.result(0)?.as_ref()
         } else {
             result
         };
         Ok(vec![result])
     }
-}
-
-/// Builds the scalar `tensor<{element_type}>` value seeding every window of a prefix scan's `reduce_window`, which is
-/// the identity of the combining operator selected by `kind`, so that the padded positions of a window cannot change
-/// its prefix.
-fn build_cumulative_initial_value<'b, 'c: 'b, 't: 'c>(
-    kind: CumulativeKind,
-    element_type: DataType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    match kind {
-        CumulativeKind::Sum => {
-            build_reduction_identity_constant(ReductionKind::Sum, element_type, block, mlir_context, location)
-        }
-        CumulativeKind::Product => ArrayType::scalar(element_type).lower_i64_splat(1, block, location),
-        CumulativeKind::Max => {
-            build_reduction_identity_constant(ReductionKind::Max, element_type, block, mlir_context, location)
-        }
-        CumulativeKind::Min => {
-            build_reduction_identity_constant(ReductionKind::Min, element_type, block, mlir_context, location)
-        }
-        // Complex types pair negative infinity with a zero imaginary component, whose exponential is exactly zero,
-        // rather than using their lowest value, whose imaginary component is infinite too.
-        CumulativeKind::LogSumExp if element_type.is_complex() => {
-            ArrayType::scalar(element_type).lower_f64_splat(f64::NEG_INFINITY, block, location)
-        }
-        // Real formats with infinity use negative infinity, while the supported formats without infinities use their
-        // lowest value, which remains an identity after each rounded pairwise combination regardless of prefix length.
-        CumulativeKind::LogSumExp => {
-            build_reduction_identity_constant(ReductionKind::Max, element_type, block, mlir_context, location)
-        }
-    }
-}
-
-/// Builds the scalar reducer body region of a prefix scan's `reduce_window` for the combining operator selected by
-/// `kind`. Sum and extrema delegate to [`build_reduce_body_region`] except for one-bit integers, whose predicate
-/// carriers require integer arithmetic and signed ordering. Delegation keeps other extrema on the same portable
-/// total order expansion that `reduce` emits. Product, log-sum-exp, and one-bit integer combiners build their own
-/// region over the same pair of scalar block arguments.
-fn build_cumulative_body_region<'c, 't>(
-    kind: CumulativeKind,
-    element_type: DataType,
-    carrier_type: Option<DataType>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ryft_mlir::DetachedRegion<'c, 't>, Error> {
-    let reduction_kind = match kind {
-        CumulativeKind::Sum => Some(ReductionKind::Sum),
-        CumulativeKind::Max => Some(ReductionKind::Max),
-        CumulativeKind::Min => Some(ReductionKind::Min),
-        CumulativeKind::Product | CumulativeKind::LogSumExp => None,
-    };
-    if let Some(reduction_kind) = reduction_kind
-        && !matches!(element_type, DataType::I1 | DataType::U1)
-    {
-        return build_reduce_body_region(
-            reduction_kind,
-            element_type,
-            FloatExtremumForm::TotalOrder,
-            mlir_context,
-            location,
-        );
-    }
-
-    // Product, log-sum-exp, and one-bit integer combiners build their body over a pair of scalar block arguments.
-    let scalar_tensor_type = ArrayType::scalar(element_type).lower(mlir_context, location)?;
-    let argument_type = if let Some(carrier_type) = carrier_type {
-        ArrayType::scalar(carrier_type).lower(mlir_context, location)?
-    } else {
-        scalar_tensor_type
-    };
-    let block = mlir_context.block(&[(argument_type, location), (argument_type, location)]);
-    let mut region = mlir_context.region();
-    let mut block_ref = region.append_block(block)?;
-    let left = block_ref.argument(0)?.as_ref();
-    let right = block_ref.argument(1)?.as_ref();
-    let (left, right) = if carrier_type.is_some() {
-        let left = block_ref.append_operation(stable_hlo::bitcast_convert(left, scalar_tensor_type, location)?)?;
-        let right = block_ref.append_operation(stable_hlo::bitcast_convert(right, scalar_tensor_type, location)?)?;
-        (left.result(0)?.as_ref(), right.result(0)?.as_ref())
-    } else {
-        (left, right)
-    };
-    // One-bit integers use a predicate carrier. Addition wraps modulo two, which is XOR, and signed I1 extrema reverse
-    // the Boolean order because the set bit represents -1 rather than +1.
-    let body_value = match kind {
-        CumulativeKind::Sum if matches!(element_type, DataType::I1 | DataType::U1) => {
-            block_ref.append_operation(stable_hlo::xor(left, right, location)?)?.result(0)?.as_ref()
-        }
-        CumulativeKind::Max | CumulativeKind::Min if matches!(element_type, DataType::I1 | DataType::U1) => {
-            let use_or = (kind == CumulativeKind::Min) == (element_type == DataType::I1);
-            let combined = if use_or {
-                block_ref.append_operation(stable_hlo::or(left, right, location)?)?
-            } else {
-                block_ref.append_operation(stable_hlo::and(left, right, location)?)?
-            };
-            combined.result(0)?.as_ref()
-        }
-        CumulativeKind::LogSumExp if element_type.is_complex() => {
-            // An operand whose real component is negative infinity has a zero exponential, so it leaves the other
-            // operand unchanged. The complex expansion cannot see this when both operands are such values (e.g., the
-            // `-∞ + 0i` initial values that pad every window), because its lexicographic difference is then NaN, so
-            // the body selects around it, just like the eager kernel does.
-            let scalar_type = ArrayType::scalar(element_type);
-            let combined = lower_log_add_exp(left, right, &scalar_type, &mut block_ref, mlir_context, location)?;
-            let part_type =
-                ArrayType::scalar(if element_type == DataType::C64 { DataType::F32 } else { DataType::F64 });
-            let negative_infinity = part_type.lower_f64_splat(f64::NEG_INFINITY, &mut block_ref, location)?;
-            let mut negative_infinity_masks = Vec::with_capacity(2);
-            for operand in [left, right] {
-                let real = block_ref.append_operation(stable_hlo::real(operand, location)?)?.result(0)?.as_ref();
-                let mask = block_ref.append_operation(stable_hlo::compare(
-                    real,
-                    negative_infinity,
-                    stable_hlo::ComparisonDirection::Equal,
-                    stable_hlo::ComparisonType::Float,
-                    location,
-                )?)?;
-                negative_infinity_masks.push(mask.result(0)?.as_ref());
-            }
-            let (left_is_negative_infinity, right_is_negative_infinity) =
-                (negative_infinity_masks[0], negative_infinity_masks[1]);
-            let guarded = block_ref
-                .append_operation(stable_hlo::select(left_is_negative_infinity, right, combined, location)?)?
-                .result(0)?
-                .as_ref();
-            block_ref
-                .append_operation(stable_hlo::select(right_is_negative_infinity, left, guarded, location)?)?
-                .result(0)?
-                .as_ref()
-        }
-        CumulativeKind::LogSumExp => {
-            lower_log_add_exp(left, right, &ArrayType::scalar(element_type), &mut block_ref, mlir_context, location)?
-        }
-        _ => lower_product_combiner(left, right, element_type, &mut block_ref, location)?,
-    };
-    let body_value = if carrier_type.is_some() {
-        let bits = block_ref.append_operation(stable_hlo::bitcast_convert(body_value, argument_type, location)?)?;
-        bits.result(0)?.as_ref()
-    } else {
-        body_value
-    };
-    block_ref.append_operation(stable_hlo::r#return(&[body_value], location)?)?;
-    Ok(region)
 }
 
 #[cfg(test)]
@@ -341,6 +344,10 @@ mod tests {
         CumulativeOperation, DataType, Dimension, DimensionBounds, DimensionVariable, Instruction, Max, Placeholder,
         Reduce, Shape, Sharding, associative_scan,
     };
+
+    use ryft_mlir::{Context as MlirContext, Location};
+
+    use crate::lowering::contexts::ProgramLoweringContext;
 
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
     use crate::lowering::tests::{ProgramBuilder, lowered_unary_module, unproject_plain_program};
@@ -1059,6 +1066,49 @@ mod tests {
             let input = replicated_array(&session, &mesh, data_type, &[3001], &bytes);
             assert_eq!(input.cumulative_log_sum_exp(0).unwrap().copy_to_host_bytes().unwrap(), bytes, "{data_type}");
         }
+    }
+
+    #[test]
+    fn test_cumulative_operation_lower_log_sum_exp_wraps_complex_phase() -> Result<(), Error> {
+        // The phase reduces through the arc tangent of its sine and cosine, and the real component passes through.
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let output_type = ArrayType::new_static(DataType::C64, [2]);
+        let block = context.block(&[(output_type.lower(&context, location)?, location)]);
+        let value = block.argument(0)?.as_ref();
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
+        let operation = CumulativeOperation::new(0, CumulativeKind::LogSumExp);
+        let types = [output_type];
+        operation.lower(&mut lowering_context, &[value], &types, &types)?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            operations
+                .iter()
+                .skip_while(|op| op.name().as_str() != Ok("stablehlo.reduce_window"))
+                .skip(1)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            vec![
+                "%0 = stablehlo.real <<UNKNOWN SSA VALUE>> : (tensor<2xcomplex<f32>>) -> tensor<2xf32>",
+                "%0 = stablehlo.imag <<UNKNOWN SSA VALUE>> : (tensor<2xcomplex<f32>>) -> tensor<2xf32>",
+                "%0 = stablehlo.sine <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%0 = stablehlo.cosine <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%0 = stablehlo.atan2 <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%cst = stablehlo.constant dense<3.14159274> : tensor<f32>",
+                "%0 = stablehlo.broadcast_in_dim <<UNKNOWN SSA VALUE>>, dims = [] : (tensor<f32>) -> tensor<2xf32>",
+                "%0 = stablehlo.negate <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%0 = stablehlo.compare GE, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<2xf32>, \
+                 tensor<2xf32>) -> tensor<2xi1>",
+                "%0 = stablehlo.compare LE, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, FLOAT : (tensor<2xf32>, \
+                 tensor<2xf32>) -> tensor<2xi1>",
+                "%0 = stablehlo.and <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xi1>",
+                "%0 = stablehlo.select <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : \
+                 tensor<2xi1>, tensor<2xf32>",
+                "%0 = stablehlo.complex <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<2xcomplex<f32>>",
+            ],
+        );
+        Ok(())
     }
 
     #[test]

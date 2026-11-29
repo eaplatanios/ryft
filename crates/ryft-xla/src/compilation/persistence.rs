@@ -878,7 +878,7 @@ impl CompiledProgram {
             signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types()),
             invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
-            identity: self.identity().clone(),
+            identity: self.target_identity().clone(),
             replica_count: device_assignment.replica_count() as u64,
             partition_count: device_assignment.computation_count() as u64,
             device_assignment: flatten_device_assignment(&device_assignment)?,

@@ -8,7 +8,6 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::effects::EffectTokens;
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_DYNAMIC_SHAPE_SLICE_KIND, ASSERT_KIND_ATTRIBUTE,
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
@@ -229,7 +228,39 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             let unknown_start = DimensionType::new("start", DimensionBounds::unbounded());
             let start_type = match &start_types[axis] {
                 Type::Array(array_start_type) => {
-                    starts[axis] = lower_array_start(starts[axis], array_start_type, block, mlir_context, location)?;
+                    let start = starts[axis];
+                    let signed_type = ArrayType::scalar(DataType::I64).lower(mlir_context, location)?;
+                    starts[axis] = if !array_start_type.data_type().is_unsigned() {
+                        let start = block
+                            .append_operation(stable_hlo::convert(start, signed_type, location)?)?
+                            .result(0)
+                            .unwrap()
+                            .as_ref();
+                        if array_start_type.data_type() == DataType::I1 {
+                            block.append_operation(stable_hlo::negate(start, location)?)?.result(0).unwrap().as_ref()
+                        } else {
+                            start
+                        }
+                    } else {
+                        let unsigned_scalar_type = ArrayType::scalar(DataType::U64);
+                        let unsigned_type = unsigned_scalar_type.lower(mlir_context, location)?;
+                        let start = block
+                            .append_operation(stable_hlo::convert(start, unsigned_type, location)?)?
+                            .result(0)
+                            .unwrap()
+                            .as_ref();
+                        let maximum = unsigned_scalar_type.lower_i64_splat(i64::MAX, block, location)?;
+                        let start = block
+                            .append_operation(stable_hlo::minimum(start, maximum, location)?)?
+                            .result(0)
+                            .unwrap()
+                            .as_ref();
+                        block
+                            .append_operation(stable_hlo::convert(start, signed_type, location)?)?
+                            .result(0)
+                            .unwrap()
+                            .as_ref()
+                    };
                     &unknown_start
                 }
                 start_type => <&DimensionType>::try_from(start_type)?,
@@ -298,12 +329,29 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             )?;
             if plan.needs_runtime_assertion {
                 let input_size = input.widen_dimension_to_i64(axis, block, location)?;
-                lower_dynamic_slice_assertion(
-                    axis,
-                    self.strides()[axis],
-                    input_size,
-                    starts[axis],
-                    sizes[axis],
+                let start = starts[axis];
+                let size = sizes[axis];
+                let stride = self.strides()[axis];
+                let predicate = lower_deliberately_false_assertion_predicate(start, block, location)?;
+                let detail = format!("{axis}:{stride}");
+                let backend_configuration = mlir_context.dictionary_attribute(&[
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                        mlir_context.string_attribute(DYNAMIC_SLICE_OPERATION_NAME),
+                    ),
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                        mlir_context.string_attribute(ASSERT_DYNAMIC_SHAPE_SLICE_KIND),
+                    ),
+                    mlir_context.named_attribute(
+                        mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
+                        mlir_context.string_attribute(detail.as_str()),
+                    ),
+                ]);
+                lower_assertion_custom_call(
+                    predicate,
+                    &[input_size, start, size],
+                    backend_configuration,
                     effect_tokens,
                     block,
                     mlir_context,
@@ -592,85 +640,6 @@ fn max_value(data_type: DataType) -> i64 {
         DataType::I32 => i64::from(i32::MAX),
         _ => i64::MAX,
     }
-}
-
-/// Lowers one runtime bounds check for an axis of a first-class dynamic shape [`DynamicSliceOperation`].
-#[allow(clippy::too_many_arguments)]
-fn lower_dynamic_slice_assertion<'b, 'c: 'b, 't: 'c>(
-    axis: usize,
-    stride: usize,
-    input_size: ValueRef<'b, 'c, 't>,
-    start: ValueRef<'b, 'c, 't>,
-    size: ValueRef<'b, 'c, 't>,
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    let predicate = lower_deliberately_false_assertion_predicate(start, block, location)?;
-    let detail = format!("{axis}:{stride}");
-    let backend_configuration = mlir_context.dictionary_attribute(&[
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-            mlir_context.string_attribute(DYNAMIC_SLICE_OPERATION_NAME),
-        ),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-            mlir_context.string_attribute(ASSERT_DYNAMIC_SHAPE_SLICE_KIND),
-        ),
-        mlir_context.named_attribute(
-            mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-            mlir_context.string_attribute(detail.as_str()),
-        ),
-    ]);
-    lower_assertion_custom_call(
-        predicate,
-        &[input_size, start, size],
-        backend_configuration,
-        effect_tokens,
-        block,
-        mlir_context,
-        location,
-    )
-}
-
-/// Converts a rank-0 integer array start of a first-class dynamic shape slice of type `start_type` to the signed `i64`
-/// carrier of dimension starts. Unsigned starts are widened to `u64` and saturate at the largest `i64` value, which
-/// keeps them out of bounds rather than wrapping them to negative values, and Boolean starts follow the predicate
-/// carrier convention of [`lower_slice_start_indices`].
-fn lower_array_start<'b, 'c: 'b, 't: 'c>(
-    start: ValueRef<'b, 'c, 't>,
-    start_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let signed_type = ArrayType::scalar(DataType::I64).lower(mlir_context, location)?;
-    if !start_type.data_type().is_unsigned() {
-        let start = block
-            .append_operation(stable_hlo::convert(start, signed_type, location)?)?
-            .result(0)
-            .unwrap()
-            .as_ref();
-        if start_type.data_type() == DataType::I1 {
-            return Ok(block.append_operation(stable_hlo::negate(start, location)?)?.result(0).unwrap().as_ref());
-        }
-        return Ok(start);
-    }
-    let unsigned_scalar_type = ArrayType::scalar(DataType::U64);
-    let unsigned_type = unsigned_scalar_type.lower(mlir_context, location)?;
-    let start = block
-        .append_operation(stable_hlo::convert(start, unsigned_type, location)?)?
-        .result(0)
-        .unwrap()
-        .as_ref();
-    let maximum = unsigned_scalar_type.lower_i64_splat(i64::MAX, block, location)?;
-    let start = block.append_operation(stable_hlo::minimum(start, maximum, location)?)?.result(0).unwrap().as_ref();
-    Ok(block
-        .append_operation(stable_hlo::convert(start, signed_type, location)?)?
-        .result(0)
-        .unwrap()
-        .as_ref())
 }
 
 #[cfg(test)]

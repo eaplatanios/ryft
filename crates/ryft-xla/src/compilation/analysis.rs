@@ -370,7 +370,7 @@ impl AnalyzableCompilationDomain for Session {
         executable: &ExecutableFunction<Self, Input, Output>,
     ) -> Result<Self::Analysis, Self::Error> {
         let program = executable.compiled_program();
-        program.analysis().get_or_init(|| program.analyze()).clone()
+        program.compilation_analysis().get_or_init(|| program.analyze()).clone()
     }
 }
 
@@ -550,7 +550,7 @@ mod tests {
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
         compiled
             .compiled_program()
-            .analysis()
+            .compilation_analysis()
             .set(Err(ryft_pjrt::Error::invalid_argument("analysis query failed").into()))
             .unwrap();
 

@@ -243,14 +243,110 @@ impl LowerableOperation for RaggedDotOperation {
         let left_ragged_axis = dimensions.lhs_ragged_dimension();
         let left_prefix = dimensions.group_sizes_prefix_dimensions(left_type.rank()).map_err(ProgramError::from)?;
         let physical_ragged_extent = left_type.physical_bound_type()?.dimension(left_ragged_axis).value().unwrap();
-        let (group_starts, group_ends) = lower_ragged_dot_group_intervals(
-            input_values[2],
-            group_sizes_type,
-            physical_ragged_extent,
-            &mut context.block(),
-            context.mlir_context(),
-            context.location(),
-        )?;
+        let (group_starts, group_ends) = 'group_intervals: {
+            // Accumulate group intervals in u64 and cap them at the bounded ragged axis extent.
+            // Materialize bounded dynamic group prefixes before the cumulative reduction.
+            let group_sizes = input_values[2];
+            let block = &mut context.block();
+            let mlir_context = context.mlir_context();
+            let location = context.location();
+            let group_axis = group_sizes_type.rank() - 1;
+            let group_count = group_sizes_type.dimension(group_axis).value().ok_or_else(|| {
+                Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: RAGGED_DOT_OPERATION_NAME.to_string(),
+                    reason: "`ragged_dot` with a dynamically sized group axis".to_string(),
+                })
+            })?;
+            let group_sizes = if group_sizes_type.data_type().is_signed() {
+                // Subtracting the value from itself constructs a shape-identical zero in the source integer type. That avoids
+                // unsigned sign extension without introducing a scalar constant that would need explicit broadcasting across
+                // static or bounded dynamic metadata prefixes.
+                let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
+                let zero = zero.result(0).unwrap().as_ref();
+                let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
+                nonnegative.result(0).unwrap().as_ref()
+            } else {
+                group_sizes
+            };
+            let wide_group_sizes_type = group_sizes_type.clone().with_data_type(DataType::U64);
+            let wide_group_sizes_tensor_type = wide_group_sizes_type.lower(mlir_context, location)?;
+            let wide_group_sizes = if group_sizes_type.data_type() == DataType::U64 {
+                group_sizes
+            } else {
+                let converted = block.append_operation(stable_hlo::convert(
+                    group_sizes,
+                    wide_group_sizes_tensor_type,
+                    location,
+                )?)?;
+                converted.result(0).unwrap().as_ref()
+            };
+            let wide_group_sizes = wide_group_sizes_type.lower_padded_physical_storage(
+                wide_group_sizes,
+                PhysicalStoragePadding::Constant(0.0),
+                block,
+                mlir_context,
+                location,
+            )?;
+            let physical_ragged_extent = u64::try_from(physical_ragged_extent).unwrap();
+            if group_count == 0 {
+                break 'group_intervals (wide_group_sizes, wide_group_sizes);
+            }
+
+            let zero = lower_u64_scalar_constant(0, block, location)?;
+            let extent = lower_u64_scalar_constant(physical_ragged_extent, block, location)?;
+            // StableHLO may reassociate a reduction, so cap every leaf first to ensure every reducer operand is at most the
+            // physical extent and the saturating reducer remains associative.
+            let capped_group_sizes =
+                block.append_operation(stable_hlo::clamp(zero, wide_group_sizes, extent, location)?)?;
+            let capped_group_sizes = capped_group_sizes.result(0).unwrap().as_ref();
+            let scalar_tensor_type = ArrayType::scalar(DataType::U64).lower(mlir_context, location)?;
+            let reducer_block = mlir_context.block(&[(scalar_tensor_type, location), (scalar_tensor_type, location)]);
+            let mut reducer_region = mlir_context.region();
+            let mut reducer_block = reducer_region.append_block(reducer_block)?;
+            let left = reducer_block.argument(0)?.as_ref();
+            let right = reducer_block.argument(1)?.as_ref();
+            let reducer_extent = lower_u64_scalar_constant(physical_ragged_extent, &mut reducer_block, location)?;
+            let remaining = reducer_block.append_operation(stable_hlo::subtract(reducer_extent, left, location)?)?;
+            let remaining = remaining.result(0).unwrap().as_ref();
+            let increment = reducer_block.append_operation(stable_hlo::minimum(right, remaining, location)?)?;
+            let increment = increment.result(0).unwrap().as_ref();
+            let end = reducer_block.append_operation(stable_hlo::add(left, increment, location)?)?;
+            let end = end.result(0).unwrap().as_ref();
+            reducer_block.append_operation(stable_hlo::r#return(&[end], location)?)?;
+
+            let rank = group_sizes_type.rank();
+            let mut window_dimensions = vec![1; rank];
+            window_dimensions[group_axis] = group_count;
+            let mut padding = vec![(0, 0); rank];
+            padding[group_axis] = (group_count - 1, 0);
+            let group_ends = block.append_operation(stable_hlo::reduce_window(
+                &[capped_group_sizes],
+                &[zero],
+                &window_dimensions,
+                None,
+                None,
+                None,
+                Some(&padding),
+                reducer_region,
+                location,
+            )?)?;
+            let group_ends = group_ends.result(0).unwrap().as_ref();
+            let mut edge_padding_low = vec![0; rank];
+            edge_padding_low[group_axis] = 1;
+            let mut edge_padding_high = vec![0; rank];
+            edge_padding_high[group_axis] = -1;
+            let interior_padding = vec![0; rank];
+            let group_starts = block.append_operation(stable_hlo::pad(
+                group_ends,
+                zero,
+                edge_padding_low.as_slice(),
+                edge_padding_high.as_slice(),
+                interior_padding.as_slice(),
+                location,
+            )?)?;
+            let group_starts = group_starts.result(0).unwrap().as_ref();
+            (group_starts, group_ends)
+        };
         let left = lower_ragged_dot_expansion(
             input_values[0],
             left_type,
@@ -331,111 +427,6 @@ impl LowerableOperation for RaggedDotOperation {
             context.location(),
         )?])
     }
-}
-
-/// Builds capped cumulative group starts and ends in `u64`. Signed inputs are clamped to zero before widening, bounded
-/// dynamic prefixes are materialized once, and the cumulative reducer cannot overflow before applying the physical
-/// ragged axis bound.
-fn lower_ragged_dot_group_intervals<'b, 'c: 'b, 't: 'c>(
-    group_sizes: ValueRef<'b, 'c, 't>,
-    group_sizes_type: &ArrayType,
-    physical_ragged_extent: usize,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(ValueRef<'b, 'c, 't>, ValueRef<'b, 'c, 't>), Error> {
-    let group_axis = group_sizes_type.rank() - 1;
-    let group_count = group_sizes_type.dimension(group_axis).value().ok_or_else(|| {
-        Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: RAGGED_DOT_OPERATION_NAME.to_string(),
-            reason: "`ragged_dot` with a dynamically sized group axis".to_string(),
-        })
-    })?;
-    let group_sizes = if group_sizes_type.data_type().is_signed() {
-        // Subtracting the value from itself constructs a shape-identical zero in the source integer type. That avoids
-        // unsigned sign extension without introducing a scalar constant that would need explicit broadcasting across
-        // static or bounded dynamic metadata prefixes.
-        let zero = block.append_operation(stable_hlo::subtract(group_sizes, group_sizes, location)?)?;
-        let zero = zero.result(0).unwrap().as_ref();
-        let nonnegative = block.append_operation(stable_hlo::maximum(group_sizes, zero, location)?)?;
-        nonnegative.result(0).unwrap().as_ref()
-    } else {
-        group_sizes
-    };
-    let wide_group_sizes_type = group_sizes_type.clone().with_data_type(DataType::U64);
-    let wide_group_sizes_tensor_type = wide_group_sizes_type.lower(mlir_context, location)?;
-    let wide_group_sizes = if group_sizes_type.data_type() == DataType::U64 {
-        group_sizes
-    } else {
-        let converted =
-            block.append_operation(stable_hlo::convert(group_sizes, wide_group_sizes_tensor_type, location)?)?;
-        converted.result(0).unwrap().as_ref()
-    };
-    let wide_group_sizes = wide_group_sizes_type.lower_padded_physical_storage(
-        wide_group_sizes,
-        PhysicalStoragePadding::Constant(0.0),
-        block,
-        mlir_context,
-        location,
-    )?;
-    let physical_ragged_extent = u64::try_from(physical_ragged_extent).unwrap();
-    if group_count == 0 {
-        return Ok((wide_group_sizes, wide_group_sizes));
-    }
-
-    let zero = lower_u64_scalar_constant(0, block, location)?;
-    let extent = lower_u64_scalar_constant(physical_ragged_extent, block, location)?;
-    // StableHLO may reassociate a reduction, so cap every leaf first to ensure every reducer operand is at most the
-    // physical extent and the saturating reducer remains associative.
-    let capped_group_sizes = block.append_operation(stable_hlo::clamp(zero, wide_group_sizes, extent, location)?)?;
-    let capped_group_sizes = capped_group_sizes.result(0).unwrap().as_ref();
-    let scalar_tensor_type = ArrayType::scalar(DataType::U64).lower(mlir_context, location)?;
-    let reducer_block = mlir_context.block(&[(scalar_tensor_type, location), (scalar_tensor_type, location)]);
-    let mut reducer_region = mlir_context.region();
-    let mut reducer_block = reducer_region.append_block(reducer_block)?;
-    let left = reducer_block.argument(0)?.as_ref();
-    let right = reducer_block.argument(1)?.as_ref();
-    let reducer_extent = lower_u64_scalar_constant(physical_ragged_extent, &mut reducer_block, location)?;
-    let remaining = reducer_block.append_operation(stable_hlo::subtract(reducer_extent, left, location)?)?;
-    let remaining = remaining.result(0).unwrap().as_ref();
-    let increment = reducer_block.append_operation(stable_hlo::minimum(right, remaining, location)?)?;
-    let increment = increment.result(0).unwrap().as_ref();
-    let end = reducer_block.append_operation(stable_hlo::add(left, increment, location)?)?;
-    let end = end.result(0).unwrap().as_ref();
-    reducer_block.append_operation(stable_hlo::r#return(&[end], location)?)?;
-
-    let rank = group_sizes_type.rank();
-    let mut window_dimensions = vec![1; rank];
-    window_dimensions[group_axis] = group_count;
-    let mut padding = vec![(0, 0); rank];
-    padding[group_axis] = (group_count - 1, 0);
-    let group_ends = block.append_operation(stable_hlo::reduce_window(
-        &[capped_group_sizes],
-        &[zero],
-        &window_dimensions,
-        None,
-        None,
-        None,
-        Some(&padding),
-        reducer_region,
-        location,
-    )?)?;
-    let group_ends = group_ends.result(0).unwrap().as_ref();
-    let mut edge_padding_low = vec![0; rank];
-    edge_padding_low[group_axis] = 1;
-    let mut edge_padding_high = vec![0; rank];
-    edge_padding_high[group_axis] = -1;
-    let interior_padding = vec![0; rank];
-    let group_starts = block.append_operation(stable_hlo::pad(
-        group_ends,
-        zero,
-        edge_padding_low.as_slice(),
-        edge_padding_high.as_slice(),
-        interior_padding.as_slice(),
-        location,
-    )?)?;
-    let group_starts = group_starts.result(0).unwrap().as_ref();
-    Ok((group_starts, group_ends))
 }
 
 /// Expands one grouped dot input into a dense group axis whose elements outside each group are masked to zero. Group

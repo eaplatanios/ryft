@@ -4,10 +4,7 @@ use ryft_core::macros::check_count;
 use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, EffectClass, PrintOperation, Typed};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
-use ryft_mlir::{
-    Attribute, Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue,
-    ValueRef,
-};
+use ryft_mlir::{Attribute, Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 use ryft_pjrt::extensions::ffi::{
     FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits,
     FfiInput, FfiOutput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
@@ -155,16 +152,69 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         check_count!("input type", input_types, 1, TypeError);
         context.add_runtime_requirement(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-        lower_print_to_custom_call(
-            self.label(),
-            self.effect_class().is_ordered(),
-            input_values[0],
-            &input_types[0],
-            context.effect_tokens_mut(),
-            &mut block,
-            mlir_context,
+        let label = self.label();
+        let ordered = self.effect_class().is_ordered();
+        let value = input_values[0];
+        let value_type = &input_types[0];
+        let effect_tokens = context.effect_tokens_mut();
+        let block = &mut block;
+        // Unordered calls retain the registered handler ABI, using a fresh local token with no boundary dependency.
+        let mut local_tokens = EffectTokens::default();
+        let effect_tokens = if ordered { effect_tokens } else { &mut local_tokens };
+        let input_token = effect_tokens.get_or_create(EffectClass::OrderedIo, block, location)?;
+        let token_type = mlir_context.stable_hlo_token_type()?;
+        let mut attributes = vec![
+            mlir_context
+                .named_attribute(mlir_context.identifier(PRINT_LABEL_ATTRIBUTE), mlir_context.string_attribute(label)),
+        ];
+        let data_type = value_type.data_type();
+        if matches!(data_type, DataType::Zero | DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
+            attributes.push(mlir_context.named_attribute(
+                mlir_context.identifier(PRINT_LOGICAL_TYPE_ATTRIBUTE),
+                mlir_context.string_attribute(data_type.to_string().as_str()),
+            ));
+        }
+        let backend_config = mlir_context.dictionary_attribute(&attributes);
+        let value = if data_type == DataType::I1 {
+            value.widen_i1_to_i8(block, location)?
+        } else {
+            // XLA can pack sub-byte elements, and the FFI buffer view does not describe that packing.
+            let carrier = match data_type {
+                DataType::I2 | DataType::I4 => Some(DataType::I8),
+                DataType::U1 | DataType::U2 | DataType::U4 => Some(DataType::U8),
+                DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN => Some(DataType::F32),
+                _ => None,
+            };
+            if let Some(carrier) = carrier {
+                let carrier_type = value_type.clone().with_data_type(carrier).lower(mlir_context, location)?;
+                block
+                    .append_operation(stable_hlo::convert(value, carrier_type, location)?)?
+                    .result(0)
+                    .unwrap()
+                    .as_ref()
+            } else {
+                value
+            }
+        };
+        // An FFI view carries dimensions and an element type. Pin the layout so its bytes are in logical order.
+        let memory_layouts = CustomCallMemoryLayouts {
+            operands: vec![(0..value_type.rank()).rev().collect(), Vec::new()],
+            results: vec![Vec::new()],
+        };
+        let operation = block.append_operation(stable_hlo::custom_call(
+            &[value, input_token],
+            PRINT_CUSTOM_CALL_TARGET,
+            true,
+            Some(backend_config.as_ref()),
+            CustomCallApiVersion::TypedFfi,
+            &[],
+            Some(memory_layouts),
+            &[],
+            None,
+            &[token_type],
             location,
-        )?;
+        )?)?;
+        effect_tokens.set(EffectClass::OrderedIo, operation.result(0).unwrap().as_ref());
         Ok(vec![input_values[0]])
     }
 }
@@ -229,92 +279,6 @@ enum PrintBufferMemory {
     /// CUDA device buffer read back through the invocation's stream.
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     Cuda(FfiStream),
-}
-
-/// Lowers one `print` operation to the [`PRINT_CUSTOM_CALL_TARGET`] host callback custom call and advances the
-/// scope's effect token chain past it when ordered. Unordered printing retains the same handler ABI but uses an
-/// independent local token.
-///
-/// The emitted operation follows the calling convention decoded by the FFI handler registered by
-/// [`ensure_print_handler_registered`]:
-///
-/// ```mlir
-/// %token_out = stablehlo.custom_call @"ryft.print"(%value, %token_in)
-///   {api_version = 4 : i32, backend_config = {label = "<label>"}, has_side_effect = true, ...}
-///   : (tensor<...>, !stablehlo.token) -> !stablehlo.token
-/// ```
-///
-/// The custom call's only result is the continuation token, while the `print` operation's data flow output is the
-/// forwarded input value, which the caller returns directly.
-#[allow(clippy::too_many_arguments)]
-fn lower_print_to_custom_call<'b, 'c: 'b, 't: 'c>(
-    label: &str,
-    ordered: bool,
-    value: ValueRef<'b, 'c, 't>,
-    value_type: &ArrayType,
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    // Unordered calls retain the registered handler ABI, using a fresh local token with no boundary dependency.
-    let mut local_tokens = EffectTokens::default();
-    let effect_tokens = if ordered { effect_tokens } else { &mut local_tokens };
-    let input_token = effect_tokens.get_or_create(EffectClass::OrderedIo, block, location)?;
-    let token_type = mlir_context.stable_hlo_token_type()?;
-    let mut attributes = vec![
-        mlir_context
-            .named_attribute(mlir_context.identifier(PRINT_LABEL_ATTRIBUTE), mlir_context.string_attribute(label)),
-    ];
-    let data_type = value_type.data_type();
-    if matches!(data_type, DataType::Zero | DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
-        attributes.push(mlir_context.named_attribute(
-            mlir_context.identifier(PRINT_LOGICAL_TYPE_ATTRIBUTE),
-            mlir_context.string_attribute(data_type.to_string().as_str()),
-        ));
-    }
-    let backend_config = mlir_context.dictionary_attribute(&attributes);
-    let value = if data_type == DataType::I1 {
-        value.widen_i1_to_i8(block, location)?
-    } else {
-        // XLA can pack sub-byte elements, and the FFI buffer view does not describe that packing.
-        let carrier = match data_type {
-            DataType::I2 | DataType::I4 => Some(DataType::I8),
-            DataType::U1 | DataType::U2 | DataType::U4 => Some(DataType::U8),
-            DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN => Some(DataType::F32),
-            _ => None,
-        };
-        if let Some(carrier) = carrier {
-            let carrier_type = value_type.clone().with_data_type(carrier).lower(mlir_context, location)?;
-            block
-                .append_operation(stable_hlo::convert(value, carrier_type, location)?)?
-                .result(0)
-                .unwrap()
-                .as_ref()
-        } else {
-            value
-        }
-    };
-    // An FFI view carries dimensions and an element type. Pin the layout so its bytes are in logical order.
-    let memory_layouts = CustomCallMemoryLayouts {
-        operands: vec![(0..value_type.rank()).rev().collect(), Vec::new()],
-        results: vec![Vec::new()],
-    };
-    let operation = block.append_operation(stable_hlo::custom_call(
-        &[value, input_token],
-        PRINT_CUSTOM_CALL_TARGET,
-        true,
-        Some(backend_config.as_ref()),
-        CustomCallApiVersion::TypedFfi,
-        &[],
-        Some(memory_layouts),
-        &[],
-        None,
-        &[token_type],
-        location,
-    )?)?;
-    effect_tokens.set(EffectClass::OrderedIo, operation.result(0).unwrap().as_ref());
-    Ok(())
 }
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in host memory. Refer to the

@@ -6,11 +6,8 @@ use ryft_core::{
     MAX_DIMENSION_EXTENT, Operation, ProgramError, SaturatingSubOperation,
 };
 use ryft_mlir::dialects::stable_hlo;
-use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
-};
+use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::lowering::values::DimensionValueLoweringExtension;
 use crate::operations::assertions::{
@@ -277,19 +274,6 @@ trait DimensionOperationLoweringExtension {
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-
-    /// Lowers one runtime safety check for dimension arithmetic whose declared bounds do not prove totality.
-    fn lower_arithmetic_assertion<'b, 'c: 'b, 't: 'c>(
-        &self,
-        left_type: &DimensionType,
-        right_type: &DimensionType,
-        left: ValueRef<'b, 'c, 't>,
-        right: ValueRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<(), Error>;
 }
 
 impl DimensionOperationLoweringExtension for DimensionOperation<DimensionValue> {
@@ -313,16 +297,44 @@ impl DimensionOperationLoweringExtension for DimensionOperation<DimensionValue> 
         // eager semantics with one diagnostic runtime check on the ordered assertion chain.
         let requires_runtime_assertion = self.effects().classes().contains(EffectClass::OrderedAssertion);
         if requires_runtime_assertion {
-            self.lower_arithmetic_assertion(
-                left_type,
-                right_type,
-                *left,
-                *right,
-                effect_tokens,
-                block,
-                context,
-                location,
-            )?;
+            let kind = match self {
+                DimensionOperation::Add(_) => Some(ASSERT_ADD_KIND),
+                DimensionOperation::Sub(_) => Some(ASSERT_SUB_KIND),
+                DimensionOperation::Mul(_) => Some(ASSERT_MUL_KIND),
+                DimensionOperation::Pow(_) => Some(ASSERT_POW_KIND),
+                DimensionOperation::Div(_) => Some(ASSERT_DIV_KIND),
+                DimensionOperation::Rem(_) => Some(ASSERT_REM_KIND),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let predicate = lower_deliberately_false_assertion_predicate(*left, block, location)?;
+                let left_name = left_type.dimension().to_string();
+                let right_name = right_type.dimension().to_string();
+                let backend_config = context.dictionary_attribute(&[
+                    context.named_attribute(
+                        context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                        context.string_attribute(self.name()),
+                    ),
+                    context.named_attribute(context.identifier(ASSERT_KIND_ATTRIBUTE), context.string_attribute(kind)),
+                    context.named_attribute(
+                        context.identifier(ASSERT_LEFT_ATTRIBUTE),
+                        context.string_attribute(left_name.as_str()),
+                    ),
+                    context.named_attribute(
+                        context.identifier(ASSERT_RIGHT_ATTRIBUTE),
+                        context.string_attribute(right_name.as_str()),
+                    ),
+                ]);
+                lower_assertion_custom_call(
+                    predicate,
+                    &[*left, *right],
+                    backend_config,
+                    effect_tokens,
+                    block,
+                    context,
+                    location,
+                )?;
+            }
         }
         // A runtime assertion and the arithmetic operation do not have a StableHLO data dependency.
         // Select a valid divisor for the data operation so speculative or reordered execution cannot
@@ -375,57 +387,6 @@ impl DimensionOperationLoweringExtension for DimensionOperation<DimensionValue> 
             result
         };
         Ok(vec![result.result(0).unwrap().as_ref()])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn lower_arithmetic_assertion<'b, 'c: 'b, 't: 'c>(
-        &self,
-        left_type: &DimensionType,
-        right_type: &DimensionType,
-        left: ValueRef<'b, 'c, 't>,
-        right: ValueRef<'b, 'c, 't>,
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<(), Error> {
-        let kind = match self {
-            DimensionOperation::Add(_) => ASSERT_ADD_KIND,
-            DimensionOperation::Sub(_) => ASSERT_SUB_KIND,
-            DimensionOperation::Mul(_) => ASSERT_MUL_KIND,
-            DimensionOperation::Pow(_) => ASSERT_POW_KIND,
-            DimensionOperation::Div(_) => ASSERT_DIV_KIND,
-            DimensionOperation::Rem(_) => ASSERT_REM_KIND,
-            _ => return Ok(()),
-        };
-        let predicate = lower_deliberately_false_assertion_predicate(left, block, location)?;
-        let left_name = left_type.dimension().to_string();
-        let right_name = right_type.dimension().to_string();
-        let backend_config = mlir_context.dictionary_attribute(&[
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                mlir_context.string_attribute(self.name()),
-            ),
-            mlir_context
-                .named_attribute(mlir_context.identifier(ASSERT_KIND_ATTRIBUTE), mlir_context.string_attribute(kind)),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
-                mlir_context.string_attribute(left_name.as_str()),
-            ),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_RIGHT_ATTRIBUTE),
-                mlir_context.string_attribute(right_name.as_str()),
-            ),
-        ]);
-        lower_assertion_custom_call(
-            predicate,
-            &[left, right],
-            backend_config,
-            effect_tokens,
-            block,
-            mlir_context,
-            location,
-        )
     }
 }
 

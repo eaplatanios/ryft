@@ -8,8 +8,7 @@ use ryft_mlir::{
 };
 
 use crate::lowering::types::ArrayTypeLoweringExtension;
-use crate::operations::collectives::CollectiveLoweringExtension;
-use crate::operations::collectives::refine_collective_result_dimensions;
+use crate::operations::collectives::{CollectiveLoweringExtension, refine_collective_result_dimensions};
 use crate::{Error, LowerableOperation, LoweringContext, MemberLowerableOperation, ProgramLoweringOperation, Type};
 
 // TODO(eaplatanios): Review this module.
@@ -114,8 +113,24 @@ impl ParallelAllGatherOperationLoweringExtension for ParallelAllGatherOperation 
         let (replica_groups, _) =
             lowering_context.replica_groups(self.axes(), self.axis_size(), self.options().axis_index_groups())?;
         let replica_groups: Vec<&[usize]> = replica_groups.iter().map(Vec::as_slice).collect();
-        let input_value =
-            insert_untiled_all_gather_axis(self, input_value, output_array_type, block, mlir_context, location)?;
+        // Insert the unit participant axis before gathering so StableHLO can gather in tiled mode.
+        let input_value = if self.options().mode() == CollectiveMode::Tiled {
+            input_value
+        } else {
+            let mut dimensions = output_array_type.shape().dimensions().to_vec();
+            dimensions[self.concatenation_axis()] = Dimension::Static(1);
+            let input_type =
+                (output_array_type.clone().with_shape(Shape::new(dimensions))).lower(mlir_context, location)?;
+            let broadcast_dimensions =
+                (0..output_array_type.rank()).filter(|&axis| axis != self.concatenation_axis()).collect::<Vec<_>>();
+            let broadcast = block.append_operation(stable_hlo::broadcast(
+                input_value,
+                input_type,
+                broadcast_dimensions.as_slice(),
+                location,
+            )?)?;
+            broadcast.result(0).unwrap().as_ref()
+        };
         let output_type = output_array_type.lower(mlir_context, location)?;
         let result = block.append_operation(stable_hlo::all_gather(
             &[input_value],
@@ -129,34 +144,6 @@ impl ParallelAllGatherOperationLoweringExtension for ParallelAllGatherOperation 
         )?)?;
         Ok(vec![result.result(0).unwrap().as_ref()])
     }
-}
-
-/// Returns `input_value` with the unit participant axis that an untiled all-gather inserts at its concatenation axis,
-/// so that the all-gather of the result along that axis is tiled, or `input_value` itself for a tiled all-gather.
-fn insert_untiled_all_gather_axis<'b, 'c: 'b, 't: 'c>(
-    operation: &ParallelAllGatherOperation,
-    input_value: ValueRef<'b, 'c, 't>,
-    output_array_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    if operation.options().mode() == CollectiveMode::Tiled {
-        return Ok(input_value);
-    }
-    let mut dimensions = output_array_type.shape().dimensions().to_vec();
-    dimensions[operation.concatenation_axis()] = Dimension::Static(1);
-    let input_type = (output_array_type.clone().with_shape(Shape::new(dimensions))).lower(mlir_context, location)?;
-    let broadcast_dimensions = (0..output_array_type.rank())
-        .filter(|&axis| axis != operation.concatenation_axis())
-        .collect::<Vec<_>>();
-    let broadcast = block.append_operation(stable_hlo::broadcast(
-        input_value,
-        input_type,
-        broadcast_dimensions.as_slice(),
-        location,
-    )?)?;
-    Ok(broadcast.result(0).unwrap().as_ref())
 }
 
 #[cfg(test)]
