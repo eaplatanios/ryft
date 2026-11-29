@@ -128,7 +128,7 @@ use crate::compilation::placements::{imported_constant, placed_constant};
 use crate::compilation::programs::EagerDispatchProgram;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
-    merge_requested_placement,
+    RegionReadAnalysis, merge_requested_placement,
 };
 use crate::operations::call::{CallEagerExtension, EagerCallDecision};
 use crate::operations::composites::NamedCompositeImplementation;
@@ -1629,7 +1629,13 @@ impl Context for Session {
                                 let entry = pruned.as_ref().unwrap_or(&program).entry_region_ref();
                                 let target_platform = target_platform.as_deref();
                                 let regions = entry.emitted_regions(target_platform, CallTraversal::Skip);
-                                Arc::from(ProgramSessionConstants::from_regions(regions, target_platform).into_inputs())
+                                Arc::from(
+                                    ProgramSessionConstants::from_regions(
+                                        regions,
+                                        RegionReadAnalysis::new(target_platform),
+                                    )
+                                    .into_inputs(),
+                                )
                             } else {
                                 Arc::from([])
                             };

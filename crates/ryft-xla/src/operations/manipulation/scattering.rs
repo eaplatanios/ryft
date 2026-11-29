@@ -11,7 +11,7 @@ use ryft_mlir::{
 
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::extrema::{FloatExtremumForm, lower_extremum_to_mlir};
+use crate::operations::extrema::{FloatExtremumForm, lower_extremum};
 use crate::operations::reductions::build_reduce_body_region;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
@@ -28,7 +28,7 @@ impl LowerableOperation for ScatterOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let values = self.lower_to_mlir(
+        let values = self.lower(
             input_values,
             input_types,
             output_types,
@@ -57,7 +57,7 @@ trait ScatterOperationLoweringExtension {
     /// Lowers a [`ScatterOperation`] by clipping explicit starts or dropping complete out-of-bounds windows. Native
     /// scatter already drops windows outside static allocation bounds, whereas dynamic input bounds require an
     /// additional check against the logical size.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower<'b, 'c: 'b, 't: 'c>(
         &self,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
@@ -70,7 +70,7 @@ trait ScatterOperationLoweringExtension {
 }
 
 impl ScatterOperationLoweringExtension for ScatterOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
+    fn lower<'b, 'c: 'b, 't: 'c>(
         &self,
         input_values: &[ValueRef<'b, 'c, 't>],
         input_types: &[ArrayType],
@@ -318,7 +318,7 @@ impl ScatterOperationLoweringExtension for ScatterOperation {
 /// [`build_reduce_body_region`]. The region's block takes the existing operand scalar and the update scalar and
 /// returns the combined value. [`ScatterReductionKind::Overwrite`] returns the update directly without a combining
 /// operation, arithmetic kinds apply the matching elementwise StableHLO operation, and extrema use
-/// [`lower_extremum_to_mlir`].
+/// [`lower_extremum`].
 fn build_scatter_combiner_region<'c, 't>(
     kind: ScatterReductionKind,
     element_type: DataType,
@@ -364,7 +364,7 @@ fn build_scatter_combiner_region<'c, 't>(
                 .result(0)
                 .unwrap()
                 .as_ref(),
-            ScatterReductionKind::Min | ScatterReductionKind::Max => lower_extremum_to_mlir(
+            ScatterReductionKind::Min | ScatterReductionKind::Max => lower_extremum(
                 kind == ScatterReductionKind::Max,
                 element_type,
                 left,

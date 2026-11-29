@@ -2295,7 +2295,9 @@ mod tests {
     use crate::compilation::options::Options;
     use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
-    use crate::lowering::programs::{CallTraversal, ProgramSessionConstants, RegionLoweringExtension};
+    use crate::lowering::programs::{
+        CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
+    };
     use crate::sessions::tests::{
         domain_mesh, read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
         two_device_mesh,
@@ -2322,7 +2324,8 @@ mod tests {
     {
         let program = function.source_program().to_program_with_lifted_captures().unwrap();
         let regions = program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
-        let session_constants = ProgramSessionConstants::from_regions(regions, None).into_inputs();
+        let session_constants =
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)).into_inputs();
         (function.source_program().captures().len(), session_constants.len())
     }
 
@@ -11111,6 +11114,58 @@ mod tests {
         let output = compiled.executable().execute(&session, (x, unread)).unwrap();
         assert!(!output.is_committed());
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn test_compile_prunes_stacked_inputs_of_a_scan_without_iterations() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let initial_type = replicated_scalar_type(&mesh, DataType::F32);
+        let initial =
+            Array::from_host_buffer(&session, initial_type.clone(), mesh.clone(), None, values_to_bytes(&[3f32]))
+                .unwrap();
+        for (items, keep_unused, slots, expected_carry) in [
+            (&[][..], false, [Some(0), None], 3.0),
+            (&[5f32][..], false, [Some(0), Some(1)], 8.0),
+            (&[][..], true, [Some(0), Some(1)], 3.0),
+        ] {
+            let stacked_type = replicated_vector_type(&mesh, items.len());
+            let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+                |(initial, items)| {
+                    let (carry, stacked) = scan(
+                        |_, carry, item| {
+                            let carry = ValueProjection::<ArrayType>::into_projected(carry)?;
+                            let item = ValueProjection::<ArrayType>::into_projected(item)?;
+                            Ok(((carry + item.clone()).into_value(), item.into_value()))
+                        },
+                        initial.into_value(),
+                        items.into_value(),
+                        ScanOptions::new(),
+                    )
+                    .unwrap();
+                    (
+                        ValueProjection::<ArrayType>::into_projected(carry).unwrap(),
+                        ValueProjection::<ArrayType>::into_projected(stacked).unwrap(),
+                    )
+                },
+                (initial_type.clone(), stacked_type.clone()),
+                &session,
+                Options::new(mesh.clone()).with_keep_unused(keep_unused),
+            )
+            .unwrap();
+            let lowered = compiled.function.lowered().lowered_program();
+            assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), slots);
+            let native = compiled.function.compiled_program().executable().executable().unwrap();
+            assert_eq!(native.input_layouts().unwrap().len(), slots.iter().flatten().count());
+
+            let input =
+                Array::from_host_buffer(&session, stacked_type, mesh.clone(), None, values_to_bytes(items)).unwrap();
+            let (carry, stacked) = compiled.executable().execute(&session, (initial.clone(), input)).unwrap();
+            assert_eq!(carry.copy_to_host().unwrap().elements::<f32>().unwrap(), [expected_carry]);
+            assert_eq!(stacked.shape().as_slice(), &[items.len()]);
+            assert_eq!(stacked.copy_to_host().unwrap().elements::<f32>().unwrap(), items);
+        }
     }
 
     #[test]

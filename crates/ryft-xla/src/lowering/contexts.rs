@@ -14,7 +14,7 @@ use ryft_mlir::{AttributeRef, Block, BlockRef, Context as MlirContext, Location,
 use crate::arrays::retained::RetainedArrayIdentity;
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::operations::ProgramLoweringOperation;
-use crate::lowering::programs::ProgramInlineLoweringExtension;
+use crate::lowering::programs::{ProgramInlineLoweringExtension, RegionReadAnalysis};
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{OpenDimensions, ShardingExtension};
 use crate::lowering::types::ArrayTypeLoweringExtension;
@@ -54,9 +54,8 @@ pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = O
     shares_functions: bool,
 
     /// Position of each retained array within the session constant suffix of [`Self::captured_values`]. The suffix
-    /// holds hidden entry inputs followed by bufferless placeholders for arrays that the program only passes to
-    /// callees that never read them. Entering an `sdy.manual_computation` clears these bindings because its body is
-    /// isolated.
+    /// holds hidden entry inputs followed by bufferless placeholders for arrays passed only to unread instruction
+    /// inputs. Entering an `sdy.manual_computation` clears these bindings because its body is isolated.
     session_constant_indices: Rc<HashMap<RetainedArrayIdentity, usize>>,
 
     /// Hidden capture inputs of the function that is being lowered, in capture-table order, which end with the
@@ -775,6 +774,12 @@ impl ProgramLoweringContext {
     #[inline]
     pub(crate) fn lowering_rule(&self, operation_name: &str) -> Option<&Rc<dyn LoweringRule>> {
         self.state.lowering_rules.get(operation_name)
+    }
+
+    /// Starts the input read analysis for this module's target and lowering rules.
+    #[inline]
+    pub(crate) fn read_analysis(&self) -> RegionReadAnalysis<'_> {
+        RegionReadAnalysis::with_rules(self.target_platform(), &self.state.lowering_rules)
     }
 
     /// Returns the private function at position `index` among those that this module holds so far, in the order in

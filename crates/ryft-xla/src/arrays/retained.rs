@@ -518,7 +518,7 @@ impl Debug for RetainedArray {
 impl Display for RetainedArray {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "session:{}", self.identity.declared_type)
+        Display::fmt(&self.identity, formatter)
     }
 }
 
@@ -543,12 +543,12 @@ impl Typed for RetainedArray {
 
     #[inline]
     fn r#type(&self) -> Cow<'_, ArrayType> {
-        Cow::Borrowed(&self.identity.declared_type)
+        Cow::Borrowed(self.identity.declared_type())
     }
 }
 
 /// Immutable identity of a [`RetainedArray`], usable as a key independently of the retained buffers and fences.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct RetainedArrayIdentity {
     /// Weak handle reserving the storage address even after the storage itself is dropped.
     storage: Weak<ArrayParts>,
@@ -561,10 +561,23 @@ pub(crate) struct RetainedArrayIdentity {
 }
 
 impl RetainedArrayIdentity {
+    /// Returns the type declared for the original constant in the program.
+    #[inline]
+    pub(crate) fn declared_type(&self) -> &ArrayType {
+        &self.declared_type
+    }
+
     /// Returns the components shared by equality and hashing.
     #[inline]
     fn components(&self) -> (*const ArrayParts, &ArrayType, bool) {
         (self.storage.as_ptr(), &self.declared_type, self.committed)
+    }
+}
+
+impl Display for RetainedArrayIdentity {
+    #[inline]
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "session:{}", self.declared_type)
     }
 }
 

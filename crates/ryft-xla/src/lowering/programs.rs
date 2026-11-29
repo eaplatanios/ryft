@@ -9,11 +9,11 @@ use sha2::{Digest, Sha256};
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, Atom, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext,
-    EffectClass, EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, Instruction, Layout,
-    LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
-    Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement, Shape,
-    Sharding, ShardingDimension, StopGradientOperation, TagOperation, TransferToMemoryOperation, Type as CoreType,
-    Typed, TypedProgram, UnreducedKind, Value,
+    EffectClass, EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation, Instruction,
+    Layout, LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
+    Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
+    SCAN_OPERATION_NAME, ScanOperation, Shape, Sharding, ShardingDimension, StopGradientOperation, TagOperation,
+    TransferToMemoryOperation, Type as CoreType, Typed, TypedProgram, UnreducedKind, Value,
 };
 use ryft_mlir::dialects::{func, shardy, stable_hlo};
 use ryft_mlir::{
@@ -771,8 +771,9 @@ where
         // which are annotated as their runtime arrays are placed, as compilation for a `Session` passes them. The
         // module receives the arrays that the program reads on any of its platforms.
         let session_constants = ProgramSessionConstants::union(variants.iter().map(|(platform, program)| {
-            let regions = program.entry_region_ref().emitted_regions(*platform, CallTraversal::Enter);
-            ProgramSessionConstants::from_regions(regions, *platform)
+            let analysis = options.read_analysis(*platform);
+            let regions = analysis.emitted_regions(program.entry_region_ref(), CallTraversal::Enter);
+            ProgramSessionConstants::from_regions(regions, analysis)
         }));
         let capture_types = options.capture_types.clone().unwrap_or_else(|| {
             session_constants.inputs.iter().map(|constant| constant.r#type().into_owned()).collect()
@@ -1052,8 +1053,8 @@ where
 
     // Module-scoped lowering context, shared between the bodies of the variants and the private functions so that
     // channel ids stay unique and representation policy, lowering rules, private functions, and provenance state reach
-    // nested bodies. The arrays that the program only passes on to calls that never read them follow the session
-    // constants in the table, and the entry function binds them to values that require no buffer.
+    // nested bodies. The entry function binds bufferless placeholders after its hidden inputs for the session constants
+    // that only occur as unread instruction inputs.
     let module_context = ProgramLoweringContext::new()
         .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy())
         .with_lowering_rules(options.lowering_rules.clone());
@@ -1715,6 +1716,11 @@ impl ProgramLoweringOptions {
     #[inline]
     pub fn open_outputs(&self) -> Option<&[bool]> {
         self.open_outputs.as_deref()
+    }
+
+    /// Starts the input read analysis for a module lowered with these options.
+    fn read_analysis<'a>(&'a self, target_platform: Option<&'a str>) -> RegionReadAnalysis<'a> {
+        RegionReadAnalysis::with_rules(target_platform, &self.lowering_rules)
     }
 }
 
@@ -2453,8 +2459,7 @@ impl ProgramBoundary {
             public_input_values
         };
 
-        // The arrays that the program only passes on to calls that never read them are bound like unread inputs,
-        // after the session constants.
+        // Bind placeholders after the hidden inputs for arrays passed only to unread instruction inputs.
         let mut captured_values = Cow::Borrowed(capture_values);
         for constant in &session_constants.forwarded {
             let value = constant.r#type().lower_i64_splat(0, &mut function_block_ref, location.as_ref())?;
@@ -2531,18 +2536,18 @@ pub(crate) struct ProgramSessionConstants {
     /// Arrays supplied as hidden entry inputs after the lifted captures.
     inputs: Vec<RetainedArray>,
 
-    /// Arrays passed only to unread callee captures. Lowering binds them to values that require no buffer.
+    /// Statically shaped arrays passed only to unread instruction inputs. Lowering supplies a bufferless value.
     forwarded: Vec<RetainedArray>,
 }
 
 impl ProgramSessionConstants {
-    /// Classifies the session constants of the supplied regions on `target_platform`. Callers select the regions with
-    /// [`RegionLoweringExtension::emitted_regions`], entering callees for the whole program or skipping them for eager
-    /// placement within a single capture scope. A live read anywhere makes a constant an input. A constant with no
-    /// reads also remains an input when the caller lowers an unpruned program.
+    /// Classifies the session constants of the supplied regions using the module's read analysis. Callers enter
+    /// callees for the whole program and skip them for eager placement within a single capture scope. A live read
+    /// anywhere makes a constant an input. Dynamically shaped arrays also need an input to supply their extents.
+    /// Constants with no uses remain inputs when the caller lowers an unpruned program.
     pub(crate) fn from_regions<'r, O: 'r + ProgramLoweringOperation>(
         regions: impl IntoIterator<Item = RegionRef<'r, Constant, O>>,
-        target_platform: Option<&str>,
+        mut analysis: RegionReadAnalysis<'_>,
     ) -> Self {
         /// Strongest use observed across all occurrences of a retained array.
         enum Usage {
@@ -2567,8 +2572,9 @@ impl ProgramSessionConstants {
             }
 
             if has_session_constants {
-                // The regions may belong to different programs, so each one is analyzed with a table of its own.
-                region.visit_atom_reads(target_platform, &mut UnreadLiftedCaptures::new(), |id, is_live| {
+                // Region IDs are local to their arena. The caller can supply regions from different programs.
+                analysis.unread_lifted_captures.clear();
+                region.visit_atom_reads(&mut analysis, |id, is_live| {
                     if let Some(Atom::Constant(Constant::Session(constant))) = region.atoms().get(id.index()) {
                         let usage = &mut constants[indices[&constant.identity()]].1;
                         if is_live {
@@ -2585,8 +2591,8 @@ impl ProgramSessionConstants {
         let mut forwarded = Vec::new();
         for (constant, usage) in constants {
             match usage {
-                Usage::Unused | Usage::Read => inputs.push(constant.clone()),
-                Usage::Forwarded => forwarded.push(constant.clone()),
+                Usage::Forwarded if constant.r#type().static_shape().is_some() => forwarded.push(constant.clone()),
+                _ => inputs.push(constant.clone()),
             }
         }
 
@@ -2731,7 +2737,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
         session_constant_count: usize,
         unread_public_inputs: &[bool],
         reference_state_inputs: &[usize],
-        target_platform: Option<&str>,
+        analysis: RegionReadAnalysis<'_>,
     ) -> Vec<bool>;
 
     /// Validates the entry boundary of this program and returns its [`ProgramBoundary`], without emitting anything.
@@ -3060,16 +3066,11 @@ where
         session_constant_count: usize,
         unread_public_inputs: &[bool],
         reference_state_inputs: &[usize],
-        target_platform: Option<&str>,
+        mut analysis: RegionReadAnalysis<'_>,
     ) -> Vec<bool> {
         let lifted = self.input_count() + session_constant_count == logical_input_types.len();
         let source_capture_count = capture_count.saturating_sub(session_constant_count);
-        let used_captures = self.entry_region_ref().used_captures(
-            source_capture_count,
-            lifted,
-            target_platform,
-            &mut UnreadLiftedCaptures::new(),
-        );
+        let used_captures = self.entry_region_ref().used_captures(source_capture_count, lifted, &mut analysis);
         logical_input_types
             .iter()
             .enumerate()
@@ -3156,7 +3157,7 @@ where
                 session_count,
                 unread_inputs,
                 &reference_state_inputs,
-                *target_platform,
+                options.read_analysis(*target_platform),
             );
             unread_logical_inputs = Some(match unread_logical_inputs {
                 Some(all) => all.iter().zip(&unread).map(|(all, unread)| *all && *unread).collect(),
@@ -3825,10 +3826,73 @@ where
     }
 }
 
-/// Unread lifted captures of the callees that one capture analysis has visited, by the region of each callee and the
-/// number of its captures. One analysis covers the regions of one program for one target platform, so a table must not
-/// be shared between programs or platforms.
-pub(crate) type UnreadLiftedCaptures = HashMap<(RegionId, usize), Option<Arc<[bool]>>>;
+/// Read analysis for a program on one target platform, using the lowering rules of the module.
+pub(crate) struct RegionReadAnalysis<'a> {
+    /// Target used to decide which computation regions lowering emits.
+    target_platform: Option<&'a str>,
+
+    /// Registered rules can read operands that the operation's built-in lowering skips.
+    lowering_rules: Option<&'a LoweringRules>,
+
+    /// Unread lifted captures by callee region and capture count in the current program.
+    unread_lifted_captures: HashMap<(RegionId, usize), Option<Arc<[bool]>>>,
+}
+
+impl<'a> RegionReadAnalysis<'a> {
+    /// Starts an analysis for the built-in lowering rules on `target_platform`.
+    #[inline]
+    pub(crate) fn new(target_platform: Option<&'a str>) -> Self {
+        Self { target_platform, lowering_rules: None, unread_lifted_captures: HashMap::new() }
+    }
+
+    /// Starts an analysis that also accounts for the registered lowering rules of a module.
+    #[inline]
+    pub(super) fn with_rules(target_platform: Option<&'a str>, lowering_rules: &'a LoweringRules) -> Self {
+        Self { lowering_rules: Some(lowering_rules), ..Self::new(target_platform) }
+    }
+
+    /// Visits the computation regions that can contribute reads. A registered scan rule can enter the body even
+    /// when the built-in scan lowering skips it. A named composite replaced by its backend has no attached body.
+    pub(crate) fn emitted_regions<'r, O: ProgramLoweringOperation>(
+        &self,
+        region: RegionRef<'r, Constant, O>,
+        calls: CallTraversal,
+    ) -> impl Iterator<Item = RegionRef<'r, Constant, O>> + use<'a, 'r, O> {
+        let (target_platform, lowering_rules) = (self.target_platform, self.lowering_rules);
+        let mut visited = vec![false; region.arena().len()];
+        let mut pending = vec![region.id()];
+        std::iter::from_fn(move || {
+            while let Some(id) = pending.pop() {
+                if std::mem::replace(&mut visited[id.index()], true) {
+                    continue;
+                }
+
+                // Every pending identifier is this region or an attachment in the same arena.
+                let region = region.with_id(id).unwrap();
+                for instruction in region.instructions() {
+                    let operation = instruction.operation();
+                    let custom_scan = lowering_rules.is_some_and(|rules| rules.get(operation.name()).is_some())
+                        && operation.projected_payload::<ScanOperation<Type>>().is_some();
+                    if (calls == CallTraversal::Skip && operation.projected_payload::<CallOperation<Type>>().is_some())
+                        || (!custom_scan
+                            && operation
+                                .omits_regions(target_platform, || region.instruction_boundary_types(instruction)))
+                    {
+                        continue;
+                    }
+
+                    pending.extend(instruction.regions().iter().copied().enumerate().filter_map(|(index, id)| {
+                        (operation.region_role(index) == Some(RegionRole::Computation)).then_some(id)
+                    }));
+                }
+
+                return Some(region);
+            }
+
+            None
+        })
+    }
+}
 
 /// Analyzes instruction boundaries, emitted computations, and capture use in an XLA program region.
 pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
@@ -3847,13 +3911,7 @@ pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
     /// indices. At each call, [`Self::visit_atom_reads`] checks the forwarded operands against the callee's unread
     /// captures. Compilation and lowering use these flags so that a capture read only inside an omitted body, such
     /// as a zero-length scan, can be skipped at the executable boundary.
-    fn used_captures(
-        self,
-        capture_count: usize,
-        lifted: bool,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-    ) -> Vec<bool>;
+    fn used_captures(self, capture_count: usize, lifted: bool, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool>;
 
     /// Returns one flag per input of this region, set when lowering reads that input. This is the read analysis of
     /// [`Self::used_captures`] for the inputs of this region, so a call that forwards an input to a lifted capture
@@ -3861,33 +3919,23 @@ pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
     /// the inputs of this region and never the capture indices of constants, which would collide with the positions of
     /// the inputs in a program whose captures are not lifted. Compilation uses these flags to drop the public inputs
     /// that a compiled function never reads from its executable.
-    fn used_inputs(self, target_platform: Option<&str>, unread_lifted_captures: &mut UnreadLiftedCaptures)
-    -> Vec<bool>;
+    fn used_inputs(self, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool>;
 
     /// Returns, for each input of this region, the callee of a `call` whose first `capture_count` inputs are its lifted
     /// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of
-    /// a static shape that no region which lowering emits for `target_platform` reads), or [`None`] when the callee has
-    /// no such capture. The lowering of the call passes a value that requires no buffer in place of such a capture, and
-    /// the function that makes the call reads the input only where the callee reads it. The answer is derived from
+    /// a static shape that no region which lowering emits on the target platform reads), or [`None`] when the callee
+    /// has no such capture. The lowering of the call passes a value that requires no buffer in place of such a capture,
+    /// and the function that makes the call reads the input only where the callee reads it. The answer is derived from
     /// [`Self::used_captures`], which asks the same question of the callees of nested calls, so it is retained in
-    /// `unread_lifted_captures` and each callee is analyzed once per analysis.
-    fn unread_lifted_captures(
-        self,
-        capture_count: usize,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-    ) -> Option<Arc<[bool]>>;
+    /// `analysis` and each callee is analyzed once.
+    fn unread_lifted_captures(self, capture_count: usize, analysis: &mut RegionReadAnalysis<'_>)
+    -> Option<Arc<[bool]>>;
 
     /// Visits each instruction input and each output of this region, passing its atom ID and whether the read is live.
-    /// Outputs are always live. When a call forwards a lifted capture that its callee never reads on `target_platform`,
-    /// its input is dead and lowering supplies a bufferless value. Capture analysis and session constant partitioning
-    /// use this same decision.
-    fn visit_atom_reads<F: FnMut(AtomId, bool)>(
-        self,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-        visit: F,
-    );
+    /// Outputs are always live. A call can skip unread lifted captures. A scan proven to run zero iterations reads
+    /// its carries, runtime length, and any stacks checked by its entry guard. A registered lowering rule can read
+    /// every operand.
+    fn visit_atom_reads<F: FnMut(AtomId, bool)>(self, analysis: &mut RegionReadAnalysis<'_>, visit: F);
 }
 
 impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, Constant, O> {
@@ -3898,53 +3946,19 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
     }
 
     fn emitted_regions(self, target_platform: Option<&str>, calls: CallTraversal) -> impl Iterator<Item = Self> {
-        let mut visited = vec![false; self.arena().len()];
-        let mut pending = vec![self.id()];
-        std::iter::from_fn(move || {
-            while let Some(id) = pending.pop() {
-                if std::mem::replace(&mut visited[id.index()], true) {
-                    continue;
-                }
-
-                // Every pending identifier is this region or an attachment in the same arena.
-                let region = self.with_id(id).unwrap();
-                for instruction in region.instructions() {
-                    let operation = instruction.operation();
-                    if operation.omits_regions(target_platform, || region.instruction_boundary_types(instruction))
-                        || (calls == CallTraversal::Skip
-                            && operation.projected_payload::<CallOperation<Type>>().is_some())
-                    {
-                        continue;
-                    }
-
-                    pending.extend(instruction.regions().iter().copied().enumerate().filter_map(|(index, id)| {
-                        (operation.region_role(index) == Some(RegionRole::Computation)).then_some(id)
-                    }));
-                }
-
-                return Some(region);
-            }
-
-            None
-        })
+        RegionReadAnalysis::new(target_platform).emitted_regions(self, calls)
     }
 
-    fn used_captures(
-        self,
-        capture_count: usize,
-        lifted: bool,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-    ) -> Vec<bool> {
+    fn used_captures(self, capture_count: usize, lifted: bool, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool> {
         let mut is_read = vec![false; capture_count];
-        for region in self.emitted_regions(target_platform, CallTraversal::Skip) {
+        for region in analysis.emitted_regions(self, CallTraversal::Skip) {
             let mut lifted_captures = HashMap::new();
             if lifted && region.id() == self.id() {
                 let inputs = region.input_ids().iter().take(capture_count);
                 lifted_captures.extend(inputs.enumerate().map(|(index, id)| (*id, index)));
             }
 
-            region.visit_atom_reads(target_platform, unread_lifted_captures, |id, is_live| {
+            region.visit_atom_reads(analysis, |id, is_live| {
                 if !is_live {
                     return;
                 }
@@ -3962,17 +3976,10 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         is_read
     }
 
-    fn used_inputs(
-        self,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-    ) -> Vec<bool> {
-        // TODO(eaplatanios): Treat an input that only regions which lowering omits read (e.g., the stacked input of a
-        //  scan without iterations) as unread. It counts as read today, because it is still an input of the instruction
-        //  that carries the omitted region.
+    fn used_inputs(self, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool> {
         let inputs = self.input_ids().iter().enumerate().map(|(index, id)| (*id, index)).collect::<HashMap<_, _>>();
         let mut is_read = vec![false; inputs.len()];
-        self.visit_atom_reads(target_platform, unread_lifted_captures, |id, is_live| {
+        self.visit_atom_reads(analysis, |id, is_live| {
             if is_live && let Some(index) = inputs.get(&id) {
                 is_read[*index] = true;
             }
@@ -3983,16 +3990,15 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
     fn unread_lifted_captures(
         self,
         capture_count: usize,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
+        analysis: &mut RegionReadAnalysis<'_>,
     ) -> Option<Arc<[bool]>> {
         let key = (self.id(), capture_count);
-        if let Some(unread) = unread_lifted_captures.get(&key) {
+        if let Some(unread) = analysis.unread_lifted_captures.get(&key) {
             return unread.clone();
         }
 
         // Only an array of a static shape can go without a buffer, so every other unread capture counts as read.
-        let is_read = self.used_captures(capture_count, true, target_platform, unread_lifted_captures);
+        let is_read = self.used_captures(capture_count, true, analysis);
         let input_types = self.interface().input_types();
         let mut unread = vec![false; input_types.len()];
         for (index, is_read) in is_read.into_iter().enumerate() {
@@ -4001,25 +4007,48 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         }
 
         let unread = unread.contains(&true).then(|| Arc::from(unread));
-        unread_lifted_captures.insert(key, unread.clone());
+        analysis.unread_lifted_captures.insert(key, unread.clone());
         unread
     }
 
-    fn visit_atom_reads<F: FnMut(AtomId, bool)>(
-        self,
-        target_platform: Option<&str>,
-        unread_lifted_captures: &mut UnreadLiftedCaptures,
-        mut visit: F,
-    ) {
+    fn visit_atom_reads<F: FnMut(AtomId, bool)>(self, analysis: &mut RegionReadAnalysis<'_>, mut visit: F) {
         for instruction in self.instructions() {
-            let unread = instruction
-                .operation()
-                .projected_payload::<CallOperation<Type>>()
-                .filter(|call| call.capture_count() != 0)
-                .and_then(|call| {
-                    let callee = self.with_id(*instruction.regions().first()?).ok()?;
-                    callee.unread_lifted_captures(call.capture_count(), target_platform, unread_lifted_captures)
-                });
+            let operation = instruction.operation();
+            let unread = instruction.regions().first().and_then(|&id| {
+                if analysis.lowering_rules.is_some_and(|rules| rules.get(operation.name()).is_some()) {
+                    return None;
+                }
+
+                let body = self.with_id(id).ok()?;
+                if let Some(call) = operation.projected_payload::<CallOperation<Type>>()
+                    && call.capture_count() != 0
+                {
+                    return body.unread_lifted_captures(call.capture_count(), analysis);
+                }
+
+                let scan =
+                    operation.projected_payload::<ScanOperation<Type>>().filter(|scan| scan.has_zero_iterations())?;
+
+                let body_types = body.interface().input_types();
+                let input_types = instruction
+                    .inputs()
+                    .iter()
+                    .map(|id| self.atoms()[id.index()].r#type().into_owned())
+                    .collect::<Vec<_>>();
+                let entry_types = scan.entry_input_types(body_types, &input_types).ok()?;
+                let guard = GuardOperation::for_entry(SCAN_OPERATION_NAME, &entry_types, &input_types).ok()?;
+
+                // The body takes an iteration index before its carries and slices. The scan takes the carries
+                // and stacks first, then its runtime length, if any. Only stacks outside the entry guard are dead.
+                let mut unread = vec![false; input_types.len()];
+                unread[scan.carry_count()..body_types.len() - 1].fill(true);
+                if let Some((_, members)) = guard {
+                    for index in members {
+                        unread[index] = false;
+                    }
+                }
+                Some(Arc::from(unread))
+            });
 
             for (index, id) in instruction.inputs().iter().enumerate() {
                 visit(*id, !unread.as_deref().is_some_and(|unread| unread.get(index).copied().unwrap_or(false)));
@@ -4405,7 +4434,7 @@ const ELEMENTWISE_OPERATIONS: &[&str] = &[
 /// one input for each session constant that a region which lowering emits for `program` reads, callees included, in
 /// the order of [`ProgramSessionConstants::inputs`]. Whatever calls the function passes the values that its own scope
 /// binds for those constants (refer to `lower_shared_call`), because only the entry function of a module receives
-/// the hidden inputs that carry them. The arrays that `program` only passes on to captures that are never read are
+/// the hidden inputs that carry them. Statically shaped arrays passed only to unread instruction inputs are
 /// bound to values that require no buffer, as the entry function binds them. The first `capture_count` inputs of
 /// `program` are its lifted captures, which its captured constants refer to.
 ///
@@ -4431,9 +4460,9 @@ fn lower_private_function<'c, 't: 'c, O: ProgramLoweringOperation>(
         return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_count }));
     }
 
-    let target_platform = lowering_context.target_platform();
-    let regions = program.entry_region_ref().emitted_regions(target_platform, CallTraversal::Enter);
-    let session_constants = ProgramSessionConstants::from_regions(regions, target_platform);
+    let analysis = lowering_context.read_analysis();
+    let regions = analysis.emitted_regions(program.entry_region_ref(), CallTraversal::Enter);
+    let session_constants = ProgramSessionConstants::from_regions(regions, analysis);
     let session_constant_types =
         session_constants.inputs.iter().map(|constant| Type::Array(constant.r#type().into_owned()));
     let input_tensor_types = program
@@ -4456,7 +4485,7 @@ fn lower_private_function<'c, 't: 'c, O: ProgramLoweringOperation>(
     let (input_values, session_constant_values) = argument_values.split_at(input_count);
 
     // The capture table of the function holds its lifted captures, then the session constants that it receives,
-    // and then the arrays that it only passes on, as the capture table of the entry function does.
+    // and then the arrays passed only to unread instruction inputs, as the capture table of the entry function does.
     let mut function_block_ref = function_block.as_ref();
     let mut captured_values = input_values[..capture_count].to_vec();
     captured_values.extend_from_slice(session_constant_values);
@@ -4588,9 +4617,10 @@ mod tests {
         MeshAxisType, MulOperation, NamedComposite, OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder,
         Placement, PlacementRequest, Print, PrintOperation, ProgramBuilder, Provenance, ProvenanceScope,
         ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource, ReferenceType,
-        ReferenceWriteOperation, ReshapeOperation, Reshard, ScaledDotOperation, ScanOperation, Shape, ShardMapOptions,
-        Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose,
-        TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
+        ReferenceWriteOperation, ReshapeOperation, Reshard, SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation,
+        Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout,
+        TransferToMemory, Transpose, TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at,
+        shard_map,
     };
     use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, validate_kernel_body};
     use ryft_pjrt::{
@@ -5036,6 +5066,64 @@ mod tests {
         );
         assert_eq!(boundary_mapping, MlirProgramBoundaryMapping::new(&[test_vector_type(8)], &[output_type]));
         assert_eq!(runtime_requirements.as_ref(), &[] as &[RuntimeRequirement]);
+    }
+
+    #[test]
+    fn test_program_to_mlir_keeps_the_session_constants_that_a_scan_rule_can_read() {
+        let session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let static_type = test_matrix_type(0, 2);
+        let stack = Array::from_host_buffer(&session, static_type.clone(), None, None, []).unwrap();
+        let stack = RetainedArray::new(&stack);
+        let width = dynamic_dimension("width", Some(4));
+        let dynamic_type = static_type.clone().with_shape(Shape::new(vec![Dimension::Static(0), width.clone()]));
+
+        // The body adds a captured vector to a slice of the first stack. The second stack has the same underlying
+        // array, declared with a dynamic width whose runtime value must still enter the module.
+        let vector_type = test_vector_type(2);
+        let width_type = ArrayType::new(DataType::F32, Shape::new(vec![width]));
+        let offset =
+            Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1f32, 2.0])).unwrap();
+        let mut body = ProgramBuilder::<Constant, Operation>::new();
+        body.add_input(ArrayType::scalar(DataType::I64).into());
+        let item = body.add_input(vector_type.clone().into());
+        body.add_input(width_type.clone().into());
+        let offset =
+            body.add_constant(Constant::Session(RetainedArray::new(&offset).with_declared_type(vector_type.clone())));
+        let sum = body.add_instruction(AddOperation::new(), vec![], vec![item, offset], None).unwrap()[0];
+        let body: FlatProgram<Session> = body.build(vec![sum], vec![Placeholder; 3], vec![Placeholder]).unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        // The public input establishes the symbolic width used by the retained array.
+        builder.add_input(width_type.clone().into());
+        let region = builder.import_region(body.entry_region_ref());
+        let fixed = builder.add_constant(Constant::Session(stack.with_declared_type(static_type.clone())));
+        let dynamic = builder.add_constant(Constant::Session(stack.with_declared_type(dynamic_type.clone())));
+        let output = builder
+            .add_instruction(ScanOperation::<Type>::new(0, 0), vec![region], vec![fixed, dynamic], None)
+            .unwrap()[0];
+        let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // Lower the scan itself so that region pruning cannot remove its inputs before their reads are classified.
+        let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
+        let builtin = program.to_mlir("main", &options).unwrap();
+        assert_eq!(
+            builtin.boundary_mapping(),
+            &MlirProgramBoundaryMapping::new(
+                &[dynamic_type.clone(), width_type.clone()],
+                std::slice::from_ref(&static_type)
+            ),
+        );
+
+        // A registered rule receives both stacks and can enter the body, so its hidden inputs also bind the offset.
+        let overridden = program
+            .to_mlir("main", &options.with_lowering_rule(SCAN_OPERATION_NAME, DefaultLoweringRule))
+            .unwrap();
+        assert_eq!(
+            overridden.boundary_mapping(),
+            &MlirProgramBoundaryMapping::new(
+                &[static_type.clone(), dynamic_type, vector_type, width_type],
+                &[static_type]
+            ),
+        );
     }
 
     #[test]
@@ -7729,14 +7817,20 @@ mod tests {
         // Both groups follow first occurrence in the atom table, even though the call passes its inputs in reverse.
         // A constant with no reads remains a hidden input when the program has not been pruned.
         assert_eq!(
-            ProgramSessionConstants::from_regions(entry.emitted_regions(None, CallTraversal::Skip), None),
+            ProgramSessionConstants::from_regions(
+                entry.emitted_regions(None, CallTraversal::Skip),
+                RegionReadAnalysis::new(None)
+            ),
             ProgramSessionConstants {
                 inputs: vec![unreferenced.clone()],
                 forwarded: vec![first.clone(), mixed.clone(), last.clone()],
             },
         );
         assert_eq!(
-            ProgramSessionConstants::from_regions(entry.emitted_regions(None, CallTraversal::Enter), None),
+            ProgramSessionConstants::from_regions(
+                entry.emitted_regions(None, CallTraversal::Enter),
+                RegionReadAnalysis::new(None)
+            ),
             ProgramSessionConstants { inputs: vec![mixed, unreferenced], forwarded: vec![first, last] },
         );
     }
@@ -7791,7 +7885,7 @@ mod tests {
                 .to_vec();
             let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![], vec![Placeholder; 5]).unwrap();
             let regions = program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
-            let constants = ProgramSessionConstants::from_regions(regions, None);
+            let constants = ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None));
             assert_eq!(constants.inputs, [&scalar, &first, &second, &copy].map(RetainedArray::new));
             assert!(constants.forwarded.is_empty());
 
@@ -7810,7 +7904,7 @@ mod tests {
                 .unwrap();
             let regions = declared_program.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
             assert_eq!(
-                ProgramSessionConstants::from_regions(regions, None),
+                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
                 ProgramSessionConstants { inputs: vec![declared, RetainedArray::new(&first)], forwarded: vec![] },
             );
 
@@ -7862,14 +7956,14 @@ mod tests {
         let dormant = linear_call_program(&plain_region, &constant_region);
         let regions = dormant.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
         assert_eq!(
-            ProgramSessionConstants::from_regions(regions, None),
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
             ProgramSessionConstants { inputs: vec![], forwarded: vec![] }
         );
 
         let live = linear_call_program(&constant_region, &plain_region);
         let regions = live.entry_region_ref().emitted_regions(None, CallTraversal::Enter);
         assert_eq!(
-            ProgramSessionConstants::from_regions(regions, None),
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None)),
             ProgramSessionConstants { inputs: vec![constant], forwarded: vec![] }
         );
     }
@@ -7887,7 +7981,7 @@ mod tests {
         for (platform, expected) in [("cuda", vec![]), ("cpu", vec![constant])] {
             let regions = program.entry_region_ref().emitted_regions(Some(platform), CallTraversal::Enter);
             assert_eq!(
-                ProgramSessionConstants::from_regions(regions, Some(platform)),
+                ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(Some(platform))),
                 ProgramSessionConstants { inputs: expected, forwarded: vec![] }
             );
         }
@@ -8165,7 +8259,14 @@ mod tests {
         let unread = |public_type: &ArrayType, unread_public_inputs: &[bool], state_inputs: &[usize]| {
             let logical_input_types =
                 [vector_type.clone(), vector_type.clone(), vector_type.clone(), public_type.clone()];
-            program.unread_logical_inputs(&logical_input_types, 3, 1, unread_public_inputs, state_inputs, None)
+            program.unread_logical_inputs(
+                &logical_input_types,
+                3,
+                1,
+                unread_public_inputs,
+                state_inputs,
+                RegionReadAnalysis::new(None),
+            )
         };
 
         // A capture that no emitted region reads and a public input that the caller flags are unread, while the
@@ -8389,7 +8490,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert_eq!(
-            program.entry_region_ref().used_captures(3, false, None, &mut UnreadLiftedCaptures::new()),
+            program.entry_region_ref().used_captures(3, false, &mut RegionReadAnalysis::new(None)),
             vec![true, false, false]
         );
 
@@ -8401,11 +8502,11 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![first], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
         assert_eq!(
-            program.entry_region_ref().used_captures(2, true, None, &mut UnreadLiftedCaptures::new()),
+            program.entry_region_ref().used_captures(2, true, &mut RegionReadAnalysis::new(None)),
             vec![true, false]
         );
         assert_eq!(
-            program.entry_region_ref().used_captures(2, false, None, &mut UnreadLiftedCaptures::new()),
+            program.entry_region_ref().used_captures(2, false, &mut RegionReadAnalysis::new(None)),
             vec![false, false]
         );
 
@@ -8431,7 +8532,7 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            program.entry_region_ref().used_captures(1, false, None, &mut UnreadLiftedCaptures::new())
+            program.entry_region_ref().used_captures(1, false, &mut RegionReadAnalysis::new(None))
         };
         assert_eq!(used_captures(0), vec![false]);
         assert_eq!(used_captures(1), vec![true]);
@@ -8454,17 +8555,17 @@ mod tests {
             )
         };
         let region = callee.entry_region_ref();
-        let mut table = UnreadLiftedCaptures::new();
-        let unread = region.unread_lifted_captures(3, None, &mut table);
+        let mut analysis = RegionReadAnalysis::new(None);
+        let unread = region.unread_lifted_captures(3, &mut analysis);
         assert_eq!(unread.as_deref(), Some([true, false, true, false].as_slice()));
 
         // The answer is retained by the region and the number of captures, and it is the one returned again.
-        assert_eq!(table.get(&(region.id(), 3)), Some(&unread));
-        assert_eq!(region.unread_lifted_captures(3, None, &mut table), unread);
+        assert_eq!(analysis.unread_lifted_captures.get(&(region.id(), 3)), Some(&unread));
+        assert_eq!(region.unread_lifted_captures(3, &mut analysis), unread);
 
         // A callee that reads every capture has none to report.
-        assert_eq!(region.unread_lifted_captures(0, None, &mut table), None);
-        assert_eq!(table.len(), 2);
+        assert_eq!(region.unread_lifted_captures(0, &mut analysis), None);
+        assert_eq!(analysis.unread_lifted_captures.len(), 2);
     }
 
     #[test]
@@ -8474,7 +8575,7 @@ mod tests {
             let mut visits = Vec::new();
             program
                 .entry_region_ref()
-                .visit_atom_reads(None, &mut UnreadLiftedCaptures::new(), |id, is_live| visits.push((id, is_live)));
+                .visit_atom_reads(&mut RegionReadAnalysis::new(None), |id, is_live| visits.push((id, is_live)));
             visits
         };
 

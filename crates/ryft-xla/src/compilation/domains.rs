@@ -37,7 +37,7 @@ use crate::compilation::programs::{
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramLoweringExtension,
-    ProgramLoweringOptions, ProgramSessionConstants, RegionLoweringExtension, UnreadLiftedCaptures,
+    ProgramLoweringOptions, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
     entry_output_shardings, entry_outputs_with_compiler_chosen_placement,
 };
 use crate::{ArrayTypeExtension, Constant, Error, ExecutionError, Operation, RetainedArray, Session, Type, Value};
@@ -175,7 +175,7 @@ impl Session {
             _ => None,
         };
         let entry = staged.source_program().program().entry_region_ref();
-        let is_read = entry.used_captures(capture_count, false, target_platform, &mut UnreadLiftedCaptures::new());
+        let is_read = entry.used_captures(capture_count, false, &mut RegionReadAnalysis::new(target_platform));
         let capture_placements = staged
             .source_program()
             .captures()
@@ -272,10 +272,10 @@ impl Session {
             .session_constants()
             .iter()
             .map(|binding| {
-                let source = binding.source();
-                slots.get(source.identity()).copied().ok_or_else(|| {
+                let source_identity = binding.source_identity();
+                slots.get(source_identity).copied().ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
-                        "lowered session constant `{source}` comes from no session constant of the eager application",
+                        "lowered session constant `{source_identity}` comes from no session constant of the eager application",
                     ))
                 })
             })
@@ -440,7 +440,7 @@ impl Session {
         // The executable does not take the public inputs that the program never reads, as `jax.jit` drops unused
         // arguments, unless the options keep them, and it never takes the inputs that the caller states to be unread.
         // `unread_logical_inputs` keeps those of a dynamic shape and the external reference states anyway.
-        let read_inputs = program.entry_region_ref().used_inputs(target_platform, &mut UnreadLiftedCaptures::new());
+        let read_inputs = program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(target_platform));
         let unread_inputs = (0..public_input_count)
             .map(|index| {
                 options.unread_inputs().and_then(|unread_inputs| unread_inputs.get(index)).copied().unwrap_or(false)
@@ -760,7 +760,8 @@ impl Session {
             .entry_region_ref()
             .emitted_regions(target_platform, CallTraversal::Enter)
             .collect::<Vec<_>>();
-        let constants = ProgramSessionConstants::from_regions(regions, target_platform).into_inputs();
+        let constants =
+            ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(target_platform)).into_inputs();
         let program_input_types = program.input_types();
         let (capture_types, public_input_types) = program_input_types.split_at(capture_count);
         let types = capture_types
@@ -793,8 +794,9 @@ impl Session {
         let session_constants = constants
             .into_iter()
             .map(|source| {
-                let input = placed_constant(self, &source, options.mesh())?.unwrap_or_else(|| source.clone());
-                Ok(SessionConstantBinding::new(source, input))
+                let source_identity = source.identity().clone();
+                let input = placed_constant(self, &source, options.mesh())?.unwrap_or(source);
+                Ok(SessionConstantBinding::new(source_identity, input))
             })
             .collect::<Result<Vec<_>, Error>>()?;
 
@@ -804,7 +806,7 @@ impl Session {
             session_constants.len(),
             unread_inputs,
             &reference_state_indices,
-            target_platform,
+            RegionReadAnalysis::new(target_platform),
         );
         let shardings = types
             .iter()
@@ -822,7 +824,12 @@ impl Session {
                     input.validate_client(self.client())?;
                     admit_capture(input.sharding(), index, lowered_capture_count)?;
                     let description = format!("retained array #{constant_index}");
-                    Some(capture_sharding(&description, &binding.source().r#type(), input.sharding(), mesh)?)
+                    Some(capture_sharding(
+                        &description,
+                        binding.source_identity().declared_type(),
+                        input.sharding(),
+                        mesh,
+                    )?)
                 } else {
                     let index = index - lowered_capture_count;
                     if let Some(sharding) = options.input_shardings().and_then(|shardings| shardings.get(index)) {
@@ -932,7 +939,7 @@ impl Session {
         let constant_shardings = inputs
             .session_constants
             .iter()
-            .map(|binding| (binding.source().identity(), binding.input().sharding()))
+            .map(|binding| (binding.source_identity(), binding.input().sharding()))
             .collect::<HashMap<_, _>>();
         let sharding_sources =
             program.output_sharding_sources(output_count, |constant| constant_shardings[constant.identity()].clone());
@@ -2217,6 +2224,7 @@ mod tests {
         let array =
             Array::from_host_buffer(&session, zero_type.clone(), mesh.clone(), Some(sharded.clone()), []).unwrap();
         let retained = RetainedArray::new(&array).with_declared_type(zero_type.clone());
+        let source_identity = retained.identity().clone();
         let callee = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let output = builder.add_constant(Constant::Session(retained.clone()));
@@ -2259,7 +2267,7 @@ mod tests {
         let replicated = Sharding::replicated(singleton.logical_mesh().clone(), 1);
         let lowered = session.lower_program(&program, 0, &Options::new(singleton)).unwrap();
         let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
-        assert_eq!(binding.source().sharding(), &sharded);
+        assert_eq!(binding.source_identity(), &source_identity);
         assert_eq!(binding.input().sharding(), &replicated);
         assert_eq!(lowered.invocation().output_shardings(), &[replicated.clone(), replicated]);
     }
@@ -2280,8 +2288,8 @@ mod tests {
 
         let lowered = session.lower_program(&program, 0, &Options::new(array.mesh().clone())).unwrap();
         let [first, second] = lowered.session_constants() else { panic!("expected two hidden inputs") };
-        assert_eq!(first.source(), &uncommitted);
-        assert_eq!(second.source(), &committed);
+        assert_eq!(first.source_identity(), uncommitted.identity());
+        assert_eq!(second.source_identity(), committed.identity());
         // Both inputs share the same committed placement, but their source identities have separate slots.
         assert_eq!(first.input(), second.input());
         let (_, captures) = CompilationDomain::compile(&session, &lowered).unwrap();
@@ -2305,6 +2313,36 @@ mod tests {
             assert!(!capture.is_locally_assigned());
             assert!(Arc::ptr_eq(capture.shards()[0].buffer().unwrap(), array.shards()[0].buffer().unwrap()));
         }
+    }
+
+    #[test]
+    fn test_session_lower_program_releases_replaced_capture_buffers() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let mesh = |index: usize| {
+            DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&devices[index]).unwrap()]).unwrap()
+        };
+        let target_mesh = mesh(1);
+
+        // Only the lowered artifact leaves this scope. It can execute using the capture placed on the other device.
+        let (lowered, source_buffer) = {
+            let array = f32_scalar(&session, &mesh(0), 3.0);
+            let source_buffer = Arc::downgrade(array.shards()[0].buffer().unwrap());
+            let retained = RetainedArray::new(&array).with_declared_type(ArrayType::scalar(DataType::F32));
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let output = builder.add_constant(Constant::Session(retained));
+            let program: FlatProgram<Session> = builder.build(vec![output], Vec::new(), vec![Placeholder]).unwrap();
+            let lowered = session.lower_program(&program, 0, &Options::new(target_mesh.clone())).unwrap();
+            (lowered, source_buffer)
+        };
+
+        let (compiled, captures) = CompilationDomain::compile(&session, &lowered).unwrap();
+        let outputs = CompilationDomain::execute(&session, &compiled, captures).unwrap();
+        let [Value::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
+        assert_eq!(output.mesh(), &target_mesh);
+        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0]);
+        assert!(source_buffer.upgrade().is_none());
     }
 
     #[test]

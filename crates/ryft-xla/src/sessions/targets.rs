@@ -402,7 +402,7 @@ mod tests {
             .to_vec();
         let program: FlatProgram<Session> = builder.build(output, vec![Placeholder], vec![Placeholder]).unwrap();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
-        let identity = lowered.identity().unwrap();
+        let identity = lowered.target_identity().unwrap();
         assert_eq!(identity.platform_name(), target.platform_name());
         assert_eq!(identity.platform_version(), target.platform_version());
         let device_kinds = devices.iter().map(|device| device.kind().unwrap().into_owned()).collect::<Vec<_>>();

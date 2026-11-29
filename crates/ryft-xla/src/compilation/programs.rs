@@ -9,6 +9,7 @@ use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 
 use crate::arrays::metadata::ArrayOutputPlan;
+use crate::arrays::retained::RetainedArrayIdentity;
 use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
 use crate::compilation::keys::canonical_boundary_types;
@@ -20,20 +21,18 @@ use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Ty
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// StableHLO lowering and metadata of the call boundary produced before PJRT compilation.
-///
-/// A [`Session`] lowers a staged program into this artifact with its effective compilation
-/// options and the mapping between logical values and executable slots. PJRT compilation produces a
-/// [`CompiledProgram`] retaining the same invocation contract. Native compilation and remote eager dispatch share this
-/// artifact. A program that is lowered for a device of another process, whose kind the local target does not know,
-/// has no target identity, so this process can only describe its outputs and cannot compile it.
-///
-/// This flat artifact exposes the public program input and output types through [`TypedProgram`]. Typed function
-/// handles in [`functions`](crate::compilation::functions) also retain the Rust input and output container structures.
-/// Hidden final reference states remain in the internal metadata but are excluded from the public output types.
+/// StableHLO lowering and metadata of the call boundary produced before PJRT compilation. A [`Session`] lowers a
+/// staged program into this artifact with its effective compilation options and the mapping between logical values and
+/// executable slots. PJRT compilation produces a [`CompiledProgram`] retaining the same invocation contract. Native
+/// compilation and remote eager dispatch share this artifact. A program that is lowered for a device of another
+/// process, whose kind the local target does not know, has no target identity, so this process can only describe
+/// its outputs and cannot compile it. This flat artifact exposes the public program input and output types through
+/// [`TypedProgram`]. Typed function handles in [`functions`](crate::compilation::functions) also retain the Rust input
+/// and output container structures. Hidden final reference states remain in the internal metadata but are excluded from
+/// the public output types.
 #[derive(Clone, Debug)]
 pub struct LoweredProgram {
-    /// MLIR program that lowering produced, shared by cloned handles of this program.
+    /// [`MlirProgram`] that lowering produced, shared by cloned handles of this program.
     program: Arc<MlirProgram>,
 
     /// Invocation contract prior to native compilation.
@@ -44,7 +43,7 @@ pub struct LoweredProgram {
 
     /// Identity of the target and of the compiler that this program was lowered for, or [`None`] for a program that
     /// is lowered for a device of another process.
-    identity: Option<Arc<TargetIdentity>>,
+    target_identity: Option<Arc<TargetIdentity>>,
 }
 
 impl LoweredProgram {
@@ -56,7 +55,7 @@ impl LoweredProgram {
         invocation: InvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
     ) -> Self {
-        Self { program: Arc::new(program), invocation, session_constants, identity: None }
+        Self { program: Arc::new(program), invocation, session_constants, target_identity: None }
     }
 
     /// Returns this program with the identity of `target` and of this build and process, which compiling this program
@@ -67,7 +66,7 @@ impl LoweredProgram {
     /// Returns [`CompilationError::UnknownTargetDevice`] when `target` does not know a device of the mesh of this
     /// program.
     pub(crate) fn with_target_identity(mut self, target: &Target) -> Result<Self, Error> {
-        self.identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
+        self.target_identity = Some(Arc::new(TargetIdentity::new(target, self.invocation.mesh())?));
         Ok(self)
     }
 
@@ -202,8 +201,8 @@ impl LoweredProgram {
     /// Returns the identity of the target and of the compiler that this program was lowered for, or [`None`] for a
     /// program that is lowered for a device of another process.
     #[inline]
-    pub(crate) fn identity(&self) -> Option<&TargetIdentity> {
-        self.identity.as_deref()
+    pub(crate) fn target_identity(&self) -> Option<&TargetIdentity> {
+        self.target_identity.as_deref()
     }
 
     /// Returns the identity of the target and of the compiler that this program was lowered for, which compiling it
@@ -214,7 +213,7 @@ impl LoweredProgram {
     /// Returns [`ProgramError::UnsupportedOperation`] for a program that is lowered for a device of another process,
     /// which has no target identity, so this process cannot compile it.
     pub(super) fn required_identity(&self) -> Result<&TargetIdentity, Error> {
-        self.identity().ok_or_else(|| {
+        self.target_identity().ok_or_else(|| {
             ProgramError::UnsupportedOperation {
                 message: "a program lowered for a device of another process has no target identity, so this process \
                           cannot compile it"
@@ -310,7 +309,7 @@ impl CompiledProgram {
         Self::from_loaded_executable(
             executable,
             InvocationMetadata { output_shardings, open_outputs: None, ..program.invocation.clone() },
-            Arc::clone(program.identity.as_ref().unwrap()),
+            Arc::clone(program.target_identity.as_ref().unwrap()),
             Some(compilation_duration),
         )
     }
@@ -538,130 +537,6 @@ impl TypedProgram for CompiledProgram {
 
     fn output_types(&self) -> Cow<'_, [Type]> {
         Cow::Owned(self.output_types().iter().cloned().map(Into::into).collect())
-    }
-}
-
-/// A hidden input that binds an original IR constant to the array supplied to the executable.
-#[derive(Clone, Debug)]
-pub(crate) struct SessionConstantBinding {
-    /// Constant that defines the declared type, identity, and placement behavior of the capture in the program.
-    source: RetainedArray,
-
-    /// Retained array at the placement where the executable receives this input.
-    input: RetainedArray,
-}
-
-impl SessionConstantBinding {
-    /// Binds `source` to the retained array `input` that supplies its executable buffers.
-    pub(super) fn new(source: RetainedArray, input: RetainedArray) -> Self {
-        Self { source, input }
-    }
-
-    /// Returns the original constant as it appears in the IR.
-    pub(crate) fn source(&self) -> &RetainedArray {
-        &self.source
-    }
-
-    /// Returns the array that supplies the executable buffers.
-    pub(crate) fn input(&self) -> &RetainedArray {
-        &self.input
-    }
-}
-
-/// How an invocation resolves the ownership of its fixed execution mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum OutputDeviceAssignment {
-    /// The staged function names its devices, which every process shares.
-    Fixed,
-
-    /// The applying session and its inputs determine whether the execution mesh is assigned locally.
-    FromCaller,
-}
-
-/// Plans a pure, statically shaped eager output on a process that owns no device of its singleton mesh.
-pub(crate) struct RemoteEagerProgram {
-    /// Expected runtime sharding for each program input, with `None` for unread inputs.
-    input_shardings: Vec<Option<Sharding>>,
-
-    /// Number of leading inputs sourced from session constants.
-    capture_count: usize,
-
-    /// Output plans in program output order, with no local buffer positions.
-    outputs: Vec<ArrayOutputPlan>,
-
-    /// Whether each output's lowering commits it independently of its inputs.
-    committed_outputs: Arc<[bool]>,
-}
-
-impl RemoteEagerProgram {
-    /// Builds a description using the same invocation contract that the owner compiles.
-    pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
-        let program = &lowered.invocation;
-        let boundary_mapping = &program.boundary_mapping;
-        let output_types = &program.output_types[..program.output_count];
-        if boundary_mapping.has_effects() || output_types.iter().any(|r#type| r#type.static_shape().is_none()) {
-            return Err(ProgramError::UnsupportedOperation {
-                message: "eager operations on a remote singleton require static outputs and no effects".to_string(),
-            }
-            .into());
-        }
-        // Erased zero arrays have a sharding and can carry a failed producer. Only unread inputs have no dependency.
-        let input_shardings = program.input_shardings();
-        let outputs = output_types
-            .iter()
-            .zip(program.output_shardings.iter())
-            .map(|(r#type, sharding)| ArrayOutputPlan::new(r#type.clone(), Some(sharding.clone()), &program.mesh, &[]))
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            input_shardings,
-            capture_count: program.capture_count,
-            outputs,
-            committed_outputs: Arc::clone(&program.committed_outputs),
-        })
-    }
-
-    /// Returns the explicit commitment flags of the lowering.
-    fn committed_outputs(&self) -> &[bool] {
-        &self.committed_outputs
-    }
-
-    /// Reconstructs outputs with no local buffers, preserving producer dependencies of the admitted inputs.
-    pub(crate) fn execute(&self, session: &Session, inputs: &[Array]) -> Result<Vec<Array>, Error> {
-        debug_assert_eq!(inputs.len(), self.input_shardings.len());
-        let mut fences = Vec::new();
-        for (index, (input, sharding)) in inputs.iter().zip(&self.input_shardings).enumerate() {
-            if let Some(sharding) = sharding {
-                validate_input_reduction(input, sharding, index, self.capture_count)?;
-                fences.extend(input.execution_fence().cloned());
-            }
-        }
-        let fence = ExecutionFence::join(fences);
-        Ok(self
-            .outputs
-            .iter()
-            .map(|plan| Array::from_execution_output(session, plan, Vec::new(), fence.clone()))
-            .collect())
-    }
-}
-
-/// How this process participates in an eager operation.
-#[derive(Clone)]
-pub(crate) enum EagerDispatchProgram {
-    /// This process loads an executable and submits it to its local devices.
-    Local(Arc<CompiledProgram>),
-
-    /// This process reconstructs remote outputs of a singleton without submitting device work.
-    Remote(Arc<RemoteEagerProgram>),
-}
-
-impl EagerDispatchProgram {
-    /// Returns the outputs committed by the lowering independently of the actual inputs.
-    pub(crate) fn committed_outputs(&self) -> &[bool] {
-        match self {
-            Self::Local(program) => program.invocation().committed_outputs(),
-            Self::Remote(program) => program.committed_outputs(),
-        }
     }
 }
 
@@ -1120,6 +995,133 @@ impl InvocationMetadata {
                 reason: format!("replacement executable has incompatible {field}"),
             })),
             None => Ok(()),
+        }
+    }
+}
+
+/// A hidden input that binds an original IR constant to the array supplied to the executable.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionConstantBinding {
+    /// Original constant's identity and declared type, independent of its buffers and cached placements.
+    source_identity: RetainedArrayIdentity,
+
+    /// Retained array at the placement where the executable receives this input.
+    input: RetainedArray,
+}
+
+impl SessionConstantBinding {
+    /// Binds `source_identity` to the retained array `input` that supplies its executable buffers.
+    #[inline]
+    pub(super) fn new(source_identity: RetainedArrayIdentity, input: RetainedArray) -> Self {
+        Self { source_identity, input }
+    }
+
+    /// Returns the identity of the original constant as it appears in the IR.
+    #[inline]
+    pub(super) fn source_identity(&self) -> &RetainedArrayIdentity {
+        &self.source_identity
+    }
+
+    /// Returns the array that supplies the executable buffers.
+    #[inline]
+    pub(crate) fn input(&self) -> &RetainedArray {
+        &self.input
+    }
+}
+
+/// How an invocation resolves the ownership of its fixed execution mesh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OutputDeviceAssignment {
+    /// The staged function names its devices, which every process shares.
+    Fixed,
+
+    /// The applying session and its inputs determine whether the execution mesh is assigned locally.
+    FromCaller,
+}
+
+/// Plans a pure, statically shaped eager output on a process that owns no device of its singleton mesh.
+pub(crate) struct RemoteEagerProgram {
+    /// Expected runtime sharding for each program input, with `None` for unread inputs.
+    input_shardings: Vec<Option<Sharding>>,
+
+    /// Number of leading inputs sourced from session constants.
+    capture_count: usize,
+
+    /// Output plans in program output order, with no local buffer positions.
+    outputs: Vec<ArrayOutputPlan>,
+
+    /// Whether each output's lowering commits it independently of its inputs.
+    committed_outputs: Arc<[bool]>,
+}
+
+impl RemoteEagerProgram {
+    /// Builds a description using the same invocation contract that the owner compiles.
+    pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
+        let program = &lowered.invocation;
+        let boundary_mapping = &program.boundary_mapping;
+        let output_types = &program.output_types[..program.output_count];
+        if boundary_mapping.has_effects() || output_types.iter().any(|r#type| r#type.static_shape().is_none()) {
+            return Err(ProgramError::UnsupportedOperation {
+                message: "eager operations on a remote singleton require static outputs and no effects".to_string(),
+            }
+            .into());
+        }
+        // Erased zero arrays have a sharding and can carry a failed producer. Only unread inputs have no dependency.
+        let input_shardings = program.input_shardings();
+        let outputs = output_types
+            .iter()
+            .zip(program.output_shardings.iter())
+            .map(|(r#type, sharding)| ArrayOutputPlan::new(r#type.clone(), Some(sharding.clone()), &program.mesh, &[]))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            input_shardings,
+            capture_count: program.capture_count,
+            outputs,
+            committed_outputs: Arc::clone(&program.committed_outputs),
+        })
+    }
+
+    /// Returns the explicit commitment flags of the lowering.
+    fn committed_outputs(&self) -> &[bool] {
+        &self.committed_outputs
+    }
+
+    /// Reconstructs outputs with no local buffers, preserving producer dependencies of the admitted inputs.
+    pub(crate) fn execute(&self, session: &Session, inputs: &[Array]) -> Result<Vec<Array>, Error> {
+        debug_assert_eq!(inputs.len(), self.input_shardings.len());
+        let mut fences = Vec::new();
+        for (index, (input, sharding)) in inputs.iter().zip(&self.input_shardings).enumerate() {
+            if let Some(sharding) = sharding {
+                validate_input_reduction(input, sharding, index, self.capture_count)?;
+                fences.extend(input.execution_fence().cloned());
+            }
+        }
+        let fence = ExecutionFence::join(fences);
+        Ok(self
+            .outputs
+            .iter()
+            .map(|plan| Array::from_execution_output(session, plan, Vec::new(), fence.clone()))
+            .collect())
+    }
+}
+
+/// How this process participates in an eager operation.
+#[derive(Clone)]
+pub(crate) enum EagerDispatchProgram {
+    /// This process loads an executable and submits it to its local devices.
+    Local(Arc<CompiledProgram>),
+
+    /// This process reconstructs remote outputs of a singleton without submitting device work.
+    Remote(Arc<RemoteEagerProgram>),
+}
+
+impl EagerDispatchProgram {
+    /// Returns the outputs committed by the lowering independently of the actual inputs.
+    pub(crate) fn committed_outputs(&self) -> &[bool] {
+        match self {
+            Self::Local(program) => program.invocation().committed_outputs(),
+            Self::Remote(program) => program.committed_outputs(),
         }
     }
 }
