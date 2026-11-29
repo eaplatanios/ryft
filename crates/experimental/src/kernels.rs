@@ -1752,7 +1752,8 @@ mod cutile {
             ryft_xla::Options::new(mesh.clone()).with_kernel_compiler(binding),
         )
         .unwrap();
-        let compiled = staged.lower(&producer).unwrap().compile(&producer).unwrap();
+        let lowered = staged.lower(&producer).unwrap();
+        let compiled = lowered.compile(&producer).unwrap();
         let executable_bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
         let restored_output =
@@ -1761,7 +1762,7 @@ mod cutile {
         assert_eq!(restored_output.arguments(), output.arguments());
         let runtime_session = Session::builder().client(client).build()?;
         let runtime = runtime_session.clone();
-        let restored = runtime.deserialize_program(&executable_bytes).unwrap().unwrap();
+        let restored = runtime.deserialize_program(lowered.lowered_program(), &executable_bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
         let mut arrays = case
             .input_types
@@ -2707,12 +2708,13 @@ mod triton {
             Options::new(mesh.clone()).with_kernel_compiler(binding),
         )
         .unwrap();
-        let compiled = staged.lower(&producer).unwrap().compile(&producer).unwrap();
+        let lowered = staged.lower(&producer).unwrap();
+        let compiled = lowered.compile(&producer).unwrap();
         let bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
         let session = Session::builder().client(client).build().unwrap();
         let runtime = session.clone();
-        let restored = runtime.deserialize_program(&bytes).unwrap().unwrap();
+        let restored = runtime.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
         let inputs = case
             .input_types
