@@ -1,48 +1,206 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use ryft_core::CompositeKey;
 use ryft_mlir::ValueRef;
 
-use crate::Error;
 use crate::lowering::contexts::LoweringRuleContext;
+use crate::{Error, Type};
 
-/// Lowering of the instructions of one operation that replaces the lowering of their operation family for one module.
-/// A rule sees an instruction through a [`LoweringRuleContext`], so it applies to the instructions of every program
-/// that the module lowers, including private functions over other operation families. Refer to
-/// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule)
+/// Whether and how a [`LoweringRule`] that is registered for a named composite replaces one of its calls,
+/// which [`LoweringRule::replacement`] returns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CompositeReplacement {
+    /// The rule does not replace the call, which lowers its body.
+    None,
+
+    /// The rule replaces the call, and the body of the call is an equivalent substitute, so a caller that cannot use
+    /// the rule (e.g., eager execution of a call whose inputs refine the types at which it was staged) may run the
+    /// body instead.
+    Optional,
+
+    /// The rule replaces the call, and the body of the call must not be substituted for it, because the call
+    /// explicitly requests the backend implementation.
+    Required,
+}
+
+/// Lowering of some instructions that replaces the lowering of their operation family. A rule is registered either
+/// for the instructions of one operation, by its name, or for the calls of one named composite, by the name of its
+/// definition. A rule sees an instruction through a [`LoweringRuleContext`], so it applies to the instructions of
+/// every program that the module lowers, including private functions over other operation families. Refer to
+/// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule) and to
+/// [`ProgramLoweringOptions::with_named_composite_lowering_rule`](crate::ProgramLoweringOptions::with_named_composite_lowering_rule)
 /// for more information.
-pub trait LoweringRule {
+pub trait LoweringRule: Send + Sync {
     /// Lowers the instruction of `context` to one or more StableHLO operations emitted into its block, and returns
     /// one MLIR value per output.
     fn lower<'b, 'c: 'b, 't: 'c>(
         &self,
         context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
+
+    /// Returns whether and how this rule replaces a call of the named composite `key` with the provided input and
+    /// output types when lowering for `target_platform`. Only rules that are registered for a named composite are
+    /// asked. A call that its rule does not replace (i.e., [`CompositeReplacement::None`]) lowers its body, so
+    /// declining emits nothing. The default replaces every call with [`CompositeReplacement::Optional`].
+    ///
+    /// The answer, including an error, must depend on the arguments alone, because analyses ask it before anything is
+    /// lowered (e.g., to skip the body of a replaced call) and the lowering of the call asks it again. A rule must
+    /// check the version and the attributes of `key` and the boundary that it supports and return
+    /// [`CompositeReplacement::None`] for every other call, because its name alone does not fix them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that the call reports when it requires an implementation that is unavailable for it (e.g.,
+    /// when it explicitly requests a backend implementation that does not support its boundary or target platform),
+    /// which must never silently fall back to its body.
+    fn replacement(
+        &self,
+        key: &CompositeKey,
+        input_types: &[Type],
+        output_types: &[Type],
+        target_platform: Option<&str>,
+    ) -> Result<CompositeReplacement, Error> {
+        let _ = (key, input_types, output_types, target_platform);
+        Ok(CompositeReplacement::Optional)
+    }
 }
 
-/// [`LoweringRule`]s of one module, by the name of the operation whose instructions they lower.
-#[derive(Clone, Default)]
-pub(super) struct LoweringRules(Rc<HashMap<String, Rc<dyn LoweringRule>>>);
+/// [`LoweringRule`]s of one module or of one session, by the name of the operation whose instructions they lower and
+/// by the name of the named composite whose calls they replace.
+#[derive(Clone)]
+pub(crate) struct LoweringRules {
+    /// Rules by the name of the operation whose instructions they lower.
+    operations: Arc<HashMap<String, Arc<dyn LoweringRule>>>,
+
+    /// Rules by the name of the named composite whose calls they replace.
+    named_composites: Arc<HashMap<String, Arc<dyn LoweringRule>>>,
+
+    /// Identity of the rules for named composites, which is zero for the built-in ones and unique for every set
+    /// that a registration creates. Analyses that are retained by target (i.e., [`Self::target_key`]) depend on
+    /// which calls these rules replace, so two sets of rules never share a retained analysis.
+    named_composites_identity: u64,
+}
 
 impl LoweringRules {
+    /// Returns rules without any rule, not even the built-in ones of [`Self::default`].
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self { operations: Arc::default(), named_composites: Arc::default(), named_composites_identity: 0 }
+    }
+
+    /// Returns the built-in rules, which are those of [`Self::default`].
+    #[inline]
+    pub(crate) fn builtin() -> &'static Self {
+        static BUILTIN: std::sync::LazyLock<LoweringRules> =
+            std::sync::LazyLock::new(|| crate::operations::register_builtin_lowering_rules(LoweringRules::empty()));
+        &BUILTIN
+    }
+
     /// Returns these rules with `rule` lowering the instructions of the operation named `operation_name`, in place
     /// of any rule that they held for that operation.
-    pub(super) fn with_rule(mut self, operation_name: String, rule: Rc<dyn LoweringRule>) -> Self {
-        Rc::make_mut(&mut self.0).insert(operation_name, rule);
+    #[inline]
+    pub(crate) fn with_rule(mut self, operation_name: String, rule: Arc<dyn LoweringRule>) -> Self {
+        Arc::make_mut(&mut self.operations).insert(operation_name, rule);
+        self
+    }
+
+    /// Returns these rules with `rule` replacing the calls of the named composite whose definition is named `name`
+    /// (i.e., [`CompositeKey::name`]), in place of any rule that they held for that named composite.
+    #[inline]
+    pub(crate) fn with_named_composite_rule(mut self, name: String, rule: Arc<dyn LoweringRule>) -> Self {
+        static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(1);
+        Arc::make_mut(&mut self.named_composites).insert(name, rule);
+        self.named_composites_identity = NEXT_IDENTITY.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// Returns these rules with `rule` as a built-in rule for the named composite whose definition is named `name`.
+    /// Built-in rules are the same in every process, so they keep the identity of the built-in set.
+    #[inline]
+    pub(crate) fn with_builtin_named_composite_rule(mut self, name: &str, rule: Arc<dyn LoweringRule>) -> Self {
+        Arc::make_mut(&mut self.named_composites).insert(name.to_string(), rule);
         self
     }
 
     /// Returns the rule that lowers the instructions of the operation named `operation_name`, if any.
     #[inline]
-    pub(super) fn get(&self, operation_name: &str) -> Option<&Rc<dyn LoweringRule>> {
-        if self.0.is_empty() { None } else { self.0.get(operation_name) }
+    pub(crate) fn get(&self, operation_name: &str) -> Option<&Arc<dyn LoweringRule>> {
+        if self.operations.is_empty() { None } else { self.operations.get(operation_name) }
+    }
+
+    /// Returns the rule that is registered for the named composite `key`, if any, whether or not it replaces a
+    /// particular call (refer to [`Self::replacing_named_composite_rule`]).
+    #[inline]
+    pub(crate) fn named_composite_rule(&self, key: &CompositeKey) -> Option<&Arc<dyn LoweringRule>> {
+        self.named_composites.get(key.name())
+    }
+
+    /// Returns whether and how the rule that is registered for the named composite `key` replaces a call with the
+    /// provided input and output types when lowering for `target_platform`, which is [`CompositeReplacement::None`]
+    /// when no rule is registered for it. Returns the error of [`LoweringRule::replacement`] when the call requires
+    /// an implementation that is unavailable for it.
+    #[inline]
+    pub(crate) fn named_composite_replacement(
+        &self,
+        key: &CompositeKey,
+        input_types: &[Type],
+        output_types: &[Type],
+        target_platform: Option<&str>,
+    ) -> Result<CompositeReplacement, Error> {
+        match self.named_composite_rule(key) {
+            Some(rule) => rule.replacement(key, input_types, output_types, target_platform),
+            None => Ok(CompositeReplacement::None),
+        }
+    }
+
+    /// Returns the rule that replaces a call of the named composite `key` with the provided input and output types
+    /// when lowering for `target_platform`, or [`None`] when the call lowers its body. Returns the error of
+    /// [`LoweringRule::replacement`] when the call requires an implementation that is unavailable for it.
+    #[inline]
+    pub(crate) fn replacing_named_composite_rule(
+        &self,
+        key: &CompositeKey,
+        input_types: &[Type],
+        output_types: &[Type],
+        target_platform: Option<&str>,
+    ) -> Result<Option<&Arc<dyn LoweringRule>>, Error> {
+        let Some(rule) = self.named_composite_rule(key) else {
+            return Ok(None);
+        };
+        match rule.replacement(key, input_types, output_types, target_platform)? {
+            CompositeReplacement::None => Ok(None),
+            CompositeReplacement::Optional | CompositeReplacement::Required => Ok(Some(rule)),
+        }
+    }
+
+    /// Returns the key under which analyses of a program that depend on what lowering for `target_platform` emits
+    /// under these rules are retained (e.g., [`RegionPlacementRequests`](ryft_core::RegionPlacementRequests)). It is
+    /// `target_platform` for the built-in rules, and it also names the identity of every other set of rules.
+    #[inline]
+    pub(crate) fn target_key<'a>(&self, target_platform: &'a str) -> Cow<'a, str> {
+        match self.named_composites_identity {
+            0 => Cow::Borrowed(target_platform),
+            identity => Cow::Owned(format!("{target_platform}#{identity}")),
+        }
+    }
+}
+
+impl Default for LoweringRules {
+    /// Returns the built-in rules, which replace the calls of the named composites that this backend implements.
+    #[inline]
+    fn default() -> Self {
+        Self::builtin().clone()
     }
 }
 
 impl Debug for LoweringRules {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut operation_names = self.0.keys().collect::<Vec<_>>();
+        let mut operation_names = self.operations.keys().collect::<Vec<_>>();
         operation_names.sort();
         formatter.debug_set().entries(operation_names).finish()
     }
@@ -55,6 +213,7 @@ pub(crate) mod tests {
 
     use ryft_core::NEG_OPERATION_NAME;
 
+    use crate::lowering::LoweringError;
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
     use crate::lowering::tests::{neg_branch, test_vector_type, unproject_plain_program};
 
@@ -81,6 +240,39 @@ pub(crate) mod tests {
             context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
             Ok(context.input_values().to_vec())
+        }
+    }
+
+    /// [`LoweringRule`] for a named composite that declines the calls of version 1, replaces those of version 2
+    /// optionally and those of version 3 as required, and reports that an implementation of every other version is
+    /// unavailable.
+    struct VersionedLoweringRule;
+
+    impl LoweringRule for VersionedLoweringRule {
+        fn lower<'b, 'c: 'b, 't: 'c>(
+            &self,
+            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            Ok(context.input_values().to_vec())
+        }
+
+        fn replacement(
+            &self,
+            key: &CompositeKey,
+            input_types: &[Type],
+            output_types: &[Type],
+            target_platform: Option<&str>,
+        ) -> Result<CompositeReplacement, Error> {
+            let _ = (input_types, output_types, target_platform);
+            match key.version() {
+                1 => Ok(CompositeReplacement::None),
+                2 => Ok(CompositeReplacement::Optional),
+                3 => Ok(CompositeReplacement::Required),
+                version => Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                    operation: key.name().to_string(),
+                    reason: format!("version {version} is unavailable"),
+                })),
+            }
         }
     }
 
@@ -118,34 +310,125 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_lowering_rule_replacement() {
+        // The default replaces every call, and its body may be substituted for it.
+        let key = CompositeKey::new("ryft.tests.rules_named".to_string(), 1);
+        let input_types = [Type::from(test_vector_type(3))];
+        assert!(matches!(
+            DefaultLoweringRule.replacement(&key, &input_types, &input_types, Some("cpu")),
+            Ok(CompositeReplacement::Optional),
+        ));
+        assert!(matches!(DefaultLoweringRule.replacement(&key, &[], &[], None), Ok(CompositeReplacement::Optional)));
+    }
+
+    #[test]
     fn test_lowering_rules_with_rule() {
         let rules = LoweringRules::default();
         assert!(rules.get("add").is_none());
-        let first: Rc<dyn LoweringRule> = Rc::new(DefaultLoweringRule);
-        let second: Rc<dyn LoweringRule> = Rc::new(IdentityLoweringRule);
+        let first: Arc<dyn LoweringRule> = Arc::new(DefaultLoweringRule);
+        let second: Arc<dyn LoweringRule> = Arc::new(IdentityLoweringRule);
 
         // A later rule for an operation replaces the earlier one, and clones made before it keep theirs.
-        let with_first = rules.clone().with_rule("add".to_string(), Rc::clone(&first));
-        let with_second = with_first.clone().with_rule("add".to_string(), Rc::clone(&second));
+        let with_first = rules.clone().with_rule("add".to_string(), Arc::clone(&first));
+        let with_second = with_first.clone().with_rule("add".to_string(), Arc::clone(&second));
         assert!(rules.get("add").is_none());
-        assert!(Rc::ptr_eq(with_first.get("add").unwrap(), &first));
-        assert!(Rc::ptr_eq(with_second.get("add").unwrap(), &second));
+        assert!(Arc::ptr_eq(with_first.get("add").unwrap(), &first));
+        assert!(Arc::ptr_eq(with_second.get("add").unwrap(), &second));
     }
 
     #[test]
     fn test_lowering_rules_get() {
-        let rule: Rc<dyn LoweringRule> = Rc::new(DefaultLoweringRule);
-        let rules = LoweringRules::default().with_rule("add".to_string(), Rc::clone(&rule));
-        assert!(Rc::ptr_eq(rules.get("add").unwrap(), &rule));
+        let rule: Arc<dyn LoweringRule> = Arc::new(DefaultLoweringRule);
+        let rules = LoweringRules::default().with_rule("add".to_string(), Arc::clone(&rule));
+        assert!(Arc::ptr_eq(rules.get("add").unwrap(), &rule));
         assert!(rules.get("mul").is_none());
         assert!(LoweringRules::default().get("add").is_none());
     }
 
     #[test]
+    fn test_lowering_rules_with_named_composite_rule() {
+        let key = CompositeKey::new("ryft.tests.rules_named".to_string(), 1);
+        let rules = LoweringRules::empty();
+        assert!(rules.named_composite_rule(&key).is_none());
+        assert!(rules.replacing_named_composite_rule(&key, &[], &[], None).unwrap().is_none());
+
+        // A rule is found by the name of its named composite, and it replaces every call unless it declines some.
+        let rule: Arc<dyn LoweringRule> = Arc::new(DefaultLoweringRule);
+        let first = rules.clone().with_named_composite_rule("ryft.tests.rules_named".to_string(), Arc::clone(&rule));
+        assert!(Arc::ptr_eq(first.named_composite_rule(&key).unwrap(), &rule));
+        assert!(Arc::ptr_eq(
+            first.replacing_named_composite_rule(&key, &[], &[], Some("cpu")).unwrap().unwrap(),
+            &rule,
+        ));
+        assert!(first.named_composite_rule(&CompositeKey::new("ryft.tests.rules_other".to_string(), 1)).is_none());
+        assert!(rules.named_composite_rule(&key).is_none());
+    }
+
+    #[test]
+    fn test_lowering_rules_named_composite_replacement() {
+        let rules = LoweringRules::empty()
+            .with_named_composite_rule("ryft.tests.rules_versioned".to_string(), Arc::new(VersionedLoweringRule));
+        let replacement = |name: &'static str, version: u32| {
+            rules.named_composite_replacement(&CompositeKey::new(name, version), &[], &[], None)
+        };
+
+        // The registered rule decides each call, and a named composite without a rule lowers its body.
+        assert!(matches!(replacement("ryft.tests.rules_versioned", 1), Ok(CompositeReplacement::None)));
+        assert!(matches!(replacement("ryft.tests.rules_versioned", 2), Ok(CompositeReplacement::Optional)));
+        assert!(matches!(replacement("ryft.tests.rules_versioned", 3), Ok(CompositeReplacement::Required)));
+        assert!(matches!(
+            replacement("ryft.tests.rules_versioned", 4),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "ryft.tests.rules_versioned" && reason == "version 4 is unavailable",
+        ));
+        assert!(matches!(replacement("ryft.tests.rules_other", 2), Ok(CompositeReplacement::None)));
+    }
+
+    #[test]
+    fn test_lowering_rules_replacing_named_composite_rule() {
+        let rule: Arc<dyn LoweringRule> = Arc::new(VersionedLoweringRule);
+        let rules = LoweringRules::empty()
+            .with_named_composite_rule("ryft.tests.rules_versioned".to_string(), Arc::clone(&rule));
+        let replacing = |name: &'static str, version: u32| {
+            rules.replacing_named_composite_rule(&CompositeKey::new(name, version), &[], &[], None)
+        };
+
+        // Both optional and required replacements use the rule, a declined call and a named composite without a rule
+        // use none, and an unavailable implementation reports its error.
+        assert!(replacing("ryft.tests.rules_versioned", 1).unwrap().is_none());
+        assert!(Arc::ptr_eq(replacing("ryft.tests.rules_versioned", 2).unwrap().unwrap(), &rule));
+        assert!(Arc::ptr_eq(replacing("ryft.tests.rules_versioned", 3).unwrap().unwrap(), &rule));
+        assert!(matches!(
+            replacing("ryft.tests.rules_versioned", 4),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "ryft.tests.rules_versioned" && reason == "version 4 is unavailable",
+        ));
+        assert!(replacing("ryft.tests.rules_other", 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_lowering_rules_target_key() {
+        // The built-in rules retain analyses by the platform alone, and every registration names a set of its own, so
+        // that no two sets of rules share an analysis that depends on which calls they replace.
+        let rule: Arc<dyn LoweringRule> = Arc::new(DefaultLoweringRule);
+        assert_eq!(LoweringRules::empty().target_key("cpu"), "cpu");
+        assert_eq!(LoweringRules::default().target_key("cuda"), "cuda");
+        let first = LoweringRules::default().with_named_composite_rule("first".to_string(), Arc::clone(&rule));
+        let second = first.clone().with_named_composite_rule("second".to_string(), Arc::clone(&rule));
+        assert!(first.target_key("cpu").starts_with("cpu#"));
+        assert_ne!(first.target_key("cpu"), second.target_key("cpu"));
+        assert_eq!(first.clone().target_key("cpu"), first.target_key("cpu"));
+
+        // A rule for an operation does not change which named composite calls are replaced.
+        let with_operation_rule = first.clone().with_rule("add".to_string(), rule);
+        assert_eq!(with_operation_rule.target_key("cpu"), first.target_key("cpu"));
+    }
+
+    #[test]
     fn test_lowering_rules_debug() {
         let rules = LoweringRules::default()
-            .with_rule("mul".to_string(), Rc::new(DefaultLoweringRule))
-            .with_rule("add".to_string(), Rc::new(IdentityLoweringRule));
+            .with_rule("mul".to_string(), Arc::new(DefaultLoweringRule))
+            .with_rule("add".to_string(), Arc::new(IdentityLoweringRule));
         assert_eq!(format!("{rules:?}"), r#"{"add", "mul"}"#);
         assert_eq!(format!("{:?}", LoweringRules::default()), "{}");
     }
