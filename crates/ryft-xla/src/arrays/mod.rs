@@ -54,7 +54,6 @@ use crate::arrays::metadata::{ArrayMetadata, ArrayOutputPlan};
 use crate::arrays::retained::PlacementIndex;
 use crate::arrays::shards::validate_addressable_buffer;
 use crate::arrays::statistics::ArrayRegistration;
-use crate::compilation::placements::relocated_input_type;
 use crate::{ArrayTypeExtension, Error, Session, Type};
 
 pub mod host;
@@ -719,6 +718,17 @@ impl Array {
         self.committed
     }
 
+    /// Returns `input_type` without sharding when this array can move to the devices chosen for the call.
+    /// This requires an uncommitted array whose effective input type records at most replication, as determined by
+    /// [`ArrayTypeExtension::captured_type`]. Otherwise returns [`None`], so dispatch keeps the input's placement.
+    /// Dispatch supplies the staged declaration when one exists. This preserves its shape, including symbolic
+    /// dimensions, even when the runtime array has concrete extents. For the array's own type, use
+    /// [`Value::relocatable_type`].
+    #[inline]
+    pub(crate) fn relocatable_input_type(&self, input_type: &ArrayType) -> Option<ArrayType> {
+        if self.is_committed() { None } else { input_type.captured_type() }
+    }
+
     /// Returns whether this process chose the devices of this [`Array`] independently of the other processes. Each
     /// process may hold the same value on devices of its own choice. A destination that names only a memory or a layout
     /// sets [commitment](Self::is_committed) while preserving the original device assignment.
@@ -1045,7 +1055,7 @@ impl Value for Array {
         // An array is relocatable by the rule of the session for the inputs of its transforms, which the
         // `Value::Array` representation of the same array also follows, so both representations of one input
         // accept the same tangents and seeds.
-        relocated_input_type(self, &self.r#type())
+        self.relocatable_input_type(&self.r#type())
     }
 }
 

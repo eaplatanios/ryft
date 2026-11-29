@@ -2,12 +2,12 @@
 //! This module implements [`ToPjrt`] and [`FromPjrt`] for [`DataType`] (i.e., PJRT [`BufferType`]s) and for
 //! [`Layout`], [`TiledLayout`], [`StridedLayout`], [`Tile`], and [`TileDimension`]. Tiled and strided layout
 //! conversions are fallible because PJRT stores minor-to-major dimension indices as unsigned 64-bit integers
-//! and strides as signed 64-bit integers. [`ArrayTypeExtension`] computes dense byte counts and derives static
-//! storage types for bounded dynamic arrays.
+//! and strides as signed 64-bit integers. [`ArrayTypeExtension`] computes dense byte counts, derives static
+//! storage types for bounded dynamic arrays, and determines how compiled functions type their captures.
 
 use ryft_core::{
-    ArrayType, DataType, DataTypeError, Dimension, Layout, LayoutError, Shape, StridedLayout, Tile, TileDimension,
-    TiledLayout,
+    ArrayType, DataType, DataTypeError, Dimension, Layout, LayoutError, Shape, Sharding, StridedLayout, Tile,
+    TileDimension, TiledLayout,
 };
 use ryft_pjrt::{
     BufferType, Layout as PjrtLayout, StridedLayout as PjrtStridedLayout, Tile as PjrtTile,
@@ -288,7 +288,7 @@ impl DataTypeExtension for DataType {
     }
 }
 
-/// Extends [`ArrayType`] with the dense byte counts and static storage types used by the XLA backend.
+/// Extends [`ArrayType`] with XLA storage and capture placement rules.
 pub trait ArrayTypeExtension {
     /// Returns the number of logical payload bytes required by a dense [`Array`](crate::Array) of this type.
     /// [`DataType::Zero`] requires no payload bytes even when the backend uses a temporary buffer for it.
@@ -306,6 +306,14 @@ pub trait ArrayTypeExtension {
     ///
     /// Returns [`LoweringError::UnsupportedOperation`] when a dynamic dimension has no finite positive upper bound.
     fn physical_bound_type(&self) -> Result<ArrayType, Error>;
+
+    /// Returns the type used to trace a capture under
+    /// [`CapturePlacement::FollowCall`](ryft_core::CapturePlacement::FollowCall). If the type has no sharding or
+    /// records only replication, returns it without sharding so the capture can follow the mesh on which the call
+    /// runs. Unconstrained dimensions count as replicated in storage. All other type metadata is preserved. [`None`]
+    /// means the capture keeps its original type because it records a split, reduced or unreduced axes, or variation
+    /// along manual axes. Lowering checks whether the callee's mesh can receive it if the capture is used.
+    fn captured_type(&self) -> Option<ArrayType>;
 }
 
 impl ArrayTypeExtension for ArrayType {
@@ -349,13 +357,21 @@ impl ArrayTypeExtension for ArrayType {
             .collect::<Result<Vec<_>, Error>>()?;
         Ok(self.clone().with_shape(Shape::new(dimensions)))
     }
+
+    fn captured_type(&self) -> Option<ArrayType> {
+        let stored = self.sharding().map(Sharding::with_unconstrained_dimensions_replicated);
+        if !stored.as_ref().is_none_or(Sharding::is_replicated) {
+            return None;
+        }
+        self.clone().with_sharding(None).ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use ryft_core::{DimensionBounds, DimensionVariable};
+    use ryft_core::{DimensionBounds, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, ShardingDimension};
 
     use super::*;
 
@@ -577,5 +593,33 @@ mod tests {
                 if operation == "physical bound"
                     && reason == "dynamic dimension `rows` needs a finite positive physical bound",
         ));
+    }
+
+    #[test]
+    fn test_array_type_captured_type() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let rows = DimensionVariable::new("rows", DimensionBounds::unbounded());
+        let unsharded = ArrayType::new(DataType::F32, Shape::new(vec![rows.into()]))
+            .with_layout(Layout::Strided(StridedLayout::new(vec![4])));
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let unconstrained = Sharding::new(mesh.clone(), vec![ShardingDimension::Unconstrained]).unwrap();
+        for sharding in [None, Some(replicated.clone()), Some(unconstrained)] {
+            let declared = unsharded.clone().with_sharding(sharding).unwrap();
+            assert_eq!(declared.captured_type().as_ref(), Some(&unsharded));
+        }
+
+        for sharding in [
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap(),
+            replicated.clone().with_reduced_axes(["x"]).unwrap(),
+            replicated.clone().with_unreduced_axes(["x"]).unwrap(),
+            replicated.with_varying_manual_axes(["m"]).unwrap(),
+        ] {
+            let declared = unsharded.clone().with_sharding(sharding).unwrap();
+            assert_eq!(declared.captured_type(), None, "{declared}");
+        }
     }
 }

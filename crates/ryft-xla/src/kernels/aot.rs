@@ -328,8 +328,10 @@ impl KernelAotBundle {
         if facts.configuration_key()? != self.manifest.execution {
             return Err(Self::invalid("live execution compatibility mismatch"));
         }
+        // A bundle has no lowering to bind the executable to, so it loads the stored contract with its own devices,
+        // which the mesh check below compares with `mesh`.
         let program = session
-            .deserialize_program(&self.executable)?
+            .deserialize_compiled_program(None, &self.executable)?
             .ok_or_else(|| Self::invalid("the plugin does not support executable deserialization"))?;
         let inputs = self
             .definition

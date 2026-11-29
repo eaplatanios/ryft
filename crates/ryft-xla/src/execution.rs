@@ -5307,7 +5307,7 @@ mod tests {
         let lowered = session.lower_program(&program, 1, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
-        let restored = session.deserialize_compiled_program(&bytes).unwrap().unwrap();
+        let restored = session.deserialize_compiled_program(Some(&lowered), &bytes).unwrap().unwrap();
 
         for program in [&compiled, &restored] {
             let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));

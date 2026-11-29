@@ -260,7 +260,7 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     let second = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
     assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
-    let restored = second.deserialize_program(&bytes).unwrap().unwrap();
+    let restored = second.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
     assert_eq!(restored.runtime_requirements(), requirements());
     // Loading resolves the receiving session's providers before its first invocation.
     assert_eq!(left.initialized.load(Ordering::SeqCst), 2);
@@ -273,7 +273,7 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     assert_eq!(right.called.load(Ordering::SeqCst), 3);
 
     let missing = Session::builder().client(client).runtime_extensions(RuntimeExtensions::empty()).build().unwrap();
-    assert!(matches!(missing.deserialize_program(&bytes),
+    assert!(matches!(missing.deserialize_program(lowered.lowered_program(), &bytes),
         Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == LEFT));
 }
 

@@ -33,7 +33,7 @@ use ryft_core::{
     AtomId, AttachedRegions, CALL_OPERATION_NAME, CallOperation, CompositeKey, Device, DeviceMesh, EagerContext,
     FlatProgram, InterpretableOperation, InterpretationDriver, Operation as CoreOperation, Parameterized, Program,
     ProgramError, RegionId, RegionPlacementRequests, RegionRef, RegionRole, ShardMapOperation, Sharding, Typed,
-    TypedProgram,
+    TypedProgram, Value as CoreValue,
 };
 use ryft_mlir::dialects::func;
 use ryft_mlir::{
@@ -41,7 +41,7 @@ use ryft_mlir::{
     TypeAndAttributes, Value as MlirValue, ValueAndAttributes, ValueRef,
 };
 
-use crate::compilation::placements::{commits_public_outputs, relocated_input_type};
+use crate::compilation::placements::commits_public_outputs;
 use crate::execution::{validate_committed_input_devices, validate_input_clients, validate_input_reduction};
 use crate::lowering::contexts::{PrivateFunctionBody, ProgramLoweringContext};
 use crate::lowering::programs::{
@@ -385,9 +385,9 @@ pub(crate) trait CallEagerExtension {
     /// transform created (refer to [`CallOperation::derived_input_shardings`]) or that keeps its input placements
     /// (refer to [`CallOperation::with_kept_input_placements`]), it is the runtime sharding of `array`, because such a
     /// call leaves that input where it is and its executable must not move it to the placement that its traced input
-    /// type would give it. A call of a `jit` dispatcher keeps no relocatable input where it is (refer to
-    /// `relocated_input_type`), because the executions of the dispatcher do not specialize on its placement either. It is
-    /// [`None`] for any other input, whose placement the executable chooses by its own rule.
+    /// type would give it. A `jit` dispatcher lets a relocatable input follow the call (refer to
+    /// [`CoreValue::relocatable_type`]), because its executions also ignore that input's placement when specializing.
+    /// Returns [`None`] for any other input, whose placement the executable chooses by its own rule.
     fn eager_input_placement(&self, index: usize, array: &Array, declared: &Type) -> Option<Sharding>;
 }
 
@@ -584,7 +584,7 @@ impl CallEagerExtension for CallOperation<Type> {
         if let Some(sharding) = self.boundary_input_sharding(index, &array.r#type(), declared) {
             return Some(sharding.into_owned());
         }
-        let keeps_placement = self.keeps_input_placements() && relocated_input_type(array, &array.r#type()).is_none();
+        let keeps_placement = self.keeps_input_placements() && array.relocatable_type().is_none();
         (self.derived_input_shardings().is_some() || keeps_placement).then(|| array.sharding().clone())
     }
 }

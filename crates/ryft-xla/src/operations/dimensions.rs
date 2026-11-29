@@ -533,7 +533,7 @@ mod tests {
         // Some PJRT plugins do not serialize executables containing host callbacks. When serialization is available,
         // exercise the path of cache hits and prove that its metadata about runtime features survives restoration.
         let compiled = match session.serialize_program(&compiled).unwrap() {
-            Some(bytes) => session.deserialize_program(bytes.as_slice()).unwrap().unwrap(),
+            Some(bytes) => session.deserialize_program(&lowered, bytes.as_slice()).unwrap().unwrap(),
             None => compiled,
         };
         assert!(compiled.requires_assertion_handler());

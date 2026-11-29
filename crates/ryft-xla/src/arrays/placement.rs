@@ -41,10 +41,9 @@ use crate::arrays::host::{
 };
 use crate::arrays::shards::ArrayShard;
 use crate::arrays::{Array, ArrayError};
-use crate::compilation::placements::captured_type;
 use crate::devices::{PjrtDeviceExtension, devices_span_processes};
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
-use crate::{CompileTracer, Error, FromPjrt, Session, Value};
+use crate::{ArrayTypeExtension, CompileTracer, Error, FromPjrt, Session, Value};
 
 use sealed::PlaceableParameter;
 
@@ -1090,7 +1089,7 @@ impl PlaceInput<CompileTracer> {
     /// that the leaf has in a trace whose captures are placed as `capture_placement` states. A host value or a concrete
     /// array joins such a trace as a capture, which keeps its own type under [`CapturePlacement::Preserve`] and is
     /// declared as the compiled function receives it under [`CapturePlacement::FollowCall`] (refer to
-    /// [`captured_type`]). A traced leaf already has its type.
+    /// [`ArrayTypeExtension::captured_type`]). A traced leaf already has its type.
     fn validate_placement_in_trace(
         &self,
         session: &Session,
@@ -1113,7 +1112,7 @@ impl PlaceInput<CompileTracer> {
         };
 
         let captured = match (self, capture_placement) {
-            (Self::Host(_) | Self::Concrete(_), CapturePlacement::FollowCall) => captured_type(&r#type),
+            (Self::Host(_) | Self::Concrete(_), CapturePlacement::FollowCall) => r#type.captured_type(),
             _ => None,
         };
 

@@ -34,7 +34,6 @@ use ryft_core::{
 };
 use ryft_macros::Parameter;
 
-use crate::compilation::placements::relocated_input_type;
 use crate::{Array, RetainedArray, Session};
 
 /// Type of an XLA [`Value`], which is the [`ArrayIrType`] of `ryft-core` used as it is. XLA defines its own values,
@@ -389,7 +388,7 @@ impl CoreValue for Value {
         // which is the type for which a `jit` dispatcher specializes such an input, so that a call moves it onto the
         // devices where it runs under a transform as it does outside of one.
         match self {
-            Self::Array(array) => relocated_input_type(array, &array.r#type()).map(Type::Array),
+            Self::Array(array) => array.relocatable_type().map(Type::Array),
             Self::Dimension(_) | Self::Reference(_) => None,
         }
     }

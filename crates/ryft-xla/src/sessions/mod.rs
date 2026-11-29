@@ -124,7 +124,7 @@ use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devi
 use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
-use crate::compilation::placements::{captured_type, imported_constant, placed_constant};
+use crate::compilation::placements::{imported_constant, placed_constant};
 use crate::compilation::programs::EagerDispatchProgram;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -137,8 +137,8 @@ use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
-    Array, ArrayError, ArrayShard, ArrayStatistics, Constant, Dimension, DistributedRuntime, Error, FromPjrt,
-    LiveArray, Operation, Options, ProgramLoweringOperation, RetainedArray, Type, Value,
+    Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, Constant, Dimension, DistributedRuntime, Error,
+    FromPjrt, LiveArray, Operation, Options, ProgramLoweringOperation, RetainedArray, Type, Value,
 };
 
 pub mod effects;
@@ -1310,8 +1310,8 @@ impl Context for Session {
             ))
             .into()),
             // A capture of a compiled function whose type names no mesh follows the call that runs the function (refer
-            // to `captured_type`), so a session that runs on given devices (e.g., one with a mesh that the user gave,
-            // or a handle derived from an array) receives it there.
+            // to `ArrayTypeExtension::captured_type`), so a session with a user-supplied mesh or a handle derived from
+            // an array receives it on those devices.
             Constant::Session(constant) => match self.default_mesh.mesh() {
                 Some(mesh) if constant.r#type().sharding().is_none() => {
                     placed_constant(self, &constant, mesh)
@@ -1882,11 +1882,11 @@ impl Context for Session {
         // admit (e.g., one that is split along an axis of another mesh on the same devices), which would otherwise
         // commit the output to that mesh. An uncommitted input whose type records nothing beyond replication, whatever
         // logical mesh that replication names, follows the computation instead, by the one rule of relocatable values
-        // (refer to `relocated_input_type`), as an uncommitted input moves onto `mesh` replicated and as execution
-        // places a captured array on the mesh of its program (e.g., a capture uploaded replicated over another named
-        // mesh of the same device), so that operations without regions, region inputs, and captures agree, as under
-        // `jax.set_mesh`. An input that cannot move leaves every input where it is, so nothing of the operation has
-        // been submitted when either is rejected.
+        // (refer to `Array::relocatable_input_type`), as an uncommitted input moves onto `mesh` replicated and
+        // execution places a captured array on the mesh of its program (e.g., a capture uploaded replicated over
+        // another named mesh of the same device), so that operations without regions, region inputs, and captures
+        // agree, as under `jax.set_mesh`. An input that cannot move leaves every input where it is, so nothing of
+        // the operation has been submitted when either is rejected.
         if let Some(mesh) = session_mesh {
             let placed = moved_array_inputs.as_deref().unwrap_or(array_inputs.as_slice());
             if let Some(target) = session_target
@@ -1915,7 +1915,7 @@ impl Context for Session {
             };
 
             let stays_over_another_mesh = |other: &DeviceMesh, r#type: &ArrayType| {
-                names_another_mesh(mesh, other) && r#type.sharding().is_some() && captured_type(r#type).is_none()
+                names_another_mesh(mesh, other) && r#type.sharding().is_some() && r#type.captured_type().is_none()
             };
 
             for (index, input) in placed.iter().enumerate() {
@@ -9705,7 +9705,7 @@ pub(crate) mod tests {
         let outputs = session.execute_program(&compiled, vec![input.clone()]).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
         let restored_session = Session::builder().client(&client).build().unwrap();
-        let restored = restored_session.deserialize_compiled_program(&bytes).unwrap().unwrap();
+        let restored = restored_session.deserialize_compiled_program(Some(&lowered), &bytes).unwrap().unwrap();
         assert!(
             restored
                 .runtime_requirements()
