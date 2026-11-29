@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::fmt::Debug;
+use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use crate::compilation::domains::{CompilationDomain, DispatchInputs, StatefulCom
 use crate::contexts::{Context, Domain, StagingContext};
 use crate::macros::{check_builders, check_count};
 use crate::operations::CallOperation;
-use crate::parameters::{Parameterized, ParameterizedFamily, Placeholder};
+use crate::parameters::{ParameterPath, Parameterized, ParameterizedFamily, Placeholder};
 use crate::programs::{
     AttachedRegions, FlatProgram, ProgramError, ReferenceCompletion, Type, TypeError, TypeRefinements, Typed,
     TypedProgram, Value, validate_reference_boundary,
@@ -732,6 +732,41 @@ pub struct ExecutableFunction<C: CompilationDomain, Input: Parameterized<C::Type
 impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<C::Type>>
     ExecutableFunction<C, Input, Output>
 {
+    /// Creates a function that invokes `program` with the runtime `captures` before its public inputs, validates the
+    /// number of its public inputs against `input_types`, and reassembles its flat outputs into `output_structure`.
+    /// Backends use it to make a callable handle for a compiled program that has no staged source, such as one loaded
+    /// from a portable artifact. Functions with a staged source are made by [`StagedFunction::lower`] and
+    /// [`LoweredFunction::compile`] instead.
+    ///
+    /// This function does not check compatibility, so the caller must establish it first. `program` must accept
+    /// `[captures..., public inputs...]` inputs, with one public input of each of `input_types` in order, and its
+    /// output types must have one entry per leaf of `output_structure`. A backend that breaks these invariants produces
+    /// a function whose calls fail or return values of unexpected types.
+    ///
+    /// # Parameters
+    ///
+    ///   - `program`: Compiled program that calls of the function execute.
+    ///   - `captures`: Runtime values that every call supplies before its public inputs.
+    ///   - `input_types`: Flat public input types, excluding the captures, against which calls validate their inputs.
+    ///   - `output_structure`: Parameter structure into which calls reassemble the flat outputs of `program`.
+    #[inline]
+    pub fn new(
+        program: Arc<C::CompiledProgram>,
+        captures: Vec<C::Value>,
+        input_types: Vec<C::Type>,
+        output_structure: Output::ParameterStructure,
+    ) -> Self {
+        Self {
+            state: Arc::new(ExecutableFunctionState {
+                program,
+                captures,
+                input_types,
+                output_structure,
+                input: PhantomData,
+            }),
+        }
+    }
+
     /// Returns a function that invokes `program` instead of this function's current compiled program, while keeping
     /// this function's runtime captures, flat public input types, and output parameter structure. Backends use it to
     /// swap in an equivalent executable, such as one deserialized from a persistent cache or recompiled with profile
@@ -1245,6 +1280,10 @@ pub struct CompiledFunctionDispatcher<
 {
     /// State shared by every clone of this dispatcher.
     state: Arc<CompiledFunctionDispatcherState<C, Static, Input, Output, F>>,
+
+    /// Hook that explains the specialization misses of this handle, installed via [`Self::with_miss_reporter`].
+    /// It belongs to this handle rather than to the shared state, and clones of this handle copy it.
+    miss_reporter: Option<Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>>,
 }
 
 impl<C, Static: Clone + Debug + Eq + Hash, Input, Output, F> CompiledFunctionDispatcher<C, Static, Input, Output, F>
@@ -1290,6 +1329,7 @@ where
                 staged_specializations: SpecializationCache::new(capacity),
                 statistics: DispatcherStatisticsAccumulator::default(),
             }),
+            miss_reporter: None,
         }
     }
 
@@ -1325,6 +1365,18 @@ where
             types: staged_input_types.into_parameters().collect(),
         });
         Ok(self)
+    }
+
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses, replacing
+    /// any previously installed reporter. On every miss of the executable or staged specialization cache, and before
+    /// tracing, the reporter receives a [`DispatchMissExplanation`] that compares the requested specialization with
+    /// the closest one that is still retained. Dispatch hits never call it, and a miss without a reporter costs only
+    /// the check for one. The reporter belongs to this handle rather than to the specialization caches that clones
+    /// share, so clones made after this call copy it while earlier clones keep their own reporters.
+    #[inline]
+    pub fn with_miss_reporter(mut self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        self.miss_reporter = Some(reporter);
+        self
     }
 
     /// Returns the compilation domain used by this dispatcher, or [`None`] while a global dispatcher's domain has
@@ -1681,6 +1733,9 @@ where
             }
             Ok(SpecializationCacheEntry::Vacant(producer)) => {
                 statistics.dispatch_misses.fetch_add(1, Ordering::Relaxed);
+                if let Some(reporter) = &self.miss_reporter {
+                    reporter(&self.explain_executable_miss(producer.key()));
+                }
                 producer
             }
             Err(_) => {
@@ -1757,6 +1812,9 @@ where
             }
             Ok(SpecializationCacheEntry::Vacant(producer)) => {
                 statistics.staged_cache_misses.fetch_add(1, Ordering::Relaxed);
+                if let Some(reporter) = &self.miss_reporter {
+                    reporter(&self.explain_staged_miss(producer.key()));
+                }
                 let StagedSpecializationKey { input_structure, input_types, scope, .. } = producer.key();
                 let input_types = Input::from_parameters(input_structure.clone(), input_types.iter().cloned())
                     .map_err(ProgramError::from)?;
@@ -1840,6 +1898,79 @@ where
 
         Ok(())
     }
+
+    /// Explains why the executable specialization cache has no entry for `key` by comparing it with the closest
+    /// retained key. Refer to [`closest_retained_key`] for more information on how the closest retained key is
+    /// determined.
+    fn explain_executable_miss(
+        &self,
+        key: &ExecutableSpecializationKey<Static, Input::ParameterStructure, C::DispatchKey>,
+    ) -> DispatchMissExplanation {
+        let cache = &self.state.executable_specializations;
+        let retained = cache.keys();
+        let closest = closest_retained_key(&retained, &key.static_parameters, &key.input_structure, |retained| {
+            (&retained.static_parameters, &retained.input_structure)
+        });
+        let reason = match closest {
+            None => DispatchMissReason::NoRetainedSpecializations,
+            Some(closest) => explain_static_parameters_or_input_structure(
+                (&key.static_parameters, &key.input_structure),
+                (&closest.static_parameters, &closest.input_structure),
+            )
+            .unwrap_or_else(|| {
+                let paths = key.input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+                let differences = C::dispatch_key_differences(&key.dispatch_key, &closest.dispatch_key)
+                    .into_iter()
+                    .map(|difference| {
+                        let path = difference.input().and_then(|input| paths.get(input).cloned());
+                        (path, difference.description().to_string())
+                    })
+                    .collect();
+                DispatchMissReason::DispatchKey { differences }
+            }),
+        };
+        DispatchMissExplanation::new(DispatchCacheKind::Executable, retained.len(), cache.capacity(), reason)
+    }
+
+    /// Explains why the staged specialization cache has no entry for `key` by comparing it with the closest retained
+    /// key. Refer to [`closest_retained_key`] for more information on how the closest retained key is determined.
+    fn explain_staged_miss(
+        &self,
+        key: &StagedSpecializationKey<Static, Input::ParameterStructure, C::Type>,
+    ) -> DispatchMissExplanation {
+        let cache = &self.state.staged_specializations;
+        let retained = cache.keys();
+        let closest = closest_retained_key(&retained, &key.static_parameters, &key.input_structure, |retained| {
+            (&retained.static_parameters, &retained.input_structure)
+        });
+        let reason = match closest {
+            None => DispatchMissReason::NoRetainedSpecializations,
+            Some(closest) => explain_static_parameters_or_input_structure(
+                (&key.static_parameters, &key.input_structure),
+                (&closest.static_parameters, &closest.input_structure),
+            )
+            .unwrap_or_else(|| {
+                // Equal structures have equal leaf paths, so the input types of both keys align with these paths.
+                let differences = key
+                    .input_structure
+                    .named_parameters()
+                    .map(|(path, _)| path)
+                    .zip(key.input_types.iter().zip(closest.input_types.iter()))
+                    .filter(|(_, (requested, retained))| requested != retained)
+                    .map(|(path, (requested, retained))| (path, describe_type_difference(requested, retained)))
+                    .collect::<Vec<_>>();
+                if differences.is_empty() {
+                    DispatchMissReason::Scope {
+                        requested: format!("{:?}", key.scope),
+                        closest: format!("{:?}", closest.scope),
+                    }
+                } else {
+                    DispatchMissReason::InputTypes { differences }
+                }
+            }),
+        };
+        DispatchMissExplanation::new(DispatchCacheKind::Staged, retained.len(), cache.capacity(), reason)
+    }
 }
 
 impl<C, Static: Clone + Debug + Eq + Hash, Input, Output, F> Clone
@@ -1855,7 +1986,7 @@ where
 {
     #[inline]
     fn clone(&self) -> Self {
-        Self { state: self.state.clone() }
+        Self { state: self.state.clone(), miss_reporter: self.miss_reporter.clone() }
     }
 }
 
@@ -2054,6 +2185,176 @@ pub struct DispatcherStatistics {
     pub staged_cache_misses: u64,
 }
 
+/// Specialization cache of a [`CompiledFunctionDispatcher`] that a [`DispatchMissExplanation`] concerns.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DispatchCacheKind {
+    /// Cache of executable specializations, which [`CompiledFunctionDispatcher::execute`] and its stateful variants
+    /// consult.
+    Executable,
+
+    /// Cache of staged specializations, which [`CompiledFunctionDispatcher::call`] and
+    /// [`CompiledFunctionDispatcher::call_in_context`] consult.
+    Staged,
+}
+
+/// Reason for which a specialization cache of a [`CompiledFunctionDispatcher`] missed, stated relative to the closest
+/// retained specialization. The closest retained specialization is the most recently used one among those with equal
+/// static parameters and input structure, or else among those with equal static parameters, or else among all retained
+/// specializations. Each variant names the first component, in key order, in which the two specializations differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DispatchMissReason {
+    /// The cache retains no specialization, either because this is the first call or because every specialization was
+    /// evicted, invalidated, or cleared.
+    NoRetainedSpecializations,
+
+    /// The static parameters differ from those of the closest retained specialization.
+    StaticParameters {
+        /// [`Debug`] rendering of the requested static parameters.
+        requested: String,
+
+        /// [`Debug`] rendering of the static parameters of the closest retained specialization.
+        closest: String,
+    },
+
+    /// The structure of the dynamic input differs from that of the closest retained specialization.
+    InputStructure {
+        /// Description of the first difference (i.e., the first differing leaf path, the differing leaf counts, or the
+        /// fact that only empty substructure differs).
+        description: String,
+    },
+
+    /// The [`CompilationDomain::DispatchKey`] of an executable specialization differs from that of the closest
+    /// retained specialization, as described by [`CompilationDomain::dispatch_key_differences`].
+    DispatchKey {
+        /// Path of the input that each difference concerns, if any, together with the description of the difference.
+        /// It is empty when the domain does not describe dispatch key differences.
+        differences: Vec<(Option<ParameterPath>, String)>,
+    },
+
+    /// The effective staged input types of a staged specialization differ from those of the closest retained
+    /// specialization.
+    InputTypes {
+        /// Path of each input whose type differs, together with the description of the difference.
+        differences: Vec<(ParameterPath, String)>,
+    },
+
+    /// The calling scope (i.e., the named axes and default mesh of the calling context) of a staged specialization
+    /// differs from that of the closest retained specialization.
+    Scope {
+        /// [`Debug`] rendering of the requested calling scope.
+        requested: String,
+
+        /// [`Debug`] rendering of the calling scope of the closest retained specialization.
+        closest: String,
+    },
+}
+
+/// Explanation of one specialization cache miss of a [`CompiledFunctionDispatcher`], which the dispatcher passes to the
+/// reporter installed via [`CompiledFunctionDispatcher::with_miss_reporter`]. It names the cache that missed, how full
+/// that cache was, and the [`DispatchMissReason`] relative to the closest retained specialization. A full cache hints
+/// that the missing specialization may have been evicted, in which case a larger capacity (e.g., via
+/// [`jit_with_options_and_capacity`](crate::jit_with_options_and_capacity)) avoids recompiling it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DispatchMissExplanation {
+    /// Specialization cache that missed.
+    cache: DispatchCacheKind,
+
+    /// Number of specializations that the cache retained when it missed.
+    retained_specialization_count: usize,
+
+    /// Maximum number of specializations that the cache retains.
+    cache_capacity: usize,
+
+    /// Reason for the miss, relative to the closest retained specialization.
+    reason: DispatchMissReason,
+}
+
+impl DispatchMissExplanation {
+    /// Creates a new [`DispatchMissExplanation`].
+    #[inline]
+    fn new(
+        cache: DispatchCacheKind,
+        retained_specialization_count: usize,
+        cache_capacity: usize,
+        reason: DispatchMissReason,
+    ) -> Self {
+        Self { cache, retained_specialization_count, cache_capacity, reason }
+    }
+
+    /// Returns the specialization cache that missed.
+    #[inline]
+    pub fn cache(&self) -> DispatchCacheKind {
+        self.cache
+    }
+
+    /// Returns the number of specializations that the cache retained when it missed.
+    #[inline]
+    pub fn retained_specialization_count(&self) -> usize {
+        self.retained_specialization_count
+    }
+
+    /// Returns the maximum number of specializations that the cache retains.
+    #[inline]
+    pub fn cache_capacity(&self) -> usize {
+        self.cache_capacity
+    }
+
+    /// Returns the reason for the miss, relative to the closest retained specialization.
+    #[inline]
+    pub fn reason(&self) -> &DispatchMissReason {
+        &self.reason
+    }
+}
+
+impl Display for DispatchMissExplanation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cache = match self.cache {
+            DispatchCacheKind::Executable => "executable",
+            DispatchCacheKind::Staged => "staged",
+        };
+        write!(
+            formatter,
+            "{cache} specialization cache miss with {} of {} specializations retained: ",
+            self.retained_specialization_count, self.cache_capacity,
+        )?;
+        match &self.reason {
+            DispatchMissReason::NoRetainedSpecializations => write!(formatter, "no specialization is retained"),
+            DispatchMissReason::StaticParameters { requested, closest } => write!(
+                formatter,
+                "the static parameters are `{requested}`, while those of the closest retained specialization are \
+                 `{closest}`",
+            ),
+            DispatchMissReason::InputStructure { description } => write!(
+                formatter,
+                "the input structure differs from that of the closest retained specialization because {description}",
+            ),
+            DispatchMissReason::DispatchKey { differences } => {
+                write!(formatter, "the dispatch key differs from that of the closest retained specialization")?;
+                for (index, (path, description)) in differences.iter().enumerate() {
+                    let separator = if index == 0 { " because " } else { ", and " };
+                    match path {
+                        Some(path) => write!(formatter, "{separator}{description} (input `{path}`)")?,
+                        None => write!(formatter, "{separator}{description}")?,
+                    }
+                }
+                Ok(())
+            }
+            DispatchMissReason::InputTypes { differences } => {
+                write!(formatter, "the input types differ from those of the closest retained specialization")?;
+                for (index, (path, description)) in differences.iter().enumerate() {
+                    let separator = if index == 0 { " because " } else { ", and " };
+                    write!(formatter, "{separator}{description} (input `{path}`)")?;
+                }
+                Ok(())
+            }
+            DispatchMissReason::Scope { requested, closest } => write!(
+                formatter,
+                "the calling scope is `{requested}`, while that of the closest retained specialization is `{closest}`",
+            ),
+        }
+    }
+}
+
 /// Lock-free counters underlying [`DispatcherStatistics`]. Durations accumulate in nanoseconds.
 #[derive(Default)]
 struct DispatcherStatisticsAccumulator {
@@ -2135,14 +2436,85 @@ pub(super) fn accumulate_duration(duration: Duration, counter: &AtomicU64) {
         .unwrap();
 }
 
+/// Returns the retained key closest to a requested key with `static_parameters` and `input_structure`, which is the
+/// first key of `retained` with equal static parameters and input structure, or else the first one with equal static
+/// parameters, or else the first one. [`SpecializationCache::keys`] lists keys from most to least recently used, so
+/// ties go to the most recently used key.
+///
+/// # Parameters
+///
+///   - `retained`: Retained keys, from most to least recently used.
+///   - `static_parameters`: Static parameters of the requested key.
+///   - `input_structure`: Input structure of the requested key.
+///   - `components`: Returns the static parameters and input structure of a retained key.
+fn closest_retained_key<'k, K, Static: Eq, Structure: Eq>(
+    retained: &'k [K],
+    static_parameters: &Static,
+    input_structure: &Structure,
+    components: impl Fn(&K) -> (&Static, &Structure),
+) -> Option<&'k K> {
+    retained
+        .iter()
+        .find(|key| components(key) == (static_parameters, input_structure))
+        .or_else(|| retained.iter().find(|key| components(key).0 == static_parameters))
+        .or_else(|| retained.first())
+}
+
+/// Returns the [`DispatchMissReason`] of a requested key whose static parameters or input structure differ from those
+/// of the closest retained key, or [`None`] when both are equal and the remaining key components must explain the
+/// miss. Each argument pairs the static parameters of a key with its input structure.
+fn explain_static_parameters_or_input_structure<Static: Debug + Eq, Structure: Eq + Parameterized<Placeholder>>(
+    (requested_static_parameters, requested_input_structure): (&Static, &Structure),
+    (closest_static_parameters, closest_input_structure): (&Static, &Structure),
+) -> Option<DispatchMissReason> {
+    if requested_static_parameters != closest_static_parameters {
+        return Some(DispatchMissReason::StaticParameters {
+            requested: format!("{requested_static_parameters:?}"),
+            closest: format!("{closest_static_parameters:?}"),
+        });
+    }
+
+    if requested_input_structure == closest_input_structure {
+        return None;
+    }
+
+    // Leaf paths cannot see empty substructure, which is why structures can differ even when all of their paths agree.
+    let requested_paths = requested_input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+    let closest_paths = closest_input_structure.named_parameters().map(|(path, _)| path).collect::<Vec<_>>();
+    let description = match requested_paths.iter().zip(&closest_paths).find(|(requested, closest)| requested != closest)
+    {
+        Some((requested, closest)) => {
+            format!("the first differing leaf is `{requested}` now and `{closest}` before")
+        }
+        None if requested_paths.len() != closest_paths.len() => {
+            format!("the input has {} leaves now and {} before", requested_paths.len(), closest_paths.len())
+        }
+        None => "only empty substructure differs".to_string(),
+    };
+
+    Some(DispatchMissReason::InputStructure { description })
+}
+
+/// Describes how the `requested` type of an input differs from its `retained` type, which [`Display`] cannot show
+/// when unequal types render identically (e.g., because they refer to distinct identities with equal names).
+fn describe_type_difference<T: Display>(requested: &T, retained: &T) -> String {
+    let requested = requested.to_string();
+    let retained = retained.to_string();
+    if requested == retained {
+        format!("the type is `{requested}` now and an unequal type with the same rendering before")
+    } else {
+        format!("the type is `{requested}` now and `{retained}` before")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::hash::{Hash, Hasher};
     use std::rc::Rc;
-    use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
     use std::thread;
 
     use indoc::indoc;
@@ -2839,6 +3211,28 @@ mod tests {
     }
 
     #[test]
+    fn test_executable_function_new() {
+        let domain = TestDomain::new();
+        let negate = compile_from_one_call_site(&domain, true).into_executable();
+        let function = ExecutableFunction::<TestDomain, ArrayType, ArrayType>::new(
+            Arc::new(TestCompiledProgram {
+                program: negate.compiled_program().program.clone(),
+                output_types: negate.output_types().to_vec(),
+            }),
+            Vec::new(),
+            negate.input_types().to_vec(),
+            Placeholder,
+        );
+
+        // The function runs the provided program with the provided signature and output structure.
+        assert_eq!(function.input_types(), negate.input_types());
+        assert_eq!(function.captures(), &[] as &[Array]);
+        assert_eq!(function.output_structure(), &Placeholder);
+        assert_eq!(function.execute(&domain, Array::scalar(3.0).unwrap()).unwrap(), Array::scalar(-3.0).unwrap());
+        assert_eq!(function.validate_input_count(2), Err(ProgramError::InvalidInputCount { expected: 1, actual: 2 }));
+    }
+
+    #[test]
     fn test_executable_function_with_compiled_program() {
         let domain = TestDomain::new();
         let identity = compile_from_one_call_site(&domain, false).into_executable();
@@ -3204,6 +3598,173 @@ mod tests {
                 if message == "compilation inputs do not have the structure of their declared staged input types",
         ));
         assert_eq!(function.executable_specialization_count(), 0);
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_with_miss_reporter() {
+        let domain = TestDomain::new();
+        let explanations = Arc::new(Mutex::new(Vec::new()));
+        let function: CompiledFunctionDispatcher<TestDomain, bool, Vec<Vec<ArrayType>>, Vec<ArrayType>, _> = domain
+            .jit(|_, inputs: Vec<Vec<CompilationTracer<TestDomain>>>| Ok(inputs.into_iter().flatten().collect()))
+            .with_miss_reporter({
+                let explanations = explanations.clone();
+                Arc::new(move |explanation: &DispatchMissExplanation| {
+                    explanations.lock().unwrap().push(explanation.clone());
+                })
+            });
+        let scalar = |value: f64| Array::scalar(value).unwrap();
+
+        // The first call misses an empty cache, and hits never reach the reporter.
+        function.execute(false, vec![vec![scalar(1.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(2.0)]]).unwrap();
+
+        // Unequal static parameters explain the miss before any other key component.
+        function.execute(true, vec![vec![scalar(1.0)]]).unwrap();
+
+        // Unequal input structures report differing leaf counts, the first differing leaf path, or that only empty
+        // substructure differs. The closest key has equal static parameters, and ties go to the most recently used.
+        function.execute(false, vec![vec![scalar(1.0)], vec![scalar(2.0)]]).unwrap();
+        function.execute(false, vec![Vec::new(), vec![scalar(2.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(1.0)]]).unwrap();
+        function.execute(false, vec![vec![scalar(1.0)], Vec::new()]).unwrap();
+
+        // With equal static parameters and structure, the domain describes how the dispatch keys differ, and clones
+        // copy the reporter.
+        function.clone().execute(false, vec![vec![Array::scalar(1f32).unwrap()]]).unwrap();
+
+        let capacity = function.cache_capacity();
+        let explanation =
+            |count, reason| DispatchMissExplanation::new(DispatchCacheKind::Executable, count, capacity, reason);
+        let explanations = explanations.lock().unwrap().clone();
+        assert_eq!(
+            explanations,
+            vec![
+                explanation(0, DispatchMissReason::NoRetainedSpecializations),
+                explanation(
+                    1,
+                    DispatchMissReason::StaticParameters {
+                        requested: "true".to_string(),
+                        closest: "false".to_string()
+                    },
+                ),
+                explanation(
+                    2,
+                    DispatchMissReason::InputStructure {
+                        description: "the input has 2 leaves now and 1 before".to_string(),
+                    },
+                ),
+                explanation(
+                    3,
+                    DispatchMissReason::InputStructure {
+                        description: "the first differing leaf is `$[1][0]` now and `$[0][0]` before".to_string(),
+                    },
+                ),
+                explanation(
+                    4,
+                    DispatchMissReason::InputStructure { description: "only empty substructure differs".to_string() },
+                ),
+                explanation(
+                    5,
+                    DispatchMissReason::DispatchKey {
+                        differences: vec![(
+                            Some(ParameterPath::root().index(0).index(0)),
+                            "the type is `f32[]` now and `f64[]` before".to_string(),
+                        )],
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            explanations[0].to_string(),
+            "executable specialization cache miss with 0 of 256 specializations retained: no specialization is \
+             retained",
+        );
+        assert_eq!(
+            explanations[1].to_string(),
+            "executable specialization cache miss with 1 of 256 specializations retained: the static parameters are \
+             `true`, while those of the closest retained specialization are `false`",
+        );
+        assert_eq!(
+            explanations[5].to_string(),
+            "executable specialization cache miss with 5 of 256 specializations retained: the dispatch key differs \
+             from that of the closest retained specialization because the type is `f32[]` now and `f64[]` before \
+             (input `$[0][0]`)",
+        );
+        assert_eq!(explanations[5].cache(), DispatchCacheKind::Executable);
+        assert_eq!(explanations[5].retained_specialization_count(), 5);
+        assert_eq!(explanations[5].cache_capacity(), 256);
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_with_miss_reporter_staged_calls() {
+        let explanations = Arc::new(Mutex::new(Vec::new()));
+        let function: CompiledFunctionDispatcher<TestCallDomain, (), ArrayType, ArrayType, _> = TestCallDomain
+            .jit(|(), input: CompilationTracer<TestCallDomain>| Ok(input.unary(NegOperation::new())))
+            .with_miss_reporter({
+                let explanations = explanations.clone();
+                Arc::new(move |explanation: &DispatchMissExplanation| {
+                    explanations.lock().unwrap().push(explanation.clone());
+                })
+            });
+        let stage_caller = |named_axes: Vec<(String, NamedAxis)>, data_type: DataType| {
+            StagedFunction::<TestCallDomain, ArrayType, ArrayType>::stage_in_scope(
+                |_, _, input: CompilationTracer<TestCallDomain>| {
+                    let context = input.context().clone();
+                    function.call_in_context(&context, (), input)
+                },
+                Vec::new(),
+                ArrayType::scalar(data_type),
+                (),
+                TracingScope::new(named_axes, None),
+            )
+            .unwrap()
+        };
+        let named_axes = vec![("items".to_string(), NamedAxis::Batched { size: Some(3) })];
+
+        // The first call misses an empty cache, and hits never reach the reporter.
+        stage_caller(Vec::new(), DataType::F64);
+        stage_caller(Vec::new(), DataType::F64);
+
+        // Unequal staged input types are reported per input.
+        stage_caller(Vec::new(), DataType::F32);
+
+        // With equal input types, the calling scope explains the miss. The repeated call makes the closest retained
+        // specialization the one with equal input types.
+        stage_caller(Vec::new(), DataType::F64);
+        stage_caller(named_axes.clone(), DataType::F64);
+
+        let capacity = function.cache_capacity();
+        let explanation =
+            |count, reason| DispatchMissExplanation::new(DispatchCacheKind::Staged, count, capacity, reason);
+        let explanations = explanations.lock().unwrap().clone();
+        assert_eq!(
+            explanations,
+            vec![
+                explanation(0, DispatchMissReason::NoRetainedSpecializations),
+                explanation(
+                    1,
+                    DispatchMissReason::InputTypes {
+                        differences: vec![(
+                            ParameterPath::root(),
+                            "the type is `f32[]` now and `f64[]` before".to_string(),
+                        )],
+                    },
+                ),
+                explanation(
+                    2,
+                    DispatchMissReason::Scope {
+                        requested: format!("{:?}", TracingScope::new(named_axes, None)),
+                        closest: format!("{:?}", TracingScope::new(Vec::new(), None)),
+                    },
+                ),
+            ],
+        );
+        assert_eq!(
+            explanations[1].to_string(),
+            "staged specialization cache miss with 1 of 256 specializations retained: the input types differ from \
+             those of the closest retained specialization because the type is `f32[]` now and `f64[]` before \
+             (input `$`)",
+        );
     }
 
     #[test]
