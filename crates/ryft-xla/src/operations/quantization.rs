@@ -30,13 +30,11 @@ impl LowerableOperation for ScaledDotOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // Lowers one scaled dot. On CUDA, calls whose formats cuDNN accepts, as
-        // `block_scaled_dot_custom_call_permutations` decides, lower to the `__op$block_scaled_dot` custom call, which
-        // XLA hands to cuDNN's block-scaled matrix product on capable devices. Every other call lowers to the exact
-        // four-operand `stablehlo.composite "xla.scaled_dot"` boundary consumed by XLA's block-scaling replacement
-        // pass. Either scale omitted by the public Ryft call is represented by the same JAX-compatible identity scale
-        // used by the pinned composite contract. The typed decomposition remains the portable fallback when XLA does
-        // not replace the composite.
+        // On CUDA, eligible calls lower to `__op$block_scaled_dot`, which XLA hands to cuDNN's block-scaled matrix
+        // product on capable devices. Every other call lowers to the exact four-operand `stablehlo.composite
+        // "xla.scaled_dot"` boundary consumed by XLA's block-scaling replacement pass. Either scale omitted by the
+        // public Ryft call is represented by the same JAX-compatible identity scale used by the pinned composite
+        // contract. The typed decomposition remains the portable fallback when XLA does not replace the composite.
         let block = &mut context.block();
         let (mlir_context, location) = (context.mlir_context(), context.location());
         let expected_input_count = 2 + usize::from(self.has_lhs_scale()) + usize::from(self.has_rhs_scale());
@@ -76,9 +74,76 @@ impl LowerableOperation for ScaledDotOperation {
                 .collect::<Result<Vec<_>, Error>>()?
         };
 
-        if let Some(permutations) =
-            block_scaled_dot_custom_call_permutations(self, input_types, context.target_platform())?
+        // XLA's CUDA block scaled dot replacement requires bounded static carriers. Its lowering masks padding
+        // and restores the logical output dimensions afterwards.
+        let uses_physical_boundary =
+            scaled_dot_uses_cuda_physical_boundary(self, input_types, context.target_platform())?;
+
+        // The custom call uses [batch, free, contracting] order and omits batch when it has no batching dimension.
+        // XLA's BlockScalingRewriter uses cuDNN on devices with compute capability 10 or higher and cuDNN 9.10 or
+        // later, and a dequantized dot_general elsewhere. The custom call accepts `NVFP4` on both sides, or `MXFP8`
+        // with at least one `F8E4M3FN` input. Derive each block size from the contracting extents.
+        let dimensions = self.dimensions();
+        let batching_dimension_count = dimensions.lhs_batching_dimensions().len();
+        let custom_call_permutations = if uses_physical_boundary
+            && self.has_lhs_scale()
+            && self.has_rhs_scale()
+            && matches!(self.accumulation_type(), DataType::F32 | DataType::BF16)
+            && dimensions.lhs_contracting_dimensions().len() == 1
+            && batching_dimension_count <= 1
         {
+            let input_layout = |element_index: usize,
+                                scale_index: usize,
+                                batching_dimensions: &[usize],
+                                contracting_dimension: usize| {
+                let (elements, scales) = (&input_types[element_index], &input_types[scale_index]);
+                let rank = elements.rank();
+                if rank != batching_dimension_count + 2 {
+                    return None;
+                }
+                let (Dimension::Static(element_extent), Dimension::Static(scale_extent)) =
+                    (elements.dimension(contracting_dimension), scales.dimension(contracting_dimension))
+                else {
+                    return None;
+                };
+                if scale_extent == 0 || element_extent % scale_extent != 0 {
+                    return None;
+                }
+                let format = (elements.data_type(), scales.data_type(), element_extent / scale_extent);
+                let free_dimension =
+                    (0..rank).find(|axis| *axis != contracting_dimension && !batching_dimensions.contains(axis))?;
+                let permutation = batching_dimensions
+                    .iter()
+                    .copied()
+                    .chain([free_dimension, contracting_dimension])
+                    .collect::<Vec<_>>();
+                Some((format, permutation))
+            };
+
+            if let Some((lhs_format, lhs_permutation)) =
+                input_layout(0, 2, dimensions.lhs_batching_dimensions(), dimensions.lhs_contracting_dimensions()[0])
+                && let Some((rhs_format, rhs_permutation)) =
+                    input_layout(1, 3, dimensions.rhs_batching_dimensions(), dimensions.rhs_contracting_dimensions()[0])
+                && matches!(
+                    (lhs_format, rhs_format),
+                    ((DataType::F4E2M1FN, DataType::F8E4M3FN, 16), (DataType::F4E2M1FN, DataType::F8E4M3FN, 16))
+                        | (
+                            (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32),
+                            (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32)
+                        )
+                        | ((DataType::F8E4M3FN, DataType::F8E8M0FNU, 32), (DataType::F8E5M2, DataType::F8E8M0FNU, 32))
+                        | ((DataType::F8E5M2, DataType::F8E8M0FNU, 32), (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32))
+                )
+            {
+                Some([lhs_permutation, rhs_permutation])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(permutations) = custom_call_permutations {
             // The custom call needs bounded storage in `[batch, free, contracting]` order. Pad elements with zeros so
             // they contribute nothing, and pad scales with ones, which `f8e8m0fnu` can represent.
             let mut operands = Vec::with_capacity(input_values.len());
@@ -134,12 +199,7 @@ impl LowerableOperation for ScaledDotOperation {
             )?]);
         }
 
-        // XLA's CUDA block scaled dot replacement cannot propagate dynamic dimension annotations through its fused HLO,
-        // so eligible CUDA calls use bounded static carriers, whose physical suffix elements are masked, and restore
-        // the logical output dimensions afterwards. Other calls keep the logical boundary of the portable
-        // decomposition.
-        let uses_physical_boundary =
-            scaled_dot_uses_cuda_physical_boundary(self, input_types, context.target_platform())?;
+        // The portable decomposition uses logical types when the call needs dynamic contracting extents.
         let (composition_input_types, composition_output_types) = if uses_physical_boundary {
             (
                 input_types.iter().map(|r#type| r#type.physical_bound_type()).collect::<Result<Vec<_>, _>>()?,
@@ -420,81 +480,6 @@ fn scaled_dot_uses_cuda_physical_boundary(
     }
 
     Ok(true)
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns the input permutations that bring one scaled dot to the `[batch, free, contracting]` layout of the
-/// `__op$block_scaled_dot` custom call, which omits `batch` when there is no batching dimension, or [`None`] when the
-/// call does not qualify for it. On CUDA, XLA's `BlockScalingRewriter` expands that custom call to cuDNN's block-scaled
-/// matrix product when the device has compute capability 10 or higher and cuDNN is at least 9.10, and to a
-/// dequantized `dot_general` otherwise. Unlike the `xla.scaled_dot` composite, which the pinned XLA replaces only for
-/// `f8e8m0fnu` scales, this also covers NVFP4.
-///
-/// A call qualifies on CUDA when both scales are present, it accumulates at `f32` or `bf16`, its contracting extents
-/// are static as [`scaled_dot_uses_cuda_physical_boundary`] requires, it has one contracting dimension and at most one
-/// batching dimension, and each side has exactly one free dimension. The pair of formats must also be one that cuDNN
-/// accepts, with the block size given by the ratio of the element and scale contracting extents. That is NVFP4 on both
-/// sides (i.e., `f4e2m1fn` elements with `f8e4m3fn` scales over blocks of 16), or MXFP8 (i.e., `f8e4m3fn` or `f8e5m2`
-/// elements with `f8e8m0fnu` scales over blocks of 32) unless both sides use `f8e5m2`. A call that fails these checks
-/// keeps the composite, so XLA never receives a custom call that it cannot hand to cuDNN on a capable device.
-fn block_scaled_dot_custom_call_permutations(
-    operation: &ScaledDotOperation,
-    input_types: &[ArrayType],
-    target_platform: Option<&str>,
-) -> Result<Option<[Vec<usize>; 2]>, Error> {
-    let dimensions = operation.dimensions();
-    let batching_dimension_count = dimensions.lhs_batching_dimensions().len();
-    if !operation.has_lhs_scale()
-        || !operation.has_rhs_scale()
-        || !matches!(operation.accumulation_type(), DataType::F32 | DataType::BF16)
-        || dimensions.lhs_contracting_dimensions().len() != 1
-        || batching_dimension_count > 1
-        || !scaled_dot_uses_cuda_physical_boundary(operation, input_types, target_platform)?
-    {
-        return Ok(None);
-    }
-    let mut formats = Vec::with_capacity(2);
-    let mut permutations = Vec::with_capacity(2);
-    for (element_index, scale_index, batching_dimensions, contracting_dimension) in [
-        (0, 2, dimensions.lhs_batching_dimensions(), dimensions.lhs_contracting_dimensions()[0]),
-        (1, 3, dimensions.rhs_batching_dimensions(), dimensions.rhs_contracting_dimensions()[0]),
-    ] {
-        let (elements, scales) = (&input_types[element_index], &input_types[scale_index]);
-        let rank = elements.rank();
-        if rank != batching_dimension_count + 2 {
-            return Ok(None);
-        }
-        let (Dimension::Static(element_extent), Dimension::Static(scale_extent)) =
-            (elements.dimension(contracting_dimension), scales.dimension(contracting_dimension))
-        else {
-            return Ok(None);
-        };
-        if scale_extent == 0 || element_extent % scale_extent != 0 {
-            return Ok(None);
-        }
-        formats.push((elements.data_type(), scales.data_type(), element_extent / scale_extent));
-        let Some(free_dimension) =
-            (0..rank).find(|axis| *axis != contracting_dimension && !batching_dimensions.contains(axis))
-        else {
-            return Ok(None);
-        };
-        permutations.push(
-            batching_dimensions
-                .iter()
-                .copied()
-                .chain([free_dimension, contracting_dimension])
-                .collect::<Vec<_>>(),
-        );
-    }
-    let supported = matches!(
-        (formats[0], formats[1]),
-        ((DataType::F4E2M1FN, DataType::F8E4M3FN, 16), (DataType::F4E2M1FN, DataType::F8E4M3FN, 16))
-            | ((DataType::F8E4M3FN, DataType::F8E8M0FNU, 32), (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32))
-            | ((DataType::F8E4M3FN, DataType::F8E8M0FNU, 32), (DataType::F8E5M2, DataType::F8E8M0FNU, 32))
-            | ((DataType::F8E5M2, DataType::F8E8M0FNU, 32), (DataType::F8E4M3FN, DataType::F8E8M0FNU, 32))
-    );
-    Ok(permutations.try_into().ok().filter(|_| supported))
 }
 
 #[cfg(test)]
@@ -800,6 +785,64 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scaled_dot_operation_lower_selects_block_scaled_dot_custom_call() -> Result<(), Error> {
+        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
+        let types = |element_type: DataType, scale_type: DataType, block_size: usize| {
+            [
+                ArrayType::new_static(element_type, [2, 32]),
+                ArrayType::new_static(element_type, [3, 32]),
+                ArrayType::new_static(scale_type, [2, 32 / block_size]),
+                ArrayType::new_static(scale_type, [3, 32 / block_size]),
+            ]
+        };
+        let nvfp4 = types(DataType::F4E2M1FN, DataType::F8E4M3FN, 16);
+        let mxfp8 = types(DataType::F8E4M3FN, DataType::F8E8M0FNU, 32);
+
+        // Exercise the lowering choice for valid dots that vary the target, format, block size, precision, or scales.
+        for (platform, input_types, accumulation_type, has_rhs_scale, uses_custom_call) in [
+            ("cuda", mxfp8, DataType::F32, true, true),
+            ("cpu", nvfp4.clone(), DataType::F32, true, false),
+            ("cuda", types(DataType::F8E5M2, DataType::F8E8M0FNU, 32), DataType::F32, true, false),
+            ("cuda", types(DataType::F4E2M1FN, DataType::F8E4M3FN, 32), DataType::F32, true, false),
+            ("cuda", nvfp4.clone(), DataType::F64, true, false),
+            ("cuda", nvfp4, DataType::F32, false, false),
+        ] {
+            let mut builder = ProgramBuilder::new();
+            let inputs = input_types
+                .into_iter()
+                .take(3 + usize::from(has_rhs_scale))
+                .map(|r#type| builder.add_input(r#type))
+                .collect::<Vec<_>>();
+            let input_count = inputs.len();
+            let output = builder.add_instruction(
+                ScaledDotOperation::new(dimensions.clone(), accumulation_type, true, has_rhs_scale),
+                Vec::new(),
+                inputs,
+                None,
+            )?[0];
+            let program = unproject_plain_program(builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                vec![output],
+                vec![Placeholder; input_count],
+                vec![Placeholder],
+            )?);
+            let module =
+                program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some(platform)))?;
+            let stable_hlo = module.stable_hlo();
+            assert_eq!(
+                stable_hlo.contains("stablehlo.custom_call @__op$block_scaled_dot"),
+                uses_custom_call,
+                "{stable_hlo}"
+            );
+            assert_eq!(
+                stable_hlo.contains("stablehlo.composite \"xla.scaled_dot\""),
+                !uses_custom_call,
+                "{stable_hlo}"
+            );
+        }
         Ok(())
     }
 
@@ -1368,60 +1411,6 @@ mod tests {
             scale_type(dynamic("blocks", 2)?),
         ];
         assert!(!scaled_dot_uses_cuda_physical_boundary(&operation, &dynamic_scale_types, Some("cuda"))?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_block_scaled_dot_custom_call_permutations() -> Result<(), Error> {
-        let dimensions = DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new());
-        let operation = ScaledDotOperation::new(dimensions.clone(), DataType::F32, true, true);
-        let types = |element_type: DataType, scale_type: DataType, block_size: usize| {
-            [
-                ArrayType::new_static(element_type, [2, 32]),
-                ArrayType::new_static(element_type, [3, 32]),
-                ArrayType::new_static(scale_type, [2, 32 / block_size]),
-                ArrayType::new_static(scale_type, [3, 32 / block_size]),
-            ]
-        };
-
-        // NVFP4 and MXFP8 qualify on CUDA, and inputs already in `[free, contracting]` order need no transposition.
-        let nvfp4 = types(DataType::F4E2M1FN, DataType::F8E4M3FN, 16);
-        let identity = Some([vec![0, 1], vec![0, 1]]);
-        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &nvfp4, Some("cuda"))?, identity);
-        let mxfp8 = types(DataType::F8E4M3FN, DataType::F8E8M0FNU, 32);
-        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &mxfp8, Some("cuda"))?, identity);
-
-        // Other platforms, formats, block sizes, accumulation types, and absent scales keep the composite.
-        assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &nvfp4, Some("cpu"))?, None);
-        for input_types in [
-            types(DataType::F4E2M1FN, DataType::F8E8M0FNU, 32),
-            types(DataType::F8E5M2, DataType::F8E8M0FNU, 32),
-            types(DataType::F4E2M1FN, DataType::F8E4M3FN, 32),
-        ] {
-            assert_eq!(block_scaled_dot_custom_call_permutations(&operation, &input_types, Some("cuda"))?, None);
-        }
-        let f16_operation = ScaledDotOperation::new(dimensions.clone(), DataType::F16, true, true);
-        assert_eq!(block_scaled_dot_custom_call_permutations(&f16_operation, &nvfp4, Some("cuda"))?, None);
-        let unscaled_operation = ScaledDotOperation::new(dimensions, DataType::F32, true, false);
-        assert_eq!(block_scaled_dot_custom_call_permutations(&unscaled_operation, &nvfp4[..3], Some("cuda"))?, None);
-
-        // A side whose contracting axis precedes its free axis is transposed after the batching axes.
-        let operation = ScaledDotOperation::new(
-            DotDimensionNumbers::new(vec![2], vec![1], vec![0], vec![0]),
-            DataType::BF16,
-            true,
-            true,
-        );
-        let input_types = [
-            ArrayType::new_static(DataType::F4E2M1FN, [1, 2, 32]),
-            ArrayType::new_static(DataType::F4E2M1FN, [1, 32, 4]),
-            ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 2]),
-            ArrayType::new_static(DataType::F8E4M3FN, [1, 2, 4]),
-        ];
-        assert_eq!(
-            block_scaled_dot_custom_call_permutations(&operation, &input_types, Some("cuda"))?,
-            Some([vec![0, 1, 2], vec![0, 2, 1]]),
-        );
         Ok(())
     }
 }
