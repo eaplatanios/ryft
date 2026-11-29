@@ -46,6 +46,7 @@ impl LowerableOperation for WhileOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Array dispatch calls this rule if the operation bypasses promotion to its backend variant.
         let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: format!(

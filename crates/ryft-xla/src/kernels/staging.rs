@@ -830,6 +830,7 @@ impl LowerableOperation for KernelOperation {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Backend dispatch calls this rule if compiler selection leaves a portable kernel in the program.
         let _ = (context, input_values, input_types, output_types);
         Err(LoweringError::UnsupportedOperation {
             operation: self.name().to_string(),

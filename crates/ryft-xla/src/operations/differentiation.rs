@@ -11,9 +11,7 @@ use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef}
 use crate::lowering::programs::ProgramInlineLoweringExtension;
 use crate::{Error, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
-// TODO(eaplatanios): Review this module.
-
-impl LowerableOperation for StopGradientOperation<ArrayType> {
+impl LowerableOperation for LinearCallOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -21,10 +19,41 @@ impl LowerableOperation for StopGradientOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_types, output_types);
-        // `stop_gradient` only affects differentiation, so by lowering time it is the identity and every input is
-        // forwarded without emitting any MLIR operation, which matches JAX's lowering.
-        Ok(input_values.to_vec())
+        // Array dispatch calls this rule if the operation bypasses promotion to its backend variant.
+        let _ = (context, input_values, input_types, output_types);
+        Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
+                self.name(),
+            ),
+        }
+        .into())
+    }
+}
+
+impl LowerableOperation for LinearCallOperation<Type> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let _ = (input_types, output_types);
+
+        // The forward region is traced as a nested program, so it shares the enclosing capture scope. The transpose
+        // region is dormant under lowering.
+        if context.regions().len() != 2 {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: self.name().to_string(),
+                reason: format!(
+                    "`{}` expected 2 attached regions but got {}",
+                    LINEAR_CALL_OPERATION_NAME,
+                    context.regions().len(),
+                ),
+            }));
+        }
+        context.lower_region_inline(0, input_values)
     }
 }
 
@@ -36,29 +65,11 @@ impl LowerableOperation for RematerializeOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Array dispatch calls this rule if the operation bypasses promotion to its backend variant.
         let _ = (context, input_values, input_types, output_types);
         Err(ProgramError::UnsupportedOperation {
             message: "higher-order operation must be stored directly in the enclosing backend operation family"
                 .to_string(),
-        }
-        .into())
-    }
-}
-
-impl LowerableOperation for LinearCallOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (context, input_values, input_types, output_types);
-        Err(ProgramError::UnsupportedOperation {
-            message: format!(
-                "higher-order operation `{}` must be stored directly in the enclosing backend operation family",
-                self.name(),
-            ),
         }
         .into())
     }
@@ -80,21 +91,22 @@ impl LowerableOperation for RematerializeOperation<Type> {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
                 reason: format!(
-                    "`{REMATERIALIZE_OPERATION_NAME}` expected 1 attached region but got {}",
+                    "`{}` expected 1 attached region but got {}",
+                    REMATERIALIZE_OPERATION_NAME,
                     regions.len(),
                 ),
             }));
         };
+
         let mut inputs = Cow::Borrowed(input_values);
         if self.differentiated() {
             check_count!("input", input_values, body.input_count(), ProgramError);
             let selected = (0..input_values.len()).filter(|&index| self.optimization_barrier().selects(index));
             let mut barrier_inputs = selected.clone().map(|index| input_values[index]).collect::<Vec<_>>();
             if !barrier_inputs.is_empty() {
-                // A single barrier prevents XLA from merging the recomputation with the primal or scheduling it
-                // before the selected inputs are available. Threading all live tokens through the same barrier also
-                // orders the body's effects after those inputs. The results mirror the inputs in order
-                // (https://openxla.org/stablehlo/spec#optimization_barrier).
+                // A single barrier prevents XLA from merging the recomputation with the primal or scheduling it before
+                // the selected inputs are available. Threading all live tokens through the same barrier also orders the
+                // body's effects after those inputs. The results mirror the inputs in order.
                 let first_token = barrier_inputs.len();
                 let live_tokens = [EffectClass::OrderedAssertion, EffectClass::OrderedIo]
                     .map(|class| context.effect_tokens().get(class).map(|token| (class, token)))
@@ -102,14 +114,17 @@ impl LowerableOperation for RematerializeOperation<Type> {
                     .flatten();
                 barrier_inputs.extend(live_tokens.clone().map(|(_, token)| token));
                 let barrier = block.append_operation(stable_hlo::optimization_barrier(&barrier_inputs, location)?)?;
+
                 for (result, index) in selected.enumerate() {
                     inputs.to_mut()[index] = barrier.result(result)?.as_ref();
                 }
+
                 for (result, (class, _)) in (first_token..).zip(live_tokens) {
                     context.effect_tokens_mut().set(class, barrier.result(result)?.as_ref());
                 }
             }
         }
+
         // Like composite bodies, rematerialized bodies have fresh tracing roots. They inherit only the session
         // constants visible in the enclosing scope.
         let session_constant_values = context.session_constant_values().into();
@@ -120,27 +135,18 @@ impl LowerableOperation for RematerializeOperation<Type> {
     }
 }
 
-impl LowerableOperation for LinearCallOperation<Type> {
+impl LowerableOperation for StopGradientOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = (input_types, output_types);
-        // The forward region is traced as a nested program, so it shares the enclosing capture scope. The transpose
-        // region is dormant under lowering.
-        if context.regions().len() != 2 {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: self.name().to_string(),
-                reason: format!(
-                    "`{LINEAR_CALL_OPERATION_NAME}` expected 2 attached regions but got {}",
-                    context.regions().len(),
-                ),
-            }));
-        }
-        context.lower_region_inline(0, input_values)
+        // `stop_gradient` only affects differentiation, so by lowering time it is the identity and every input is
+        // forwarded without emitting any MLIR operation, which matches JAX's lowering.
+        let _ = (context, input_types, output_types);
+        Ok(input_values.to_vec())
     }
 }
 
@@ -148,120 +154,170 @@ impl LowerableOperation for LinearCallOperation<Type> {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, ArrayOperation, AssertOperation, CaptureReference, Context, CosOperation, DataType,
         DomainTracingContext, Error as CoreError, EverythingSavable, FlatProgram, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, MulOperation, NothingSavable, Placeholder, PrintOperation, ProgramBuilder, ProgramError,
+        MeshAxisType, MulOperation, NothingSavable, Placeholder, PrintOperation, ProgramBuilder,
         RematerializationOptimizationBarrier, ResidualPolicyReference, SaveAndOffloadOnlyTheseNames, Sharding,
-        ShardingDimension, SinOperation, StopGradient, TagOperation, TypedProgram, UnreducedKind, Value,
-        differentiate_at, rematerialize,
+        ShardingDimension, SinOperation, StopGradient, TagOperation, Typed, UnreducedKind, Value, differentiate_at,
+        rematerialize,
     };
-
-    use ryft_mlir::{Block, Context as MlirContext, Location, Value as MlirValue};
+    use ryft_mlir::{Context as MlirContext, Location};
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::test_vector_type;
-    use crate::lowering::types::ArrayTypeLoweringExtension;
-    use crate::operations::Operation;
-    use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
-    use crate::tests::{execution_client, values_to_bytes};
+    use crate::sessions::tests::domain_mesh;
+    use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, CompiledFunction, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer,
-        compile,
+        ArrayTypeLoweringExtension, CompiledFunction, Constant, Operation, Options, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, Tracer,
     };
 
     use super::*;
 
     #[test]
-    fn test_stop_gradient_operation_lower() {
-        // A gradient barrier is the identity by lowering time, so it forwards every input without emitting anything.
+    fn test_linear_call_operation_lower() -> Result<(), Error> {
+        // A linear call lowers only its forward program, which the multiply marks here, and never its transpose.
+        let vector_type = test_vector_type(4);
+        let forward = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let tangent = builder.add_input(vector_type.clone().into());
+            let residual = builder.add_input(vector_type.clone().into());
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![tangent, residual], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let transpose = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let residual = builder.add_input(vector_type.clone().into());
+            let cotangent = builder.add_input(vector_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![residual, cotangent], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let forward = builder.import_region(forward.entry_region_ref());
+        let transpose = builder.import_region(transpose.entry_region_ref());
+        let tangent = builder.add_input(vector_type.clone().into());
+        let residual = builder.add_input(vector_type.into());
+        let output = builder.add_instruction(
+            Operation::LinearCall(LinearCallOperation::new(1)),
+            vec![forward, transpose],
+            vec![tangent, residual],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = stablehlo.multiply %arg0, %arg1 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_linear_call_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let scalar_type = ArrayType::scalar(DataType::F32);
-        let tensor_type = scalar_type.lower(&context, location).unwrap();
-        let block = context.block(&[(tensor_type, location), (tensor_type, location)]);
-        let inputs = [0, 1].map(|index| block.as_ref().argument(index).unwrap().as_ref());
+        let block = context.block_with_no_arguments();
+
+        // The plain array family cannot carry the forward and transpose regions.
         let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
             .with_regions(Vec::<FlatProgram<Session>>::new());
-        let types = [scalar_type.clone(), scalar_type];
+        let expected_message =
+            "higher-order operation `linear_call` must be stored directly in the enclosing backend operation family";
+        assert!(matches!(
+            LinearCallOperation::<ArrayType>::new(1).lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::UnsupportedOperation { message })
+                    if *message == expected_message,
+            ),
+        ));
+
+        // An array IR call needs exactly its forward and transpose regions.
+        assert!(matches!(
+            LinearCallOperation::<Type>::new(1).lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "linear_call" && reason == "`linear_call` expected 2 attached regions but got 0",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_rematerialize_operation_lower() -> Result<(), Error> {
+        // Only a differentiated call whose optimization barrier is enabled wraps its inputs in a barrier, which keeps
+        // XLA from merging the recomputation with the original computation.
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(scalar_type.clone().into());
+            let output = builder.add_instruction(SinOperation::new(), Vec::new(), vec![input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+        };
+        let lower = |operation: RematerializeOperation<Type>| -> Result<String, Error> {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let body = builder.import_region(body.entry_region_ref());
+            let input = builder.add_input(scalar_type.clone().into());
+            let output =
+                builder.add_instruction(Operation::Rematerialize(operation), vec![body], vec![input], None)?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())
+        };
+        let operation = RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable));
         assert_eq!(
-            StopGradientOperation::<ArrayType>::new()
-                .lower(&mut lowering_context, &inputs, &types, &types)
-                .unwrap(),
-            inputs.to_vec(),
+            lower(operation.clone().with_differentiated(true))?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
+                    %0 = stablehlo.optimization_barrier %arg0 : tensor<f64>
+                    %1 = stablehlo.sine %0 : tensor<f64>
+                    %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
+                    %2 = stablehlo.abs %0 : tensor<f64>
+                    %3 = stablehlo.compare LT, %2, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                    %4 = stablehlo.select %3, %0, %1 : tensor<i1>, tensor<f64>
+                    return %4 : tensor<f64>
+                  }
+                }
+            "#},
         );
-        assert!(block.as_ref().is_empty());
+        let unbarriered = indoc! {r#"
+            module {
+              func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
+                %0 = stablehlo.sine %arg0 : tensor<f64>
+                %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
+                %1 = stablehlo.abs %arg0 : tensor<f64>
+                %2 = stablehlo.compare LT, %1, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                %3 = stablehlo.select %2, %arg0, %0 : tensor<i1>, tensor<f64>
+                return %3 : tensor<f64>
+              }
+            }
+        "#};
+        assert_eq!(lower(operation.clone())?, unbarriered);
+        assert_eq!(
+            lower(
+                operation
+                    .with_differentiated(true)
+                    .with_optimization_barrier(RematerializationOptimizationBarrier::None),
+            )?,
+            unbarriered,
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_stop_gradient_operation_lower_executes_as_the_identity() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let engine = Session::builder().client(client).build().unwrap();
-
-        let input_type = replicated_vector_type(&mesh, 4);
-        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x| x.clone() * x.stop_gradient().unwrap(),
-            input_type.clone(),
-            &engine,
-            Options::new(mesh.clone()),
-        )
-        .unwrap();
-
-        let values = [0.0f32, 0.5, 1.0, 1.5];
-        let source = Array::from_host_buffer(
-            &engine,
-            input_type.clone(),
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&values).as_slice(),
-        )
-        .unwrap();
-        let output = compiled.executable().execute(&engine, source).unwrap();
-
-        let observed = read_first_shard::<f32>(client, &output);
-        for (got, &input) in observed.iter().zip(values.iter()) {
-            let expected = input * input;
-            assert!((got - expected).abs() < 1e-5, "got {got}, expected ~{expected}");
-        }
-
-        // Lowering preserves every output of one variadic barrier without materializing an MLIR operation.
-        let variadic: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
-            |(first, second)| {
-                let context = first.domain();
-                let mut outputs = context.bind(StopGradientOperation::new(), Vec::new(), &[first, second]).unwrap();
-                let second = outputs.pop().unwrap();
-                let first = outputs.pop().unwrap();
-                (first, second)
-            },
-            (input_type.clone(), input_type.clone()),
-            &engine,
-            Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let other_values = [4.0f32, 3.0, 2.0, 1.0];
-        let first = Array::from_host_buffer(
-            &engine,
-            input_type.clone(),
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&values).as_slice(),
-        )
-        .unwrap();
-        let second =
-            Array::from_host_buffer(&engine, input_type, mesh, None, values_to_bytes::<f32>(&other_values).as_slice())
-                .unwrap();
-        let (first, second) = variadic.executable().execute(&engine, (first, second)).unwrap();
-        assert_eq!(read_first_shard::<f32>(client, &first), values);
-        assert_eq!(read_first_shard::<f32>(client, &second), other_values);
-    }
-
-    #[test]
-    fn test_rematerialize_operation_lower_rejects_malformed_instructions() {
+    fn test_rematerialize_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let scalar_type = ArrayType::scalar(DataType::F64);
-        let tensor_type = scalar_type.lower(&context, location).unwrap();
+        let tensor_type = scalar_type.lower(&context, location)?;
         let block = context.block(&[(tensor_type, location)]);
         let operation = RematerializeOperation::<Type>::new(ResidualPolicyReference::new(NothingSavable));
 
@@ -289,22 +345,69 @@ mod tests {
         // A differentiated call checks its arity before emitting a barrier into the enclosing block.
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(scalar_type.clone().into());
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
         let mut lowering_context = lowering_context.with_regions(vec![body]);
-        let input = block.argument(0).unwrap().as_ref();
+        let input = block.argument(0)?.as_ref();
         let input_types = [Type::Array(scalar_type.clone()), Type::Array(scalar_type)];
         assert!(matches!(
-            operation.with_differentiated(true).lower(&mut lowering_context, &[input, input], &input_types, &input_types[..1]),
-            Err(Error::Core(core_error)) if matches!(core_error.as_ref(),
-                CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 2 })),
+            operation.with_differentiated(true).lower(
+                &mut lowering_context,
+                &[input, input],
+                &input_types,
+                &input_types[..1],
+            ),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 2 }),
+            ),
         ));
         assert!(block.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_inlines_body_effects_on_the_enclosing_token_chain() {
+    fn test_rematerialize_operation_lower_rejects_capture_constants_in_its_body() -> Result<(), Error> {
+        // Rematerialized bodies are traced through contexts with fresh roots and can therefore never legally reference
+        // the enclosing function's captures. A capture constant smuggled into such a body must fail loudly instead of
+        // silently resolving against the enclosing function's capture prefix, which would alias whichever captured
+        // value happens to occupy the referenced slot.
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(scalar_type.clone().into());
+            let captured =
+                builder.add_constant(Constant::Captured(CaptureReference::new(0, Type::Array(scalar_type.clone()))));
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, captured], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let body = builder.import_region(body.entry_region_ref());
+        let input = builder.add_input(scalar_type.clone().into());
+        let output = builder.add_instruction(
+            Operation::Rematerialize(RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable))),
+            vec![body],
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+
+        // The enclosing function's capture prefix has a matching slot #0, which the body must not resolve against.
+        let result = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_capture_types(vec![scalar_type.clone()])
+                .with_input_types(&scalar_type)
+                .with_output_types(&scalar_type)
+                .without_boundary_shardings(),
+        );
+        assert!(matches!(result, Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: 0 }))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_rematerialize_operation_lower_inlines_body_effects_on_the_enclosing_token_chain() -> Result<(), Error> {
         // The differentiated call selects the printed value. Its barrier must also thread both live token chains,
         // including the one for assertions on the unselected predicate.
         let scalar_type = ArrayType::scalar(DataType::F64);
@@ -313,48 +416,38 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone().into());
             let predicate = builder.add_input(predicate_type.clone().into());
-            builder
-                .add_instruction(AssertOperation::<Type>::new("body"), Vec::new(), vec![predicate], None)
-                .unwrap();
-            let output = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("body"), Vec::new(), vec![input], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.add_instruction(AssertOperation::<Type>::new("body"), Vec::new(), vec![predicate], None)?;
+            let output =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("body"), Vec::new(), vec![input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body = builder.import_region(body.entry_region_ref());
         let input = builder.add_input(scalar_type.into());
         let predicate = builder.add_input(predicate_type.into());
-        builder
-            .add_instruction(AssertOperation::<Type>::new("before"), Vec::new(), vec![predicate], None)
-            .unwrap();
-        let before = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("before"), Vec::new(), vec![input], None)
-            .unwrap()[0];
-        let rematerialized = builder
-            .add_instruction(
-                Operation::Rematerialize(
-                    RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable))
-                        .with_differentiated(true)
-                        .with_optimization_barrier(RematerializationOptimizationBarrier::Inputs(vec![true, false])),
-                ),
-                vec![body],
-                vec![before, predicate],
-                None,
-            )
-            .unwrap()[0];
-        builder
-            .add_instruction(AssertOperation::<Type>::new("after"), Vec::new(), vec![predicate], None)
-            .unwrap();
-        let output = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![rematerialized], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        builder.add_instruction(AssertOperation::<Type>::new("before"), Vec::new(), vec![predicate], None)?;
+        let before =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("before"), Vec::new(), vec![input], None)?[0];
+        let rematerialized = builder.add_instruction(
+            Operation::Rematerialize(
+                RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable))
+                    .with_differentiated(true)
+                    .with_optimization_barrier(RematerializationOptimizationBarrier::Inputs(vec![true, false])),
+            ),
+            vec![body],
+            vec![before, predicate],
+            None,
+        )?[0];
+        builder.add_instruction(AssertOperation::<Type>::new("after"), Vec::new(), vec![predicate], None)?;
+        let output = builder.add_instruction(
+            PrintOperation::<ArrayType>::new("after"),
+            Vec::new(),
+            vec![rematerialized],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -391,152 +484,41 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_rejects_capture_constants_in_its_body() {
-        // Rematerialized bodies are traced through contexts with fresh roots and can therefore never legally reference
-        // the enclosing function's captures. A capture constant smuggled into such a body must fail loudly instead of
-        // silently resolving against the enclosing function's capture prefix, which would alias whichever captured
-        // value happens to occupy the referenced slot.
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        let body = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(scalar_type.clone().into());
-            let captured =
-                builder.add_constant(Constant::Captured(CaptureReference::new(0, Type::Array(scalar_type.clone()))));
-            let output =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, captured], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let body = builder.import_region(body.entry_region_ref());
-        let input = builder.add_input(scalar_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Rematerialize(RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable))),
-                vec![body],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-
-        // The enclosing function's capture prefix has a matching slot #0, so before rematerialized bodies were scoped
-        // to an empty capture namespace this lowering silently forwarded that unrelated captured value.
-        let result = program.to_rendered_mlir(
-            "main",
-            &ProgramLoweringOptions::new()
-                .without_pruning()
-                .with_capture_types((std::slice::from_ref(&scalar_type)).to_vec())
-                .with_input_types(&scalar_type)
-                .with_output_types(&scalar_type)
-                .without_boundary_shardings(),
-        );
-        assert!(matches!(result, Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: 0 }))));
-    }
-
-    #[test]
-    fn test_rematerialize_operation_lower_places_an_input_barrier_on_differentiated_calls() {
-        // Only a differentiated call whose optimization barrier is enabled wraps its inputs in a barrier, which keeps
-        // XLA from merging the recomputation with the original computation.
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        let body = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(scalar_type.clone().into());
-            let output = builder.add_instruction(SinOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let lower = |operation: RematerializeOperation<Type>| {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let body = builder.import_region(body.entry_region_ref());
-            let input = builder.add_input(scalar_type.clone().into());
-            let output =
-                builder.add_instruction(Operation::Rematerialize(operation), vec![body], vec![input], None).unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap()
-        };
-        let operation = RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable));
-        assert_eq!(
-            lower(operation.clone().with_differentiated(true)),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
-                    %0 = stablehlo.optimization_barrier %arg0 : tensor<f64>
-                    %1 = stablehlo.sine %0 : tensor<f64>
-                    %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
-                    %2 = stablehlo.abs %0 : tensor<f64>
-                    %3 = stablehlo.compare LT, %2, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                    %4 = stablehlo.select %3, %0, %1 : tensor<i1>, tensor<f64>
-                    return %4 : tensor<f64>
-                  }
-                }
-            "#},
-        );
-        let unbarriered = indoc! {r#"
-            module {
-              func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
-                %0 = stablehlo.sine %arg0 : tensor<f64>
-                %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
-                %1 = stablehlo.abs %arg0 : tensor<f64>
-                %2 = stablehlo.compare LT, %1, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                %3 = stablehlo.select %2, %arg0, %0 : tensor<i1>, tensor<f64>
-                return %3 : tensor<f64>
-              }
-            }
-        "#};
-        assert_eq!(lower(operation.clone()), unbarriered);
-        assert_eq!(
-            lower(
-                operation
-                    .with_differentiated(true)
-                    .with_optimization_barrier(RematerializationOptimizationBarrier::None),
-            ),
-            unbarriered,
-        );
-    }
-
-    #[test]
-    fn test_rematerialize_operation_lower_preserves_pending_reductions_per_barrier_result() {
+    fn test_rematerialize_operation_lower_preserves_pending_reductions_per_barrier_result() -> Result<(), Error> {
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("d", 2, MeshAxisType::Auto).unwrap(),
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("d", 2, MeshAxisType::Auto)?,
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+        ])?;
         let replicated = Sharding::replicated(mesh, 1);
-        let sum = replicated.clone().with_unreduced_axes(["x"]).unwrap();
-        let max = sum.clone().with_unreduced_kind(UnreducedKind::Max).unwrap();
-        let lower = |shardings: [Sharding; 2]| {
-            let types = shardings
-                .each_ref()
-                .map(|sharding| test_vector_type(4).with_sharding(sharding.without_auto_axes()).unwrap());
+        let sum = replicated.clone().with_unreduced_axes(["x"])?;
+        let max = sum.clone().with_unreduced_kind(UnreducedKind::Max)?;
+        let lower = |shardings: [Sharding; 2]| -> Result<String, Error> {
+            let types = [
+                test_vector_type(4).with_sharding(shardings[0].without_auto_axes())?,
+                test_vector_type(4).with_sharding(shardings[1].without_auto_axes())?,
+            ];
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let [x, y] = types.clone().map(|r#type| builder.add_input(r#type.into()));
-            let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![x, x], None).unwrap()[0];
-            let body = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![doubled, y], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap();
+            let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![x, x], None)?[0];
+            let body = builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![doubled, y],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?;
 
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let body = builder.import_region(body.entry_region_ref());
             let inputs = types.map(|r#type| builder.add_input(r#type.into())).to_vec();
             let operation =
                 RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable)).with_differentiated(true);
-            let outputs = builder
-                .add_instruction(Operation::Rematerialize(operation), vec![body], inputs, None)
-                .unwrap()
-                .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap();
+            let outputs =
+                builder.add_instruction(Operation::Rematerialize(operation), vec![body], inputs, None)?.to_vec();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
             program.to_rendered_mlir(
                 "main",
                 &ProgramLoweringOptions::new()
@@ -548,9 +530,9 @@ mod tests {
 
         // The addition consumes the replicated result directly. The second result alone carries the pending sum
         // over x and retains the split over d that only its input sharding records.
-        let split_sum = sum.with_dimensions(vec![ShardingDimension::sharded(["d"])]).unwrap();
+        let split_sum = sum.with_dimensions(vec![ShardingDimension::sharded(["d"])])?;
         assert_eq!(
-            lower([replicated, split_sum]).unwrap(),
+            lower([replicated, split_sum])?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["d"=2, "x"=2]>
@@ -571,15 +553,16 @@ mod tests {
                     && reason == "Shardy cannot represent pending reductions of different kinds `sum` and `max` on \
                                   the results of one optimization barrier",
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_keeps_pending_reductions_off_effect_tokens() {
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sum = Sharding::replicated(mesh, 0).with_unreduced_axes(["x"]).unwrap();
-        let max = sum.clone().with_unreduced_kind(UnreducedKind::Max).unwrap();
-        let [sum_type, max_type] =
-            [sum, max].map(|sharding| ArrayType::scalar(DataType::F32).with_sharding(sharding).unwrap());
+    fn test_rematerialize_operation_lower_keeps_pending_reductions_off_effect_tokens() -> Result<(), Error> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let sum = Sharding::replicated(mesh, 0).with_unreduced_axes(["x"])?;
+        let max = sum.clone().with_unreduced_kind(UnreducedKind::Max)?;
+        let sum_type = ArrayType::scalar(DataType::F32).with_sharding(sum)?;
+        let max_type = ArrayType::scalar(DataType::F32).with_sharding(max)?;
         let rematerialize = RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable));
 
         // The nested barrier must order the print of the max after the print of the sum. Only its tensor result
@@ -587,36 +570,29 @@ mod tests {
         let mut inner = ProgramBuilder::<Constant, Operation>::new();
         let max = inner.add_input(max_type.clone().into());
         let printed_max =
-            inner.add_instruction(PrintOperation::<ArrayType>::new("max"), Vec::new(), vec![max], None).unwrap()[0];
-        let inner = inner
-            .build::<Vec<Constant>, Vec<Constant>>(vec![printed_max], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+            inner.add_instruction(PrintOperation::<ArrayType>::new("max"), Vec::new(), vec![max], None)?[0];
+        let inner =
+            inner.build::<Vec<Constant>, Vec<Constant>>(vec![printed_max], vec![Placeholder], vec![Placeholder])?;
         let mut body = ProgramBuilder::<Constant, Operation>::new();
         let inner = body.import_region(inner.entry_region_ref());
         let sum = body.add_input(sum_type.clone().into());
         let max = body.add_input(max_type.clone().into());
-        body.add_instruction(PrintOperation::<ArrayType>::new("sum"), Vec::new(), vec![sum], None).unwrap();
-        let output = body
-            .add_instruction(
-                Operation::Rematerialize(rematerialize.clone().with_differentiated(true)),
-                vec![inner],
-                vec![max],
-                None,
-            )
-            .unwrap()[0];
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        body.add_instruction(PrintOperation::<ArrayType>::new("sum"), Vec::new(), vec![sum], None)?;
+        let output = body.add_instruction(
+            Operation::Rematerialize(rematerialize.clone().with_differentiated(true)),
+            vec![inner],
+            vec![max],
+            None,
+        )?[0];
+        let body = body.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body = builder.import_region(body.entry_region_ref());
         let inputs = [sum_type, max_type].map(|r#type| builder.add_input(r#type.into())).to_vec();
-        let output =
-            builder.add_instruction(Operation::Rematerialize(rematerialize), vec![body], inputs, None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let lowered = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let output = builder.add_instruction(Operation::Rematerialize(rematerialize), vec![body], inputs, None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let lowered = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         assert_eq!(
             lowered,
             indoc! {"
@@ -626,32 +602,63 @@ mod tests {
                       %arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], unreduced=max{\"x\"}>}) -> \
                       (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], unreduced=max{\"x\"}>}) {
                     %0 = stablehlo.after_all  : !stablehlo.token
-                    %1 = stablehlo.custom_call @ryft.print(%arg0, %0) {api_version = 4 : i32, backend_config = \
-                        {label = \"sum\"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, \
-                        dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f32>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    %2 = sdy.sharding_constraint %arg0 <@mesh, [], unreduced={\"x\"}> : tensor<f32>
-                    %3:2 = stablehlo.optimization_barrier %arg1, %1 : tensor<f32>, !stablehlo.token
-                    %4 = stablehlo.custom_call @ryft.print(%3#0, %3#1) {api_version = 4 : i32, backend_config = \
-                        {label = \"max\"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, \
-                        dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f32>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    %5 = sdy.sharding_constraint %3#0 <@mesh, [], unreduced=max{\"x\"}> : tensor<f32>
-                    return %5 : tensor<f32>
+                    %1 = stablehlo.iota dim = 0 : tensor<2xi64>
+                    %2 = sdy.manual_computation(%arg0, %0, %1) in_shardings=[<@mesh, []>, <@mesh, []>, <@mesh, \
+                        [{\"x\"}]>] out_shardings=[<@mesh, []>] manual_axes={\"x\"} (%arg2: tensor<f32>, %arg3: \
+                        !stablehlo.token, %arg4: tensor<1xi64>) {
+                      %c = stablehlo.constant dense<0> : tensor<1xi64>
+                      %8 = stablehlo.compare EQ, %arg4, %c, SIGNED : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>
+                      %9 = stablehlo.reshape %8 : (tensor<1xi1>) -> tensor<i1>
+                      %10 = \"stablehlo.if\"(%9) ({
+                        %11 = stablehlo.custom_call @ryft.print(%arg2, %arg3) {api_version = 4 : i32, backend_config \
+                            = {label = \"sum\"}, has_side_effect = true, operand_layouts = [dense<> : \
+                            tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : \
+                            tensor<0xindex>]} : (tensor<f32>, !stablehlo.token) -> !stablehlo.token
+                        stablehlo.return %11 : !stablehlo.token
+                      }, {
+                        %11 = stablehlo.after_all %arg3 : !stablehlo.token
+                        stablehlo.return %11 : !stablehlo.token
+                      }) : (tensor<i1>) -> !stablehlo.token
+                      sdy.return %10 : !stablehlo.token
+                    } : (tensor<f32>, !stablehlo.token, tensor<2xi64>) -> !stablehlo.token
+                    %3 = sdy.sharding_constraint %arg0 <@mesh, [], unreduced={\"x\"}> : tensor<f32>
+                    %4:2 = stablehlo.optimization_barrier %arg1, %2 : tensor<f32>, !stablehlo.token
+                    %5 = stablehlo.iota dim = 0 : tensor<2xi64>
+                    %6 = sdy.manual_computation(%4#0, %4#1, %5) in_shardings=[<@mesh, []>, <@mesh, []>, <@mesh, \
+                        [{\"x\"}]>] out_shardings=[<@mesh, []>] manual_axes={\"x\"} (%arg2: tensor<f32>, %arg3: \
+                        !stablehlo.token, %arg4: tensor<1xi64>) {
+                      %c = stablehlo.constant dense<0> : tensor<1xi64>
+                      %8 = stablehlo.compare EQ, %arg4, %c, SIGNED : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>
+                      %9 = stablehlo.reshape %8 : (tensor<1xi1>) -> tensor<i1>
+                      %10 = \"stablehlo.if\"(%9) ({
+                        %11 = stablehlo.custom_call @ryft.print(%arg2, %arg3) {api_version = 4 : i32, backend_config \
+                            = {label = \"max\"}, has_side_effect = true, operand_layouts = [dense<> : \
+                            tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : \
+                            tensor<0xindex>]} : (tensor<f32>, !stablehlo.token) -> !stablehlo.token
+                        stablehlo.return %11 : !stablehlo.token
+                      }, {
+                        %11 = stablehlo.after_all %arg3 : !stablehlo.token
+                        stablehlo.return %11 : !stablehlo.token
+                      }) : (tensor<i1>) -> !stablehlo.token
+                      sdy.return %10 : !stablehlo.token
+                    } : (tensor<f32>, !stablehlo.token, tensor<2xi64>) -> !stablehlo.token
+                    %7 = sdy.sharding_constraint %4#0 <@mesh, [], unreduced=max{\"x\"}> : tensor<f32>
+                    return %7 : tensor<f32>
                   }
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_gradient_with_an_input_barrier_on_its_recomputation() {
+    fn test_rematerialize_operation_lower_gradient_with_an_input_barrier_on_its_recomputation() -> Result<(), Error> {
         // `jit(grad(rematerialize(x ↦ sin(x²))))` saves only `x`, so the backward computation recomputes `cos(x²)`
         // inside the differentiated call. Its optimization barrier, which is placed on the inputs of that call unless
         // it is disabled, keeps XLA from reusing the forward computation instead. When the barrier selects no input of
         // the function, it still covers the cotangent that the backward computation receives.
         let scalar_type = ArrayType::scalar(DataType::F64);
-        let lower = |optimization_barrier: RematerializationOptimizationBarrier| {
+        let lower = |optimization_barrier: RematerializationOptimizationBarrier| -> Result<String, Error> {
             let function = rematerialize(|x: Tracer| -> Result<Tracer, ProgramError> {
                 let context = x.context();
                 let square =
@@ -662,20 +669,17 @@ mod tests {
             let (_, program) = DomainTracingContext::<Session>::trace(
                 |x: Tracer| Ok(differentiate_at(x).gradient(|x| function.call(x))?),
                 Type::from(scalar_type.clone()),
+            )?;
+            program.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&scalar_type)
+                    .with_output_types(&scalar_type),
             )
-            .unwrap();
-            program
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&scalar_type)
-                        .with_output_types(&scalar_type),
-                )
-                .unwrap()
         };
         assert_eq!(
-            lower(RematerializationOptimizationBarrier::All),
+            lower(RematerializationOptimizationBarrier::All)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
@@ -699,7 +703,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            lower(RematerializationOptimizationBarrier::Inputs(vec![false])),
+            lower(RematerializationOptimizationBarrier::Inputs(vec![false]))?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
@@ -723,7 +727,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            lower(RematerializationOptimizationBarrier::None),
+            lower(RematerializationOptimizationBarrier::None)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
@@ -745,10 +749,11 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_higher_order_derivatives_with_their_input_barriers() {
+    fn test_rematerialize_operation_lower_higher_order_derivatives_with_their_input_barriers() -> Result<(), Error> {
         // Differentiating the staged gradient of `rematerialize(x ↦ sin(x²))` again, in forward mode (i.e., a
         // forward over reverse Hessian-vector product) or in reverse mode (i.e., the gradient of the gradient), keeps
         // differentiated calls, whose recomputations therefore stay behind optimization barriers.
@@ -761,27 +766,27 @@ mod tests {
         let (_, gradient) = DomainTracingContext::<Session>::trace(
             |x: Tracer| Ok(differentiate_at(x).gradient(|x| function.call(x))?),
             Type::from(scalar_type.clone()),
-        )
-        .unwrap();
+        )?;
         let gradient = gradient.into_flat_program();
-        let lower = |program: &FlatProgram<Session>| {
+        let lower = |program: &FlatProgram<Session>| -> Result<String, Error> {
             let array_types = |types: Vec<Type>| {
-                types.iter().map(|r#type| <&ArrayType>::try_from(r#type).unwrap().clone()).collect::<Vec<_>>()
+                types
+                    .iter()
+                    .map(|r#type| <&ArrayType>::try_from(r#type).cloned().map_err(ProgramError::from))
+                    .collect::<Result<Vec<_>, _>>()
             };
-            let input_types = array_types(program.input_types().into_owned());
-            let output_types = array_types(program.output_types().into_owned());
-            program
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&input_types)
-                        .with_output_types(&output_types),
-                )
-                .unwrap()
+            let input_types = array_types(program.input_types().into_owned())?;
+            let output_types = array_types(program.output_types().into_owned())?;
+            program.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&input_types)
+                    .with_output_types(&output_types),
+            )
         };
         assert_eq!(
-            lower(&gradient.jvp().unwrap()),
+            lower(&gradient.jvp()?)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>) -> (tensor<f64>, tensor<f64>) {
@@ -828,7 +833,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            lower(&gradient.linearize().unwrap().pullback().unwrap().into_program()),
+            lower(&gradient.linearize()?.pullback()?.into_program())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>, %arg2: tensor<f64>, %arg3: tensor<f64>) -> tensor<f64> {
@@ -859,6 +864,7 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
@@ -930,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn test_rematerialize_operation_lower_gradient_with_offloaded_residuals() {
+    fn test_rematerialize_operation_lower_gradient_with_offloaded_residuals() -> Result<(), Error> {
         // Offloading the value tagged `sine` of `x ↦ cos(tag(sin(x), "sine"))` to pinned host memory moves it to the
         // host once it is computed and back to the device right before the backward computation uses it.
         let scalar_type = ArrayType::scalar(DataType::F32);
@@ -940,24 +946,23 @@ mod tests {
             let sine = context.bind(ArrayOperation::Tag(TagOperation::new("sine")), Vec::new(), &sine)?;
             Ok(context.bind(ArrayOperation::Cos(CosOperation::new()), Vec::new(), &sine)?.remove(0))
         })
-        .with_policy(
-            SaveAndOffloadOnlyTheseNames::new(Vec::<String>::new(), ["sine"], Memory::Host { pinned: true }).unwrap(),
-        );
+        .with_policy(SaveAndOffloadOnlyTheseNames::new(
+            Vec::<String>::new(),
+            ["sine"],
+            Memory::Host { pinned: true },
+        )?);
         let (_, gradient) = DomainTracingContext::<Session>::trace(
             |x: Tracer| Ok(differentiate_at(x).gradient(|x| function.call(x))?),
             Type::from(scalar_type.clone()),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
-            gradient
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&scalar_type)
-                        .with_output_types(&scalar_type)
-                )
-                .unwrap(),
+            gradient.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&scalar_type)
+                    .with_output_types(&scalar_type)
+            )?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
@@ -985,86 +990,67 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_linear_call_operation_lower_inlines_only_the_forward_program() {
-        let vector_type = test_vector_type(4);
-        let forward = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let tangent = builder.add_input(vector_type.clone().into());
-            let residual = builder.add_input(vector_type.clone().into());
-            let output =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![tangent, residual], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let transpose = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let residual = builder.add_input(vector_type.clone().into());
-            let cotangent = builder.add_input(vector_type.clone().into());
-            let output =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![residual, cotangent], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let forward = builder.import_region(forward.entry_region_ref());
-        let transpose = builder.import_region(transpose.entry_region_ref());
-        let tangent = builder.add_input(vector_type.clone().into());
-        let residual = builder.add_input(vector_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::LinearCall(LinearCallOperation::new(1)),
-                vec![forward, transpose],
-                vec![tangent, residual],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-        assert_eq!(
-            module,
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
-                    %0 = stablehlo.multiply %arg0, %arg1 : tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_linear_call_operation_lower_rejects_malformed_instructions() {
+    fn test_stop_gradient_operation_lower() -> Result<(), Error> {
+        // A gradient barrier is the identity by lowering time, so it forwards every input without emitting anything.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-
-        // The plain array family cannot carry the forward and transpose regions.
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let tensor_type = scalar_type.lower(&context, location)?;
+        let block = context.block(&[(tensor_type, location), (tensor_type, location)]);
+        let inputs = [block.as_ref().argument(0)?.as_ref(), block.as_ref().argument(1)?.as_ref()];
         let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
             .with_regions(Vec::<FlatProgram<Session>>::new());
-        let expected_message =
-            "higher-order operation `linear_call` must be stored directly in the enclosing backend operation family";
-        assert!(matches!(
-            LinearCallOperation::<ArrayType>::new(1).lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::UnsupportedOperation { message })
-                    if *message == expected_message,
-            ),
-        ));
+        let types = [scalar_type.clone(), scalar_type];
+        assert_eq!(
+            StopGradientOperation::<ArrayType>::new().lower(&mut lowering_context, &inputs, &types, &types)?,
+            inputs.to_vec(),
+        );
+        assert!(block.as_ref().is_empty());
+        Ok(())
+    }
 
-        // An array IR call needs exactly its forward and transpose regions.
-        assert!(matches!(
-            LinearCallOperation::<Type>::new(1).lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "linear_call" && reason == "`linear_call` expected 2 attached regions but got 0",
-        ));
+    #[test]
+    fn test_stop_gradient_operation_lower_executes_as_the_identity() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let values = [0f32, 0.5, 1.0, 1.5];
+        let other_values = [4f32, 3.0, 2.0, 1.0];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&values));
+        let other_input = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&other_values));
+        let input_type = input.r#type().into_owned();
+
+        let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+            |_, _, x| Ok(x.clone() * x.stop_gradient()?),
+            Vec::new(),
+            input_type.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )?;
+        let output = compiled.executable().execute(&session, input.clone())?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, [0f32, 0.25, 1.0, 2.25]);
+
+        // Lowering preserves every output of one variadic barrier without materializing an MLIR operation.
+        let variadic = CompiledFunction::<(ArrayType, ArrayType), (ArrayType, ArrayType)>::compile(
+            |_, _, (first, second)| {
+                let context = first.domain();
+                let mut outputs = context.bind(StopGradientOperation::new(), Vec::new(), &[first, second])?;
+                let second = outputs.remove(1);
+                let first = outputs.remove(0);
+                Ok((first, second))
+            },
+            Vec::new(),
+            (input_type.clone(), input_type),
+            &session,
+            Options::new(mesh),
+        )?;
+        let (first, second) = variadic.executable().execute(&session, (input, other_input))?;
+        assert_eq!(first.copy_to_host()?.elements::<f32>()?, values);
+        assert_eq!(second.copy_to_host()?.elements::<f32>()?, other_values);
+        Ok(())
     }
 }
