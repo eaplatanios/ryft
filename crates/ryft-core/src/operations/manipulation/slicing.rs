@@ -1335,8 +1335,8 @@ impl<T: Type> DynamicSliceOperation<T> {
     /// Returns whether a negative signed start index counts from the end of its axis. When `true` (the default), a
     /// negative start `i` on an axis of extent `d` is replaced by `i + d` once before clamping, so `-1` names the last
     /// valid origin and a start that is still negative after that single wrap clamps to zero. When `false`, negative
-    /// starts are out of bounds and clamp to zero directly. Unsigned and Boolean starts cannot be negative and are
-    /// unaffected. This is a semantic switch that every execution path honors, and not just a lowering hint.
+    /// starts are out of bounds and clamp to zero directly. Unsigned starts cannot be negative and are unaffected.
+    /// This is a semantic switch that every execution path honors, and not just a lowering hint.
     #[inline]
     pub fn allows_negative_indices(&self) -> bool {
         self.allow_negative_indices
@@ -1782,17 +1782,26 @@ where
                 // The gather clamps but never wraps, so mapped signed starts are wrapped first under the negative-index
                 // policy: each negative entry has its axis extent added, taken as a value (a constant for a static
                 // axis, and a reduction over the source for a dynamic one), so that the clamp-only gather resolves it
-                // like the unbatched kernel does. Unsigned starts cannot be negative and Boolean starts are predicate
-                // carriers, so neither wraps.
+                // like the unbatched kernel does. Unsigned starts cannot be negative, so they do not wrap. The sum of a
+                // negative start and an extent must not overflow, so signed starts whose data type cannot hold every
+                // extent of the input (e.g., one-bit starts on any axis, or `i8` starts on an axis of 300 elements)
+                // are widened to `i64` first, in which the wrapped starts are exact like in the unbatched kernel.
                 let input_type = &input_types[0];
+                let starts_data_type = input_types[1].data_type();
+                let wraps = self.allow_negative_indices && starts_data_type.is_signed();
+                let largest_start = (1i128 << (starts_data_type.bit_width() - 1)) - 1;
+                let widens = wraps
+                    && input_type.shape().dimensions().iter().any(|dimension| {
+                        dimension.upper_bound().is_none_or(|upper_bound| upper_bound as i128 - 1 > largest_start)
+                    });
                 let indices = inputs[1..]
                     .iter()
                     .enumerate()
                     .map(|(axis, input)| {
                         let starts = P::match_axis(context, input, Axis::from(0))?.value().clone();
+                        let starts = if widens { starts.convert_element_type(DataType::I64)? } else { starts };
                         let starts_type = starts.r#type().into_owned();
-                        let wraps = !starts_type.data_type().is_unsigned() && starts_type.data_type() != DataType::I1;
-                        let starts = if self.allow_negative_indices && wraps {
+                        let starts = if wraps {
                             let extent = match input_type.dimension(axis) {
                                 Dimension::Static(extent) => {
                                     // The extent is a non-differentiable integer constant, so it is created directly
@@ -2597,8 +2606,8 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// of extent `d`, a start `i < 0` becomes `i + d` once). Every start is then clamped so that the extracted block
     /// always lies in bounds: the effective start index along axis `d` is `clamp(0, start_indices[d],
     /// input_dimension[d] - sizes[d])`, so `-1` names the last valid origin and a start that is still negative after
-    /// the single wrap clamps to zero. Unsigned and Boolean starts never wrap. The output shape is exactly `sizes` and
-    /// is fully static even though the slice origin is not. Each static input axis must satisfy `sizes[d] <=
+    /// the single wrap clamps to zero. Unsigned starts never wrap. The output shape is exactly `sizes` and is fully
+    /// static even though the slice origin is not. Each static input axis must satisfy `sizes[d] <=
     /// input_dimension[d]`. For a [`Dimension::Dynamic`] input axis, its declared lower bound must be at least the
     /// requested size, proving that the block fits every admitted runtime extent. The input and start indices must
     /// reside in the same memory space. A slice whose sizes equal the input shape passes it through unchanged because
@@ -2631,8 +2640,8 @@ pub trait DynamicSlice<T = <Self as Capability>::Universe>: Capability + Sized {
     /// Extracts a statically shaped sub-array at runtime start indices like [`dynamic_slice`](Self::dynamic_slice),
     /// selecting how negative signed starts are treated. With `allow_negative_indices` set to `true`, a negative start
     /// counts from the end of its axis exactly as [`dynamic_slice`](Self::dynamic_slice) describes; with `false`,
-    /// negative starts are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned and Boolean
-    /// starts are unaffected either way.
+    /// negative starts are out of bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are
+    /// unaffected either way.
     ///
     /// # Example
     ///
@@ -3844,8 +3853,8 @@ where
 /// start counts from the end of its axis (i.e., on an axis of extent `d`, a start `i < 0` becomes `i + d` once). The
 /// effective start on axis `d` is then `clamp(0, start_indices[d], input_dimension[d] - update_dimension[d])`, keeping
 /// the complete update in bounds, so `-1` places the update's last element at the end of the axis and a start that is
-/// still negative after the single wrap clamps to zero. Unsigned and Boolean starts never wrap. All starts must be
-/// scalar arrays with the same integer element data type, one per input axis.
+/// still negative after the single wrap clamps to zero. Unsigned starts never wrap. All starts must be scalar arrays
+/// with the same integer element data type, one per input axis.
 ///
 /// The update must have the input's element data type and rank, with static dimensions. A static input axis must be
 /// at least as large as its update axis. A dynamic input axis is accepted when its declared lower bound proves that
@@ -3913,8 +3922,8 @@ pub trait DynamicUpdateSlice<T = <Self as Capability>::Universe>: Capability + S
     /// Overwrites the block of `self` starting at `start_indices` with `update` like
     /// [`dynamic_update_slice`](Self::dynamic_update_slice), selecting how negative signed starts are treated.
     /// With `allow_negative_indices` set to `true`, a negative start counts from the end of its axis exactly as
-    /// [`dynamic_update_slice`](Self::dynamic_update_slice) describes; with `false`, negative starts are out of bounds
-    /// and clamp to zero, which is StableHLO's native rule. Unsigned and Boolean starts are unaffected either way.
+    /// [`dynamic_update_slice`](Self::dynamic_update_slice) describes; with `false`, negative starts are out of
+    /// bounds and clamp to zero, which is StableHLO's native rule. Unsigned starts are unaffected either way.
     ///
     /// # Examples
     ///
