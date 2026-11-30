@@ -2856,8 +2856,9 @@ mod tests {
             );
             assert!(matches!(
                 transposed.interpret(Vec::new()),
-                Err(ProgramError::Concretization { message })
-                    if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+                Err(error) if error.to_string()
+                    == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                        [0, ∞)",
             ));
         }
     }
@@ -3459,8 +3460,9 @@ mod tests {
         );
         assert!(matches!(
             transposed.interpret(Vec::new()),
-            Err(ProgramError::Concretization { message })
-                if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+            Err(error) if error.to_string()
+                == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                    [0, ∞)",
         ));
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
@@ -3468,8 +3470,9 @@ mod tests {
         assert_eq!(repeated.to_string(), transposed.to_string());
         assert!(matches!(
             repeated.interpret(Vec::new()),
-            Err(ProgramError::Concretization { message })
-                if message == "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range",
+            Err(error) if error.to_string()
+                == "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds \
+                    [0, ∞)",
         ));
     }
 

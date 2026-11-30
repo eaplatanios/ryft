@@ -275,7 +275,27 @@ impl DimensionFromScalar<DimensionValue, ArrayType> for Array {
     fn to_dimension(&self, output: DimensionVariable) -> Result<DimensionValue, ProgramError> {
         let operation = DimensionFromScalarOperation::new(output.into());
         operation.validate_input_type(self.r#type().as_ref())?;
-        Ok(DimensionValue::new(operation.output_type().clone(), self.concretize()?)?)
+
+        // A value outside the bounds of `output`, which includes every negative value, is reported as a failure of this
+        // operation, with the diagnostic that a compiled program reports for the same value. The value is read as an
+        // `i128`, which holds every signed and unsigned integer that the input can have.
+        let output_type = operation.output_type();
+        let value: i128 = self.concretize()?;
+        let bounds = output_type.bounds();
+        let Some(extent) = usize::try_from(value).ok().filter(|extent| bounds.contains(*extent)) else {
+            return Err(DimensionError::RequirementViolation {
+                message: format!(
+                    "`{}` failed: input dimension `{}` = {} is outside its declared bounds {}",
+                    DIMENSION_FROM_SCALAR_OPERATION_NAME,
+                    output_type.simplified_dimension(),
+                    value,
+                    bounds,
+                ),
+            }
+            .into());
+        };
+
+        Ok(DimensionValue::new(output_type.clone(), extent)?)
     }
 }
 
@@ -997,28 +1017,45 @@ mod tests {
             Array::scalar(4_i32).unwrap().to_dimension(bounded_variable.clone()),
             Ok(DimensionValue::new(DimensionType::from(bounded_variable.clone()), 4).unwrap()),
         );
+
+        // A value outside the declared bounds, which includes every negative value and every unsigned value beyond the
+        // signed range, fails with a diagnostic that names the operation, the dimension, the value and the bounds.
+        let failure = |array: Array, variable: &DimensionVariable| {
+            let error = array.to_dimension(variable.clone()).unwrap_err();
+            match error.downcast_custom::<DimensionError>() {
+                Some(DimensionError::RequirementViolation { message }) => message.clone(),
+                _ => panic!("unexpected dimension conversion error: {error:?}"),
+            }
+        };
         assert_eq!(
-            Array::scalar(-1_i32).unwrap().to_dimension(variable.clone()),
-            Err(ProgramError::Concretization {
-                message: "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range".to_string(),
-            }),
+            failure(Array::scalar(-1_i32).unwrap(), &variable),
+            format!(
+                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `{variable}` = -1 is outside its \
+                 declared bounds {}",
+                variable.bounds(),
+            ),
         );
-
-        let error = Array::scalar(1_i32).unwrap().to_dimension(bounded_variable.clone()).unwrap_err();
-        assert!(matches!(
-            error.downcast_custom::<DimensionError>(),
-            Some(DimensionError::BindingOutOfBounds { variable, value: 1, bounds })
-                if variable == "bounded" && *bounds == bounded_variable.bounds(),
-        ));
-
-        let error = Array::scalar(5_i32).unwrap().to_dimension(bounded_variable.clone()).unwrap_err();
         assert_eq!(
-            error.downcast_custom::<DimensionError>(),
-            Some(&DimensionError::BindingOutOfBounds {
-                variable: "bounded".to_string(),
-                value: 5,
-                bounds: bounded_variable.bounds(),
-            }),
+            failure(Array::scalar(1_i32).unwrap(), &bounded_variable),
+            format!(
+                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `bounded` = 1 is outside its \
+                 declared bounds [2, 5)",
+            ),
+        );
+        assert_eq!(
+            failure(Array::scalar(5_i32).unwrap(), &bounded_variable),
+            format!(
+                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `bounded` = 5 is outside its \
+                 declared bounds [2, 5)",
+            ),
+        );
+        assert_eq!(
+            failure(Array::scalar(u64::MAX).unwrap(), &bounded_variable),
+            format!(
+                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `bounded` = {} is outside its \
+                 declared bounds [2, 5)",
+                u64::MAX,
+            ),
         );
 
         if let Some(unrepresentable) = MAX_DIMENSION_EXTENT.checked_add(1) {

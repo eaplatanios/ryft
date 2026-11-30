@@ -40,7 +40,7 @@ use crate::lowering::sharding::{
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
-use crate::operations::call::{NamedFunctionKey, plan_call_functions};
+use crate::operations::calls::{NamedFunctionKey, plan_call_functions};
 use crate::{
     CompilationError, Constant, Error, ExecutionError, ProgramBoundarySide, RetainedArray, RuntimeRequirement, ToPjrt,
     Type, normalize_runtime_requirements,

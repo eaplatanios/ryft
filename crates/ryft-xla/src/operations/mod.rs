@@ -61,84 +61,42 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// StableHLO lowering of arithmetic operations.
-pub(crate) mod arithmetic;
-/// Runtime assertions, including their StableHLO lowering to the `ryft.assert` XLA FFI custom call and the handler
-/// that reports failed assertions on the host.
-pub(crate) mod assertions;
-/// StableHLO lowering of dot product attention operations.
-pub(crate) mod attention;
-/// Lowering and eager application of the `call` operation of `ryft-core`, which calls staged programs, including
-/// the deduplication of call sites.
-pub(crate) mod call;
-/// StableHLO lowering of collective operations.
-pub(crate) mod collectives;
-/// StableHLO lowering of comparison operations.
-pub(crate) mod comparisons;
-/// StableHLO lowering of complex number operations.
-pub(crate) mod complex;
-/// StableHLO lowering of Ryft composites. A named composite call lowers to the backend implementation that replaces it
-/// or to a call of the shared function that implements its body, any other composite call inlines only its primal
-/// program, and composite transposes are rejected because transposition must replace them before lowering.
-pub(crate) mod composites;
-/// StableHLO lowering of constant and constructor operations (e.g., `zero`, `one`, `iota`, and literal constants).
-///
-/// Eager evaluation and staging allow unbounded dimensions, but executable zero, one, iota, and like constructors need
-/// finite allocation bounds. Their dynamic extents must fit signed 32-bit size carriers. A bound reserves storage,
-/// while the explicit dimension inputs or exemplar sizes determine the runtime shape. Explicit constructor layouts
-/// support dense minor-to-major axis permutations, and byte-strided layouts and physical tiles are rejected.
-pub(crate) mod constants;
-/// StableHLO lowering of control flow operations.
-pub(crate) mod control_flow;
-/// StableHLO lowering of cumulative operations (i.e., prefix scans).
-pub(crate) mod cumulative;
-/// StableHLO lowering of custom calls.
-pub(crate) mod custom_call;
-/// Debugging support through host callbacks, including the StableHLO lowering of `print` to the `ryft.print` XLA FFI
-/// custom call, its handler, and its capturable print sink.
+pub mod arithmetic;
+pub mod assertions;
+pub mod attention;
+pub mod calls;
+pub mod collectives;
+pub mod comparisons;
+pub mod complex;
+pub mod composites;
+pub mod constants;
+pub mod control_flow;
+pub mod cumulative;
+pub mod custom_call;
 pub mod debugging;
-/// StableHLO lowering of operations specific to differentiation (e.g., `rematerialize` and `linear_call`).
-pub(crate) mod differentiation;
-/// StableHLO lowering of first-class dimension operations.
-pub(crate) mod dimensions;
-/// StableHLO lowering of generalized dot products, including grouped dots (i.e., ragged dots).
+pub mod differentiation;
+pub mod dimensions;
 pub mod dot;
-/// StableHLO lowering of exponential and logarithmic operations.
-pub(crate) mod exponential;
-/// Calls of exported functions inside traces, whose lowering imports the modules of those functions.
-pub mod exported_calls;
-/// StableHLO lowering of extrema operations (i.e., `min`, `max`, and `clamp`).
-pub(crate) mod extrema;
-/// StableHLO lowering of logical operations.
-pub(crate) mod logical;
-/// StableHLO lowering of array manipulation operations.
-pub(crate) mod manipulation;
-/// StableHLO lowering of quantized operations such as scaled dot products.
-pub(crate) mod quantization;
-/// StableHLO lowering of random number generation operations.
-pub(crate) mod random;
-/// StableHLO lowering of reduction operations.
-pub(crate) mod reductions;
-/// Rejection of unresolved reference operations, which reference discharge must remove before StableHLO lowering.
-pub(crate) mod references;
-/// StableHLO lowering of rounding operations.
-pub(crate) mod rounding;
-/// StableHLO and Shardy lowering of sharding operations.
+pub mod exponential;
+pub mod extrema;
+pub mod logical;
+pub mod manipulation;
+pub mod quantization;
+pub mod random;
+pub mod reductions;
+pub mod references;
+pub mod rounding;
 pub mod sharding;
-/// StableHLO lowering of sorting operations.
-pub(crate) mod sorting;
-/// StableHLO lowering of special functions.
-pub(crate) mod special;
-/// StableHLO lowering of value tagging.
-pub(crate) mod tagging;
-/// StableHLO lowering of trigonometric and hyperbolic operations.
-pub(crate) mod trigonometric;
+pub mod sorting;
+pub mod special;
+pub mod tagging;
+pub mod trigonometric;
 
+pub use calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 pub use comparisons::ComparisonDirectionLoweringExtension;
 pub use debugging::{
     PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, ensure_print_handler_registered, with_captured_prints,
 };
-pub use exported_calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 
 /// Ordinary universe of staged operations that the XLA backend owns.
 ///
@@ -343,7 +301,7 @@ where
         >,
     ),
 
-    /// Call to a flat staged program, which this crate lowers and applies eagerly (refer to `operations::call`).
+    /// Call to a flat staged program, which this crate lowers and applies eagerly (refer to `operations::calls`).
     Call(CallOperation<Type>),
 
     /// Call of an exported function, whose lowering imports the module of that function into the module of the caller

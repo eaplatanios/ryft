@@ -1124,9 +1124,9 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayReference, Condition, ConvertElementType, DataType, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory,
-        MeshAxis, MeshAxisType, Operation, Program, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType,
-        ReferenceWrite, Shape, Sharding, TiledLayout, TracingContext,
+        ArrayReference, Condition, ConvertElementType, DataType, DimensionError, Layout, LogicalMesh,
+        MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, Operation, Program, ReferenceAtomicAddUpdate,
+        ReferenceRead, ReferenceType, ReferenceWrite, Shape, Sharding, TiledLayout, TracingContext,
     };
 
     use crate::initialization::KernelInitializationError;
@@ -1748,9 +1748,11 @@ mod tests {
         // Negative scalar indices fail their checked conversion.
         assert_eq!(
             load(&scalar_index, vec![3, 5], scalar(-1)),
-            Err(ProgramError::Concretization {
-                message: "cannot extract a concrete `usize` from `i64[]`; value `-1` is out of range".to_string(),
-            }),
+            Err(ProgramError::custom(DimensionError::RequirementViolation {
+                message: "`dimension_from_scalar` failed: input dimension `tile_index_0` = -1 is outside its \
+                          declared bounds [0, 2)"
+                    .to_string(),
+            })),
         );
 
         // Scalar indices are clamped by a comparison and a selection, and an index whose type already bounds it by the

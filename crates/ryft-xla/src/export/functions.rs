@@ -383,9 +383,9 @@ impl ExportedFunction {
 
     /// Calls this function with the flat public `inputs` in the context recovered from them, which binds one
     /// [`ExportedCallOperation`] in the array IR context whose [`ArrayType`] projection `inputs` belong to (refer to
-    /// [`crate::operations::exported_calls`]), as [`StagedFunction::call`] does for staged functions. The call runs
-    /// eagerly on the [`Array`]s of a [`Session`], is staged into a function that a session compiles, and composes with
-    /// the transforms that the operation supports. Use [`Self::call_in_context`] for a function without public inputs,
+    /// [`crate::operations::calls`]), as [`StagedFunction::call`] does for staged functions. The call runs eagerly on
+    /// the [`Array`]s of a [`Session`], is staged into a function that a session compiles, and composes with the
+    /// transforms that the operation supports. Use [`Self::call_in_context`] for a function without public inputs,
     /// because no input exists from which to recover the context.
     ///
     /// When this function holds its VJP (refer to [`Self::vjp`]), the operation is called through a [`composite`] whose

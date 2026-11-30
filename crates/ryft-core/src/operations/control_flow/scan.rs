@@ -24900,10 +24900,10 @@ mod tests {
         assert_eq!(program.interpret((inputs.clone(), array(Array::scalar(3i64).unwrap()))), Ok(((), inputs.clone())));
         assert_eq!(
             program.interpret((inputs, array(Array::scalar(2i64).unwrap()))),
-            Err(ProgramError::custom(DimensionError::BindingOutOfBounds {
-                variable: "3".to_string(),
-                value: 2,
-                bounds: DimensionBounds::new(3, Some(4)).unwrap(),
+            Err(ProgramError::custom(DimensionError::RequirementViolation {
+                message:
+                    "`dimension_from_scalar` failed: input dimension `3` = 2 is outside its declared bounds [3, 4)"
+                        .to_string(),
             })),
         );
     }

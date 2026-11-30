@@ -131,7 +131,7 @@ use crate::lowering::programs::{
     RegionReadAnalysis, merge_requested_placement,
 };
 use crate::lowering::rules::{LoweringRule, LoweringRules};
-use crate::operations::call::{CallEagerExtension, EagerCallDecision};
+use crate::operations::calls::{CallEagerExtension, EagerCallDecision};
 use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
 use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;

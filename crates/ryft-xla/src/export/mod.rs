@@ -99,8 +99,7 @@
 //! [`ExportedFunction::call`], which binds an [`ExportedCallOperation`](crate::ExportedCallOperation) whose lowering
 //! imports the module of the exported function into the module of the caller. Such calls support reverse mode
 //! differentiation to the VJP order that the function was exported with and reject forward mode differentiation and
-//! batching, as in JAX. The [`operations::exported_calls`](crate::operations::exported_calls) module describes their
-//! own limitations.
+//! batching, as in JAX. The [`operations::calls`](crate::operations::calls) module describes their own limitations.
 //!
 //! Shape polymorphism differs from JAX by design, because it belongs to the dimension system. JAX exports symbolic
 //! dimensions that can be unbounded, carry arithmetic relations between dimensions inside types, and take constraints

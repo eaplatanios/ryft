@@ -175,6 +175,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             // every input, and a start whose value is unknown before it runs proves no window, so it is checked at
             // runtime.
             let unknown_start = DimensionType::new("start", DimensionBounds::unbounded());
+            let mut unsigned_start = None;
             let start_type = match &start_types[axis] {
                 Type::Array(array_start_type) => {
                     let start = starts[axis];
@@ -196,6 +197,7 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                             .append_operation(stable_hlo::convert(start, unsigned_type, location)?)?
                             .result(0)?
                             .as_ref();
+                        unsigned_start = Some(start);
                         let maximum = unsigned_scalar_type.lower_i64_splat(i64::MAX, block, location)?;
                         let start =
                             block.append_operation(stable_hlo::minimum(start, maximum, location)?)?.result(0)?.as_ref();
@@ -251,11 +253,17 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
             )?;
             if plan.needs_runtime_assertion {
                 let input_size = input.widen_dimension_to_i64(axis, block, location)?;
-                let start = starts[axis];
                 let size = sizes[axis];
                 let stride = self.strides()[axis];
-                let predicate = lower_deliberately_false_assertion_predicate(start, block, location)?;
-                let detail = format!("{axis}:{stride}");
+                let predicate = lower_deliberately_false_assertion_predicate(starts[axis], block, location)?;
+
+                // A checked unsigned start is reported with its `u64` value rather than the saturated `i64` value that
+                // the slice uses, so that the diagnostic names the true limit. A clamped start is already in bounds.
+                let start = match unsigned_start {
+                    Some(start) if self.bounds() == DynamicSliceBounds::Checked => start,
+                    _ => starts[axis],
+                };
+
                 let backend_configuration = mlir_context.dictionary_attribute(&[
                     mlir_context.named_attribute(
                         mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
@@ -267,9 +275,10 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                     ),
                     mlir_context.named_attribute(
                         mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                        mlir_context.string_attribute(detail.as_str()),
+                        mlir_context.string_attribute(format!("{axis}:{stride}").as_str()),
                     ),
                 ]);
+
                 lower_assertion_custom_call(
                     predicate,
                     &[input_size, start, size],
@@ -1526,8 +1535,8 @@ mod tests {
     #[test]
     fn test_dynamic_slice_operation_lower_with_dimensions_array_starts() -> Result<(), Error> {
         // An array start (e.g., one that differs across devices) is converted to the `i64` carrier of dimension starts.
-        // Checked bounds reject a negative start and a window past the end at runtime, while clamped bounds move both
-        // into the input, including an unsigned start beyond the largest `i64` value.
+        // Checked bounds reject a negative start and a window past the end at runtime, and report the exact limit of an
+        // unsigned start beyond the largest `i64` value, while clamped bounds move all of them into the input.
         let client = execution_client();
         crate::operations::assertions::ensure_assertion_handler_registered(client)?;
         let input_type = ArrayType::new_static(DataType::I64, [4]);
@@ -1543,6 +1552,15 @@ mod tests {
                 DynamicSliceBounds::Checked,
                 DataType::I64,
                 vec![((-1i64) as u64, Err("`dynamic_slice` start -1 is out of bounds for input axis 0 extent 4"))],
+            ),
+            (
+                DynamicSliceBounds::Checked,
+                DataType::U64,
+                vec![
+                    (1, Ok(1)),
+                    (3, Err("`dynamic_slice` limit 5 exceeds input axis 0 extent 4")),
+                    (1 << 63, Err("`dynamic_slice` limit 9223372036854775810 exceeds input axis 0 extent 4")),
+                ],
             ),
             (DynamicSliceBounds::Clamp, DataType::I64, vec![((-1i64) as u64, Ok(0)), (3, Ok(2))]),
             (DynamicSliceBounds::Clamp, DataType::U64, vec![(u64::MAX, Ok(2)), (1, Ok(1))]),

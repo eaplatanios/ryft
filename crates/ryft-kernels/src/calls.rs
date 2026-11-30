@@ -2294,9 +2294,12 @@ mod tests {
         assert_eq!(simplified.to_string(), program.to_string());
         let input = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
         let negative = Array::scalar(-1i32).unwrap();
-        let expected = KernelError::Program(ProgramError::Concretization {
-            message: "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range".to_owned(),
-        });
+        let expected = KernelError::Program(ProgramError::custom(DimensionError::RequirementViolation {
+            message:
+                "`dimension_from_scalar` failed: input dimension `prefetch_0` = -1 is outside its declared bounds \
+                 [0, ∞)"
+                    .to_owned(),
+        }));
         let direct = definition.interpret(vec![input.clone(), negative.clone()], 1);
         assert_eq!(direct, Err(ProgramError::custom(expected.clone())));
         let inputs = vec![ArrayIrValue::Array(input), ArrayIrValue::Array(negative.clone())];
@@ -2367,9 +2370,11 @@ mod tests {
             ArrayIrValue::Array(Array::scalar(0i32).unwrap()),
             ArrayIrValue::Array(Array::scalar(-1i32).unwrap()),
         ];
-        let conversion = ProgramError::Concretization {
-            message: "cannot extract a concrete `usize` from `i32[]`; value `-1` is out of range".to_owned(),
-        };
+        let conversion = ProgramError::custom(DimensionError::RequirementViolation {
+            message: "`dimension_from_scalar` failed: input dimension `checked` = -1 is outside its declared bounds \
+                      [0, 10)"
+                .to_owned(),
+        });
         let division = ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(ProgramError::custom(
             DimensionError::RequirementViolation {
                 message: "`dimension_div` requires right > 0; got left=0, right=0".to_owned(),
