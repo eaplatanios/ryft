@@ -21,8 +21,6 @@ use crate::{
     PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension,
 };
 
-// TODO(eaplatanios): Review this module.
-
 impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -34,6 +32,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
         check_count!("input", input_values, 1, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
         check_count!("input", input_types, 1, ProgramError);
+
         let input_type = &input_types[0];
         let mut input_data_type = input_type.data_type();
         let output_data_type = output_types[0].data_type();
@@ -49,6 +48,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             if input_type.data_type() == output_type.data_type() || input_one_bit && output_one_bit {
                 return Ok(vec![input]);
             }
+
             // Equal-width bitcasts preserve every dimension and can operate directly on unbounded dynamic tensors.
             // Type inference adds or removes one trailing axis for every width-changing bitcast.
             if input_type.rank() == output_type.rank() {
@@ -57,8 +57,9 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     output_type.lower(mlir_context, location)?,
                     location,
                 )?)?;
-                return Ok(vec![result.result(0).unwrap().as_ref()]);
+                return Ok(vec![result.result(0)?.as_ref()]);
             }
+
             // Width-changing bitcasts need physical bounds for XLA's dynamic padding pass.
             let physical_input_type = input_type.physical_bound_type().map_err(|error| match error {
                 Error::Lowering(LoweringError::UnsupportedOperation { .. }) => {
@@ -69,23 +70,31 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 }
                 error => error,
             })?;
+
             let padding = if input_type.data_type() == DataType::F8E8M0FNU { 1.0 } else { 0.0 };
             let carrier_input_type =
                 if input_one_bit { input_type.clone().with_data_type(DataType::Boolean) } else { input_type.clone() };
-            let physical_input = carrier_input_type.lower_padded_physical_storage(
-                input,
-                PhysicalStoragePadding::Constant(padding),
-                block,
-                mlir_context,
-                location,
-            )?;
+            let physical_input = if matches!(input_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
+                // XLA cannot materialize `FP6` padding constants. `FP6` sources only narrow, which keeps every input
+                // axis, so unpadded storage leaks only into the padding of the output.
+                carrier_input_type.lower_physical_storage(input, block, mlir_context, location)?
+            } else {
+                carrier_input_type.lower_padded_physical_storage(
+                    input,
+                    PhysicalStoragePadding::Constant(padding),
+                    block,
+                    mlir_context,
+                    location,
+                )?
+            };
+
             let physical_output_type = output_type.physical_bound_type()?;
             let output_tensor_type = physical_output_type.lower(mlir_context, location)?;
             let result = if matches!(input_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
-                // XLA stores FP6 in a byte and native rank-changing bitcasts expose eight bits. Recover the six logical
-                // encoding bits explicitly before splitting them into one- or two-bit groups.
+                // XLA stores `FP6` in a byte and native rank-changing bitcasts expose eight bits. Recover the six
+                // logical encoding bits explicitly before splitting them into one- or two-bit groups.
                 let bits = {
-                    // Extract the six-bit encoding through its exact F32 representation, preserving the sign of zero.
+                    // Extract the six-bit encoding through its exact `F32` representation, preserving the sign of zero.
                     let input = physical_input;
                     let r#type = &physical_input_type;
                     let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
@@ -93,12 +102,14 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     let integer_tensor_type = integer_type.lower(mlir_context, location)?;
                     let float_type = r#type.clone().with_data_type(DataType::F32);
                     let float_tensor_type = float_type.lower(mlir_context, location)?;
-                    // The native dependency patches the finite-only FP6 NaN predicate, making this exact widening conversion valid.
+
+                    // The native dependency patches the finite-only `FP6` NaN predicate, making this exact widening
+                    // conversion valid.
                     let float = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
-                    let float = float.result(0).unwrap().as_ref();
+                    let float = float.result(0)?.as_ref();
                     let bits =
                         block.append_operation(stable_hlo::bitcast_convert(float, integer_tensor_type, location)?)?;
-                    let bits = bits.result(0).unwrap().as_ref();
+                    let bits = bits.result(0)?.as_ref();
                     let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
                     let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
                     let exponent_shift = integer_type.lower_i64_splat(23, block, location)?;
@@ -109,34 +120,34 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     let smallest_normal_exponent = integer_type.lower_i64_splat(128 - bias, block, location)?;
                     let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
                     let sign = block.append_operation(stable_hlo::shift_right_logical(bits, sign_shift, location)?)?;
-                    let sign = sign.result(0).unwrap().as_ref();
+                    let sign = sign.result(0)?.as_ref();
                     let sign = block.append_operation(stable_hlo::and(sign, sign_mask, location)?)?;
-                    let sign = sign.result(0).unwrap().as_ref();
+                    let sign = sign.result(0)?.as_ref();
                     let exponent =
                         block.append_operation(stable_hlo::shift_right_logical(bits, exponent_shift, location)?)?;
-                    let exponent = exponent.result(0).unwrap().as_ref();
+                    let exponent = exponent.result(0)?.as_ref();
                     let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
-                    let exponent = exponent.result(0).unwrap().as_ref();
+                    let exponent = exponent.result(0)?.as_ref();
                     let mantissa =
                         block.append_operation(stable_hlo::shift_right_logical(bits, mantissa_shift, location)?)?;
-                    let mantissa = mantissa.result(0).unwrap().as_ref();
+                    let mantissa = mantissa.result(0)?.as_ref();
                     let mantissa = block.append_operation(stable_hlo::and(mantissa, mantissa_mask, location)?)?;
-                    let mantissa = mantissa.result(0).unwrap().as_ref();
+                    let mantissa = mantissa.result(0)?.as_ref();
                     let biased = block.append_operation(stable_hlo::subtract(exponent, bias_offset, location)?)?;
-                    let biased = biased.result(0).unwrap().as_ref();
+                    let biased = biased.result(0)?.as_ref();
                     let biased = block.append_operation(stable_hlo::shift_left(biased, encoding_shift, location)?)?;
-                    let biased = biased.result(0).unwrap().as_ref();
+                    let biased = biased.result(0)?.as_ref();
                     let normal = block.append_operation(stable_hlo::or(biased, mantissa, location)?)?;
-                    let normal = normal.result(0).unwrap().as_ref();
+                    let normal = normal.result(0)?.as_ref();
                     let scale =
                         float_type.lower_f64_splat(2.0f64.powi((bias + mantissa_bits - 1) as i32), block, location)?;
                     let magnitude = block.append_operation(stable_hlo::abs(float, location)?)?;
-                    let magnitude = magnitude.result(0).unwrap().as_ref();
+                    let magnitude = magnitude.result(0)?.as_ref();
                     let scaled = block.append_operation(stable_hlo::multiply(magnitude, scale, location)?)?;
-                    let scaled = scaled.result(0).unwrap().as_ref();
+                    let scaled = scaled.result(0)?.as_ref();
                     let subnormal =
                         block.append_operation(stable_hlo::convert(scaled, integer_tensor_type, location)?)?;
-                    let subnormal = subnormal.result(0).unwrap().as_ref();
+                    let subnormal = subnormal.result(0)?.as_ref();
                     let is_subnormal = block.append_operation(stable_hlo::compare(
                         exponent,
                         smallest_normal_exponent,
@@ -144,20 +155,20 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                         stable_hlo::ComparisonType::Unsigned,
                         location,
                     )?)?;
-                    let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
+                    let is_subnormal = is_subnormal.result(0)?.as_ref();
                     let encoding =
                         block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
-                    let encoding = encoding.result(0).unwrap().as_ref();
+                    let encoding = encoding.result(0)?.as_ref();
                     let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
-                    let encoding = encoding.result(0).unwrap().as_ref();
+                    let encoding = encoding.result(0)?.as_ref();
                     let result = block.append_operation(stable_hlo::convert(
                         encoding,
                         r#type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
                         location,
                     )?)?;
-                    let result = result.result(0).unwrap().as_ref();
-                    result
+                    result.result(0)?.as_ref()
                 };
+
                 let group_width = if output_one_bit { 1 } else { 2 };
                 let expanded_type = physical_output_type.clone().with_data_type(DataType::U8);
                 let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
@@ -173,25 +184,22 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     location,
                 )?)?;
                 let width = expanded_type.lower_i64_splat(group_width, block, location)?;
-                let offsets = block.append_operation(stable_hlo::multiply(
-                    offsets.result(0).unwrap().as_ref(),
-                    width,
-                    location,
-                )?)?;
+                let offsets =
+                    block.append_operation(stable_hlo::multiply(offsets.result(0)?.as_ref(), width, location)?)?;
                 let shifted = block.append_operation(stable_hlo::shift_right_logical(
-                    expanded.result(0).unwrap().as_ref(),
-                    offsets.result(0).unwrap().as_ref(),
+                    expanded.result(0)?.as_ref(),
+                    offsets.result(0)?.as_ref(),
                     location,
                 )?)?;
                 let mask = expanded_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
-                let groups =
-                    block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), mask, location)?)?;
+                let groups = block.append_operation(stable_hlo::and(shifted.result(0)?.as_ref(), mask, location)?)?;
                 let result = block.append_operation(stable_hlo::convert(
-                    groups.result(0).unwrap().as_ref(),
+                    groups.result(0)?.as_ref(),
                     output_tensor_type,
                     location,
                 )?)?;
-                result.result(0).unwrap().as_ref()
+
+                result.result(0)?.as_ref()
             } else if matches!(output_type.data_type(), DataType::F6E2M3FN | DataType::F6E3M2FN) {
                 let group_width = if input_one_bit { 1 } else { 2 };
                 let groups_type = physical_input_type.clone().with_data_type(DataType::U8);
@@ -199,31 +207,28 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 let groups =
                     block.append_operation(stable_hlo::convert(physical_input, groups_tensor_type, location)?)?;
                 let mask = groups_type.lower_i64_splat((1 << group_width) - 1, block, location)?;
-                let groups =
-                    block.append_operation(stable_hlo::and(groups.result(0).unwrap().as_ref(), mask, location)?)?;
+                let groups = block.append_operation(stable_hlo::and(groups.result(0)?.as_ref(), mask, location)?)?;
                 let offsets =
                     block.append_operation(stable_hlo::iota(groups_tensor_type, input_type.rank() - 1, location)?)?;
                 let width = groups_type.lower_i64_splat(group_width, block, location)?;
-                let offsets = block.append_operation(stable_hlo::multiply(
-                    offsets.result(0).unwrap().as_ref(),
-                    width,
-                    location,
-                )?)?;
+                let offsets =
+                    block.append_operation(stable_hlo::multiply(offsets.result(0)?.as_ref(), width, location)?)?;
                 let shifted = block.append_operation(stable_hlo::shift_left(
-                    groups.result(0).unwrap().as_ref(),
-                    offsets.result(0).unwrap().as_ref(),
+                    groups.result(0)?.as_ref(),
+                    offsets.result(0)?.as_ref(),
                     location,
                 )?)?;
                 let bits = ReductionKind::Sum.lower(
                     &[input_type.rank() - 1],
-                    shifted.result(0).unwrap().as_ref(),
+                    shifted.result(0)?.as_ref(),
                     &physical_output_type.clone().with_data_type(DataType::U8),
                     FloatExtremumForm::TotalOrder,
                     block,
                     mlir_context,
                     location,
                 )?;
-                // Decode six packed bits into an exactly representable F32 value before converting to FP6.
+
+                // Decode six packed bits into an exactly representable `F32` value before converting to `FP6`.
                 let input = bits;
                 let r#type = &physical_output_type;
                 let (mantissa_bits, bias) = if r#type.data_type() == DataType::F6E2M3FN { (3, 1) } else { (2, 3) };
@@ -232,7 +237,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 let float_type = r#type.clone().with_data_type(DataType::F32);
                 let float_tensor_type = float_type.lower(mlir_context, location)?;
                 let bits = block.append_operation(stable_hlo::convert(input, integer_tensor_type, location)?)?;
-                let bits = bits.result(0).unwrap().as_ref();
+                let bits = bits.result(0)?.as_ref();
                 let sign_mask = integer_type.lower_i64_splat(32, block, location)?;
                 let sign_shift = integer_type.lower_i64_splat(26, block, location)?;
                 let encoding_shift = integer_type.lower_i64_splat(mantissa_bits, block, location)?;
@@ -243,34 +248,34 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 let mantissa_shift = integer_type.lower_i64_splat(23 - mantissa_bits, block, location)?;
                 let zero = integer_type.lower_i64_splat(0, block, location)?;
                 let sign = block.append_operation(stable_hlo::and(bits, sign_mask, location)?)?;
-                let sign = sign.result(0).unwrap().as_ref();
+                let sign = sign.result(0)?.as_ref();
                 let sign = block.append_operation(stable_hlo::shift_left(sign, sign_shift, location)?)?;
-                let sign = sign.result(0).unwrap().as_ref();
+                let sign = sign.result(0)?.as_ref();
                 let exponent =
                     block.append_operation(stable_hlo::shift_right_logical(bits, encoding_shift, location)?)?;
-                let exponent = exponent.result(0).unwrap().as_ref();
+                let exponent = exponent.result(0)?.as_ref();
                 let exponent = block.append_operation(stable_hlo::and(exponent, exponent_mask, location)?)?;
-                let exponent = exponent.result(0).unwrap().as_ref();
+                let exponent = exponent.result(0)?.as_ref();
                 let mantissa = block.append_operation(stable_hlo::and(bits, mantissa_mask, location)?)?;
-                let mantissa = mantissa.result(0).unwrap().as_ref();
+                let mantissa = mantissa.result(0)?.as_ref();
                 let biased = block.append_operation(stable_hlo::add(exponent, bias_offset, location)?)?;
-                let biased = biased.result(0).unwrap().as_ref();
+                let biased = biased.result(0)?.as_ref();
                 let biased = block.append_operation(stable_hlo::shift_left(biased, exponent_shift, location)?)?;
-                let biased = biased.result(0).unwrap().as_ref();
+                let biased = biased.result(0)?.as_ref();
                 let normal_mantissa =
                     block.append_operation(stable_hlo::shift_left(mantissa, mantissa_shift, location)?)?;
-                let normal_mantissa = normal_mantissa.result(0).unwrap().as_ref();
+                let normal_mantissa = normal_mantissa.result(0)?.as_ref();
                 let normal = block.append_operation(stable_hlo::or(biased, normal_mantissa, location)?)?;
-                let normal = normal.result(0).unwrap().as_ref();
+                let normal = normal.result(0)?.as_ref();
                 let scale =
                     float_type.lower_f64_splat(2.0f64.powi((1 - bias - mantissa_bits) as i32), block, location)?;
                 let subnormal = block.append_operation(stable_hlo::convert(mantissa, float_tensor_type, location)?)?;
-                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let subnormal = subnormal.result(0)?.as_ref();
                 let subnormal = block.append_operation(stable_hlo::multiply(subnormal, scale, location)?)?;
-                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let subnormal = subnormal.result(0)?.as_ref();
                 let subnormal =
                     block.append_operation(stable_hlo::bitcast_convert(subnormal, integer_tensor_type, location)?)?;
-                let subnormal = subnormal.result(0).unwrap().as_ref();
+                let subnormal = subnormal.result(0)?.as_ref();
                 let is_subnormal = block.append_operation(stable_hlo::compare(
                     exponent,
                     zero,
@@ -278,26 +283,26 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     stable_hlo::ComparisonType::Unsigned,
                     location,
                 )?)?;
-                let is_subnormal = is_subnormal.result(0).unwrap().as_ref();
+                let is_subnormal = is_subnormal.result(0)?.as_ref();
                 let encoding =
                     block.append_operation(stable_hlo::select(is_subnormal, subnormal, normal, location)?)?;
-                let encoding = encoding.result(0).unwrap().as_ref();
+                let encoding = encoding.result(0)?.as_ref();
                 let encoding = block.append_operation(stable_hlo::or(encoding, sign, location)?)?;
-                let encoding = encoding.result(0).unwrap().as_ref();
+                let encoding = encoding.result(0)?.as_ref();
                 let float =
                     block.append_operation(stable_hlo::bitcast_convert(encoding, float_tensor_type, location)?)?;
-                let float = float.result(0).unwrap().as_ref();
+                let float = float.result(0)?.as_ref();
                 let result = block.append_operation(stable_hlo::convert(
                     float,
                     r#type.lower(mlir_context, location)?,
                     location,
                 )?)?;
-                let result = result.result(0).unwrap().as_ref();
-                result
+
+                result.result(0)?.as_ref()
             } else if output_one_bit {
-                // Split into two-bit groups first, because every supported numeric encoding wider than one bit has an even
-                // width, including six-bit floats. Expanding each group to two predicates avoids treating each predicate as
-                // eight bits.
+                // Split into two-bit groups first, because every supported numeric encoding wider than one bit has an
+                // even width, including six-bit floats. Expanding each group to two predicates avoids treating each
+                // predicate as eight bits. Physical bound types are static, and narrowing adds a trailing axis.
                 let mut shape = physical_output_type.static_dimensions().unwrap();
                 let width = shape.pop().unwrap();
                 if width > 2 {
@@ -311,7 +316,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     location,
                 )?)?;
                 let groups = block.append_operation(stable_hlo::convert(
-                    groups.result(0).unwrap().as_ref(),
+                    groups.result(0)?.as_ref(),
                     groups_type.clone().with_data_type(DataType::U8).lower(mlir_context, location)?,
                     location,
                 )?)?;
@@ -321,33 +326,33 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
                 let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
                 let expanded = block.append_operation(stable_hlo::broadcast(
-                    groups.result(0).unwrap().as_ref(),
+                    groups.result(0)?.as_ref(),
                     expanded_tensor_type,
                     &(0..group_rank).collect::<Vec<_>>(),
                     location,
                 )?)?;
                 let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, group_rank, location)?)?;
                 let shifted = block.append_operation(stable_hlo::shift_right_logical(
-                    expanded.result(0).unwrap().as_ref(),
-                    offsets.result(0).unwrap().as_ref(),
+                    expanded.result(0)?.as_ref(),
+                    offsets.result(0)?.as_ref(),
                     location,
                 )?)?;
                 let one = expanded_type.lower_i64_splat(1, block, location)?;
-                let bits =
-                    block.append_operation(stable_hlo::and(shifted.result(0).unwrap().as_ref(), one, location)?)?;
+                let bits = block.append_operation(stable_hlo::and(shifted.result(0)?.as_ref(), one, location)?)?;
                 let bits = block.append_operation(stable_hlo::convert(
-                    bits.result(0).unwrap().as_ref(),
+                    bits.result(0)?.as_ref(),
                     expanded_type.with_data_type(DataType::Boolean).lower(mlir_context, location)?,
                     location,
                 )?)?;
                 let result = block.append_operation(stable_hlo::reshape(
-                    bits.result(0).unwrap().as_ref(),
+                    bits.result(0)?.as_ref(),
                     &physical_output_type.static_dimensions().unwrap(),
                     location,
                 )?)?;
-                result.result(0).unwrap().as_ref()
+                result.result(0)?.as_ref()
             } else if input_one_bit {
-                // Pack neighboring predicates into two-bit groups with disjoint shifts, so their sum is their bitwise union.
+                // Pack neighboring predicates into two-bit groups with disjoint shifts, so their sum is their bitwise
+                // union. Physical bound types are static, and a widening bitcast consumes a trailing axis.
                 let mut shape = physical_input_type.static_dimensions().unwrap();
                 let width = shape.pop().unwrap();
                 if width > 2 {
@@ -359,15 +364,15 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     ArrayType::new(DataType::U8, Shape::new(shape.iter().copied().map(Dimension::Static).collect()));
                 let expanded_tensor_type = expanded_type.lower(mlir_context, location)?;
                 let expanded = block.append_operation(stable_hlo::convert(
-                    reshaped.result(0).unwrap().as_ref(),
+                    reshaped.result(0)?.as_ref(),
                     expanded_tensor_type,
                     location,
                 )?)?;
                 let bit_axis = shape.len() - 1;
                 let offsets = block.append_operation(stable_hlo::iota(expanded_tensor_type, bit_axis, location)?)?;
                 let shifted = block.append_operation(stable_hlo::shift_left(
-                    expanded.result(0).unwrap().as_ref(),
-                    offsets.result(0).unwrap().as_ref(),
+                    expanded.result(0)?.as_ref(),
+                    offsets.result(0)?.as_ref(),
                     location,
                 )?)?;
                 shape.pop();
@@ -375,7 +380,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     ArrayType::new(DataType::U8, Shape::new(shape.into_iter().map(Dimension::Static).collect()));
                 let groups = ReductionKind::Sum.lower(
                     &[bit_axis],
-                    shifted.result(0).unwrap().as_ref(),
+                    shifted.result(0)?.as_ref(),
                     &groups_type,
                     FloatExtremumForm::TotalOrder,
                     block,
@@ -388,19 +393,20 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     location,
                 )?)?;
                 let result = block.append_operation(stable_hlo::bitcast_convert(
-                    groups.result(0).unwrap().as_ref(),
+                    groups.result(0)?.as_ref(),
                     output_tensor_type,
                     location,
                 )?)?;
-                result.result(0).unwrap().as_ref()
+                result.result(0)?.as_ref()
             } else {
                 let result = block.append_operation(stable_hlo::bitcast_convert(
                     physical_input,
                     output_tensor_type,
                     location,
                 )?)?;
-                result.result(0).unwrap().as_ref()
+                result.result(0)?.as_ref()
             };
+
             let sources = (0..output_type.rank()).map(|axis| (input, axis)).collect::<Vec<_>>();
             return Ok(vec![output_type.restore_dynamic_dimensions(
                 result,
@@ -409,6 +415,25 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 mlir_context,
                 location,
             )?]);
+        }
+
+        // Native conversions from `FP4` and `FP6` to integers saturate against the integer limits converted to the
+        // source format, where a limit beyond the format's range becomes its largest value. The largest encodings then
+        // equal that limit and convert to the integer limit (e.g., 6.0 to 127). Native conversions to formats without
+        // negative zero also turn `FP6` negative zero into their NaN encoding. Every `FP4` and `FP6` value is exact
+        // in `F32`, whose conversions to these destinations follow their rules.
+        if matches!(input_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN)
+            && (output_data_type.is_integer()
+                || matches!(output_data_type, DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ))
+        {
+            let float_type = input_type.clone().with_data_type(DataType::F32);
+            let float_tensor_type = float_type.lower(context.mlir_context(), context.location())?;
+            let float =
+                context
+                    .block()
+                    .append_operation(stable_hlo::convert(input, float_tensor_type, context.location())?)?;
+            input = float.result(0)?.as_ref();
+            input_data_type = DataType::F32;
         }
 
         if input_data_type == DataType::BF16 && matches!(output_data_type, DataType::F64 | DataType::C128) {
@@ -450,28 +475,31 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
         }
 
-        // The shared i1 carrier has predicate semantics in StableHLO. Recover the signed numeric value before
-        // widening an I1, while preserving its bit directly when converting between one-bit carriers.
+        // The shared `i1` carrier has predicate semantics in StableHLO. Recover the signed numeric value before
+        // widening an `I1`, while preserving its bit directly when converting between one-bit carriers.
         if matches!(input_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
             && matches!(output_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
         {
             return Ok(vec![input]);
         }
+
         if input_data_type == DataType::I1 {
             input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
         }
+
         if matches!(
             output_data_type,
             DataType::I1 | DataType::I2 | DataType::I4 | DataType::U1 | DataType::U2 | DataType::U4
         ) {
-            // Integer narrowing retains low bits. Real inputs instead saturate to the logical integer range, and
-            // using a byte carrier first also gives NaNs the integer conversion's zero value. The final mask
-            // preserves one-bit signed encodings rather than invoking predicate truthiness.
+            // Integer narrowing retains low bits. Real inputs instead saturate to the logical integer range, and using
+            // a byte carrier first also gives NaNs the integer conversion's zero value. The final mask preserves
+            // one-bit signed encodings rather than invoking predicate truthiness.
             let carrier_data_type = if matches!(output_data_type, DataType::I1 | DataType::I2 | DataType::I4) {
                 DataType::I8
             } else {
                 DataType::U8
             };
+
             let carrier_type = ArrayType::new(carrier_data_type, input_type.shape().clone());
             let carrier_tensor_type = carrier_type.lower(context.mlir_context(), context.location())?;
             let converted = context.block().append_operation(stable_hlo::convert(
@@ -480,6 +508,17 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 context.location(),
             )?)?;
             let mut converted = converted.result(0)?.as_ref();
+
+            // Splats follow the runtime extents of the converted value, because a static broadcast cannot produce
+            // an array with more than one bounded dynamic axis.
+            let scalar_type = ArrayType::scalar(carrier_data_type);
+            let exemplar = converted;
+
+            let splat = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
+                let scalar = scalar_type.lower_i64_splat(value, &mut context.block(), context.location())?;
+                broadcast_scalar_like(scalar, exemplar, &carrier_type, &mut context.block(), context.location())
+            };
+
             if input_data_type.is_floating_point() || input_data_type.is_complex() {
                 let (minimum, maximum) = match output_data_type {
                     DataType::I1 => (-1, 0),
@@ -489,8 +528,8 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                     DataType::U2 => (0, 3),
                     _ => (0, 15),
                 };
-                let minimum = carrier_type.lower_i64_splat(minimum, &mut context.block(), context.location())?;
-                let maximum = carrier_type.lower_i64_splat(maximum, &mut context.block(), context.location())?;
+                let minimum = splat(minimum)?;
+                let maximum = splat(maximum)?;
                 let clamped = context.block().append_operation(stable_hlo::clamp(
                     minimum,
                     converted,
@@ -499,18 +538,17 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 )?)?;
                 converted = clamped.result(0)?.as_ref();
             }
-            let mask = carrier_type.lower_i64_splat(
-                match output_data_type {
-                    DataType::I1 | DataType::U1 => 1,
-                    DataType::I2 | DataType::U2 => 3,
-                    _ => 15,
-                },
-                &mut context.block(),
-                context.location(),
-            )?;
+
+            let mask = splat(match output_data_type {
+                DataType::I1 | DataType::U1 => 1,
+                DataType::I2 | DataType::U2 => 3,
+                _ => 15,
+            })?;
+
             let masked = context.block().append_operation(stable_hlo::and(converted, mask, context.location())?)?;
             input = masked.result(0)?.as_ref();
         }
+
         if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
             && matches!(output_data_type, DataType::BF16 | DataType::F8E8M0FNU))
             || (input_data_type == DataType::F64
@@ -525,6 +563,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
                 context.location(),
             )?;
         }
+
         if matches!(output_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
             // These formats have no NaN or infinity encodings. Normalize exceptional values and clamp finite
             // overflow before native conversion, whose handling otherwise differs across CPU and GPU backends.
@@ -561,6 +600,7 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             )?)?;
             input = normalized.result(0)?.as_ref();
         }
+
         let result = context.block().append_operation(stable_hlo::convert(input, output_type, context.location())?)?;
         Ok(vec![result.result(0)?.as_ref()])
     }
@@ -582,7 +622,7 @@ impl LowerableOperation for ReducePrecisionOperation<ArrayType> {
             self.mantissa_bits(),
             context.location(),
         )?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -594,7 +634,7 @@ impl LowerableOperation for CastOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(context, input_values, input_types, output_types)
+        self.lower_to_mlir(context, input_values, input_types, output_types)
     }
 }
 
@@ -606,9 +646,11 @@ impl LowerableOperation for CastOperation<Type> {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_operation(context, input_values, input_types, output_types)
+        self.lower_to_mlir(context, input_values, input_types, output_types)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Lowering of casts between array IR [`Type`]s to StableHLO.
 pub(crate) trait TypeCastLoweringExtension {
@@ -663,8 +705,8 @@ impl TypeCastLoweringExtension for Type {
                     return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: CAST_OPERATION_NAME.to_string(),
                         reason: format!(
-                            "shape conversion along axis {changed_axis} requires a finite physical bound, but that axis \
-                             has unbounded dimension `{dimension}`",
+                            "shape conversion along axis {changed_axis} requires a finite physical bound, but that \
+                             axis has unbounded dimension `{dimension}`",
                         ),
                     }));
                 }
@@ -674,8 +716,8 @@ impl TypeCastLoweringExtension for Type {
                     return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: CAST_OPERATION_NAME.to_string(),
                         reason: format!(
-                            "shape conversion along axis {changed_axis} requires finite physical bounds for every axis, \
-                             but axis {axis} has unbounded dimension `{dimension}`",
+                            "shape conversion along axis {changed_axis} requires finite physical bounds for every \
+                             axis, but axis {axis} has unbounded dimension `{dimension}`",
                         ),
                     }));
                 }
@@ -759,7 +801,7 @@ trait CastOperationLoweringExtension<T> {
     /// after preceding assertions, because its dependency barrier consumes the current assertion token, without
     /// advancing it, whether or not the cast emits a check of its own. A checked cast emits no check when the actual
     /// input types prove its relationship. An unchecked cast never consumes the assertion token.
-    fn lower_operation<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
@@ -769,7 +811,7 @@ trait CastOperationLoweringExtension<T> {
 }
 
 impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperation<T> {
-    fn lower_operation<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
         lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
@@ -1113,12 +1155,11 @@ mod tests {
         Add, AddOperation, Array as CoreArray, AssertOperation, BatchAxis, BatchedProgram, CallOperation, Cast,
         ConditionOperation, ConvertElementType, CustomCallOperation, Device, DeviceMesh, DimensionBounds,
         DimensionFromScalar, DimensionToScalar, DimensionType, DimensionVariable, DomainTracingContext, EffectClass,
-        Error as CoreError, GuardOperation, Layout, LogicalMesh, MeshAxis, MeshAxisType, Operation as CoreOperation,
-        Placeholder, Placement, PrintOperation, ProgramBatchingOutputAxesPolicy,
-        ProgramBuilder as ArrayIrProgramBuilder, ProgramError, ProjectedValue, ReducePrecision, ScanOperation, Shape,
-        ShardMap, ShardMapOptions, Sharding, ShardingDimension, ShardingError, StaticShape, StridedLayout, Tile,
-        TileDimension, TiledLayout, Tracer as CoreTracer, TracingContext, TypeError, Typed, ValueProjection,
-        WhileOperation,
+        Error as CoreError, GuardOperation, Layout, LogicalMesh, MeshAxis, Operation as CoreOperation, Placeholder,
+        Placement, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder as ArrayIrProgramBuilder,
+        ProjectedValue, ReducePrecision, ScanOperation, ShardMap, ShardMapOptions, ShardingDimension, ShardingError,
+        StaticShape, StridedLayout, Tile, TileDimension, TiledLayout, Tracer as CoreTracer, TracingContext, TypeError,
+        Typed, ValueProjection, WhileOperation,
     };
     use ryft_mlir::{Location, OperationResultRef};
     use ryft_pjrt::extensions::ffi::{
@@ -1203,182 +1244,273 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let input =
-            replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&[0.5f32, 1.25, 2.0, 3.75]));
-        let output = input.convert_element_type(DataType::F8E4M3FN).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), vec![0x30, 0x3a, 0x40, 0x47]);
-    }
+    fn test_convert_element_type_operation_lower() -> Result<(), Error> {
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(ArrayType::new_static(DataType::F32, [3]));
+        let output = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::F8E4M3FN, false),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        let program = unproject_plain_program(program);
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf8E4M3FN> {
+                    %0 = stablehlo.convert %arg0 : (tensor<3xf32>) -> tensor<3xf8E4M3FN>
+                    return %0 : tensor<3xf8E4M3FN>
+                  }
+                }
+            "#},
+        );
 
-    #[test]
-    fn test_convert_element_type_operation_lower_integer_rounding() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-
-        // Integer precision above a BF16 rounding midpoint must survive the conversion.
-        let midpoint = (1u64 << 60) + (1u64 << 52);
-        let values = [midpoint - 1, midpoint, midpoint + 1, u64::MAX];
-        let input = replicated_array(&session, &mesh, DataType::U64, &[values.len()], &values_to_bytes(&values));
-        let output = input.convert_element_type(DataType::BF16).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), values_to_bytes(&[0x5d80u16, 0x5d80, 0x5d81, 0x5f80]));
-
-        // Rounding direction is measured by magnitude for negative integers, including the signed extrema.
-        let midpoint = midpoint as i64;
-        let values = [-midpoint - 1, -midpoint, -midpoint + 1, i64::MIN, i64::MAX];
-        let input = replicated_array(&session, &mesh, DataType::I64, &[values.len()], &values_to_bytes(&values));
-        let output = input.convert_element_type(DataType::BF16).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), values_to_bytes(&[0xdd81u16, 0xdd80, 0xdd80, 0xdf00, 0x5f00]));
-
-        // Exponent-only targets round wide integers once as well.
-        let midpoint = 3u64 << 60;
-        let values = [midpoint - 1, midpoint, midpoint + 1];
-        let input = replicated_array(&session, &mesh, DataType::U64, &[values.len()], &values_to_bytes(&values));
-        let output = input.convert_element_type(DataType::F8E8M0FNU).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), vec![0xbc, 0xbd, 0xbd]);
-    }
-
-    #[test]
-    fn test_convert_element_type_operation_lower_f64_rounding() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        // Converting `f64` to a narrower float rounds once, so values just below, at, and just above a rounding
-        // midpoint land on the correct neighbor for both signs, at normal and subnormal midpoints alike.
-        for (data_type, midpoint, expected) in [
-            (DataType::BF16, 1.00390625f64, [0x3f80u16, 0x3f80, 0x3f81]),
-            (DataType::F16, 1.00048828125f64, [0x3c00u16, 0x3c00, 0x3c01]),
-            (DataType::BF16, 2f64.powi(-134), [0, 0, 1]),
-            (DataType::F16, 2f64.powi(-25), [0, 0, 1]),
-        ] {
-            let values = [
-                midpoint.next_down(),
-                midpoint,
-                midpoint.next_up(),
-                -midpoint.next_down(),
-                -midpoint,
-                -midpoint.next_up(),
-                0.0,
-                -0.0,
-                f64::from_bits(1),
-                -f64::from_bits(1),
-            ];
-            let expected = [
-                expected[0],
-                expected[1],
-                expected[2],
-                expected[0] | 0x8000,
-                expected[1] | 0x8000,
-                expected[2] | 0x8000,
-                0,
-                0x8000,
-                0,
-                0x8000,
-            ];
-            let input = replicated_array(&session, &mesh, DataType::F64, &[values.len()], &values_to_bytes(&values));
-            let output = input.convert_element_type(data_type).unwrap();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), values_to_bytes(&expected), "{data_type}");
-        }
-    }
-
-    #[test]
-    fn test_convert_element_type_operation_lower_bf16_to_f64_components() -> Result<(), Error> {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let unit = 2f64.powi(-133);
-        let inputs = [0u16, 0x0001, 0x007f, 0x0080, 0x8000, 0x8001, 0x807f, 0x8080, 0x7f80, 0xff80];
-        let expected = [
-            0.0,
-            unit,
-            127.0 * unit,
-            128.0 * unit,
-            -0.0,
-            -unit,
-            -127.0 * unit,
-            -128.0 * unit,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ];
-        let input = replicated_array(&session, &mesh, DataType::BF16, &[inputs.len()], &values_to_bytes(&inputs));
-        assert_eq!(input.convert_element_type(DataType::F64)?.copy_to_host_bytes()?, values_to_bytes(&expected));
-        assert_eq!(
-            input.convert_element_type(DataType::C128)?.copy_to_host_bytes()?,
-            values_to_bytes(&expected.map(|real| [real, 0.0])),
-        );
+        let input =
+            replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&[0.5f32, 1.25, 2.0, 3.75]));
+        let output = input.convert_element_type(DataType::F8E4M3FN)?;
+        assert_eq!(output.copy_to_host_bytes()?, vec![0x30, 0x3a, 0x40, 0x47]);
         Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_finite_formats() {
+    fn test_convert_element_type_operation_lower_bitcast() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
+        let input = replicated_array(&session, &mesh, DataType::F32, &[2], &values_to_bytes(&[1f32, -0.0]));
+        let integers = input.bitcast_element_type(DataType::I32)?;
+        assert_eq!(integers.copy_to_host()?.elements::<i32>()?, vec![0x3f800000, i32::MIN]);
 
-        // Formats without infinities or NaNs saturate infinities and finite overflow, and NaNs select the positive
-        // maximum. Unsigned F8E8M0FNU has a NaN but no zero or sign, so zeros, negative values, infinities, and NaNs
-        // all map to its NaN encoding.
-        let values = [0f32, -0.0, 1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0, -100.0];
-        let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
-        for (data_type, expected) in [
-            (DataType::F4E2M1FN, vec![0x00u8, 0x08, 0x02, 0x0a, 0x07, 0x07, 0x0f, 0x07, 0x0f]),
-            (DataType::F6E2M3FN, vec![0x00, 0x20, 0x08, 0x28, 0x1f, 0x1f, 0x3f, 0x1f, 0x3f]),
-            (DataType::F6E3M2FN, vec![0x00, 0x20, 0x0c, 0x2c, 0x1f, 0x1f, 0x3f, 0x1f, 0x3f]),
-            (DataType::F8E8M0FNU, vec![0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0x86, 0xff]),
-        ] {
-            let output = input.convert_element_type(data_type).unwrap();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), expected, "{data_type}");
-        }
+        // A narrower element type appends a trailing axis that splits each element's bits, starting from the least
+        // significant ones, and widening removes that axis and restores the original bits.
+        let halves = input.bitcast_element_type(DataType::U16)?;
+        assert_eq!(halves.shape().dimensions(), &[2, 2]);
+        assert_eq!(halves.copy_to_host()?.elements::<u16>()?, vec![0x0000, 0x3f80, 0x0000, 0x8000]);
+        let restored = halves.bitcast_element_type(DataType::F32)?;
+        assert_eq!(restored.shape().dimensions(), &[2]);
+        assert_eq!(restored.copy_to_host_bytes()?, values_to_bytes(&[1f32, -0.0]));
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_f8e8m0fnu_rounding() {
+    fn test_convert_element_type_operation_lower_bitcast_one_bit() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-
-        // The lowest midpoint lies in the F32 subnormal range. F64 inputs one step to either side of it must
-        // retain their rounding direction through the intermediate narrowing to F32.
-        let minimum = 2f64.powi(-127);
-        let midpoint = 1.5 * minimum;
-        let normal_midpoint = 3.0f64;
-        let f64_values = [
-            minimum.next_down(),
-            minimum,
-            minimum.next_up(),
-            midpoint.next_down(),
-            midpoint,
-            midpoint.next_up(),
-            normal_midpoint.next_down(),
-            normal_midpoint,
-            normal_midpoint.next_up(),
-        ];
-        let minimum = minimum as f32;
-        let midpoint = midpoint as f32;
-        let f32_values =
-            [minimum.next_down(), minimum, minimum.next_up(), midpoint.next_down(), midpoint, midpoint.next_up()];
-
-        for (data_type, bytes, expected) in [
-            (DataType::F32, values_to_bytes(&f32_values), &[0, 0, 0, 0, 1, 1][..]),
-            (DataType::F64, values_to_bytes(&f64_values), &[0, 0, 0, 0, 1, 1, 128, 129, 129][..]),
-        ] {
-            let host_input =
-                CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [expected.len()]), &bytes).unwrap();
-            let device_input = replicated_array(&session, &mesh, data_type, &[expected.len()], &bytes);
-            let host_bytes = host_input.convert_element_type(DataType::F8E8M0FNU).unwrap().logical_bytes();
-            let device_output = device_input.convert_element_type(DataType::F8E8M0FNU).unwrap();
-            assert_eq!(host_bytes, expected, "host conversion from {data_type}");
-            assert_eq!(device_output.copy_to_host_bytes().unwrap(), host_bytes, "XLA conversion from {data_type}");
+        // One-bit targets split a byte into eight elements ordered from the least significant bit.
+        let input = replicated_array(&session, &mesh, DataType::U8, &[], &[0xab]);
+        for data_type in [DataType::I1, DataType::U1] {
+            let bits = input.bitcast_element_type(data_type)?;
+            assert_eq!(bits.shape().dimensions(), &[8]);
+            assert_eq!(bits.copy_to_host_bytes()?, vec![1, 1, 0, 1, 0, 1, 0, 1], "{data_type}");
+            let restored = bits.bitcast_element_type(DataType::U8)?;
+            assert_eq!(restored.copy_to_host_bytes()?, vec![0xab], "{data_type}");
         }
+        let pair = replicated_array(&session, &mesh, DataType::U2, &[], &[3]);
+        let bits = pair.bitcast_element_type(DataType::U1)?;
+        assert_eq!(bits.copy_to_host_bytes()?, vec![1, 1]);
+        let restored = bits.bitcast_element_type(DataType::U2)?;
+        assert_eq!(restored.copy_to_host_bytes()?, vec![3]);
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_fp6_to_f32() {
+    fn test_convert_element_type_operation_lower_bitcast_unbounded_dimensions() -> Result<(), Error> {
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("size", None)]));
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(input_type.clone());
+        let output = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::I32, true),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        let program = unproject_plain_program(program);
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {r#"
+            module {
+              func.func @main(%arg0: tensor<?xf32>) -> tensor<?xi32> {
+                %0 = stablehlo.bitcast_convert %arg0 : (tensor<?xf32>) -> tensor<?xi32>
+                return %0 : tensor<?xi32>
+              }
+            }
+        "#},
+        );
+        let mut builder = ProgramBuilder::new();
+        let input = builder.add_input(input_type);
+        let output = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::U16, true),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        let program = unproject_plain_program(program);
+        assert!(matches!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
+                if reason == "width-changing bitcast with an unbounded dynamic dimension",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_lower_bitcast_fp6() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let encodings = (0u8..64).collect::<Vec<_>>();
+        for (data_type, other_data_type) in
+            [(DataType::F6E2M3FN, DataType::F6E3M2FN), (DataType::F6E3M2FN, DataType::F6E2M3FN)]
+        {
+            let input = replicated_array(&session, &mesh, data_type, &[64], &encodings);
+
+            // Same-width reinterpretation preserves the complete encoding, including both signed zeros.
+            let output = input.bitcast_element_type(other_data_type)?;
+            assert_eq!(output.shape().dimensions(), &[64]);
+            assert_eq!(output.copy_to_host_bytes()?, encodings, "{data_type} to {other_data_type}");
+
+            // Packing uses six logical bits, not the eight-bit host carrier. Splitting appends exactly six one-bit
+            // or three two-bit elements, ordered from the least significant bits, and widening removes that axis.
+            for (pieces_type, bit_width) in [(DataType::U1, 1), (DataType::U2, 2)] {
+                let pieces = input.bitcast_element_type(pieces_type)?;
+                let piece_count = 6 / bit_width;
+                let expected = encodings
+                    .iter()
+                    .flat_map(|&encoding| {
+                        (0..piece_count).map(move |piece| (encoding >> (piece * bit_width)) & ((1 << bit_width) - 1))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(pieces.shape().dimensions(), &[64, piece_count]);
+                assert_eq!(pieces.copy_to_host_bytes()?, expected, "{data_type} to {pieces_type}");
+                let restored = pieces.bitcast_element_type(data_type)?;
+                assert_eq!(restored.r#type().as_ref(), input.r#type().as_ref());
+                assert_eq!(restored.copy_to_host_bytes()?, encodings, "{data_type} from {pieces_type}");
+            }
+        }
+
+        // Splitting and joining a bounded dynamic FP6 array keeps its runtime extent. Its padding must not need an
+        // FP6 constant, which XLA cannot materialize.
+        let n = DimensionType::new("n", DimensionBounds::non_negative(Some(4))?);
+        let input_type: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
+        let input = MixedValue::Array(vec![1.5, -7.5, 0.25], vec![3]);
+        let live_values = CoreArray::vector(vec![1.5f64, -7.5])?;
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            for pieces_type in [DataType::U1, DataType::U2] {
+                let (_, program) = TracingContext::<Constant, Operation>::trace(
+                    |inputs: Vec<CoreTracer<_>>| {
+                        let value = inputs[0].convert_element_type(data_type)?;
+                        let pieces = value.bitcast_element_type(pieces_type)?;
+                        let restored = pieces.bitcast_element_type(data_type)?;
+                        Ok(vec![
+                            pieces.convert_element_type(DataType::F64)?,
+                            restored.convert_element_type(DataType::F64)?,
+                        ])
+                    },
+                    vec![input_type.clone()],
+                )?;
+                let value = live_values.convert_element_type(data_type)?;
+                let pieces = value.bitcast_element_type(pieces_type)?.convert_element_type(DataType::F64)?;
+                let restored = value.convert_element_type(DataType::F64)?;
+                let piece_count = 6 / pieces_type.bit_width() as u64;
+                assert_eq!(
+                    execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2])?,
+                    vec![
+                        MixedValue::Array(pieces.to_f64s(), vec![2, piece_count]),
+                        MixedValue::Array(restored.to_f64s(), vec![2]),
+                        MixedValue::Dimension(2),
+                        MixedValue::Dimension(2),
+                    ],
+                    "{data_type} through {pieces_type}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_lower_bitcast_preserves_dynamic_prefix_extents() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let declared_type = ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("count", DimensionBounds::new(0, Some(5))?))]),
+        )
+        .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
+        let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
+        let values = builder.add_input(declared_type.into());
+        let halves = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::U16, true),
+            Vec::new(),
+            vec![values],
+            None,
+        )?[0];
+        let restored = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::F32, true),
+            Vec::new(),
+            vec![halves],
+            None,
+        )?[0];
+        let bits = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::I1, true),
+            Vec::new(),
+            vec![values],
+            None,
+        )?[0];
+        let restored_bits = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::F32, true),
+            Vec::new(),
+            vec![bits],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![halves, restored, bits, restored_bits],
+            vec![Placeholder],
+            vec![Placeholder; 4],
+        )?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let compiled = session.compile_program(&lowered)?;
+        // Splitting and joining the static bit width axis preserves an independent dynamic prefix and its live bytes.
+        for count in [2usize, 4] {
+            let outputs = session.execute_program(&compiled, vec![f32_vector(&session, &mesh, &vec![1.0; count])])?;
+            assert_eq!(outputs[0].shape(), StaticShape::new(vec![count, 2]));
+            assert_eq!(outputs[1].shape(), StaticShape::new(vec![count]));
+            assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![1.0; count]);
+            assert_eq!(outputs[2].shape(), StaticShape::new(vec![count, 32]));
+            assert_eq!(outputs[3].shape(), StaticShape::new(vec![count]));
+            assert_eq!(read_first_shard::<f32>(client, &outputs[3]), vec![1.0; count]);
+            // A single-device array has one addressable shard, whose buffer is local.
+            let bytes =
+                outputs[0].addressable_shards().next().unwrap().buffer().unwrap().copy_to_host(None)?.r#await()?;
+            assert_eq!(bytes, values_to_bytes(&vec![1.0f32; count]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_lower_fp4_and_fp6_sources() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let encodings = (0u8..64).collect::<Vec<_>>();
         // Every FP6 encoding is finite. Exact F32 bytes distinguish both zeros and cover the boundary between
@@ -1400,28 +1532,59 @@ mod tests {
             ),
         ] {
             let input = replicated_array(&session, &mesh, data_type, &[64], &encodings);
-            let output = input.convert_element_type(DataType::F32).unwrap();
+            let output = input.convert_element_type(DataType::F32)?;
             let expected = magnitudes.into_iter().chain(magnitudes.map(|value| -value)).collect::<Vec<_>>();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), values_to_bytes(&expected), "{data_type}");
+            assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&expected), "{data_type}");
         }
+
+        // Native conversions saturate the largest FP4 and FP6 encodings to the integer limits, and turn negative zero
+        // into the NaN encoding of formats without negative zero. Every encoding must instead convert like its exact
+        // value, including the destinations that keep the native conversion.
+        for (data_type, count) in [(DataType::F4E2M1FN, 16), (DataType::F6E2M3FN, 64), (DataType::F6E3M2FN, 64)] {
+            let encodings = (0..count).collect::<Vec<u8>>();
+            let device_input = replicated_array(&session, &mesh, data_type, &[encodings.len()], &encodings);
+            let reference_input =
+                CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [encodings.len()]), &encodings)?;
+            for output_data_type in [
+                DataType::Boolean,
+                DataType::I4,
+                DataType::I8,
+                DataType::U8,
+                DataType::I64,
+                DataType::F8E4M3FNUZ,
+                DataType::F8E4M3B11FNUZ,
+                DataType::F8E5M2FNUZ,
+                DataType::F8E8M0FNU,
+                DataType::C64,
+                DataType::C128,
+            ] {
+                assert_eq!(
+                    device_input.convert_element_type(output_data_type)?.copy_to_host_bytes()?,
+                    reference_input.convert_element_type(output_data_type)?.logical_bytes(),
+                    "{data_type} to {output_data_type}",
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_complex_to_boolean() {
+    fn test_convert_element_type_operation_lower_complex_to_boolean() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         // Purely imaginary values and NaNs in either component are nonzero, whereas signed zeros are false.
         let components = [0f32, 0.0, 0.0, 1.0, -2.0, 0.0, 0.0, f32::NAN, f32::NAN, 0.0, -0.0, -0.0];
         let input = replicated_array(&session, &mesh, DataType::C64, &[6], &values_to_bytes(&components));
-        let output = input.convert_element_type(DataType::Boolean).unwrap();
-        assert_eq!(output.copy_to_host_bytes().unwrap(), vec![0, 1, 1, 1, 1, 0]);
+        let output = input.convert_element_type(DataType::Boolean)?;
+        assert_eq!(output.copy_to_host_bytes()?, vec![0, 1, 1, 1, 1, 0]);
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_sub_byte_integers() {
+    fn test_convert_element_type_operation_lower_sub_byte_integers() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
         // The same physical bit represents -1 for I1 and +1 for U1 and Boolean.
@@ -1429,8 +1592,8 @@ mod tests {
             [(DataType::I1, vec![0f32, -1.0]), (DataType::U1, vec![0f32, 1.0]), (DataType::Boolean, vec![0f32, 1.0])]
         {
             let input = replicated_array(&session, &mesh, data_type, &[2], &[0, 1]);
-            let output = input.convert_element_type(DataType::F32).unwrap();
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), expected, "{data_type}");
+            let output = input.convert_element_type(DataType::F32)?;
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected, "{data_type}");
         }
 
         // Real inputs truncate and saturate to the logical one-bit range, unlike Boolean truthiness.
@@ -1441,16 +1604,16 @@ mod tests {
             (DataType::U1, vec![0, 1, 1, 1, 0, 0, 1, 0]),
             (DataType::Boolean, vec![0, 1, 1, 1, 1, 1, 1, 1]),
         ] {
-            let output = input.convert_element_type(data_type).unwrap();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), expected, "{data_type}");
+            let output = input.convert_element_type(data_type)?;
+            assert_eq!(output.copy_to_host_bytes()?, expected, "{data_type}");
         }
 
         // Integer inputs keep only their lowest bit.
         let integers = [-129i32, -2, -1, 0, 1, 2, 128, 129];
         let input = replicated_array(&session, &mesh, DataType::I32, &[integers.len()], &values_to_bytes(&integers));
         for data_type in [DataType::I1, DataType::U1] {
-            let output = input.convert_element_type(data_type).unwrap();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), vec![1, 0, 1, 0, 1, 0, 0, 1], "{data_type}");
+            let output = input.convert_element_type(data_type)?;
+            assert_eq!(output.copy_to_host_bytes()?, vec![1, 0, 1, 0, 1, 0, 0, 1], "{data_type}");
         }
 
         // Wider carriers also saturate at their logical limits, including infinities, and NaNs convert to zero.
@@ -1484,105 +1647,152 @@ mod tests {
             (DataType::U2, vec![0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 3, 0]),
             (DataType::U4, vec![0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 7, 8, 15, 15, 15, 15, 15, 15, 0, 15, 0]),
         ] {
-            let output = input.convert_element_type(data_type).unwrap();
-            assert_eq!(output.copy_to_host_bytes().unwrap(), expected, "{data_type}");
+            let output = input.convert_element_type(data_type)?;
+            assert_eq!(output.copy_to_host_bytes()?, expected, "{data_type}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_bitcast_preserves_dynamic_prefix_extents() {
+    fn test_convert_element_type_operation_lower_finite_formats() -> Result<(), Error> {
         let client = execution_client();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let declared_type = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![Dimension::Dynamic(DimensionVariable::new(
-                "count",
-                DimensionBounds::new(0, Some(5)).unwrap(),
-            ))]),
-        )
-        .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-        .unwrap();
-        let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
-        let values = builder.add_input(declared_type.into());
-        let halves = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::U16, true),
-                Vec::new(),
-                vec![values],
-                None,
-            )
-            .unwrap()[0];
-        let restored = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::F32, true),
-                Vec::new(),
-                vec![halves],
-                None,
-            )
-            .unwrap()[0];
-        let bits = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::I1, true),
-                Vec::new(),
-                vec![values],
-                None,
-            )
-            .unwrap()[0];
-        let restored_bits = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::F32, true),
-                Vec::new(),
-                vec![bits],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![halves, restored, bits, restored_bits],
-                vec![Placeholder],
-                vec![Placeholder; 4],
-            )
-            .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        // Splitting and joining the static bit width axis preserves an independent dynamic prefix and its live bytes.
-        for count in [2usize, 4] {
-            let outputs =
-                session.execute_program(&compiled, vec![f32_vector(&session, &mesh, &vec![1.0; count])]).unwrap();
-            assert_eq!(outputs[0].shape(), StaticShape::new(vec![count, 2]));
-            assert_eq!(outputs[1].shape(), StaticShape::new(vec![count]));
-            assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![1.0; count]);
-            assert_eq!(outputs[2].shape(), StaticShape::new(vec![count, 32]));
-            assert_eq!(outputs[3].shape(), StaticShape::new(vec![count]));
-            assert_eq!(read_first_shard::<f32>(client, &outputs[3]), vec![1.0; count]);
-            let bytes = outputs[0]
-                .addressable_shards()
-                .next()
-                .unwrap()
-                .buffer()
-                .unwrap()
-                .copy_to_host(None)
-                .unwrap()
-                .r#await()
-                .unwrap();
-            assert_eq!(bytes, values_to_bytes(&vec![1.0f32; count]));
+
+        // Formats without infinities or NaNs saturate infinities and finite overflow, and NaNs select the positive
+        // maximum. Unsigned F8E8M0FNU has a NaN but no zero or sign, so zeros, negative values, infinities, and NaNs
+        // all map to its NaN encoding.
+        let values = [0f32, -0.0, 1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0, -100.0];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
+        for (data_type, expected) in [
+            (DataType::F4E2M1FN, vec![0x00u8, 0x08, 0x02, 0x0a, 0x07, 0x07, 0x0f, 0x07, 0x0f]),
+            (DataType::F6E2M3FN, vec![0x00, 0x20, 0x08, 0x28, 0x1f, 0x1f, 0x3f, 0x1f, 0x3f]),
+            (DataType::F6E3M2FN, vec![0x00, 0x20, 0x0c, 0x2c, 0x1f, 0x1f, 0x3f, 0x1f, 0x3f]),
+            (DataType::F8E8M0FNU, vec![0xff, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0x86, 0xff]),
+        ] {
+            let output = input.convert_element_type(data_type)?;
+            assert_eq!(output.copy_to_host_bytes()?, expected, "{data_type}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_reduce_precision_operation_lower() {
+    fn test_convert_element_type_operation_lower_f8e8m0fnu_rounding() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // The lowest midpoint lies in the F32 subnormal range. F64 inputs one step to either side of it must
+        // retain their rounding direction through the intermediate narrowing to F32.
+        let minimum = 2f64.powi(-127);
+        let midpoint = 1.5 * minimum;
+        let normal_midpoint = 3.0f64;
+        let f64_values = [
+            minimum.next_down(),
+            minimum,
+            minimum.next_up(),
+            midpoint.next_down(),
+            midpoint,
+            midpoint.next_up(),
+            normal_midpoint.next_down(),
+            normal_midpoint,
+            normal_midpoint.next_up(),
+        ];
+        let minimum = minimum as f32;
+        let midpoint = midpoint as f32;
+        let f32_values =
+            [minimum.next_down(), minimum, minimum.next_up(), midpoint.next_down(), midpoint, midpoint.next_up()];
+
+        for (data_type, bytes, expected) in [
+            (DataType::F32, values_to_bytes(&f32_values), &[0, 0, 0, 0, 1, 1][..]),
+            (DataType::F64, values_to_bytes(&f64_values), &[0, 0, 0, 0, 1, 1, 128, 129, 129][..]),
+        ] {
+            let host_input = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [expected.len()]), &bytes)?;
+            let device_input = replicated_array(&session, &mesh, data_type, &[expected.len()], &bytes);
+            let host_bytes = host_input.convert_element_type(DataType::F8E8M0FNU)?.logical_bytes();
+            let device_output = device_input.convert_element_type(DataType::F8E8M0FNU)?;
+            assert_eq!(host_bytes, expected, "host conversion from {data_type}");
+            assert_eq!(device_output.copy_to_host_bytes()?, host_bytes, "XLA conversion from {data_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_lower_dynamic_dimensions() -> Result<(), Error> {
+        // Conversions that saturate, mask, or round through intermediate values keep the runtime extents of bounded
+        // dynamic axes, also when an array has more than one of them, and the padding of the allocation never enters
+        // the result. Each conversion returns to `f64` so that the reference conversion of the live values is the
+        // expected result.
+        let rows = DimensionType::new("rows", DimensionBounds::non_negative(Some(4))?);
+        let columns = DimensionType::new("columns", DimensionBounds::non_negative(Some(3))?);
+        let shape = Shape::new(vec![rows.simplified_dimension(), columns.simplified_dimension()]);
+        let input_type: Type = ArrayType::new(DataType::F64, shape).into();
+        let input = MixedValue::Array(vec![1.5, -9.0, 100.0, -0.5, -2.5, 7.0], vec![3, 2]);
+        let live_values = CoreArray::vector(vec![1.5f64, 100.0])?;
+        let client = execution_client();
+        for path in [
+            vec![DataType::I1],
+            vec![DataType::I2],
+            vec![DataType::I4],
+            vec![DataType::U1],
+            vec![DataType::U2],
+            vec![DataType::U4],
+            vec![DataType::F4E2M1FN],
+            vec![DataType::F6E3M2FN],
+            vec![DataType::BF16],
+            vec![DataType::F8E8M0FNU],
+            vec![DataType::Boolean],
+            vec![DataType::C64, DataType::Boolean],
+            vec![DataType::I64, DataType::BF16],
+            vec![DataType::U32, DataType::F8E8M0FNU],
+        ] {
+            let (_, program) = TracingContext::<Constant, Operation>::trace(
+                |inputs: Vec<CoreTracer<_>>| {
+                    let mut value = inputs[0].clone();
+                    for data_type in &path {
+                        value = value.convert_element_type(*data_type)?;
+                    }
+                    Ok(vec![value.convert_element_type(DataType::F64)?])
+                },
+                vec![input_type.clone()],
+            )?;
+            let mut expected = live_values.clone();
+            for data_type in path.iter().copied().chain([DataType::F64]) {
+                expected = expected.convert_element_type(data_type)?;
+            }
+            assert_eq!(
+                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 1])?,
+                vec![
+                    MixedValue::Array(expected.to_f64s(), vec![2, 1]),
+                    MixedValue::Dimension(2),
+                    MixedValue::Dimension(1),
+                ],
+                "{path:?}",
+            );
+            assert_eq!(
+                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 2])?,
+                vec![MixedValue::Array(Vec::new(), vec![0, 2]), MixedValue::Dimension(0), MixedValue::Dimension(2)],
+                "{path:?}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_reduce_precision_operation_lower() -> Result<(), Error> {
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(ArrayType::new_static(DataType::F32, [3]));
-        let output = builder
-            .add_instruction(ReducePrecisionOperation::<ArrayType>::new(8, 7), Vec::new(), vec![input], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output =
+            builder.add_instruction(ReducePrecisionOperation::<ArrayType>::new(8, 7), Vec::new(), vec![input], None)?
+                [0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap(),
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
@@ -1592,12 +1802,13 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_reduce_precision_operation_lower_matches_reference_backend() {
+    fn test_reduce_precision_operation_lower_matches_reference_backend() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
 
         // Each case lists element encodings covering ties, rounding carries into the exponent, overflow, underflow,
@@ -1665,19 +1876,17 @@ mod tests {
         for (data_type, bytes, formats) in cases {
             let count = bytes.len() / (data_type.bit_width() / 8);
             let device_input = replicated_array(&session, &mesh, data_type, &[count], &bytes);
-            let reference_input =
-                CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [count]), &bytes).unwrap();
+            let reference_input = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [count]), &bytes)?;
             for (exponent_bits, mantissa_bits) in formats {
                 // NaN payloads are backend defined (e.g., XLA's CPU backend quiets `bf16` NaNs), so NaNs only need to
                 // agree on being NaN, whereas every other encoding, including signed zeros, must agree exactly. The
                 // widening to `f64` is exact for every one of these element types.
-                let device_output = device_input.reduce_precision(exponent_bits, mantissa_bits).unwrap();
+                let device_output = device_input.reduce_precision(exponent_bits, mantissa_bits)?;
                 let device_output = CoreArray::from_logical_bytes(
                     ArrayType::new_static(data_type, [count]),
-                    &device_output.copy_to_host_bytes().unwrap(),
-                )
-                .unwrap();
-                let reference_output = reference_input.reduce_precision(exponent_bits, mantissa_bits).unwrap();
+                    &device_output.copy_to_host_bytes()?,
+                )?;
+                let reference_output = reference_input.reduce_precision(exponent_bits, mantissa_bits)?;
                 let encoding = |value: f64| if value.is_nan() { f64::NAN.to_bits() } else { value.to_bits() };
                 assert_eq!(
                     device_output.to_f64s().into_iter().map(encoding).collect::<Vec<_>>(),
@@ -1686,14 +1895,15 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower() {
+    fn test_cast_operation_lower() -> Result<(), Error> {
         // A checked cast asserts its relationship before converting. Narrowing `f64[n]` to `f64[2]` requires the
         // runtime extent 2, and widening `f64[2]` to `f64[n]` next to a witness of type `f64[n]` requires that the
         // witness has extent 2. An unchecked narrowing assumes the extent instead.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
         let exact: Type = ArrayType::new_static(DataType::F64, [2]).into();
         let client = execution_client();
@@ -1708,10 +1918,9 @@ mod tests {
                     }])
                 },
                 vec![symbolic.clone()],
-            )
-            .unwrap();
+            )?;
             assert_eq!(
-                execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[2]).unwrap(),
+                execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[2])?,
                 vec![MixedValue::Array(vec![1.0, 2.0], vec![2])],
             );
             let result = execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[3]);
@@ -1723,7 +1932,7 @@ mod tests {
                     in `cast`; expected=2, actual=3",
                 );
             } else {
-                assert_eq!(result.unwrap(), vec![MixedValue::Array(vec![1.0, 2.0], vec![2])]);
+                assert_eq!(result?, vec![MixedValue::Array(vec![1.0, 2.0], vec![2])]);
             }
         }
 
@@ -1733,37 +1942,33 @@ mod tests {
                 Ok(vec![widened.add(&inputs[1])?])
             },
             vec![exact, symbolic.clone()],
-        )
-        .unwrap();
+        )?;
         let inputs = [MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 5.0, 0.0], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2]).unwrap(),
+            execute_mixed_program(client, &program, &inputs, &[2])?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
         );
         let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
         assert_eq!(error, "assertion failed: input dimension `n` must have one extent in `cast`; expected=2, actual=3");
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_dimension() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+    fn test_cast_operation_lower_dimension() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let value = builder.add_input(n.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(DimensionType::from(Dimension::Static(2)).into(), vec![n.into()])
-                    .unwrap(),
-                vec![],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(DimensionType::from(Dimension::Static(2)).into(), vec![n.into()])?,
+            vec![],
+            vec![value],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[])?,
             vec![MixedValue::Dimension(2)],
         );
         let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[]).unwrap_err().to_string();
@@ -1771,53 +1976,55 @@ mod tests {
             error,
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_unchecked_with_witness() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_unchecked_with_witness() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
         let (_, program) = TracingContext::<Constant, Operation>::trace(
             |(value, witness)| value.cast_unchecked(symbolic.clone(), &[witness]),
             (Type::from(ArrayType::new_static(DataType::F64, [2])), symbolic.clone()),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             execute_mixed_program(
                 execution_client(),
                 &program.to_flat_program(),
                 &[MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4]),],
                 &[2]
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_check_dependencies() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_check_dependencies() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
         let exact = ArrayType::new_static(DataType::F32, [2]);
         let context = MlirContext::new();
         let location = context.unknown_location();
-        let block = context.block(&[
-            (symbolic.lower(&context, location).unwrap(), location),
-            (exact.lower(&context, location).unwrap(), location),
-        ]);
-        let source = block.argument(0).unwrap().as_ref();
-        let unrelated = block.argument(1).unwrap().as_ref();
+        let block = context
+            .block(&[(symbolic.lower(&context, location)?, location), (exact.lower(&context, location)?, location)]);
+        let source = block.argument(0)?.as_ref();
+        let unrelated = block.argument(1)?.as_ref();
         let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
-        let guarded = CastOperation::checked(exact.clone(), vec![symbolic.clone()])
-            .unwrap()
-            .lower(&mut lowering_context, &[source], &[symbolic], std::slice::from_ref(&exact))
-            .unwrap()[0];
+        let guarded = CastOperation::checked(exact.clone(), vec![symbolic.clone()])?.lower(
+            &mut lowering_context,
+            &[source],
+            &[symbolic],
+            std::slice::from_ref(&exact),
+        )?[0];
         assert!(lowering_context.effect_tokens().ordered_assertion().is_some());
-        let unchanged = CastOperation::unchecked(exact.clone(), vec![exact.clone()])
-            .unwrap()
-            .lower(&mut lowering_context, &[unrelated], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
-            .unwrap();
+        let unchanged = CastOperation::unchecked(exact.clone(), vec![exact.clone()])?.lower(
+            &mut lowering_context,
+            &[unrelated],
+            std::slice::from_ref(&exact),
+            std::slice::from_ref(&exact),
+        )?;
         assert_eq!(unchanged, vec![unrelated]);
         // Inspect actual operand edges, because the narrowing must consume the barrier, not merely follow it in the
         // block.
@@ -1825,16 +2032,18 @@ mod tests {
         let mut found = false;
         while let Some(value) = pending.pop() {
             if let Some(result) = value.cast::<OperationResultRef>() {
-                let operation = result.operation().unwrap();
-                if operation.name().as_str().unwrap() == "stablehlo.optimization_barrier" {
-                    assert_eq!(operation.operand(0).unwrap().value().unwrap(), source);
+                let operation = result.operation()?;
+                if operation.name().as_str() == Ok("stablehlo.optimization_barrier") {
+                    assert_eq!(operation.operand(0)?.value()?, source);
+                    // The checked cast above has already been asserted to set the assertion token.
                     assert_eq!(
-                        operation.operand(1).unwrap().value().unwrap(),
-                        lowering_context.effect_tokens().ordered_assertion().unwrap()
+                        operation.operand(1)?.value()?,
+                        lowering_context.effect_tokens().ordered_assertion().unwrap(),
                     );
                     found = true;
                     break;
                 }
+                // Operand indices below the operand count are valid, and the closure cannot propagate errors.
                 pending.extend(
                     (0..operation.operand_count()).map(|index| operation.operand(index).unwrap().value().unwrap()),
                 );
@@ -1843,23 +2052,27 @@ mod tests {
         assert!(found, "{block}");
         // A later print of the converted value consumes the barrier-dependent result. An unrelated print keeps
         // its independent I/O token chain, as tested in the assertion module.
-        let printed = PrintOperation::<ArrayType>::new("cast result")
-            .lower(&mut lowering_context, &[guarded], std::slice::from_ref(&exact), std::slice::from_ref(&exact))
-            .unwrap();
+        let printed = PrintOperation::<ArrayType>::new("cast result").lower(
+            &mut lowering_context,
+            &[guarded],
+            std::slice::from_ref(&exact),
+            std::slice::from_ref(&exact),
+        )?;
         assert_eq!(printed, vec![guarded]);
+        // The print above sets the ordered I/O token to the result of its custom call.
         let print = lowering_context
             .effect_tokens()
             .get(EffectClass::OrderedIo)
             .unwrap()
             .cast::<OperationResultRef>()
             .unwrap()
-            .operation()
-            .unwrap();
-        assert_eq!(print.operand(0).unwrap().value().unwrap(), guarded);
+            .operation()?;
+        assert_eq!(print.operand(0)?.value()?, guarded);
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_token_ordering() {
+    fn test_cast_operation_lower_checked_token_ordering() -> Result<(), Error> {
         // Binding normalizes a proven cast to an unchecked one, so a checked cast whose relationship the actual types
         // prove only arises when staged directly through a program builder. It emits no check of its own but is still
         // ordered after preceding assertions, because its dependency barrier consumes the token of the preceding
@@ -1912,51 +2125,49 @@ mod tests {
             let mut builder = ProgramBuilder::new();
             let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean));
             let input = builder.add_input(input_type.clone());
-            builder
-                .add_instruction(AssertOperation::<ArrayType>::new("precondition"), Vec::new(), vec![predicate], None)
-                .unwrap();
-            let output = builder
-                .add_instruction(
-                    constructor(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                    Vec::new(),
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap();
+            builder.add_instruction(
+                AssertOperation::<ArrayType>::new("precondition"),
+                Vec::new(),
+                vec![predicate],
+                None,
+            )?;
+            let output = builder.add_instruction(
+                constructor(output_type.clone(), vec![input_type.clone()])?,
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                vec![output],
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )?;
             let program = unproject_plain_program(program);
-            assert_eq!(
-                program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap(),
-                expected
-            );
+            assert_eq!(program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?, expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_region_checks() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_checked_region_checks() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
-        let body = |index, checked| {
+        let body = |index, checked| -> Result<_, Error> {
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             if index {
                 builder.add_input(ArrayType::scalar(DataType::I64).into());
             }
             let value = builder.add_input(symbolic.clone());
             if checked {
-                builder
-                    .add_instruction(
-                        CastOperation::<Type>::checked(
-                            ArrayType::new_static(DataType::F64, [2]).into(),
-                            vec![symbolic.clone()],
-                        )
-                        .unwrap(),
-                        vec![],
-                        vec![value],
-                        None,
-                    )
-                    .unwrap();
+                builder.add_instruction(
+                    CastOperation::<Type>::checked(
+                        ArrayType::new_static(DataType::F64, [2]).into(),
+                        vec![symbolic.clone()],
+                    )?,
+                    vec![],
+                    vec![value],
+                    None,
+                )?;
             }
             builder
                 .build::<Vec<Constant>, Vec<Constant>>(
@@ -1964,7 +2175,7 @@ mod tests {
                     vec![Placeholder; if index { 2 } else { 1 }],
                     vec![Placeholder],
                 )
-                .unwrap()
+                .map_err(Error::from)
         };
         let client = execution_client();
         // Exercise repeated calls, selected and unselected branches, zero-trip loops, a rolled scan and a fully
@@ -1976,70 +2187,61 @@ mod tests {
                 }
                 let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
                 let input = builder.add_input(symbolic.clone());
-                let region = builder.import_program(body(wrapper >= 3, true));
+                let region = builder.import_program(body(wrapper >= 3, true)?);
                 let output = match wrapper {
                     0 => {
                         for _ in 0..2 {
-                            builder
-                                .add_instruction(
-                                    Operation::Call(CallOperation::new(0)),
-                                    vec![region],
-                                    vec![input],
-                                    None,
-                                )
-                                .unwrap();
+                            builder.add_instruction(
+                                Operation::Call(CallOperation::new(0)),
+                                vec![region],
+                                vec![input],
+                                None,
+                            )?;
                         }
                         input
                     }
                     1 => {
-                        let other = builder.import_program(body(false, false));
+                        let other = builder.import_program(body(false, false)?);
                         let predicate = builder.add_constant(Constant::Boolean(entered));
-                        builder
-                            .add_instruction(
-                                Operation::Condition(ConditionOperation::new()),
-                                vec![region, other],
-                                vec![predicate, input],
-                                None,
-                            )
-                            .unwrap()[0]
+                        builder.add_instruction(
+                            Operation::Condition(ConditionOperation::new()),
+                            vec![region, other],
+                            vec![predicate, input],
+                            None,
+                        )?[0]
                     }
                     2 => {
                         let mut condition = ArrayIrProgramBuilder::<Constant, Operation>::new();
                         condition.add_input(symbolic.clone());
                         let predicate = condition.add_constant(Constant::Boolean(entered));
-                        let condition = condition
-                            .build::<Vec<Constant>, Vec<Constant>>(
-                                vec![predicate],
-                                vec![Placeholder],
-                                vec![Placeholder],
-                            )
-                            .unwrap();
+                        let condition = condition.build::<Vec<Constant>, Vec<Constant>>(
+                            vec![predicate],
+                            vec![Placeholder],
+                            vec![Placeholder],
+                        )?;
                         let condition = builder.import_program(condition);
-                        builder
-                            .add_instruction(
-                                Operation::While(WhileOperation::new().with_iteration_bound(1).unwrap()),
-                                vec![condition, region],
-                                vec![input],
-                                None,
-                            )
-                            .unwrap()[0]
-                    }
-                    _ => builder
-                        .add_instruction(
-                            Operation::Scan(
-                                ScanOperation::new(1, Dimension::Static(if entered { 2 } else { 0 }))
-                                    .with_unroll(if wrapper == 4 { 3 } else { 1 })
-                                    .unwrap(),
-                            ),
-                            vec![region],
+                        builder.add_instruction(
+                            Operation::While(WhileOperation::new().with_iteration_bound(1)?),
+                            vec![condition, region],
                             vec![input],
                             None,
-                        )
-                        .unwrap()[0],
+                        )?[0]
+                    }
+                    _ => builder.add_instruction(
+                        Operation::Scan(
+                            ScanOperation::new(1, Dimension::Static(if entered { 2 } else { 0 }))
+                                .with_unroll(if wrapper == 4 { 3 } else { 1 })?,
+                        ),
+                        vec![region],
+                        vec![input],
+                        None,
+                    )?[0],
                 };
-                let program = builder
-                    .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                    .unwrap();
+                let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )?;
                 for extent in [2, 3] {
                     let result = execute_mixed_program(
                         client,
@@ -2056,7 +2258,7 @@ mod tests {
                         );
                     } else {
                         assert_eq!(
-                            result.unwrap(),
+                            result?,
                             vec![
                                 MixedValue::Array(
                                     (1..=extent).map(|value| value as f64).collect(),
@@ -2070,14 +2272,15 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_in_shard_map() {
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Manual).unwrap()]).unwrap();
+    fn test_cast_operation_lower_checked_in_shard_map() -> Result<(), Error> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Manual)?])?;
         let sharding = Sharding::replicated(mesh.clone(), 0);
         let scalar = ArrayType::scalar(DataType::F64);
-        let extent = DimensionType::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let extent = DimensionType::new("extent", DimensionBounds::positive(Some(8))?);
         let (_, program) = DomainTracingContext::<Session>::trace_with_context_and_named_axes(
             |context, inputs: Vec<Tracer>| {
                 let inputs = inputs
@@ -2102,11 +2305,10 @@ mod tests {
             },
             vec![Type::Array(scalar)],
             Vec::new(),
-        )
-        .unwrap();
+        )?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[])?,
             vec![MixedValue::Array(vec![2.0], vec![])],
         );
         let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![3.0], vec![])], &[])
@@ -2116,32 +2318,29 @@ mod tests {
             error,
             "assertion failed: input dimension `extent` must have the declared extent in `cast`; expected=2, actual=3",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_refined_representation() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_checked_refined_representation() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let declared = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()]));
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit)?])?;
         let input = declared
             .clone()
-            .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
-        let output = ArrayType::new_static(DataType::F64, [2]).with_sharding(Sharding::replicated(mesh, 1)).unwrap();
+            .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?)?;
+        let output = ArrayType::new_static(DataType::F64, [2]).with_sharding(Sharding::replicated(mesh, 1))?;
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let value = builder.add_input(input.clone().into());
-        let result = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(output.clone().into(), vec![declared.clone().into()]).unwrap(),
-                vec![],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let jvp = program.jvp().unwrap();
+        let result = builder.add_instruction(
+            CastOperation::<Type>::checked(output.clone().into(), vec![declared.clone().into()])?,
+            vec![],
+            vec![value],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder], vec![Placeholder])?;
+        let jvp = program.jvp()?;
         assert_eq!(
             jvp.to_string(),
             formatdoc! {"
@@ -2165,7 +2364,7 @@ mod tests {
         let primal = MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4]);
         let tangent = MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4]);
         assert_eq!(
-            execute_mixed_program(client, &jvp, &[primal, tangent], &[2, 2]).unwrap(),
+            execute_mixed_program(client, &jvp, &[primal, tangent], &[2, 2])?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0], vec![2])],
         );
         let wrong = MixedValue::Array(vec![1.0, 2.0, 3.0, 0.0], vec![4]);
@@ -2175,7 +2374,7 @@ mod tests {
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
         );
 
-        let pullback = program.linearize().unwrap().tangent().transpose_with_respect_to(&[0], &[]).unwrap();
+        let pullback = program.linearize()?.tangent().transpose_with_respect_to(&[0], &[])?;
         assert_eq!(
             pullback.to_string(),
             formatdoc! {"
@@ -2192,16 +2391,16 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![5.0, 6.0], vec![2]), MixedValue::Dimension(2)],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![5.0, 6.0], vec![2]), MixedValue::Dimension(2)],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_bounded_dynamic_values() {
+    fn test_cast_operation_lower_bounded_dynamic_values() -> Result<(), Error> {
         // An entry guard returns its inputs narrowed behind its check, so that computations consume static values.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
         let exact: Type = ArrayType::new_static(DataType::F64, [2]).into();
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
@@ -2213,17 +2412,15 @@ mod tests {
                 Vec::new(),
                 vec![first, second],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let sum = builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), narrowed, None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let sum = builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), narrowed, None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])?;
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2]).unwrap(),
+            execute_mixed_program(client, &program, &inputs, &[2])?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2])],
         );
         let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
@@ -2236,7 +2433,7 @@ mod tests {
         // its guarded primal with a `cast` that the guarded primal witnesses. The bounded dynamic tangent is narrowed
         // to the static extent, which slices its physical buffer, and its cast is also witnessed by the extent `n` read
         // from the primal input, which the pullback needs to restore that extent.
-        let jvp = program.jvp().unwrap();
+        let jvp = program.jvp()?;
         assert_eq!(
             jvp.to_string(),
             indoc! {"
@@ -2257,14 +2454,13 @@ mod tests {
                 &jvp,
                 &[inputs[0].clone(), inputs[1].clone(), tangents[0].clone(), tangents[1].clone()],
                 &[2, 2],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Array(vec![11.0, 21.0], vec![2])],
         );
 
         // The pullback widens the static cotangent back to the bounded dynamic input with a `cast` that the residual
         // extent `n` witnesses, which pads its physical buffer and restores the logical extent.
-        let pullback = program.linearize().unwrap().tangent().transpose_with_respect_to(&[0, 1], &[]).unwrap();
+        let pullback = program.linearize()?.tangent().transpose_with_respect_to(&[0, 1], &[])?;
         assert_eq!(
             pullback.to_string(),
             indoc! {"
@@ -2278,19 +2474,19 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![
                 MixedValue::Array(vec![1.0, 2.0], vec![2]),
                 MixedValue::Array(vec![1.0, 2.0], vec![2]),
                 MixedValue::Dimension(2),
             ],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_guarded() {
-        let bounds = DimensionBounds::non_negative(Some(5)).unwrap();
+    fn test_cast_operation_lower_guarded() -> Result<(), Error> {
+        let bounds = DimensionBounds::non_negative(Some(5))?;
         let [a, b, p] = ["a", "b", "p"].map(|name| DimensionType::new(name, bounds));
         // A declared physical layout disappears when batching inserts an axis. The guard and cast must validate
         // the source declaration before lifting instead of requiring that layout on reconstructed per-item types.
@@ -2299,30 +2495,30 @@ mod tests {
         let relation = ArrayType::new(DataType::F64, Shape::new(vec![p.simplified_dimension(); 2]));
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array.clone().into());
-        let input = builder
-            .add_instruction(
-                GuardOperation::new("square", vec![relation.clone()])
-                    .with_retained_identities(vec![a.to_variable(), b.to_variable()]),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
+        let input = builder.add_instruction(
+            GuardOperation::new("square", vec![relation.clone()])
+                .with_retained_identities(vec![a.to_variable(), b.to_variable()]),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
         // Exercise the homogeneous array rule inside the array IR program, including empty dense shapes.
-        let output = builder
-            .add_instruction(CastOperation::checked(array.clone(), vec![array]).unwrap(), Vec::new(), vec![input], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(array.clone(), vec![array])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2]).unwrap(),
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2]), MixedValue::Dimension(2), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 0]).unwrap(),
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 0])?,
             vec![MixedValue::Array(Vec::new(), vec![0, 0]), MixedValue::Dimension(0), MixedValue::Dimension(0)],
         );
         let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3])
@@ -2344,7 +2540,7 @@ mod tests {
         // tangent, which has no explicit layout because a tangent does not have to be stored like its primal. Both
         // sides of the tangent cast carry `a` and `b`, so it needs no identity witness, but it depends on the guarded
         // primal output so that it stays behind the check.
-        let differentiated = program.jvp().unwrap();
+        let differentiated = program.jvp()?;
         assert_eq!(
             differentiated.to_string(),
             indoc! {"
@@ -2356,7 +2552,7 @@ mod tests {
         );
         let inputs = [input.clone(), input];
         assert_eq!(
-            execute_mixed_program(client, &differentiated, &inputs, &[2, 2, 2, 2]).unwrap(),
+            execute_mixed_program(client, &differentiated, &inputs, &[2, 2, 2, 2])?,
             vec![
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
@@ -2376,17 +2572,16 @@ mod tests {
         // agree, including when the mapped extent is zero and there are no elements to inspect.
         let batched = program
             .batched_with_threaded_extent(
-                DimensionType::new("batch", DimensionBounds::non_negative(Some(4)).unwrap()),
+                DimensionType::new("batch", DimensionBounds::non_negative(Some(4))?),
                 ShardingDimension::replicated(),
                 &[BatchAxis::new(0)],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts()
             .0;
         let inputs = [MixedValue::Dimension(2), MixedValue::Array(vec![1f64; 48], vec![3, 4, 4])];
         assert_eq!(
-            execute_mixed_program(client, &batched, &inputs, &[2, 2, 2]).unwrap(),
+            execute_mixed_program(client, &batched, &inputs, &[2, 2, 2])?,
             vec![
                 MixedValue::Dimension(2),
                 MixedValue::Array(vec![1f64; 8], vec![2, 2, 2]),
@@ -2406,42 +2601,40 @@ mod tests {
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_guarded_discarded_output() {
-        let bounds = DimensionBounds::non_negative(Some(5)).unwrap();
+    fn test_cast_operation_lower_guarded_discarded_output() -> Result<(), Error> {
+        let bounds = DimensionBounds::non_negative(Some(5))?;
         let [a, b, p] = ["a", "b", "p"].map(|name| DimensionType::new(name, bounds));
         let array = ArrayType::new(DataType::F64, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]));
         let relation = ArrayType::new(DataType::F64, Shape::new(vec![p.simplified_dimension(); 2]));
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array.clone().into());
-        let input = builder
-            .add_instruction(
-                GuardOperation::new("square", vec![relation.clone()])
-                    .with_retained_identities(vec![a.to_variable(), b.to_variable()]),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        builder
-            .add_instruction(CastOperation::checked(array.clone(), vec![array]).unwrap(), Vec::new(), vec![input], None)
-            .unwrap();
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
+        let input = builder.add_instruction(
+            GuardOperation::new("square", vec![relation.clone()])
+                .with_retained_identities(vec![a.to_variable(), b.to_variable()]),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        builder.add_instruction(CastOperation::checked(array.clone(), vec![array])?, Vec::new(), vec![input], None)?;
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?;
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
-        assert_eq!(execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2]).unwrap(), Vec::new(),);
+        assert_eq!(execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?, Vec::new());
         let error = execute_mixed_program(client, &program, &[input], &[2, 3]).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_omits_proven_relationship_checks() {
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+    fn test_cast_operation_lower_omits_proven_relationship_checks() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(5))?;
         let [a, b] = ["a", "b"].map(|name| DimensionType::new(name, bounds));
         let input_type =
             ArrayType::new(DataType::F32, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]));
@@ -2449,21 +2642,22 @@ mod tests {
         let mut builder = ProgramBuilder::new();
         let value = builder.add_input(input_type.clone());
         // Keep an explicitly checked primitive to exercise backend proof, independently of public normalization.
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(output_type, vec![input_type.clone()]).unwrap(),
-                vec![],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(output_type, vec![input_type.clone()])?,
+            vec![],
+            vec![value],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type))
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -2507,19 +2701,19 @@ mod tests {
         let actual = ArrayType::new(DataType::F32, Shape::new(vec![a.simplified_dimension(), Dimension::Static(3)]));
         let mut builder = ProgramBuilder::new();
         let value = builder.add_input(actual);
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(declared.clone(), vec![declared]).unwrap(),
-                vec![],
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(declared.clone(), vec![declared])?,
+            vec![],
+            vec![value],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         // The stored signature with a repeated identity proves itself, but actual [a, 3] still needs a == 3. The source
         // and output declarations repeat both observations, and that one real comparison must not emit duplicate
         // callbacks.
@@ -2569,24 +2763,24 @@ mod tests {
             "},
         );
 
-        let fixed = DimensionType::new("fixed", DimensionBounds::new(2, Some(3)).unwrap());
+        let fixed = DimensionType::new("fixed", DimensionBounds::new(2, Some(3))?);
         let source =
             ArrayType::new(DataType::F32, Shape::new(vec![fixed.dimension().clone(), b.simplified_dimension()]));
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(source.clone());
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(ArrayType::new_static(DataType::F32, [2, 3]), vec![source]).unwrap(),
-                vec![],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(ArrayType::new_static(DataType::F32, [2, 3]), vec![source])?,
+            vec![],
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2628,14 +2822,15 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![b.simplified_dimension(), a.simplified_dimension()]));
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(source.clone());
-        let output = builder
-            .add_instruction(CastOperation::checked(target, vec![source]).unwrap(), vec![], vec![input], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output =
+            builder.add_instruction(CastOperation::checked(target, vec![source])?, vec![], vec![input], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         // Swapping axes states a == b twice, but requires just one runtime comparison.
         assert_eq!(
             module,
@@ -2673,11 +2868,12 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_omits_proven_witness_checks() {
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+    fn test_cast_operation_lower_omits_proven_witness_checks() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(5))?;
         let [a, b] = ["a", "b"].map(|name| DimensionType::new(name, bounds));
         let input_type =
             ArrayType::new(DataType::F32, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]));
@@ -2686,17 +2882,17 @@ mod tests {
         let mut builder = ProgramBuilder::new();
         let value = builder.add_input(input_type.clone());
         let witness = builder.add_input(input_type.clone());
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(output_type, vec![input_type.clone(), input_type]).unwrap(),
-                Vec::new(),
-                vec![value, witness],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(output_type, vec![input_type.clone(), input_type])?,
+            Vec::new(),
+            vec![value, witness],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder; 2],
+            vec![Placeholder],
+        )?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -2705,7 +2901,7 @@ mod tests {
                 in (%2)"},
         );
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         // Only b == 2 is conditional. Both input arrays already carry the same a and b identities.
         assert_eq!(
             module,
@@ -2754,26 +2950,27 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_repeated_static_check() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_repeated_static_check() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(); 2]));
         let output_type = ArrayType::new_static(DataType::F64, [2, 2]);
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type.clone());
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(output_type.clone(), vec![input_type]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::checked(output_type.clone(), vec![input_type])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -2782,7 +2979,7 @@ mod tests {
                 in (%1)"},
         );
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2820,7 +3017,7 @@ mod tests {
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2]).unwrap(),
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2])],
         );
         let error = execute_mixed_program(client, &program, &[input], &[3, 3]).unwrap_err().to_string();
@@ -2828,11 +3025,12 @@ mod tests {
             error,
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_dimension_witness_checks() {
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+    fn test_cast_operation_lower_dimension_witness_checks() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(5))?;
         let [a, b, c] = ["a", "b", "c"].map(|name| DimensionType::new(name, bounds));
         let input_type =
             ArrayType::new(DataType::F64, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]));
@@ -2945,38 +3143,32 @@ mod tests {
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             let witness = builder.add_input(witness_type.clone().into());
             let value = builder.add_input(input_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    CastOperation::<Type>::checked(
-                        output_type.clone().into(),
-                        vec![input_type.clone().into(), b.clone().into()],
-                    )
-                    .unwrap(),
-                    Vec::new(),
-                    vec![value, witness],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap();
+            let output = builder.add_instruction(
+                CastOperation::<Type>::checked(
+                    output_type.clone().into(),
+                    vec![input_type.clone().into(), b.clone().into()],
+                )?,
+                Vec::new(),
+                vec![value, witness],
+                None,
+            )?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
             let expected = formatdoc! {"
             lambda %0:{witness_type}, %1:f64[a, b] .
             let %2:f64[a, 2] = cast [type=f64[a, 2], inputs=[f64[a, b], dimension<b ∈ [1, 5)>], checked=true] %1 %0
             in (%2)"};
             assert_eq!(program.to_string(), expected);
-            let module = program
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .with_input_types(&vec![ArrayType::scalar(DataType::I64), input_type.clone()])
-                        .with_output_types(&vec![output_type.clone()]),
-                )
-                .unwrap();
+            let module = program.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .with_input_types(&vec![ArrayType::scalar(DataType::I64), input_type.clone()])
+                    .with_output_types(&vec![output_type.clone()]),
+            )?;
             assert_eq!(module, expected_module);
             let input = MixedValue::Array(vec![1.0; 16], vec![4, 4]);
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Dimension(2), input.clone()], &[2, 2]).unwrap(),
+                execute_mixed_program(client, &program, &[MixedValue::Dimension(2), input.clone()], &[2, 2])?,
                 vec![MixedValue::Array(vec![1.0; 4], vec![2, 2]), MixedValue::Dimension(2)],
             );
             if witness_type != b {
@@ -2989,32 +3181,30 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_ambient_identities() {
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+    fn test_cast_operation_lower_checked_ambient_identities() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(5))?;
         let [a, b] = ["a", "b"].map(|name| DimensionType::new(name, bounds));
         let array = ArrayType::new(DataType::F64, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]));
         let swapped =
             ArrayType::new(DataType::F64, Shape::new(vec![b.simplified_dimension(), a.simplified_dimension()]));
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(swapped.into(), vec![array.clone().into()]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(swapped.into(), vec![array.clone().into()])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2]).unwrap(),
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2]), MixedValue::Dimension(2), MixedValue::Dimension(2)],
         );
         let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3])
@@ -3024,7 +3214,7 @@ mod tests {
 
         // The primal of a differentiated cast retains that same source declaration. Tangent casts reverse neither
         // the ambient assignments nor their dependence on the checked primal output.
-        let differentiated = program.jvp().unwrap();
+        let differentiated = program.jvp()?;
         assert_eq!(
             differentiated.to_string(),
             indoc! {"
@@ -3034,7 +3224,7 @@ mod tests {
                 in (%2, %3)"},
         );
         assert_eq!(
-            execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 2, 2, 2]).unwrap(),
+            execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 2, 2, 2])?,
             vec![
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
@@ -3052,26 +3242,24 @@ mod tests {
         // Keeping the original source and output types accepts rectangular shapes.
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let value = builder.add_input(array.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(array.clone().into(), vec![array.into()]).unwrap(),
-                Vec::new(),
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(array.clone().into(), vec![array.into()])?,
+            Vec::new(),
+            vec![value],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            execute_mixed_program(client, &program, &[input], &[2, 3]).unwrap(),
+            execute_mixed_program(client, &program, &[input], &[2, 3])?,
             vec![MixedValue::Array(vec![1f64; 6], vec![2, 3]), MixedValue::Dimension(2), MixedValue::Dimension(3)],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_mixed_dimensions() {
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+    fn test_cast_operation_lower_checked_mixed_dimensions() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(5))?;
         let [a, b] = ["a", "b"].map(|name| DimensionType::new(name, bounds));
         let input_type =
             ArrayType::new(DataType::F64, Shape::new(vec![b.simplified_dimension(), Dimension::Static(3)]));
@@ -3081,22 +3269,18 @@ mod tests {
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(input_type.clone().into());
         let witness = builder.add_input(witness_type.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(output_type.into(), vec![input_type.into(), witness_type.into()])
-                    .unwrap(),
-                Vec::new(),
-                vec![input, witness],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(output_type.into(), vec![input_type.into(), witness_type.into()])?,
+            Vec::new(),
+            vec![input, witness],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1f64; 12], vec![4, 3]), MixedValue::Array(vec![1f64; 4], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[3, 3]).unwrap(),
+            execute_mixed_program(client, &program, &inputs, &[3, 3])?,
             vec![MixedValue::Array(vec![1f64; 9], vec![3, 3]), MixedValue::Dimension(3)],
         );
         let error = execute_mixed_program(client, &program, &inputs, &[4, 3]).unwrap_err().to_string();
@@ -3111,7 +3295,7 @@ mod tests {
         // primal input, and by the extent of `a`, which it introduces, read from the checked primal output, so that
         // the tangent also stays behind the primal check.
         assert_eq!(
-            program.jvp().unwrap().to_string(),
+            program.jvp()?.to_string(),
             indoc! {"
                 lambda %0:f64[b, 3], %1:f64[a], %2:f64[b, 3], %3:f64[a] .
                 let %4:f64[3, a] = cast [type=f64[3, a], inputs=[f64[b, 3], f64[a]], checked=true] %0 %1
@@ -3123,13 +3307,14 @@ mod tests {
                     ] %2 %5 %6
                 in (%4, %7)"},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_static_witnesses() {
+    fn test_cast_operation_lower_checked_static_witnesses() -> Result<(), Error> {
         // A static witness establishes ambient b = 3 before type inference compares the source and target dimensions.
         // The symbolic input still needs its runtime check, before conversion slices its physical bound to 3.
-        let bounds = DimensionBounds::positive(Some(5)).unwrap();
+        let bounds = DimensionBounds::positive(Some(5))?;
         let b = DimensionType::new("b", bounds);
         let input_type =
             ArrayType::new(DataType::F64, Shape::new(vec![b.simplified_dimension(), Dimension::Static(3)]));
@@ -3138,22 +3323,15 @@ mod tests {
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(input_type.clone().into());
         let witness = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(
-                    output_type.into(),
-                    vec![input_type.clone().into(), witness_type.into()],
-                )
-                .unwrap(),
-                Vec::new(),
-                vec![input, witness],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(output_type.into(), vec![input_type.clone().into(), witness_type.into()])?,
+            Vec::new(),
+            vec![input, witness],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3186,7 +3364,7 @@ mod tests {
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1f64; 12], vec![4, 3]), MixedValue::Array(vec![1f64; 3], vec![3])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[3]).unwrap(),
+            execute_mixed_program(client, &program, &inputs, &[3])?,
             vec![MixedValue::Array(vec![1f64; 9], vec![3, 3])],
         );
         let error = execute_mixed_program(client, &program, &inputs, &[4]).unwrap_err().to_string();
@@ -3194,34 +3372,33 @@ mod tests {
             error,
             "assertion failed: input dimension `b` must have the declared extent in `cast`; expected=3, actual=4",
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_output_layout_dynamic() {
+    fn test_cast_operation_lower_output_layout_dynamic() -> Result<(), Error> {
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5)), 3.into()]));
         let output_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
         for constructor in [CastOperation::checked, CastOperation::unchecked] {
             let mut builder = ProgramBuilder::new();
             let input = builder.add_input(input_type.clone());
-            let output = builder
-                .add_instruction(
-                    constructor(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                    vec![],
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap();
+            let output = builder.add_instruction(
+                constructor(output_type.clone(), vec![input_type.clone()])?,
+                vec![],
+                vec![input],
+                None,
+            )?[0];
+            let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                vec![output],
+                vec![Placeholder],
+                vec![Placeholder],
+            )?;
             let program = unproject_plain_program(program);
             assert_eq!(
-                program
-                    .to_rendered_mlir(
-                        "main",
-                        &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type)
-                    )
-                    .unwrap(),
+                program.to_rendered_mlir(
+                    "main",
+                    &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type)
+                )?,
                 indoc! {"
                     module {
                       func.func @main(%arg0: tensor<4x3xf64>, %arg1: tensor<i32>) -> (tensor<?x3xf64, \
@@ -3252,44 +3429,39 @@ mod tests {
                     if reason == "non-row-major bounded-dynamic output layout `tiled{0,1}`",
             ));
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_widening_with_output_layout() {
+    fn test_cast_operation_lower_widening_with_output_layout() -> Result<(), Error> {
         // Widening a static axis to a bounded dynamic one pads the physical buffer to the bound, and the requested
         // layout constrains that whole physical buffer before the runtime extent is restored on the constrained value.
         // A second cast drops the layout again so that the executable boundary stays row-major.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let exact = ArrayType::new_static(DataType::F64, [2, 3]);
         let symbolic = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), Dimension::Static(3)]));
         let laid_out = symbolic.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(exact.clone().into());
         let witness = builder.add_input(symbolic.clone().into());
-        let widened = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(
-                    laid_out.clone().into(),
-                    vec![exact.clone().into(), symbolic.clone().into()],
-                )
-                .unwrap(),
-                Vec::new(),
-                vec![input, witness],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::unchecked(symbolic.clone().into(), vec![laid_out.into()]).unwrap(),
-                Vec::new(),
-                vec![widened],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let widened = builder.add_instruction(
+            CastOperation::<Type>::checked(
+                laid_out.clone().into(),
+                vec![exact.clone().into(), symbolic.clone().into()],
+            )?,
+            Vec::new(),
+            vec![input, witness],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            CastOperation::<Type>::unchecked(symbolic.clone().into(), vec![laid_out.into()])?,
+            Vec::new(),
+            vec![widened],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3341,15 +3513,16 @@ mod tests {
             MixedValue::Array(vec![0.0; 12], vec![4, 3]),
         ];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2]).unwrap(),
+            execute_mixed_program(client, &program, &inputs, &[2])?,
             vec![MixedValue::Array((1..=6).map(f64::from).collect(), vec![2, 3]), MixedValue::Dimension(2)],
         );
         let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
         assert_eq!(error, "assertion failed: input dimension `n` must have one extent in `cast`; expected=2, actual=3");
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_layout_after_bound_change() {
+    fn test_cast_operation_lower_layout_after_bound_change() -> Result<(), Error> {
         const TARGET: &str = "ryft.test.physical_f64_copy";
         static REGISTRATION: OnceLock<Result<(), ryft_pjrt::Error>> = OnceLock::new();
 
@@ -3393,9 +3566,8 @@ mod tests {
                     FfiHandlerTraits::NONE,
                 )
             })
-            .clone()
-            .unwrap();
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+            .clone()?;
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let source = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), Dimension::Static(3)]));
         let laid_out = source.clone().with_layout(layout.clone());
@@ -3403,34 +3575,27 @@ mod tests {
         let copied = ArrayType::new_static(DataType::F64, [6]);
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(source.clone().into());
-        let value = builder
-            .add_instruction(
-                CastOperation::<Type>::unchecked(laid_out.clone().into(), vec![source.clone().into()]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let value = builder
-            .add_instruction(
-                CastOperation::<Type>::unchecked(narrowed.into(), vec![laid_out.into()]).unwrap(),
-                Vec::new(),
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(
-                CustomCallOperation::new(TARGET, vec![copied.clone()]).with_input_layouts([Some(layout)]),
-                Vec::new(),
-                vec![value],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let value = builder.add_instruction(
+            CastOperation::<Type>::unchecked(laid_out.clone().into(), vec![source.clone().into()])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let value = builder.add_instruction(
+            CastOperation::<Type>::unchecked(narrowed.into(), vec![laid_out.into()])?,
+            Vec::new(),
+            vec![value],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            CustomCallOperation::new(TARGET, vec![copied.clone()]).with_input_layouts([Some(layout)]),
+            Vec::new(),
+            vec![value],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3466,15 +3631,15 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], vec![4, 3])],
                 &[2],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], vec![6])],
         );
+        Ok(())
     }
 
     #[test]
     #[allow(deprecated)] // Inspect physical output storage independently of the lowered IR.
-    fn test_cast_operation_lower_layouts_in_shard_map() {
+    fn test_cast_operation_lower_layouts_in_shard_map() -> Result<(), Error> {
         let mesh = test_manual_mesh("x", 1);
         let sharding = Sharding::replicated(mesh.clone(), 2);
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
@@ -3489,8 +3654,7 @@ mod tests {
             sharding.clone(),
             sharding,
             ShardMapOptions::new(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -3514,21 +3678,20 @@ mod tests {
             "},
         );
         let client = execution_client();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(1)))
-            .unwrap();
-        let device = client.addressable_devices().unwrap().remove(0);
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(1)),
+        )?;
+        let device = client.addressable_devices()?.remove(0);
         let values = vec![1f32, 2., 3., 4., 5., 6.];
-        let buffer = client
-            .buffer(
-                values_to_bytes(&values).as_slice(),
-                BufferType::F32,
-                [2, 3],
-                None,
-                device,
-                Some(layout.to_pjrt().unwrap()),
-            )
-            .unwrap();
+        let buffer = client.buffer(
+            values_to_bytes(&values).as_slice(),
+            BufferType::F32,
+            [2, 3],
+            None,
+            device,
+            Some(layout.to_pjrt()?),
+        )?;
         let inputs = vec![ExecutionInput { buffer: Arc::new(buffer), donatable: false }];
         let outputs = executable
             .execute(
@@ -3540,58 +3703,50 @@ mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         let output = &outputs[0].outputs[0];
-        assert_eq!(output.layout().unwrap(), layout.to_pjrt().unwrap(),);
-        let bytes = output.copy_to_host(Some(ryft_pjrt::Layout::dense_major_to_minor(2))).unwrap().r#await().unwrap();
+        assert_eq!(output.layout()?, layout.to_pjrt()?);
+        let bytes = output.copy_to_host(Some(ryft_pjrt::Layout::dense_major_to_minor(2)))?.r#await()?;
         assert_eq!(values_from_bytes::<f32>(&bytes), values);
+        Ok(())
     }
 
     #[test]
     #[allow(deprecated)] // Inspect the actual buffer, independently of the declared array type.
-    fn test_cast_operation_lower_preserves_layouts() {
+    fn test_cast_operation_lower_preserves_layouts() -> Result<(), Error> {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let actual_type = ArrayType::new_static(DataType::F64, [2, 3]);
         let values = vec![1f64, 2., 3., 4., 5., 6.];
         let input =
-            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values_to_bytes(&values))
-                .unwrap();
+            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values_to_bytes(&values))?;
         let target = input.r#type().into_owned().with_layout(layout.clone());
         let consumer = crate::compile::<_, ArrayType, ArrayType>(
             |input| input.clone() + input,
             input.r#type().into_owned(),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
-        for output in [input.cast(target.clone(), &[]).unwrap(), input.cast_unchecked(target, &[]).unwrap()] {
-            assert_eq!(
-                output.addressable_shards().next().unwrap().buffer().unwrap().layout(),
-                Ok(layout.to_pjrt().unwrap())
-            );
+        )?;
+        for output in [input.cast(target.clone(), &[])?, input.cast_unchecked(target, &[])?] {
+            // A single-device array has one addressable shard, whose buffer is local.
+            assert_eq!(output.addressable_shards().next().unwrap().buffer().unwrap().layout(), Ok(layout.to_pjrt()?));
             // The next executable must consume the actual column-major buffer and return dense logical values.
-            let consumed = output.cast(input.r#type().into_owned(), &[]).unwrap();
+            let consumed = output.cast(input.r#type().into_owned(), &[])?;
             assert_eq!(read_first_shard::<f64>(client, &consumed), values);
-            assert_eq!(output.copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+            assert_eq!(output.copy_to_host()?.elements::<f64>()?, values);
             let destination_mesh = domain_mesh(client, "destination", 1);
-            let moved = output
-                .to_placement(
-                    &session,
-                    Placement::new(
-                        destination_mesh.clone(),
-                        Sharding::replicated(destination_mesh.logical_mesh().clone(), 2),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
+            let moved = output.to_placement(
+                &session,
+                Placement::new(
+                    destination_mesh.clone(),
+                    Sharding::replicated(destination_mesh.logical_mesh().clone(), 2),
+                )?,
+            )?;
             assert_eq!(moved.layout(), Some(&layout));
-            assert_eq!(moved.copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+            assert_eq!(moved.copy_to_host()?.elements::<f64>()?, values);
             // A raw buffer may have a known physical layout even when its logical type leaves that field open.
             let opaque = Array::from_addressable_buffers(
                 &session,
@@ -3599,103 +3754,93 @@ mod tests {
                 mesh.clone(),
                 None,
                 vec![
+                    // A single-device array has one addressable shard, whose buffer is local.
                     output
                         .addressable_shards()
                         .next()
                         .unwrap()
                         .buffer()
                         .unwrap()
-                        .copy_to_device(client.addressable_devices().unwrap().remove(0))
-                        .unwrap(),
+                        .copy_to_device(client.addressable_devices()?.remove(0))?,
                 ],
-            )
-            .unwrap();
-            let doubled = consumer.executable().execute(&session, opaque).unwrap();
+            )?;
+            let doubled = consumer.executable().execute(&session, opaque)?;
             assert_eq!(read_first_shard::<f64>(client, &doubled), vec![2., 4., 6., 8., 10., 12.]);
-            let doubled = consumer.executable().execute(&session, output).unwrap();
+            let doubled = consumer.executable().execute(&session, output)?;
             assert_eq!(read_first_shard::<f64>(client, &doubled), vec![2., 4., 6., 8., 10., 12.]);
         }
 
         // A tuple mixes an erased zero, a constrained output and an unconstrained output. The dynamic case also
         // appends hidden extent outputs. Check the actual buffers rather than trusting their reconstructed types.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5)).unwrap());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5))?);
         let zero_type = ArrayType::new_static(DataType::Zero, [2, 3]);
-        let zero = Array::from_host_buffer(&session, zero_type.clone(), mesh.clone(), None, []).unwrap();
+        let zero = Array::from_host_buffer(&session, zero_type.clone(), mesh.clone(), None, [])?;
         for source_type in [actual_type, ArrayType::new(DataType::F64, Shape::new(vec![extent.into(), 3.into()]))] {
             for constructor in [CastOperation::<Type>::checked, CastOperation::<Type>::unchecked] {
                 let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
                 let source = builder.add_input(source_type.clone().into());
                 let zero_input = builder.add_input(zero_type.clone().into());
-                let output = builder
-                    .add_instruction(
-                        constructor(
-                            input.r#type().into_owned().with_layout(layout.clone()).into(),
-                            vec![source_type.clone().into()],
-                        )
-                        .unwrap(),
-                        vec![],
-                        vec![source],
-                        None,
-                    )
-                    .unwrap()[0];
-                let program = builder
-                    .build::<Vec<Constant>, Vec<Constant>>(
-                        vec![zero_input, output, source],
-                        vec![Placeholder; 2],
-                        vec![Placeholder; 3],
-                    )
-                    .unwrap();
-                let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+                let output = builder.add_instruction(
+                    constructor(
+                        input.r#type().into_owned().with_layout(layout.clone()).into(),
+                        vec![source_type.clone().into()],
+                    )?,
+                    vec![],
+                    vec![source],
+                    None,
+                )?[0];
+                let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+                    vec![zero_input, output, source],
+                    vec![Placeholder; 2],
+                    vec![Placeholder; 3],
+                )?;
+                let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
                 assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), &[Some(0), None]);
                 assert_eq!(lowered.invocation().boundary_mapping().output_mapping(), &[None, Some(0), Some(1)]);
-                let compiled = session.compile_program(&lowered).unwrap();
-                let outputs = session.execute_program(&compiled, vec![input.clone(), zero.clone()]).unwrap();
+                let compiled = session.compile_program(&lowered)?;
+                let outputs = session.execute_program(&compiled, vec![input.clone(), zero.clone()])?;
                 assert_eq!(outputs[1].shape().as_slice(), &[2, 3]);
                 assert_eq!(outputs[1].layout(), Some(&layout));
+                // A single-device array has one addressable shard, whose buffer is local.
                 assert_eq!(
                     outputs[1].addressable_shards().next().unwrap().buffer().unwrap().layout(),
-                    Ok(layout.to_pjrt().unwrap())
+                    Ok(layout.to_pjrt()?),
                 );
-                assert_eq!(outputs[1].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+                assert_eq!(outputs[1].copy_to_host()?.elements::<f64>()?, values);
                 assert_eq!(read_first_shard::<f64>(client, &outputs[2]), values);
                 assert!(outputs[0].addressable_shards().all(|shard| shard.buffer().is_none()));
             }
         }
+        Ok(())
     }
 
     #[test]
     #[allow(deprecated)] // Verify actual output storage alongside the hidden extent and effect-token ABI.
-    fn test_cast_operation_lower_preserves_dynamic_row_major_layout_with_ordered_io() {
+    fn test_cast_operation_lower_preserves_dynamic_row_major_layout_with_ordered_io() -> Result<(), Error> {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5)).unwrap());
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5))?);
         let source_type = ArrayType::new(DataType::F64, Shape::new(vec![extent.into(), 3.into()]));
         let layout = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(source_type.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(
-                    source_type.clone().with_layout(layout.clone()).into(),
-                    vec![source_type.into()],
-                )
-                .unwrap(),
-                vec![],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(
+                source_type.clone().with_layout(layout.clone()).into(),
+                vec![source_type.into()],
+            )?,
+            vec![],
+            vec![input],
+            None,
+        )?[0];
         let scalar = builder.add_input(ArrayType::scalar(DataType::F64).into());
-        builder
-            .add_instruction(PrintOperation::<ArrayType>::new("layout"), vec![], vec![scalar], None)
-            .unwrap();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        builder.add_instruction(PrintOperation::<ArrayType>::new("layout"), vec![], vec![scalar], None)?;
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
         assert_eq!(lowered.invocation().boundary_mapping().ordered_io_output_index(), Some(2));
-        let compiled = session.compile_program(&lowered).unwrap();
+        let compiled = session.compile_program(&lowered)?;
         for rows in [2, 0] {
             let values = (1..=rows * 3).map(|value| value as f64).collect::<Vec<_>>();
             let input = Array::from_host_buffer(
@@ -3704,68 +3849,59 @@ mod tests {
                 mesh.clone(),
                 None,
                 values_to_bytes(&values),
-            )
-            .unwrap();
+            )?;
             let scalar = Array::from_host_buffer(
                 &session,
                 ArrayType::scalar(DataType::F64),
                 mesh.clone(),
                 None,
                 values_to_bytes(&[1f64]),
-            )
-            .unwrap();
-            let (outputs, prints) =
-                with_captured_prints(|| session.execute_program(&compiled, vec![input, scalar]).unwrap());
+            )?;
+            let (outputs, prints) = with_captured_prints(|| session.execute_program(&compiled, vec![input, scalar]));
+            let outputs = outputs?;
             assert_eq!(outputs[0].shape().as_slice(), &[rows, 3]);
+            // A single-device array has one addressable shard, whose buffer is local.
             assert_eq!(
                 outputs[0].addressable_shards().next().unwrap().buffer().unwrap().layout(),
-                Ok(layout.to_pjrt().unwrap()),
+                Ok(layout.to_pjrt()?),
             );
-            assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+            assert_eq!(outputs[0].copy_to_host()?.elements::<f64>()?, values);
             assert_eq!(prints.len(), 1);
         }
+        Ok(())
     }
 
     #[test]
     #[allow(deprecated)] // Inspect per-device storage in addition to the global type.
-    fn test_cast_operation_lower_preserves_layouts_on_multiple_cpu_devices() {
+    fn test_cast_operation_lower_preserves_layouts_on_multiple_cpu_devices() -> Result<(), Error> {
         let client = cpu_client(2);
         // Types record placement over explicit mesh axes only, so the sharded cast type uses an explicit axis.
         let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap(),
-            client
-                .addressable_devices()
-                .unwrap()
-                .into_iter()
-                .map(|device| Device::from_pjrt(device).unwrap())
-                .collect(),
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let input_type = ArrayType::new_static(DataType::F64, [4, 3])
-            .with_sharding(
-                Sharding::new(
-                    mesh.logical_mesh().clone(),
-                    vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
-                )
-                .unwrap(),
-            )
-            .unwrap();
+            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?,
+            client.addressable_devices()?.into_iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let input_type = ArrayType::new_static(DataType::F64, [4, 3]).with_sharding(Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+        )?)?;
         let values = (1..=12).map(|value| value as f64).collect::<Vec<_>>();
-        let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&values))
-            .unwrap();
+        let input =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&values))?;
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let target = input_type.with_layout(layout.clone());
-        let output = input.cast(target, &[]).unwrap();
+        let output = input.cast(target, &[])?;
         for shard in output.addressable_shards() {
             assert_eq!(shard.shape().as_slice(), &[2, 3]);
-            assert_eq!(shard.buffer().unwrap().layout(), Ok(layout.to_pjrt().unwrap()));
+            // Every shard of this array is addressable and local.
+            assert_eq!(shard.buffer().unwrap().layout(), Ok(layout.to_pjrt()?));
         }
-        assert_eq!(output.copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+        assert_eq!(output.copy_to_host()?.elements::<f64>()?, values);
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_output_layout_unsupported() {
+    fn test_cast_operation_lower_output_layout_unsupported() -> Result<(), Error> {
         let input_type = ArrayType::new_static(DataType::F64, [2]);
         for (layout, kind) in [
             (Layout::Strided(StridedLayout::new(vec![8])), "strided"),
@@ -3776,120 +3912,104 @@ mod tests {
             for constructor in [CastOperation::checked, CastOperation::unchecked] {
                 let mut builder = ProgramBuilder::new();
                 let input = builder.add_input(input_type.clone());
-                let output = builder
-                    .add_instruction(
-                        constructor(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                        vec![],
-                        vec![input],
-                        None,
-                    )
-                    .unwrap()[0];
-                let program = builder
-                    .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                    .unwrap();
-                let program = program.into_unprojected::<Constant, Operation>().unwrap();
+                let output = builder.add_instruction(
+                    constructor(output_type.clone(), vec![input_type.clone()])?,
+                    vec![],
+                    vec![input],
+                    None,
+                )?[0];
+                let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )?;
+                let program = program.into_unprojected::<Constant, Operation>()?;
                 assert!(matches!(
                     program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
                     Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. })) if reason == expected,
                 ));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_checked_layout_and_sharding() {
+    fn test_cast_operation_lower_checked_layout_and_sharding() -> Result<(), Error> {
         let plain = ArrayType::new_static(DataType::F32, [2]);
         let contiguous = plain.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         let strided = plain.clone().with_layout(Layout::Strided(StridedLayout::new(vec![8])));
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sharded = plain
-            .clone()
-            .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
-        let replicated = plain
-            .clone()
-            .with_sharding(Sharding::new(mesh, vec![ShardingDimension::replicated()]).unwrap())
-            .unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let sharded =
+            plain.clone().with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?)?;
+        let replicated = plain.clone().with_sharding(Sharding::new(mesh, vec![ShardingDimension::replicated()])?)?;
 
         // Different specified representations are admitted before lowering materializes the requested output.
         for (input_type, output_type) in [(contiguous, strided), (sharded, replicated)] {
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(input_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    CastOperation::<Type>::checked(output_type.clone().into(), vec![input_type.into()]).unwrap(),
-                    Vec::new(),
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
+            let output = builder.add_instruction(
+                CastOperation::<Type>::checked(output_type.clone().into(), vec![input_type.into()])?,
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
             assert_eq!(builder.atoms()[output.index()].r#type().as_ref(), &Type::from(output_type));
         }
 
         // Independent layout and sharding declarations can describe the same value, without a representation change.
         let plain = ArrayType::new_static(DataType::F64, [2]);
         let input_type = plain.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0], vec![])));
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let output_type = plain
-            .clone()
-            .with_sharding(Sharding::new(mesh, vec![ShardingDimension::replicated()]).unwrap())
-            .unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit)?])?;
+        let output_type = plain.clone().with_sharding(Sharding::new(mesh, vec![ShardingDimension::replicated()])?)?;
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(input_type.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::checked(output_type.into(), vec![input_type.into()]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            CastOperation::<Type>::checked(output_type.into(), vec![input_type.into()])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0], vec![2])], &[],).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0], vec![2])], &[])?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2])],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_output_placement() {
+    fn test_cast_operation_lower_output_placement() -> Result<(), Error> {
         let input_type = ArrayType::new_static(DataType::F64, [2, 3]);
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let output_type = input_type
-            .clone()
-            .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])))
-            .with_sharding(
-                Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap(),
-            )
-            .unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let output_type =
+            input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]))).with_sharding(
+                Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])?,
+            )?;
         for constructor in [CastOperation::checked, CastOperation::unchecked] {
             let mut builder = ProgramBuilder::new();
             let input = builder.add_input(input_type.clone());
-            let output = builder
-                .add_instruction(
-                    constructor(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                    vec![],
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            let program = program.into_unprojected::<Constant, Operation>().unwrap();
+            let output = builder.add_instruction(
+                constructor(output_type.clone(), vec![input_type.clone()])?,
+                vec![],
+                vec![input],
+                None,
+            )?[0];
+            let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                vec![output],
+                vec![Placeholder],
+                vec![Placeholder],
+            )?;
+            let program = program.into_unprojected::<Constant, Operation>()?;
             assert_eq!(
-                program
-                    .to_rendered_mlir(
-                        "main",
-                        &ProgramLoweringOptions::new()
-                            .with_input_types(&vec![input_type.clone()])
-                            .with_output_types(&vec![output_type.clone()])
-                            .without_boundary_shardings()
-                    )
-                    .unwrap(),
+                program.to_rendered_mlir(
+                    "main",
+                    &ProgramLoweringOptions::new()
+                        .with_input_types(&vec![input_type.clone()])
+                        .with_output_types(&vec![output_type.clone()])
+                        .without_boundary_shardings()
+                )?,
                 indoc! {"
                     module {
                       sdy.mesh @mesh = <[\"x\"=2]>
@@ -3905,20 +4025,21 @@ mod tests {
                 "},
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_preserved_placement() {
+    fn test_cast_operation_lower_preserved_placement() -> Result<(), Error> {
         // Carrying an existing sharding forward requests no redistribution. A cast that only changes the layout emits
         // no constraint, whereas a changed explicit placement emits the complete output sharding like `reshard`, with
         // its dimensions open over the auto axis `a`. Types record no placement over auto mesh axes, so neither type
         // places anything over `a`. A module declares its mesh only when something that lowering emits refers to it,
         // so the module of the cast that only changes the layout declares none.
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
+        // These shardings are valid by construction, and unwrapping keeps the many case constructors concise.
         let sharding = |dimensions: Vec<ShardingDimension>| Sharding::new(mesh.clone(), dimensions).unwrap();
         let placed = |dimensions: Vec<ShardingDimension>| {
             ArrayType::new_static(DataType::F64, [4, 4]).with_sharding(sharding(dimensions)).unwrap()
@@ -3960,30 +4081,28 @@ mod tests {
             for constructor in [CastOperation::checked, CastOperation::unchecked] {
                 let mut builder = ProgramBuilder::new();
                 let input = builder.add_input(input_type.clone());
-                let output = builder
-                    .add_instruction(
-                        constructor(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                        vec![],
-                        vec![input],
-                        None,
-                    )
-                    .unwrap()[0];
-                let program = builder
-                    .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                    .unwrap();
+                let output = builder.add_instruction(
+                    constructor(output_type.clone(), vec![input_type.clone()])?,
+                    vec![],
+                    vec![input],
+                    None,
+                )?[0];
+                let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )?;
                 // The executable entry point declares meshes only for casts that emit a constraint, and the input's
                 // own placement is declared through the executable signature instead.
-                let program = program.into_unprojected::<Constant, Operation>().unwrap();
+                let program = program.into_unprojected::<Constant, Operation>()?;
                 assert_eq!(
-                    program
-                        .to_rendered_mlir(
-                            "main",
-                            &ProgramLoweringOptions::new()
-                                .with_input_types(&vec![input_type.clone()])
-                                .with_output_types(&vec![output_type.clone()])
-                                .without_boundary_shardings()
-                        )
-                        .unwrap(),
+                    program.to_rendered_mlir(
+                        "main",
+                        &ProgramLoweringOptions::new()
+                            .with_input_types(&vec![input_type.clone()])
+                            .with_output_types(&vec![output_type.clone()])
+                            .without_boundary_shardings()
+                    )?,
                     expected,
                 );
             }
@@ -3995,51 +4114,43 @@ mod tests {
                 .with_sharding(sharding(vec![ShardingDimension::sharded(["x", "a"]), ShardingDimension::replicated()])),
             Err(ShardingError::AutoAxisInArrayType { .. }),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_preserved_placement_executes() {
+    fn test_cast_operation_lower_preserved_placement_executes() -> Result<(), Error> {
         // Carrying the auto and explicit placement forward emits no constraint, so every device keeps its own shard
         // and only the physical layout of the output changes. Types record no placement over the auto axis `a`, so the
         // placement over it is only an argument and result sharding of the lowered module.
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
-        let sharding =
-            Sharding::new(mesh, vec![ShardingDimension::sharded(["a"]), ShardingDimension::replicated()]).unwrap();
-        let input_type =
-            ArrayType::new_static(DataType::F64, [4, 4]).with_sharding(sharding.without_auto_axes()).unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["a"]), ShardingDimension::replicated()])?;
+        let input_type = ArrayType::new_static(DataType::F64, [4, 4]).with_sharding(sharding.without_auto_axes())?;
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let output_type = input_type.clone().with_layout(layout.clone());
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type.clone());
-        let output = builder
-            .add_instruction(
-                CastOperation::checked(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
+        let output = builder.add_instruction(
+            CastOperation::checked(output_type.clone(), vec![input_type.clone()])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
         let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap()
-            .into_unprojected::<Constant, Operation>()
-            .unwrap();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&[input_type])
-                    .with_output_types(&[output_type])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(sharding.clone())])
-                    .with_exact_output_shardings(vec![Some(sharding.clone())]),
-            )
-            .unwrap();
+            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+            .into_unprojected::<Constant, Operation>()?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&[input_type])
+                .with_output_types(&[output_type])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(sharding.clone())])
+                .with_exact_output_shardings(vec![Some(sharding.clone())]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -4059,49 +4170,44 @@ mod tests {
         );
         // Devices are ordered along the mesh axes, so the device at `(x, a)` holds rows `2a..2a + 2` whatever `x` is.
         let shards = [0, 1, 0, 1].map(|a| (8 * a + 1..=8 * a + 8).map(f64::from).collect::<Vec<_>>());
-        let outputs = execute_sharded_module(&module, &shards, &[2, 4]).unwrap();
-        let expected = shards.iter().map(|shard| (shard.clone(), layout.to_pjrt().unwrap())).collect::<Vec<_>>();
+        let outputs = execute_sharded_module(&module, &shards, &[2, 4])?;
+        let layout = layout.to_pjrt()?;
+        let expected = shards.iter().map(|shard| (shard.clone(), layout.clone())).collect::<Vec<_>>();
         assert_eq!(outputs, expected);
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_explicit_sharding_multiple_devices() {
+    fn test_cast_operation_lower_explicit_sharding_multiple_devices() -> Result<(), Error> {
         // A cast whose output moves the placement over an explicit axis emits its complete output sharding as a
         // constraint, which the partitioner realizes by gathering the shards, so every device returns the whole array.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
         let sharded =
-            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
-                .unwrap();
+            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])?;
         let replicated = Sharding::replicated(mesh, 2);
-        let input_type = ArrayType::new_static(DataType::F64, [4, 2]).with_sharding(sharded.clone()).unwrap();
-        let output_type = ArrayType::new_static(DataType::F64, [4, 2]).with_sharding(replicated.clone()).unwrap();
+        let input_type = ArrayType::new_static(DataType::F64, [4, 2]).with_sharding(sharded.clone())?;
+        let output_type = ArrayType::new_static(DataType::F64, [4, 2]).with_sharding(replicated.clone())?;
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(input_type.clone());
-        let output = builder
-            .add_instruction(
-                CastOperation::unchecked(output_type.clone(), vec![input_type.clone()]).unwrap(),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
+        let output = builder.add_instruction(
+            CastOperation::unchecked(output_type.clone(), vec![input_type.clone()])?,
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
         let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap()
-            .into_unprojected::<Constant, Operation>()
-            .unwrap();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&[input_type])
-                    .with_output_types(&[output_type])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(sharded.clone())])
-                    .with_exact_output_shardings(vec![Some(replicated.clone())]),
-            )
-            .unwrap();
+            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+            .into_unprojected::<Constant, Operation>()?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&[input_type])
+                .with_output_types(&[output_type])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(sharded.clone())])
+                .with_exact_output_shardings(vec![Some(replicated.clone())]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -4117,33 +4223,33 @@ mod tests {
         );
         let shards = [vec![1.0, 2.0, 3.0, 4.0], vec![5.0, 6.0, 7.0, 8.0]];
         let values = (1..=8).map(f64::from).collect::<Vec<_>>();
-        let outputs = execute_sharded_module(&module, &shards, &[2, 2]).unwrap();
+        let outputs = execute_sharded_module(&module, &shards, &[2, 2])?;
         assert_eq!(outputs.iter().map(|(values, _)| values.clone()).collect::<Vec<_>>(), vec![values.clone(), values]);
 
         // Inside a manual region, the constraint names only the axes that the region does not bind. The bound manual
         // axis `x` is projected out of the emitted constraint, which still refers to the module's full mesh symbol.
         // Replicating the body value over the explicit axis `z` gathers it on every device of the manual shard.
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("z", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
-        let in_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "z"])]).unwrap();
-        let out_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("z", 2, MeshAxisType::Explicit)?,
+        ])?;
+        let in_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "z"])])?;
+        let out_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             |_, input| {
                 let local_type = input.r#type().into_owned();
+                // The input type of the body carries the local sharding of the mapped input.
+                let sharding = local_type.sharding().unwrap();
                 let replicated =
-                    local_type.sharding().unwrap().with_dimensions(vec![ShardingDimension::replicated()]).unwrap();
-                input.cast(local_type.with_sharding(replicated).unwrap(), &[])
+                    sharding.with_dimensions(vec![ShardingDimension::replicated()]).map_err(Error::from)?;
+                input.cast(local_type.with_sharding(replicated).map_err(Error::from)?, &[])
             },
             ArrayType::new_static(DataType::F64, [8]),
             mesh,
             in_sharding,
             out_sharding,
             ShardMapOptions::new(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -4164,7 +4270,7 @@ mod tests {
         );
         let shards =
             (0..4).map(|device| vec![f64::from(2 * device + 1), f64::from(2 * device + 2)]).collect::<Vec<_>>();
-        let outputs = execute_sharded_module(&module, &shards, &[2]).unwrap();
+        let outputs = execute_sharded_module(&module, &shards, &[2])?;
         assert_eq!(
             outputs.iter().map(|(values, _)| values.clone()).collect::<Vec<_>>(),
             vec![
@@ -4174,51 +4280,46 @@ mod tests {
                 vec![5.0, 6.0, 7.0, 8.0],
             ],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_dynamic_output_explicit_sharding() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
+    fn test_cast_operation_lower_dynamic_output_explicit_sharding() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
         let symbolic = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()]));
-        let program_and_types = |mesh: LogicalMesh| {
+        let program_and_types = |mesh: LogicalMesh| -> Result<_, Error> {
             let replicated = Sharding::replicated(mesh.clone(), 1);
-            let sharded = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
-            let input_type = symbolic.clone().with_sharding(replicated.clone()).unwrap();
-            let output_type = symbolic.clone().with_sharding(sharded.clone()).unwrap();
+            let sharded = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])])?;
+            let input_type = symbolic.clone().with_sharding(replicated.clone())?;
+            let output_type = symbolic.clone().with_sharding(sharded.clone())?;
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(input_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    CastOperation::<Type>::unchecked(output_type.clone().into(), vec![input_type.clone().into()])
-                        .unwrap(),
-                    Vec::new(),
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            (program, input_type, output_type, replicated, sharded)
+            let output = builder.add_instruction(
+                CastOperation::<Type>::unchecked(output_type.clone().into(), vec![input_type.clone().into()])?,
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+            Ok((program, input_type, output_type, replicated, sharded))
         };
 
         // The constraint lowers on the bounded dynamic tensor, because the executable boundary carries the physical
         // buffer and its runtime extent separately. However, Shardy propagation rejects the dynamic tensor that the
         // constraint places, so the module cannot be compiled for a mesh with multiple devices.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let (program, input_type, output_type, replicated, sharded) = program_and_types(mesh);
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&[input_type])
-                    .with_output_types(&[output_type])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(replicated.clone())])
-                    .with_exact_output_shardings(vec![Some(sharded.clone())]),
-            )
-            .unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let (program, input_type, output_type, replicated, sharded) = program_and_types(mesh)?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&[input_type])
+                .with_output_types(&[output_type])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(replicated.clone())])
+                .with_exact_output_shardings(vec![Some(sharded.clone())]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -4249,27 +4350,27 @@ mod tests {
         assert!(error.contains("Shardy propagation only supports ranked tensors with a static shape"), "{error}");
 
         // A single-device explicit mesh needs no partitioning, so the constrained dynamic value executes.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let (program, _, _, _, _) = program_and_types(mesh);
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit)?])?;
+        let (program, _, _, _, _) = program_and_types(mesh)?;
         assert_eq!(
             execute_mixed_program(
                 execution_client(),
                 &program,
                 &[MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4])],
                 &[2],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_rejects_bound_manual_output_placement() {
+    fn test_cast_operation_lower_rejects_bound_manual_output_placement() -> Result<(), Error> {
         // A body value that does not vary along the bound manual axis `x` preserves no definition of it, so a cast may
         // name a mesh that redefines `x` as explicit. Sharding a local dimension over `x` would request a placement
         // that only the region boundary owns, and lowering rejects it instead of stripping `x` from the constraint.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             |_, input| {
@@ -4277,9 +4378,10 @@ mod tests {
                 let explicit_type = local_type
                     .clone()
                     .with_sharding(
-                        Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap(),
+                        Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])])
+                            .map_err(Error::from)?,
                     )
-                    .unwrap();
+                    .map_err(Error::from)?;
                 input.cast(explicit_type, &[])?.cast(local_type, &[])
             },
             ArrayType::new_static(DataType::F64, [4]),
@@ -4296,12 +4398,13 @@ mod tests {
                     if *message == "`cast` cannot assign bound manual mesh axes to local output dimensions",
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_different_bounds() {
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
-        let m = DimensionType::new("m", DimensionBounds::positive(Some(8)).unwrap());
+    fn test_cast_operation_lower_different_bounds() -> Result<(), Error> {
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
+        let m = DimensionType::new("m", DimensionBounds::positive(Some(8))?);
         let source = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()]));
         let target = ArrayType::new(DataType::F64, Shape::new(vec![m.simplified_dimension()]));
         let client = execution_client();
@@ -4309,25 +4412,21 @@ mod tests {
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(source.clone().into());
             let witness = builder.add_input(target.clone().into());
-            let output = builder
-                .add_instruction(
-                    constructor(target.clone().into(), vec![source.clone().into(), target.clone().into()]).unwrap(),
-                    vec![],
-                    vec![input, witness],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap();
+            let output = builder.add_instruction(
+                constructor(target.clone().into(), vec![source.clone().into(), target.clone().into()])?,
+                vec![],
+                vec![input, witness],
+                None,
+            )?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
             assert_eq!(
                 execute_mixed_program(
                     client,
                     &program,
                     &[MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4]), MixedValue::Array(vec![0.0; 7], vec![7]),],
                     &[2, 2]
-                )
-                .unwrap(),
+                )?,
                 vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
             );
             if program.instructions()[0].operation().effects().classes().contains(EffectClass::OrderedAssertion) {
@@ -4345,15 +4444,16 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_different_bounds_narrowing_bound() {
+    fn test_cast_operation_lower_different_bounds_narrowing_bound() -> Result<(), Error> {
         // Moving a dynamic axis to an identity with a smaller physical bound slices the physical buffer from the
         // source bound to the target bound and restores the runtime extent, which the witness shares. Only the checked
         // cast verifies that the extents agree.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
-        let m = DimensionType::new("m", DimensionBounds::positive(Some(5)).unwrap());
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
+        let m = DimensionType::new("m", DimensionBounds::positive(Some(5))?);
         let source = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()]));
         let target = ArrayType::new(DataType::F64, Shape::new(vec![m.simplified_dimension()]));
         let client = execution_client();
@@ -4361,22 +4461,19 @@ mod tests {
             let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(source.clone().into());
             let witness = builder.add_input(target.clone().into());
-            let output = builder
-                .add_instruction(
-                    constructor(target.clone().into(), vec![source.clone().into(), target.clone().into()]).unwrap(),
-                    vec![],
-                    vec![input, witness],
-                    None,
-                )
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap();
+            let output = builder.add_instruction(
+                constructor(target.clone().into(), vec![source.clone().into(), target.clone().into()])?,
+                vec![],
+                vec![input, witness],
+                None,
+            )?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
             let checked =
                 program.instructions()[0].operation().effects().classes().contains(EffectClass::OrderedAssertion);
             if !checked {
                 assert_eq!(
-                    program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+                    program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
                     // The witness is a dependency of the unchecked cast, so both inputs pass through one barrier. The
                     // negative high padding slices the physical buffer from the source bound to the target bound.
                     indoc! {"
@@ -4413,7 +4510,7 @@ mod tests {
                 MixedValue::Array(vec![0.0; 4], vec![4]),
             ];
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[3, 3]).unwrap(),
+                execute_mixed_program(client, &program, &inputs, &[3, 3])?,
                 vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)],
             );
             let result = execute_mixed_program(client, &program, &inputs, &[3, 2]);
@@ -4424,21 +4521,19 @@ mod tests {
                     "assertion failed: input dimension `m` must have one extent in `cast`; expected=3, actual=2",
                 );
             } else {
-                assert_eq!(
-                    result.unwrap(),
-                    vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)],
-                );
+                assert_eq!(result?, vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)]);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_operation_lower_unbounded_shape() {
+    fn test_cast_operation_lower_unbounded_shape() -> Result<(), Error> {
         // Converting any axis materializes the static physical buffer of the whole value, so it is rejected when the
         // converted axis or another axis that the conversion leaves unchanged has an unbounded dimension. A cast that
         // converts no axis returns its input unchanged, even when the input has unbounded dimensions.
-        let n = DimensionType::new("n", DimensionBounds::positive(None).unwrap());
-        let m = DimensionType::new("m", DimensionBounds::positive(Some(5)).unwrap());
+        let n = DimensionType::new("n", DimensionBounds::positive(None)?);
+        let m = DimensionType::new("m", DimensionBounds::positive(Some(5))?);
         let unbounded = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
         let mixed = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension(), m.simplified_dimension()]));
         let partially_exact =
@@ -4465,11 +4560,11 @@ mod tests {
         for (input_type, output_type, expected) in cases {
             let context = MlirContext::new();
             let location = context.unknown_location();
-            let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
-            let source = block.argument(0).unwrap().as_ref();
+            let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+            let source = block.argument(0)?.as_ref();
             let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
                 LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
-            let result = CastOperation::unchecked(output_type.clone(), vec![input_type.clone()]).unwrap().lower(
+            let result = CastOperation::unchecked(output_type.clone(), vec![input_type.clone()])?.lower(
                 &mut lowering_context,
                 &[source],
                 &[input_type],
@@ -4480,32 +4575,102 @@ mod tests {
                     result,
                     Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. })) if reason == expected,
                 )),
-                None => assert_eq!(result.unwrap(), vec![source]),
+                None => assert_eq!(result?, vec![source]),
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_cast_changes_explicit_placement() {
+    fn test_type_lower_cast_shape() -> Result<(), Error> {
+        // Widening a static axis to a bounded dynamic one pads the physical buffer to the bound and restores the
+        // runtime extent, whereas narrowing that axis back slices the physical buffer to the static extent. The
+        // operations are rendered outside any function, so their detached inputs print as unknown SSA values.
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
+        let exact = ArrayType::new_static(DataType::F32, [2]);
+        let symbolic = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let block = context.block(&[(exact.lower(&context, location)?, location)]);
+        let input = block.argument(0)?.as_ref();
+        let (exact, symbolic) = (Type::from(exact), Type::from(symbolic));
+        let widened = exact.lower_cast_shape(input, &symbolic, &mut block.as_ref(), &context, location.as_ref())?;
+        let narrowed = symbolic.lower_cast_shape(widened, &exact, &mut block.as_ref(), &context, location.as_ref())?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(widened, operations[3].result(0)?.as_ref());
+        assert_eq!(narrowed, operations[6].result(0)?.as_ref());
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%c = stablehlo.constant dense<2> : tensor<i32>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.pad <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, low = [0], high = [2], \
+                 interior = [0] : (tensor<2xf32>, tensor<f32>) -> tensor<4xf32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<4>>",
+                "%c = stablehlo.constant dense<4> : tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?xf32, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<4xf32>",
+                "%0 = stablehlo.slice <<UNKNOWN SSA VALUE>> [0:2] : (tensor<4xf32>) -> tensor<2xf32>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_type_lower_layout_conversion() -> Result<(), Error> {
+        // The layout constraint takes the static physical buffer, so the runtime extent of the bounded dynamic axis is
+        // read from the input and restored on the constrained buffer. The operations are rendered outside any
+        // function, so their detached inputs print as unknown SSA values.
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5)), 3.into()]));
+        let output_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let input = block.argument(0)?.as_ref();
+        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
+        let output = output_type.lower_layout_conversion(&mut lowering_context, input)?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        // The conversion appends at least its layout constraint to the block.
+        assert_eq!(output, operations.last().unwrap().result(0)?.as_ref());
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%c = stablehlo.constant dense<4> : tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>, tensor<i32>) -> tensor<4x3xf64>",
+                "%0 = stablehlo.custom_call @LayoutConstraint(<<UNKNOWN SSA VALUE>>) {operand_layouts = \
+                 [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : \
+                 (tensor<4x3xf64>) -> tensor<4x3xf64>",
+                "%0 = stablehlo.get_dimension_size <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>) -> tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<4x3xf64>, tensor<i32>) -> tensor<?x3xf64, #stablehlo.bounds<4, ?>>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_changes_explicit_placement() -> Result<(), Error> {
         let explicit_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
         let resized_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
-        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+            MeshAxis::new("x", 4, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
+        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Auto)?])?;
         let extended_auto_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
-            MeshAxis::new("b", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+            MeshAxis::new("b", 2, MeshAxisType::Auto)?,
+        ])?;
         let unsharded = ArrayType::new_static(DataType::F64, [4, 4]);
+        // These shardings are valid by construction, and unwrapping keeps the many assertions concise.
         let placed = |mesh: &LogicalMesh, first: ShardingDimension| {
             unsharded
                 .clone()
@@ -4551,201 +4716,107 @@ mod tests {
             &placed(&auto_mesh, replicated()),
             &placed(&extended_auto_mesh, replicated()),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_type_lower_cast_shape() {
-        // Widening a static axis to a bounded dynamic one pads the physical buffer to the bound and restores the
-        // runtime extent, whereas narrowing that axis back slices the physical buffer to the static extent. The
-        // operations are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5)).unwrap());
-        let exact = ArrayType::new_static(DataType::F32, [2]);
-        let symbolic = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let block = context.block(&[(exact.lower(&context, location).unwrap(), location)]);
-        let input = block.argument(0).unwrap().as_ref();
-        let (exact, symbolic) = (Type::from(exact), Type::from(symbolic));
-        let widened =
-            exact.lower_cast_shape(input, &symbolic, &mut block.as_ref(), &context, location.as_ref()).unwrap();
-        let narrowed = symbolic
-            .lower_cast_shape(widened, &exact, &mut block.as_ref(), &context, location.as_ref())
-            .unwrap();
-        let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(widened, operations[3].result(0).unwrap().as_ref());
-        assert_eq!(narrowed, operations[6].result(0).unwrap().as_ref());
-        assert_eq!(
-            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "%c = stablehlo.constant dense<2> : tensor<i32>",
-                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
-                "%0 = stablehlo.pad <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, low = [0], high = [2], \
-                 interior = [0] : (tensor<2xf32>, tensor<f32>) -> tensor<4xf32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<4>>",
-                "%c = stablehlo.constant dense<4> : tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?xf32, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<4xf32>",
-                "%0 = stablehlo.slice <<UNKNOWN SSA VALUE>> [0:2] : (tensor<4xf32>) -> tensor<2xf32>",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_array_type_lower_layout_conversion() {
-        // The layout constraint takes the static physical buffer, so the runtime extent of the bounded dynamic axis is
-        // read from the input and restored on the constrained buffer. The operations are rendered outside any
-        // function, so their detached inputs print as unknown SSA values.
-        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5)), 3.into()]));
-        let output_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
-        let input = block.argument(0).unwrap().as_ref();
-        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
-        let output = output_type.lower_layout_conversion(&mut lowering_context, input).unwrap();
-        let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
-        assert_eq!(output, operations.last().unwrap().result(0).unwrap().as_ref());
-        assert_eq!(
-            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "%c = stablehlo.constant dense<4> : tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>, tensor<i32>) -> tensor<4x3xf64>",
-                "%0 = stablehlo.custom_call @LayoutConstraint(<<UNKNOWN SSA VALUE>>) {operand_layouts = \
-                 [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : \
-                 (tensor<4x3xf64>) -> tensor<4x3xf64>",
-                "%0 = stablehlo.get_dimension_size <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>) -> tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<4x3xf64>, tensor<i32>) -> tensor<?x3xf64, #stablehlo.bounds<4, ?>>",
-            ],
-        );
-    }
-
-    #[test]
-    fn test_convert_element_type_operation_lower_bitcast() {
+    fn test_lower_bf16_to_f64() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let input = replicated_array(&session, &mesh, DataType::F32, &[2], &values_to_bytes(&[1f32, -0.0]));
-        let integers = input.bitcast_element_type(DataType::I32).unwrap();
-        assert_eq!(integers.copy_to_host().unwrap().elements::<i32>().unwrap(), vec![0x3f800000, i32::MIN]);
-
-        // A narrower element type appends a trailing axis that splits each element's bits, starting from the least
-        // significant ones, and widening removes that axis and restores the original bits.
-        let halves = input.bitcast_element_type(DataType::U16).unwrap();
-        assert_eq!(halves.shape().dimensions(), &[2, 2]);
-        assert_eq!(halves.copy_to_host().unwrap().elements::<u16>().unwrap(), vec![0x0000, 0x3f80, 0x0000, 0x8000]);
-        let restored = halves.bitcast_element_type(DataType::F32).unwrap();
-        assert_eq!(restored.shape().dimensions(), &[2]);
-        assert_eq!(restored.copy_to_host_bytes().unwrap(), values_to_bytes(&[1f32, -0.0]));
+        let unit = 2f64.powi(-133);
+        let inputs = [0u16, 0x0001, 0x007f, 0x0080, 0x8000, 0x8001, 0x807f, 0x8080, 0x7f80, 0xff80];
+        let expected = [
+            0.0,
+            unit,
+            127.0 * unit,
+            128.0 * unit,
+            -0.0,
+            -unit,
+            -127.0 * unit,
+            -128.0 * unit,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let input = replicated_array(&session, &mesh, DataType::BF16, &[inputs.len()], &values_to_bytes(&inputs));
+        assert_eq!(input.convert_element_type(DataType::F64)?.copy_to_host_bytes()?, values_to_bytes(&expected));
+        assert_eq!(
+            input.convert_element_type(DataType::C128)?.copy_to_host_bytes()?,
+            values_to_bytes(&expected.map(|real| [real, 0.0])),
+        );
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_bitcast_one_bit() {
+    fn test_lower_conversion_round_to_odd() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        // One-bit targets split a byte into eight elements ordered from the least significant bit.
-        let input = replicated_array(&session, &mesh, DataType::U8, &[], &[0xab]);
-        for data_type in [DataType::I1, DataType::U1] {
-            let bits = input.bitcast_element_type(data_type).unwrap();
-            assert_eq!(bits.shape().dimensions(), &[8]);
-            assert_eq!(bits.copy_to_host_bytes().unwrap(), vec![1, 1, 0, 1, 0, 1, 0, 1], "{data_type}");
-            let restored = bits.bitcast_element_type(DataType::U8).unwrap();
-            assert_eq!(restored.copy_to_host_bytes().unwrap(), vec![0xab], "{data_type}");
+        // Converting `f64` to a narrower float rounds once, so values just below, at, and just above a rounding
+        // midpoint land on the correct neighbor for both signs, at normal and subnormal midpoints alike.
+        for (data_type, midpoint, expected) in [
+            (DataType::BF16, 1.00390625f64, [0x3f80u16, 0x3f80, 0x3f81]),
+            (DataType::F16, 1.00048828125f64, [0x3c00u16, 0x3c00, 0x3c01]),
+            (DataType::BF16, 2f64.powi(-134), [0, 0, 1]),
+            (DataType::F16, 2f64.powi(-25), [0, 0, 1]),
+        ] {
+            let values = [
+                midpoint.next_down(),
+                midpoint,
+                midpoint.next_up(),
+                -midpoint.next_down(),
+                -midpoint,
+                -midpoint.next_up(),
+                0.0,
+                -0.0,
+                f64::from_bits(1),
+                -f64::from_bits(1),
+            ];
+            let expected = [
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[0] | 0x8000,
+                expected[1] | 0x8000,
+                expected[2] | 0x8000,
+                0,
+                0x8000,
+                0,
+                0x8000,
+            ];
+            let input = replicated_array(&session, &mesh, DataType::F64, &[values.len()], &values_to_bytes(&values));
+            let output = input.convert_element_type(data_type)?;
+            assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&expected), "{data_type}");
         }
-        let pair = replicated_array(&session, &mesh, DataType::U2, &[], &[3]);
-        let bits = pair.bitcast_element_type(DataType::U1).unwrap();
-        assert_eq!(bits.copy_to_host_bytes().unwrap(), vec![1, 1]);
-        let restored = bits.bitcast_element_type(DataType::U2).unwrap();
-        assert_eq!(restored.copy_to_host_bytes().unwrap(), vec![3]);
+        Ok(())
     }
 
     #[test]
-    fn test_convert_element_type_operation_lower_bitcast_fp6() {
+    fn test_lower_conversion_round_to_odd_integers() -> Result<(), Error> {
         let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let encodings = (0u8..64).collect::<Vec<_>>();
-        for (data_type, other_data_type) in
-            [(DataType::F6E2M3FN, DataType::F6E3M2FN), (DataType::F6E3M2FN, DataType::F6E2M3FN)]
-        {
-            let input = replicated_array(&session, &mesh, data_type, &[64], &encodings);
 
-            // Same-width reinterpretation preserves the complete encoding, including both signed zeros.
-            let output = input.bitcast_element_type(other_data_type).unwrap();
-            assert_eq!(output.shape().dimensions(), &[64]);
-            assert_eq!(output.copy_to_host_bytes().unwrap(), encodings, "{data_type} to {other_data_type}");
+        // Integer precision above a BF16 rounding midpoint must survive the conversion.
+        let midpoint = (1u64 << 60) + (1u64 << 52);
+        let values = [midpoint - 1, midpoint, midpoint + 1, u64::MAX];
+        let input = replicated_array(&session, &mesh, DataType::U64, &[values.len()], &values_to_bytes(&values));
+        let output = input.convert_element_type(DataType::BF16)?;
+        assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&[0x5d80u16, 0x5d80, 0x5d81, 0x5f80]));
 
-            // Packing uses six logical bits, not the eight-bit host carrier. Splitting appends exactly six one-bit
-            // or three two-bit elements, ordered from the least significant bits, and widening removes that axis.
-            for (pieces_type, bit_width) in [(DataType::U1, 1), (DataType::U2, 2)] {
-                let pieces = input.bitcast_element_type(pieces_type).unwrap();
-                let piece_count = 6 / bit_width;
-                let expected = encodings
-                    .iter()
-                    .flat_map(|&encoding| {
-                        (0..piece_count).map(move |piece| (encoding >> (piece * bit_width)) & ((1 << bit_width) - 1))
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(pieces.shape().dimensions(), &[64, piece_count]);
-                assert_eq!(pieces.copy_to_host_bytes().unwrap(), expected, "{data_type} to {pieces_type}");
-                let restored = pieces.bitcast_element_type(data_type).unwrap();
-                assert_eq!(restored.r#type().as_ref(), input.r#type().as_ref());
-                assert_eq!(restored.copy_to_host_bytes().unwrap(), encodings, "{data_type} from {pieces_type}");
-            }
-        }
-    }
+        // Rounding direction is measured by magnitude for negative integers, including the signed extrema.
+        let midpoint = midpoint as i64;
+        let values = [-midpoint - 1, -midpoint, -midpoint + 1, i64::MIN, i64::MAX];
+        let input = replicated_array(&session, &mesh, DataType::I64, &[values.len()], &values_to_bytes(&values));
+        let output = input.convert_element_type(DataType::BF16)?;
+        assert_eq!(output.copy_to_host_bytes()?, values_to_bytes(&[0xdd81u16, 0xdd80, 0xdd80, 0xdf00, 0x5f00]));
 
-    #[test]
-    fn test_convert_element_type_operation_lower_bitcast_unbounded_dimensions() {
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("size", None)]));
-        let mut builder = ProgramBuilder::new();
-        let input = builder.add_input(input_type.clone());
-        let output = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::I32, true),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let program = unproject_plain_program(program);
-        assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap(),
-            indoc! {r#"
-            module {
-              func.func @main(%arg0: tensor<?xf32>) -> tensor<?xi32> {
-                %0 = stablehlo.bitcast_convert %arg0 : (tensor<?xf32>) -> tensor<?xi32>
-                return %0 : tensor<?xi32>
-              }
-            }
-        "#},
-        );
-        let mut builder = ProgramBuilder::new();
-        let input = builder.add_input(input_type);
-        let output = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::U16, true),
-                Vec::new(),
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let program = unproject_plain_program(program);
-        assert!(matches!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                if reason == "width-changing bitcast with an unbounded dynamic dimension",
-        ));
+        // Exponent-only targets round wide integers once as well.
+        let midpoint = 3u64 << 60;
+        let values = [midpoint - 1, midpoint, midpoint + 1];
+        let input = replicated_array(&session, &mesh, DataType::U64, &[values.len()], &values_to_bytes(&values));
+        let output = input.convert_element_type(DataType::F8E8M0FNU)?;
+        assert_eq!(output.copy_to_host_bytes()?, vec![0xbc, 0xbd, 0xbd]);
+        Ok(())
     }
 }
