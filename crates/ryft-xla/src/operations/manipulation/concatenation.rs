@@ -1,14 +1,14 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, ConcatenateOperation, DataType, Dimension, DimensionAddOperation, DimensionSizeOperation, DimensionType,
+    ArrayType, ConcatenateOperation, Dimension, DimensionAddOperation, DimensionSizeOperation, DimensionType,
     EffectClass, Operation, ProgramError, Shape,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Type as MlirType,
-    Value as MlirValue, ValueRef,
+    Block, BlockRef, LocationRef, Operation as MlirOperation, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
+use crate::lowering::types::lower_storage_padding;
 use crate::operations::assertions::{
     ASSERT_ACTOR_ATTRIBUTE, ASSERT_CONCATENATE_KIND, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE,
     lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
@@ -200,32 +200,6 @@ fn lower_concatenate<'b, 'c: 'b, 't: 'c>(
     }
 
     Ok(values[0])
-}
-
-/// Emits the scalar that fills allocation positions outside the logical extent of a refined concatenation. Any value
-/// is correct there, so this picks one that every data type can represent and that XLA can compile. The float format
-/// that only has exponent bits has no zero, so it uses one. XLA aborts on any `FP6` constant, including one that it
-/// creates by folding a conversion, so `FP6` converts an `f32` zero behind an optimization barrier.
-fn lower_storage_padding<'b, 'c: 'b, 't: 'c>(
-    data_type: DataType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    match data_type {
-        DataType::F6E2M3FN | DataType::F6E3M2FN => {
-            let zero = ArrayType::scalar(DataType::F32).lower_i64_splat(0, block, location)?;
-            let barrier = block.append_operation(stable_hlo::optimization_barrier(&[zero], location)?)?;
-            let padding = block.append_operation(stable_hlo::convert(
-                barrier.result(0)?.as_ref(),
-                ArrayType::scalar(data_type).lower(mlir_context, location)?,
-                location,
-            )?)?;
-            Ok(padding.result(0)?.as_ref())
-        }
-        DataType::F8E8M0FNU => ArrayType::scalar(data_type).lower_i64_splat(1, block, location),
-        _ => ArrayType::scalar(data_type).lower_i64_splat(0, block, location),
-    }
 }
 
 #[cfg(test)]
@@ -981,31 +955,6 @@ mod tests {
                   }}
                 }}
             "},
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_storage_padding() -> Result<(), Error> {
-        // Ordinary types pad with a zero constant and the exponent-only float format with one. `FP6` converts an `f32`
-        // zero behind a barrier, because XLA aborts on every `FP6` constant, including one folded from a conversion.
-        // The operations are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-        let mut block_ref = block.as_ref();
-        for data_type in [DataType::I32, DataType::F8E8M0FNU, DataType::F6E2M3FN] {
-            lower_storage_padding(data_type, &mut block_ref, &context, location)?;
-        }
-        assert_eq!(
-            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
-            vec![
-                "%c = stablehlo.constant dense<0> : tensor<i32>",
-                "%cst = stablehlo.constant dense<1.000000e+00> : tensor<f8E8M0FNU>",
-                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
-                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<f32>",
-                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<f6E2M3FN>",
-            ],
         );
         Ok(())
     }

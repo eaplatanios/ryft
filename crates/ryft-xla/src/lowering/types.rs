@@ -15,8 +15,7 @@ use ryft_mlir::{
 use crate::devices::MemoryExtension;
 use crate::lowering::LoweringError;
 use crate::lowering::values::DimensionExtension;
-use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
-use crate::{ArrayTypeExtension, Error, Type};
+use crate::{ArrayError, ArrayTypeExtension, Error, Type};
 
 /// Provides lowering support for transfers to a [`Memory`] to StableHLO.
 pub trait MemoryLoweringExtension {
@@ -710,17 +709,8 @@ impl TypeLoweringExtension for Type {
             _ => self.clone(),
         };
 
-        let value = lower_refined_region_outputs(
-            vec![value],
-            std::slice::from_ref(self),
-            std::slice::from_ref(&intermediate_type),
-            block,
-            mlir_context,
-            location,
-        )?
-        .remove(0);
-
-        lower_refined_region_input(value, &intermediate_type, output_type, block, mlir_context, location)
+        let value = lower_to_static_shape(value, self, &intermediate_type, block, mlir_context, location)?;
+        lower_to_dynamic_shape(value, &intermediate_type, output_type, block, mlir_context, location)
     }
 }
 
@@ -754,6 +744,191 @@ pub fn dimension_extent_to_i64(extent: usize) -> Result<i64, Error> {
 pub fn dimension_extent_to_i32(extent: usize) -> Result<i32, Error> {
     i32::try_from(extent)
         .map_err(|_| DimensionError::ExtentExceedsBackendWidth { value: extent, maximum: i32::MAX as usize }.into())
+}
+
+/// Adapts a lowered value to a compatible shape by introducing bounded dynamic axes or changing their physical bounds.
+/// The source and destination types must describe the same logical value. Axes that are static in the destination must
+/// already be static in the source. Metadata-only refinements keep the same tensor value. The physical buffer is padded
+/// or sliced to the destination bounds. The runtime size of each dynamic axis is restored with
+/// `stablehlo.set_dimension_size`, using the source's static extent or its original runtime size.
+pub(crate) fn lower_to_dynamic_shape<'b, 'c: 'b, 't: 'c>(
+    value: ValueRef<'b, 'c, 't>,
+    input_type: &Type,
+    output_type: &Type,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
+        return Ok(value);
+    };
+
+    let dimension_pairs = output_type.shape().dimensions().iter().zip(input_type.shape().dimensions());
+    if !dimension_pairs.clone().any(|pair| match pair {
+        (Dimension::Dynamic(_), Dimension::Static(_)) => true,
+        (Dimension::Dynamic(output), Dimension::Dynamic(input)) => output.bounds().upper() != input.bounds().upper(),
+        _ => false,
+    }) {
+        return Ok(value);
+    }
+
+    // Read the runtime sizes of the axes that stay dynamic before exposing the physical buffer, which drops them.
+    let mut runtime_sizes = Vec::with_capacity(output_type.rank());
+    for (axis, dimensions) in dimension_pairs.enumerate() {
+        runtime_sizes.push(match dimensions {
+            (Dimension::Static(_), _) => None,
+            (Dimension::Dynamic(_), Dimension::Static(extent)) => {
+                Some(ArrayType::scalar(DataType::I32).lower_i64_splat(
+                    i64::from(dimension_extent_to_i32(*extent)?),
+                    block,
+                    location,
+                )?)
+            }
+            (Dimension::Dynamic(_), Dimension::Dynamic(_)) => {
+                let size = block.append_operation(stable_hlo::get_dimension_size(value, axis, location)?)?;
+                Some(size.result(0)?.as_ref())
+            }
+        });
+    }
+
+    let physical_value = input_type.lower_physical_storage(value, block, mlir_context, location)?;
+    let physical_input_type = input_type.physical_bound_type()?;
+    let physical_type = output_type.physical_bound_type()?;
+    let physical_extents = |r#type: &ArrayType| {
+        r#type.static_dimensions().ok_or_else(|| ArrayError::DynamicShape { shape: r#type.shape().clone() })
+    };
+    let rank = output_type.rank();
+
+    // Negative padding slices a physical buffer down to a smaller bound, which keeps every element within the runtime
+    // size, because that size lies within both bounds.
+    let high_padding = physical_extents(&physical_type)?
+        .into_iter()
+        .zip(physical_extents(&physical_input_type)?)
+        .map(|(bound, extent)| Ok(dimension_extent_to_i64(bound)? - dimension_extent_to_i64(extent)?))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let padding_value = lower_storage_padding(output_type.data_type(), block, mlir_context, location)?;
+    let padded = block.append_operation(stable_hlo::pad(
+        physical_value,
+        padding_value,
+        &vec![0; rank],
+        &high_padding,
+        &vec![0; rank],
+        location,
+    )?)?;
+
+    let mut value = padded.result(0)?.as_ref();
+    let mut dimensions = physical_type.shape().dimensions().to_vec();
+    for (axis, size) in runtime_sizes.into_iter().enumerate() {
+        let Some(size) = size else { continue };
+        dimensions[axis] = output_type.shape().dimensions()[axis].clone();
+        let refined_type = output_type.clone().with_shape(Shape::new(dimensions.clone()));
+        let refined = block.append_operation(stable_hlo::set_dimension_size(
+            value,
+            size,
+            refined_type.lower(mlir_context, location)?,
+            axis,
+            location,
+        )?)?;
+        value = refined.result(0)?.as_ref();
+    }
+
+    Ok(value)
+}
+
+/// Refines selected dynamic axes of a lowered value to compatible static extents. The source and destination must
+/// describe the same logical value and retain the same physical bounds for axes that stay dynamic. Exposes the physical
+/// buffer, slices the refined axes to their static extents, and restores the runtime size of the remaining dynamic
+/// axes. A value with no axes to refine passes through unchanged.
+pub(crate) fn lower_to_static_shape<'b, 'c: 'b, 't: 'c>(
+    value: ValueRef<'b, 'c, 't>,
+    input_type: &Type,
+    output_type: &Type,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
+        return Ok(value);
+    };
+
+    let dimension_pairs = input_type.shape().dimensions().iter().zip(output_type.shape().dimensions());
+    if !dimension_pairs.clone().any(|pair| matches!(pair, (Dimension::Dynamic(_), Dimension::Static(_)))) {
+        return Ok(value);
+    }
+
+    // Read the runtime sizes of the axes that stay dynamic before exposing the physical buffer, which drops them.
+    let mut runtime_sizes = Vec::with_capacity(input_type.rank());
+    for (axis, dimensions) in dimension_pairs.enumerate() {
+        runtime_sizes.push(match dimensions {
+            (Dimension::Dynamic(_), Dimension::Dynamic(_)) => {
+                let size = block.append_operation(stable_hlo::get_dimension_size(value, axis, location)?)?;
+                Some(size.result(0)?.as_ref())
+            }
+            _ => None,
+        });
+    }
+
+    let physical_value = input_type.lower_physical_storage(value, block, mlir_context, location)?;
+    let physical_type = input_type.physical_bound_type()?;
+    let limits = physical_type
+        .static_dimensions()
+        .ok_or_else(|| ArrayError::DynamicShape { shape: physical_type.shape().clone() })?
+        .into_iter()
+        .zip(output_type.shape().dimensions())
+        .map(|(physical, output)| output.value().unwrap_or(physical))
+        .collect::<Vec<_>>();
+    let rank = limits.len();
+    let sliced = block.append_operation(stable_hlo::slice(
+        physical_value,
+        &vec![0; rank],
+        &limits,
+        &vec![1; rank],
+        location,
+    )?)?;
+
+    let mut value = sliced.result(0)?.as_ref();
+    let mut dimensions = limits.iter().copied().map(Dimension::Static).collect::<Vec<_>>();
+    for (axis, size) in runtime_sizes.into_iter().enumerate() {
+        let Some(size) = size else { continue };
+        dimensions[axis] = output_type.shape().dimensions()[axis].clone();
+        let refined_type = output_type.clone().with_shape(Shape::new(dimensions.clone()));
+        let refined = block.append_operation(stable_hlo::set_dimension_size(
+            value,
+            size,
+            refined_type.lower(mlir_context, location)?,
+            axis,
+            location,
+        )?)?;
+        value = refined.result(0)?.as_ref();
+    }
+
+    Ok(value)
+}
+
+/// Emits the scalar that fills the positions of a physical buffer that lie outside the runtime extents of its value.
+/// Any value is correct there, so this picks one that every data type can represent and that XLA can compile. The float
+/// format that only has exponent bits has no zero, so it uses one. XLA aborts on any `FP6` constant, including one that
+/// it creates by folding a conversion, so `FP6` converts an `f32` zero behind an optimization barrier.
+pub(crate) fn lower_storage_padding<'b, 'c: 'b, 't: 'c>(
+    data_type: DataType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    match data_type {
+        DataType::F6E2M3FN | DataType::F6E3M2FN => {
+            let zero = ArrayType::scalar(DataType::F32).lower_i64_splat(0, block, location)?;
+            let barrier = block.append_operation(stable_hlo::optimization_barrier(&[zero], location)?)?;
+            let padding = block.append_operation(stable_hlo::convert(
+                barrier.result(0)?.as_ref(),
+                ArrayType::scalar(data_type).lower(mlir_context, location)?,
+                location,
+            )?)?;
+            Ok(padding.result(0)?.as_ref())
+        }
+        DataType::F8E8M0FNU => ArrayType::scalar(data_type).lower_i64_splat(1, block, location),
+        _ => ArrayType::scalar(data_type).lower_i64_splat(0, block, location),
+    }
 }
 
 /// Host value used to build a splat, retaining integer precision until the target element type is known.
@@ -815,11 +990,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        DimensionBounds, DimensionType, Error as CoreError, ReferenceType, StridedLayout, Tile, TileDimension,
-        TiledLayout,
+        Cast, ConvertElementType, DimensionBounds, DimensionType, Error as CoreError, ReferenceType, StridedLayout,
+        Tile, TileDimension, TiledLayout, Tracer as CoreTracer, TracingContext,
     };
 
-    use crate::lowering::tests::{dynamic_dimension, test_vector_type};
+    use crate::Constant;
+    use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
+    use crate::operations::Operation;
+    use crate::tests::execution_client;
 
     use super::*;
 
@@ -1398,5 +1576,106 @@ mod tests {
             error.downcast_custom::<DimensionError>(),
             Some(&DimensionError::ExtentExceedsBackendWidth { value: extent, maximum }),
         );
+    }
+
+    #[test]
+    fn test_lower_to_dynamic_shape() -> Result<(), Error> {
+        // A static extent becomes the runtime size of the dynamic axis after padding to its physical bound.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let input_type: Type = ArrayType::new_static(DataType::F64, [3]).into();
+        let output_type: Type =
+            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("rows", Some(5))])).into();
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let mut block = block.as_ref();
+        let input = block.argument(0)?.as_ref();
+        assert_eq!(lower_to_dynamic_shape(input, &input_type, &input_type, &mut block, &context, location)?, input);
+        let refined = lower_to_dynamic_shape(input, &input_type, &output_type, &mut block, &context, location)?;
+        assert_eq!(refined.r#type()?, output_type.lower(&context, location)?.as_ref());
+        assert_eq!(
+            block
+                .operations()?
+                .map(|operation| Ok(operation?.name().to_string()))
+                .collect::<Result<Vec<_>, Error>>()?,
+            vec!["stablehlo.constant", "stablehlo.constant", "stablehlo.pad", "stablehlo.set_dimension_size"],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_to_dynamic_shape_executes_narrow_floats() -> Result<(), Error> {
+        // Widening a static axis pads the physical buffer of every data type with a scalar that XLA can compile.
+        // XLA aborts on every `FP6` constant and the exponent-only format has no zero, so their padding is not a zero
+        // constant of the data type. The padding lies outside the runtime extent, so the values are unchanged.
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
+        let witness_type: Type = ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into();
+        let client = execution_client();
+        let inputs = [MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![0.0; 4], vec![4])];
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN, DataType::F8E8M0FNU, DataType::F8E4M3FN] {
+            let output_type: Type = ArrayType::new(data_type, Shape::new(vec![n.simplified_dimension()])).into();
+            let (_, program) = TracingContext::<Constant, Operation>::trace(
+                |inputs: Vec<CoreTracer<_>>| {
+                    let narrow = inputs[0].convert_element_type(data_type)?;
+                    let widened = narrow.cast(output_type.clone(), std::slice::from_ref(&inputs[1]))?;
+                    Ok(vec![widened.convert_element_type(DataType::F64)?])
+                },
+                vec![ArrayType::new_static(DataType::F64, [2]).into(), witness_type.clone()],
+            )?;
+            assert_eq!(
+                execute_mixed_program(client, &program, &inputs, &[2])?,
+                vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
+                "{data_type}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_to_static_shape() -> Result<(), Error> {
+        // Refining the bounded dynamic axis slices the exposed physical buffer to the static extent.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let input_type: Type =
+            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("rows", Some(5))])).into();
+        let output_type: Type = ArrayType::new_static(DataType::F64, [3]).into();
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let mut block = block.as_ref();
+        let input = block.argument(0)?.as_ref();
+        assert_eq!(lower_to_static_shape(input, &input_type, &input_type, &mut block, &context, location)?, input);
+        let refined = lower_to_static_shape(input, &input_type, &output_type, &mut block, &context, location)?;
+        assert_eq!(refined.r#type()?, output_type.lower(&context, location)?.as_ref());
+        assert_eq!(
+            block
+                .operations()?
+                .map(|operation| Ok(operation?.name().to_string()))
+                .collect::<Result<Vec<_>, Error>>()?,
+            vec!["stablehlo.constant", "stablehlo.set_dimension_size", "stablehlo.slice"],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_storage_padding() -> Result<(), Error> {
+        // Ordinary types pad with a zero constant and the exponent-only float format with one. `FP6` converts an `f32`
+        // zero behind a barrier, because XLA aborts on every `FP6` constant, including one folded from a conversion.
+        // The operations are rendered outside any function, so their detached inputs print as unknown SSA values.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block = context.block_with_no_arguments();
+        let mut block_ref = block.as_ref();
+        for data_type in [DataType::I32, DataType::F8E8M0FNU, DataType::F6E2M3FN] {
+            lower_storage_padding(data_type, &mut block_ref, &context, location)?;
+        }
+        assert_eq!(
+            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
+            vec![
+                "%c = stablehlo.constant dense<0> : tensor<i32>",
+                "%cst = stablehlo.constant dense<1.000000e+00> : tensor<f8E8M0FNU>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<f32>",
+                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<f6E2M3FN>",
+            ],
+        );
+        Ok(())
     }
 }
