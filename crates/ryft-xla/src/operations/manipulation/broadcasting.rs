@@ -386,7 +386,7 @@ mod tests {
         ConvertElementTypeOperation, Device, DeviceMesh, DifferentiableType, DimensionBounds, DimensionSizeOperation,
         DimensionType, DimensionValue, DimensionVariable, Error as CoreError, Layout, LogicalMesh, Max, MeshAxis, Min,
         Placeholder, ProgramBuilder as CoreProgramBuilder, Shape, ShardMapOptions, ShardingError, StridedLayout, Tile,
-        TileDimension, TiledLayout, Typed, TypedProgram, UnreducedKind, batch, differentiate_at,
+        TileDimension, TiledLayout, Typed, TypedProgram, UnreducedKind, ValueProjection, batch, differentiate_at,
     };
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
@@ -395,7 +395,7 @@ mod tests {
         test_vector_type, unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
+    use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, ExecutionArguments, FromPjrt,
@@ -1760,6 +1760,104 @@ mod tests {
                     vec![1f32, -2.0, -0.0, 0.0, 1.0, -2.0, -0.0, 0.0].into_iter().map(f32::to_bits).collect::<Vec<_>>(),
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dynamic_broadcast_operation_lower_symbolic_extent_pullback() -> Result<(), Error> {
+        // Broadcasting an input with a symbolic extent to output extents read from that input stages one dynamic
+        // broadcast. The retained graph and its pullback are built once and replayed at two concrete extents, and the
+        // pullback sums the cotangent over the new leading axis.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)]));
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.clone().into());
+        builder.add_input(ArrayType::new_static(DataType::I32, [3, 1]).into());
+        builder.add_input(ArrayType::scalar(DataType::I32).into());
+        builder.add_input(ArrayType::scalar(DataType::I32).into());
+        builder.add_input(ArrayType::new_static(DataType::F64, [3, 4]).into());
+        let extent =
+            builder.add_instruction(DimensionSizeOperation::new(&input_type, 0)?, Vec::new(), vec![input], None)?[0];
+        let two = builder.add_constant(Constant::Dimension(DimensionValue::constant(2)?));
+        let four = builder.add_constant(Constant::Dimension(DimensionValue::constant(4)?));
+        let output = builder.add_instruction(
+            DynamicBroadcastOperation::new(vec![1, 2]),
+            Vec::new(),
+            vec![input, two, extent, four],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 5], vec![Placeholder])?;
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [4usize, 5] {
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            let output_type = ArrayType::new_static(DataType::F64, [2, size, 4]);
+            let input_types = vec![
+                ArrayType::new_static(DataType::F64, [size, 4]),
+                ArrayType::new_static(DataType::I32, [3, 1]),
+                ArrayType::scalar(DataType::I32),
+                ArrayType::scalar(DataType::I32),
+                ArrayType::new_static(DataType::F64, [3, 4]),
+                output_type.clone(),
+            ];
+            let specialized =
+                program.clone().specialize(&input_types[..5].iter().cloned().map(Type::from).collect::<Vec<_>>())?;
+            assert_eq!(specialized.output_types(), vec![Type::from(output_type)], "n={size}");
+
+            // The compiled closure cannot return errors, so it unwraps them.
+            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+                |inputs| {
+                    let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
+                    let cotangent = inputs.pop().unwrap();
+                    let context = inputs[0].context().clone();
+                    let mut outputs = linearization
+                        .primal()
+                        .interpret_in_context(&context, inputs)
+                        .unwrap_or_else(|error| panic!("n={size} primal: {error}\n{}", linearization.primal()));
+                    let mut pullback_inputs = vec![cotangent];
+                    pullback_inputs.extend(outputs.split_off(1));
+                    outputs.extend(
+                        pullback
+                            .interpret_in_context(&context, pullback_inputs)
+                            .unwrap_or_else(|error| panic!("n={size} pullback: {error}\n{pullback}")),
+                    );
+                    outputs
+                        .into_iter()
+                        .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
+                        .collect()
+                },
+                input_types.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            )?;
+            let bytes = [
+                values_to_bytes(&values),
+                values_to_bytes(&[1i32, 1, 3]),
+                values_to_bytes(&[1i32]),
+                values_to_bytes(&[0i32]),
+                values_to_bytes(&[1f64; 12]),
+                values_to_bytes(&vec![1f64; size * 8]),
+            ];
+            let inputs = input_types
+                .into_iter()
+                .zip(bytes)
+                .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outputs = compiled.executable().execute(&session, inputs)?;
+            assert_eq!(outputs.len(), 2, "n={size}");
+            for output in &outputs {
+                assert_eq!(output.data_type(), DataType::F64);
+                assert_eq!(output.mesh(), &mesh);
+            }
+            assert_eq!(outputs[0].shape().as_slice(), &[2, size, 4], "n={size}");
+            assert_eq!(read_first_shard::<f64>(client, &outputs[0]), [values.clone(), values].concat(), "n={size}");
+            assert_eq!(outputs[1].shape().as_slice(), &[size, 4], "n={size}");
+            assert_eq!(read_first_shard::<f64>(client, &outputs[1]), vec![2f64; size * 4], "pullback, n={size}");
         }
         Ok(())
     }

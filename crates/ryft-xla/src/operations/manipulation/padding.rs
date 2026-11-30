@@ -195,7 +195,6 @@ impl<T: CoreType> PadOperationLoweringExtension for PadOperation<T> {
                     && self.edge_padding_high()[axis] != i64::MIN
             });
         if ordinary_static_padding {
-            interior_padding.iter().copied().try_for_each(validate_pad_interior_padding)?;
             let result = block.append_operation(stable_hlo::pad(
                 input_values[0],
                 input_values[1],
@@ -279,7 +278,6 @@ impl<T: CoreType> PadOperationLoweringExtension for PadOperation<T> {
                 input
             };
 
-            retained_interior.iter().copied().try_for_each(validate_pad_interior_padding)?;
             block
                 .append_operation(stable_hlo::pad(
                     input,
@@ -332,13 +330,6 @@ impl<T: CoreType> PadOperationLoweringExtension for PadOperation<T> {
 
         Ok(vec![result])
     }
-}
-
-/// Validates that one pad interior amount can be represented by StableHLO's signed 64-bit attribute storage.
-fn validate_pad_interior_padding(value: usize) -> Result<(), Error> {
-    i64::try_from(value).map(|_| ()).map_err(|_| Error::SizeLimitExceeded {
-        message: format!("`pad` interior amount {value} exceeds StableHLO maximum {}", i64::MAX),
-    })
 }
 
 #[cfg(test)]
@@ -589,6 +580,7 @@ mod tests {
     fn test_pad_operation_lower_explicit_output_extents() -> Result<(), Error> {
         let client = execution_client();
         ensure_assertion_handler_registered(client)?;
+
         // Exact bits survive interior insertion, cropping by negative edges, empty inputs, and changes to allocation
         // bounds. Static output refinements still check the actual runtime input extent.
         for data_type in [DataType::I64, DataType::C64] {
@@ -669,6 +661,7 @@ mod tests {
                             storage_type = storage_type,
                         )
                     };
+
                     // Every rendered module ends with the closing brace of its `module` operation.
                     let prefix = module
                         .strip_suffix("}\n")
@@ -691,6 +684,7 @@ mod tests {
                         &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                         &test_compilation_options(client, None),
                     )?;
+
                     let device = executable.addressable_devices()?.remove(0);
                     for actual_size in [size, size + 1, 0] {
                         let inputs = vec![
@@ -728,6 +722,7 @@ mod tests {
                                 donatable: false,
                             },
                         ];
+
                         let execution = executable
                             .execute(
                                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
@@ -740,6 +735,7 @@ mod tests {
                                 &[],
                             )
                             .and_then(|execution| execution.block_until_ready());
+
                         if actual_size != size {
                             // The assertion recomputes the output extent from the actual input extent in wide
                             // arithmetic and rejects it when it differs from the requested extent or leaves the native
@@ -751,7 +747,8 @@ mod tests {
                                 + (actual_size - 1).max(0) * interior as i128;
                             let expected_error = if (0..=i128::from(i32::MAX)).contains(&required_extent) {
                                 format!(
-                                    "`pad` result extent on axis 0 must equal {required_extent} but got {}",
+                                    "`pad` result extent on axis 0 must equal {} but got {}",
+                                    required_extent,
                                     expected.len(),
                                 )
                             } else {
@@ -770,6 +767,7 @@ mod tests {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -801,6 +799,7 @@ mod tests {
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
             ),
         ));
+
         // Interior padding is unobservable on a one-element axis, so it need not fit the native attribute type.
         let results = operation.lower_to_mlir(
             &[input, padding],
@@ -841,6 +840,7 @@ mod tests {
         )?;
 
         assert_eq!(results[0].r#type()?, requested_output_type.lower(&context, location)?.as_ref());
+
         // The input storage is masked with the padding scalar before the native pad, which sizes its result to the
         // requested allocation bound, and the runtime extent is attached last.
         let operation_names = block
@@ -865,18 +865,5 @@ mod tests {
             ],
         );
         Ok(())
-    }
-
-    #[test]
-    fn test_validate_pad_interior_padding() {
-        if usize::MAX <= i64::MAX as usize {
-            return;
-        }
-
-        assert!(matches!(
-            validate_pad_interior_padding(usize::MAX),
-            Err(Error::SizeLimitExceeded { message })
-                if message == format!("`pad` interior amount {} exceeds StableHLO maximum {}", usize::MAX, i64::MAX),
-        ));
     }
 }

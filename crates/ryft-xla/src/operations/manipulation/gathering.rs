@@ -296,20 +296,102 @@ mod tests {
     use ryft_core::{
         Array as CoreArray, ArrayBatch, ArrayBatchingPolicy, ArrayOperation, ArrayType, BatchAxis, BatchableOperation,
         BatchingContext, Complex, DataType, Diagonal, Dimension, DimensionBounds, DimensionSize, DimensionVariable,
-        DynamicArrayExtentBatchingPolicy, EmptyRegionDriver, Gather, GatherDimensionNumbers, GatherMode,
-        GatherOperation, GatherOptions, LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProjectedContext, Reduce,
-        ReductionKind, Shape, Sharding, ShardingDimension, Typed, TypedProgram, ValueProjection, differentiate_at, i1,
+        DynamicArrayExtentBatchingPolicy, DynamicGather, DynamicReshape, DynamicSliceWithDimensions, EmptyRegionDriver,
+        FlatProgram, Gather, GatherDimensionNumbers, GatherMode, GatherOperation, GatherOptions, Linearization,
+        LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProjectedContext, Reduce, ReductionKind, Reshape, Shape,
+        Sharding, ShardingDimension, TracingContext, Typed, TypedProgram, ValueProjection, differentiate_at, i1,
     };
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
+    use crate::operations::Operation;
     use crate::sessions::tests::{domain_mesh, read_first_shard};
     use crate::tests::{
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, Error, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt, Type,
+        Array, ArrayConstant, Constant, Error, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+        ToPjrt, Type,
     };
+
+    /// Specializes `program` at an `f64[size, 4]` input, compiles the primal of `linearization` followed by `pullback`
+    /// at an all-ones output cotangent of `output_shape`, and returns the primal output and the gradient with respect
+    /// to that input after checking their shapes. The input holds `0, 1, 2, ...` and the remaining inputs are
+    /// `indices` with a trailing unit axis, the scalars one and zero, and all-ones updates of `updates_shape`.
+    fn execute_primal_and_pullback(
+        program: &FlatProgram<Session>,
+        linearization: &Linearization<Constant, Operation>,
+        pullback: &FlatProgram<Session>,
+        size: usize,
+        indices: &[i32],
+        updates_shape: [usize; 2],
+        output_shape: &[usize],
+    ) -> Result<(Vec<f64>, Vec<f64>), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let output_type = ArrayType::new_static(DataType::F64, output_shape.to_vec());
+        let input_types = vec![
+            ArrayType::new_static(DataType::F64, [size, 4]),
+            ArrayType::new_static(DataType::I32, [indices.len(), 1]),
+            ArrayType::scalar(DataType::I32),
+            ArrayType::scalar(DataType::I32),
+            ArrayType::new_static(DataType::F64, updates_shape),
+            output_type.clone(),
+        ];
+        let specialized =
+            program.clone().specialize(&input_types[..5].iter().cloned().map(Type::from).collect::<Vec<_>>())?;
+        assert_eq!(specialized.output_types(), vec![Type::from(output_type)], "n={size}");
+
+        // The compiled closure cannot return errors, so it unwraps them.
+        let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |inputs| {
+                let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
+                let cotangent = inputs.pop().unwrap();
+                let context = inputs[0].context().clone();
+                let mut outputs = linearization
+                    .primal()
+                    .interpret_in_context(&context, inputs)
+                    .unwrap_or_else(|error| panic!("n={size} primal: {error}\n{}", linearization.primal()));
+                let mut pullback_inputs = vec![cotangent];
+                pullback_inputs.extend(outputs.split_off(1));
+                outputs.extend(
+                    pullback
+                        .interpret_in_context(&context, pullback_inputs)
+                        .unwrap_or_else(|error| panic!("n={size} pullback: {error}\n{pullback}")),
+                );
+                outputs
+                    .into_iter()
+                    .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
+                    .collect()
+            },
+            input_types.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )?;
+        let bytes = [
+            values_to_bytes(&(0..size * 4).map(|value| value as f64).collect::<Vec<_>>()),
+            values_to_bytes(indices),
+            values_to_bytes(&[1i32]),
+            values_to_bytes(&[0i32]),
+            values_to_bytes(&vec![1f64; updates_shape.iter().product()]),
+            values_to_bytes(&vec![1f64; output_shape.iter().product()]),
+        ];
+        let inputs = input_types
+            .into_iter()
+            .zip(bytes)
+            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = compiled.executable().execute(&session, inputs)?;
+        assert_eq!(outputs.len(), 2, "n={size}");
+        for output in &outputs {
+            assert_eq!(output.data_type(), DataType::F64);
+            assert_eq!(output.mesh(), &mesh);
+        }
+        assert_eq!(outputs[0].shape().as_slice(), output_shape, "n={size}");
+        assert_eq!(outputs[1].shape().as_slice(), &[size, 4], "n={size}");
+        Ok((read_first_shard::<f64>(client, &outputs[0]), read_first_shard::<f64>(client, &outputs[1])))
+    }
 
     #[test]
     fn test_gather_operation_lower() -> Result<(), Error> {
@@ -955,6 +1037,176 @@ mod tests {
             assert_eq!(read_first_shard::<f64>(client, &outputs[1]), gradient, "pullback, n={size}");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_gather_operation_lower_symbolic_extent_pullback() -> Result<(), Error> {
+        // Gathering whole rows of an input with a symbolic extent at static queries stages one clipped gather. The
+        // retained graph and its pullback are built once and replayed at two concrete extents, and repeated queries
+        // accumulate their cotangents.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
+
+        // The staged closure cannot return errors, so it unwraps them.
+        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |inputs| {
+                let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
+                vec![inputs[0].gather_axis(&indices, 0, GatherMode::Clip).unwrap()]
+            },
+            vec![
+                ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)])),
+                ArrayType::new_static(DataType::I32, [3, 1]),
+                ArrayType::scalar(DataType::I32),
+                ArrayType::scalar(DataType::I32),
+                ArrayType::new_static(DataType::F64, [3, 4]),
+            ],
+            Options::new(mesh),
+        )?
+        .into_inner();
+        let program = staged.source_program().program().clone();
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [4usize, 5] {
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            let mut gradient = vec![0f64; size * 4];
+            gradient[4..8].fill(2.);
+            gradient[12..16].fill(1.);
+            assert_eq!(
+                execute_primal_and_pullback(&program, &linearization, &pullback, size, &[1, 1, 3], [3, 4], &[3, 4])?,
+                ([&values[4..8], &values[4..8], &values[12..16]].concat(), gradient),
+                "n={size}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_gather_operation_lower_dynamic_query_pullback() -> Result<(), Error> {
+        // A symbolic query count reaches the gather through `dynamic_gather_axis`, which pairs each broadcast query
+        // with the untouched axis as a batching axis. Replaying the graph with fewer queries drops the last query from
+        // both the primal and its pullback.
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
+        let queries = Dimension::Dynamic(DimensionVariable::new("queries", DimensionBounds::new(2, Some(4))?));
+        let input_types = vec![
+            Type::from(ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)]))),
+            Type::from(ArrayType::new(DataType::I32, Shape::new(vec![queries.clone(), Dimension::Static(1)]))),
+            Type::from(ArrayType::scalar(DataType::I32)),
+            Type::from(ArrayType::scalar(DataType::I32)),
+            Type::from(ArrayType::new(DataType::F64, Shape::new(vec![queries, Dimension::Static(4)]))),
+        ];
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs| {
+                let query_size = inputs[1].dimension_size(0)?;
+                let indices = inputs[1].dynamic_reshape(&[query_size])?;
+                Ok(vec![inputs[0].dynamic_gather_axis(&indices, 0, GatherMode::Clip)?])
+            },
+            input_types,
+        )?;
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [4usize, 5] {
+            let query_count = size - 2;
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            let mut expected = [&values[4..8], &values[4..8]].concat();
+            let mut gradient = vec![0f64; size * 4];
+            gradient[4..8].fill(2.);
+            if query_count == 3 {
+                expected.extend_from_slice(&values[12..16]);
+                gradient[12..16].fill(1.);
+            }
+            assert_eq!(
+                execute_primal_and_pullback(
+                    &program,
+                    &linearization,
+                    &pullback,
+                    size,
+                    &[1, 1, 3][..query_count],
+                    [query_count, 4],
+                    &[query_count, 4],
+                )?,
+                (expected, gradient),
+                "n={size}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_gather_operation_lower_column_queries_over_possibly_empty_extent() -> Result<(), Error> {
+        // Taking columns, slicing an axis, and indexing an axis of an input whose row extent may be empty each stage a
+        // gather along the columns that is batched over the rows with a zero window. Each graph replays at empty and
+        // nonempty extents through both the primal and its pullback.
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(0, Some(6))?));
+        let input_types = vec![
+            Type::from(ArrayType::new(DataType::F64, Shape::new(vec![extent, Dimension::Static(4)]))),
+            Type::from(ArrayType::new_static(DataType::I32, [3, 1])),
+            Type::from(ArrayType::scalar(DataType::I32)),
+            Type::from(ArrayType::scalar(DataType::I32)),
+            Type::from(ArrayType::new_static(DataType::F64, [3, 4])),
+        ];
+
+        // Repeated column queries accumulate their cotangents.
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs| {
+                let query_size = inputs[1].dimension_size(0)?;
+                let indices = inputs[1].dynamic_reshape(&[query_size])?;
+                Ok(vec![inputs[0].dynamic_gather_axis(&indices, 1, GatherMode::Clip)?])
+            },
+            input_types.clone(),
+        )?;
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [0usize, 4, 5] {
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            assert_eq!(
+                execute_primal_and_pullback(&program, &linearization, &pullback, size, &[1, 1, 3], [3, 4], &[size, 3])?,
+                (
+                    values.as_chunks::<4>().0.iter().flat_map(|row| [row[1], row[1], row[3]]).collect(),
+                    (0..size).flat_map(|_| [0., 2., 0., 1.]).collect(),
+                ),
+                "take, n={size}",
+            );
+        }
+
+        // Slicing columns one and two gathers them at iota queries.
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs| Ok(vec![inputs[0].dynamic_slice_axis(1, 1, 3, 1)?]),
+            input_types.clone(),
+        )?;
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [0usize, 4, 5] {
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            assert_eq!(
+                execute_primal_and_pullback(&program, &linearization, &pullback, size, &[1, 1, 3], [3, 4], &[size, 2])?,
+                (
+                    values.as_chunks::<4>().0.iter().flat_map(|row| [row[1], row[2]]).collect(),
+                    (0..size).flat_map(|_| [0., 1., 1., 0.]).collect(),
+                ),
+                "slice, n={size}",
+            );
+        }
+
+        // Indexing column one also removes the column axis with a dynamic reshape of the gathered column.
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs| Ok(vec![inputs[0].dynamic_index_axis(1, 1, false)?]),
+            input_types,
+        )?;
+        let linearization = program.linearize_with_respect_to(&[0])?;
+        let pullback = linearization.pullback()?.into_program();
+        for size in [0usize, 4, 5] {
+            let values = (0..size * 4).map(|value| value as f64).collect::<Vec<_>>();
+            assert_eq!(
+                execute_primal_and_pullback(&program, &linearization, &pullback, size, &[1, 1, 3], [3, 4], &[size])?,
+                (
+                    values.as_chunks::<4>().0.iter().map(|row| row[1]).collect(),
+                    (0..size).flat_map(|_| [0., 1., 0., 0.]).collect(),
+                ),
+                "index, n={size}",
+            );
+        }
         Ok(())
     }
 }
