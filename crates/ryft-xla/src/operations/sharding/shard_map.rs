@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, Memory, PARALLEL_ALL_GATHER_OPERATION_NAME, ParallelAllGatherOperation, ParallelAllGatherOutputVariance,
     ProgramError, SHARD_MAP_OPERATION_NAME, ShardMapError, ShardMapOperation, ShardMapValueKind, Sharding,
@@ -18,8 +19,6 @@ use crate::lowering::{ArrayTypeLoweringExtension, MemoryLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, SHARDY_MESH_SYMBOL_NAME, Type};
 
-// TODO(eaplatanios): Review this module.
-
 impl LowerableOperation for ShardMapOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -29,12 +28,16 @@ impl LowerableOperation for ShardMapOperation {
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
+        check_count!("input", input_values, self.boundary().input_shardings().len(), ProgramError);
+
         let [body] = context.regions() else {
             return Err(Error::from(ProgramError::MalformedProgram(format!(
-                "`{SHARD_MAP_OPERATION_NAME}` expected 1 attached region but got {}",
+                "`{}` expected 1 attached region but got {}",
+                SHARD_MAP_OPERATION_NAME,
                 context.regions().len(),
             ))));
         };
+
         let simplified_body = body.clone().into_simplified()?;
         let local_input_types = simplified_body
             .input_types()
@@ -42,6 +45,7 @@ impl LowerableOperation for ShardMapOperation {
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
+
         // References are discharged before lowering, so every global boundary type is an array by the time the manual
         // computation is lowered.
         let global_output_types = self
@@ -57,9 +61,11 @@ impl LowerableOperation for ShardMapOperation {
         let boundary = self.boundary();
         let program = &simplified_body;
         let global_output_types = global_output_types.as_slice();
+
         // A manual computation threads per-device tokens. Core boundary validation rejects globally ordered I/O.
-        // Tracked variation adjoints would duplicate the conservative unchecked boundary's gradient reductions. Low-level
-        // programs can bypass the closure constructor, so enforce ordinary active-axis types before lowering their bodies.
+        // Tracked variation adjoints would duplicate the conservative unchecked boundary's gradient reductions.
+        // Low-level programs can bypass the closure constructor, so enforce ordinary active-axis types before
+        // lowering their bodies.
         if !boundary.checks_manual_variation() {
             let body = program.entry_region_ref();
             for region_id in body.region_ids_in_closure() {
@@ -72,20 +78,23 @@ impl LowerableOperation for ShardMapOperation {
                         })
                     {
                         return Err(ProgramError::MalformedProgram(format!(
-                            "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires ordinary body types, \
-                             but its body tracks variation over active manual axis `{axis}`",
+                            "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires ordinary body \
+                             types, but its body tracks variation over active manual axis `{axis}`",
                         ))
                         .into());
                     }
                 }
+
                 for instruction in region.instructions() {
                     if let Some(gather) = instruction.operation().projected_payload::<ParallelAllGatherOperation>()
                         && gather.output_variance() == ParallelAllGatherOutputVariance::Invariant
                         && boundary.manual_axes().iter().any(|axis| gather.axes().contains(axis))
                     {
                         return Err(ProgramError::MalformedProgram(format!(
-                            "`{SHARD_MAP_OPERATION_NAME}` with unchecked manual variation requires varying output \
-                             variance for `{PARALLEL_ALL_GATHER_OPERATION_NAME}` over active manual axis `{}`",
+                            "`{}` with unchecked manual variation requires varying output \
+                             variance for `{}` over active manual axis `{}`",
+                            SHARD_MAP_OPERATION_NAME,
+                            PARALLEL_ALL_GATHER_OPERATION_NAME,
                             gather.axes(),
                         ))
                         .into());
@@ -93,21 +102,22 @@ impl LowerableOperation for ShardMapOperation {
                 }
             }
         }
-        // Shardy forbids a nested manual computation from listing an axis that an enclosing one already made manual. The
-        // closure entry points never construct such a nesting, and boundary validation rejects a nested map whose inputs
-        // vary along such an axis, but a checked or transformed program can still nest a map over invariant inputs this
-        // way, so it is rejected here instead of emitting an invalid manual computation.
+
+        // Shardy forbids a nested manual computation from listing an axis that an enclosing one already made manual.
+        // The closure entry points never construct such a nesting, and boundary validation rejects a nested map whose
+        // inputs vary along such an axis, but a checked or transformed program can still nest a map over invariant
+        // inputs this way, so it is rejected here instead of emitting an invalid manual computation.
         if let Some(axis_name) = boundary.manual_axes().iter().find(|axis| context.bound_manual_axes().contains(*axis))
         {
             return Err(ProgramError::from(ShardMapError::AxisAlreadyManual { axis_name: axis_name.clone() }).into());
         }
-        // For the same reason, an input or output sharding must not name such an axis, so it is rejected here rather than
-        // silently dropped from the Shardy shardings. The closure entry points reject these shardings too.
-        let shardings = [
+
+        // For the same reason, an input or output sharding must not name such an axis, so it is rejected here rather
+        // than silently dropped from the Shardy shardings. The closure entry points reject these shardings too.
+        for (value_kind, shardings) in [
             (ShardMapValueKind::Input, boundary.input_shardings()),
             (ShardMapValueKind::Output, boundary.output_shardings()),
-        ];
-        for (value_kind, shardings) in shardings {
+        ] {
             for (value_index, sharding) in shardings.iter().enumerate() {
                 let axis_name = sharding
                     .dimensions()
@@ -130,9 +140,9 @@ impl LowerableOperation for ShardMapOperation {
             }
         }
 
-        // `OrderedIo` bodies never reach this point, because `shard_map` boundary validation rejects them when a body is
-        // traced or attached (refer to `ShardMapError::OrderedIoNotSupported`), so only `DeviceOrderedIo` and unordered
-        // effects are threaded through the manual computation.
+        // `OrderedIo` bodies never reach this point, because `shard_map` boundary validation rejects them when a body
+        // is traced or attached (refer to `ShardMapError::OrderedIoNotSupported`), so only `DeviceOrderedIo` and
+        // unordered effects are threaded through the manual computation.
         let threaded_effects = lowered_effect_classes(program)?.threaded_token_classes().collect::<Vec<_>>();
         let mut local_input_tensor_types = local_input_types
             .iter()
@@ -143,6 +153,7 @@ impl LowerableOperation for ShardMapOperation {
             .map(|array_type| array_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
         let mut manual_inputs = outer_inputs.to_vec();
+
         // The shardings of the boundary and of the effect tokens refer to the mesh of the boundary.
         context.require_mesh(boundary.mesh())?;
         let enclosing_manual_axes = context.bound_manual_axes();
@@ -160,20 +171,24 @@ impl LowerableOperation for ShardMapOperation {
             mlir_context,
         )?
         .shardings();
-        // Shardy rejects a manual computation whose result drops an unreduced axis of an input (e.g., a map that completes
-        // the pending sum of its unreduced input) unless a blessed operation marks that input unreduced, so every input
-        // with unreduced axes passes through a sharding constraint, as the output resharding of JAX's lowering emits.
+
+        // Shardy rejects a manual computation whose result drops an unreduced axis of an input (e.g., a map that
+        // completes the pending sum of its unreduced input) unless a blessed operation marks that input unreduced,
+        // so every input with unreduced axes passes through a sharding constraint, as the output resharding of JAX's
+        // lowering emits.
         for (index, sharding) in boundary.input_shardings().iter().enumerate() {
             if !sharding.unreduced_axes().is_empty() {
                 let operation = shardy::sharding_constraint(manual_inputs[index], input_shardings[index], location)?;
                 let constraint = block.append_operation(operation)?;
-                manual_inputs[index] = constraint.result(0).unwrap().as_ref();
+                manual_inputs[index] = constraint.result(0)?.as_ref();
             }
         }
+
         if !threaded_effects.is_empty() {
             let token_type = mlir_context.stable_hlo_token_type()?.as_ref();
-            // Tokens are rank-0 and have no replicated or unreduced axes. Each device carries its own token, without
-            // imposing a total order between devices or attempting to shard a numeric array dimension.
+
+            // Tokens are rank-0 and have no replicated or unreduced axes. Each device carries its own token,
+            // without imposing a total order between devices or attempting to shard a numeric array dimension.
             let token_sharding = mlir_context.shardy_tensor_sharding(
                 mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME),
                 &[],
@@ -181,6 +196,7 @@ impl LowerableOperation for ShardMapOperation {
                 &[],
                 shardy::ReductionOperation::Sum,
             )?;
+
             for &effect in &threaded_effects {
                 manual_inputs.push(effect_tokens.get_or_create(effect, block, location)?);
                 local_input_tensor_types.push(token_type);
@@ -189,26 +205,34 @@ impl LowerableOperation for ShardMapOperation {
                 output_shardings.push(token_sharding);
             }
         }
+
         let mut body_region = mlir_context.region();
         let body_block = mlir_context
             .block(local_input_tensor_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>().as_slice());
         {
             let mut body_block_ref = body_block.as_ref();
-            // Callees inside the shard-local body always inline. The fresh-root body has no enclosing capture namespace.
+
+            // Callees inside the shard-local body always inline. The fresh-root body has no enclosing capture
+            // namespace.
             let mut body_lowering_context = context.enter_manual_region(boundary.clone(), body_block_ref);
             for (index, &effect) in threaded_effects.iter().enumerate() {
-                let token = body_block.argument(local_input_types.len() + index).unwrap().as_ref();
+                let token = body_block.argument(local_input_types.len() + index)?.as_ref();
                 body_lowering_context.effect_tokens_mut().set(effect, token);
             }
+
             let body_inputs = (0..local_input_types.len())
-                .map(|index| body_block.argument(index).unwrap().as_ref())
-                .collect::<Vec<_>>();
+                .map(|index| Ok(body_block.argument(index)?.as_ref()))
+                .collect::<Result<Vec<_>, Error>>()?;
             let mut body_outputs = program.lower_inline(&mut body_lowering_context, &body_inputs)?;
             let body_effect_tokens = *body_lowering_context.effect_tokens();
+
+            // The token of every threaded effect class was set on entry to the body, so each one is present.
             body_outputs.extend(threaded_effects.iter().map(|&effect| body_effect_tokens.get(effect).unwrap()));
             body_block_ref.append_operation(shardy::r#return(body_outputs.as_slice(), location)?)?;
         }
+
         body_region.append_block(body_block)?;
+
         let manual_computation = block.append_operation(shardy::manual_computation(
             manual_inputs.as_slice(),
             global_output_tensor_types.as_slice(),
@@ -218,13 +242,14 @@ impl LowerableOperation for ShardMapOperation {
             body_region,
             location,
         )?)?;
+
         for (index, &effect) in threaded_effects.iter().enumerate() {
-            effect_tokens.set(effect, manual_computation.result(global_output_types.len() + index).unwrap().as_ref());
+            effect_tokens.set(effect, manual_computation.result(global_output_types.len() + index)?.as_ref());
         }
 
-        // A body output in another memory than device memory (e.g., one that the body places in pinned host memory) gives
-        // the global output that memory, which the result of the manual computation does not record, so it is annotated
-        // after the manual computation as a transfer to that memory would be.
+        // A body output in another memory than device memory (e.g., one that the body places in pinned host memory)
+        // gives the global output that memory, which the result of the manual computation does not record, so it is
+        // annotated after the manual computation as a transfer to that memory would be.
         let outputs = manual_computation
             .results()
             .take(global_output_types.len())
@@ -237,14 +262,16 @@ impl LowerableOperation for ShardMapOperation {
                 }
             })
             .collect::<Result<Vec<_>, Error>>()?;
+
         *context.effect_tokens_mut() = effect_tokens;
+
         Ok(outputs)
     }
 }
 
-/// Builds the typed Shardy per-value tensor sharding attribute of a `sdy.manual_computation` boundary (i.e., its
-/// `in_shardings` or `out_shardings`), with one tensor sharding per entry of `shardings`. Axes in
-/// `enclosing_manual_axes` are already bound by enclosing manual regions and are excluded.
+/// Builds the typed Shardy per-value tensor sharding attribute of a `sdy.manual_computation` boundary
+/// (i.e., its `in_shardings` or `out_shardings`), with one tensor sharding per entry of `shardings`.
+/// Axes in `enclosing_manual_axes` are already bound by enclosing manual regions and are excluded.
 fn shardy_tensor_sharding_per_value<'c, 't>(
     shardings: &[Sharding],
     manual_axes: &[String],
@@ -256,8 +283,9 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
         .map(|sharding| -> Result<_, Error> {
             // Enclosing regions already bind their axes, so leave them out of the replicated axes here.
             let mesh_symbol_reference = mlir_context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME);
-            // A dimension stays open when its sharding is unconstrained, a free axis shards it, or some free axis is
-            // unused. Axes already bound in an outer manual region are unavailable.
+
+            // A dimension stays open when its sharding is unconstrained, a free axis shards it, or some free axis
+            // is unused. Axes already bound in an outer manual region are unavailable.
             let manual_axis_names = manual_axes.iter().map(String::as_str).collect::<HashSet<_>>();
             let free_axis_names = sharding
                 .mesh()
@@ -275,8 +303,10 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
                     used_axes.extend(axis_names.iter().map(String::as_str));
                 }
             }
+
             used_axes.extend(sharding.unreduced_axes().iter().map(String::as_str));
             used_axes.extend(sharding.reduced_axes().iter().map(String::as_str));
+
             let has_unused_free_axes = free_axis_names.iter().any(|axis_name| !used_axes.contains(axis_name));
 
             let dimension_shardings = sharding
@@ -302,6 +332,7 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
                     ShardingDimension::Unconstrained => mlir_context.shardy_dimension_sharding([], false, None),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+
             let replicated_axis_names = sharding.replicated_axes();
             let replicated_axes = replicated_axis_names
                 .iter()
@@ -313,6 +344,7 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
                 .iter()
                 .map(|axis_name| mlir_context.shardy_axis_ref(axis_name.as_str(), None))
                 .collect::<Result<Vec<_>, _>>()?;
+
             Ok(mlir_context.shardy_tensor_sharding(
                 mesh_symbol_reference,
                 dimension_shardings.as_slice(),
@@ -322,6 +354,7 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
             )?)
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     Ok(mlir_context.shardy_tensor_sharding_per_value(shardings.as_slice())?)
 }
 
@@ -332,6 +365,7 @@ pub(crate) mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, Array as CoreArray, ArrayIrBatchingPolicy, ArrayIrOperation as CoreArrayIrOperation,
         ArrayIrValue, ArrayOperation, ArrayReference, ArrayReferenceTransform, ArrayReferenceTransformIndex, AtomId,
@@ -345,14 +379,13 @@ pub(crate) mod tests {
         Operation as CoreOperation, OperationPayloadProjection, ParallelAllGather, ParallelAllToAllOperation,
         ParallelArgExtrema, ParallelBroadcast, ParallelCast, ParallelCastTarget, ParallelPermuteOperation,
         ParallelReduce, ParallelReduceOperation, ParallelVary, ParallelVaryOperation, Place, Placeholder,
-        Program as CoreProgram, ProgramBatchingOutputAxesPolicy, ProgramBuilder as CoreProgramBuilder,
-        ProjectedContext, ProjectedValue, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdateOperation,
-        ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation,
-        ReferenceType, ReferenceWrite, Reshape, ReshapeOperation, Shape, ShardMap, ShardMapBoundary, ShardMapOptions,
-        ShardingError, Sin, Sort, SortDirection, StagingContext, TracingScope, Type as CoreType, Typed, TypedProgram,
-        UnreducedKind, Value as CoreValue, ValueProjection, WhileOperation, batch, composite,
-        differentiable_dot_product_attention, differentiate_at, explicit_axes, shard_map, shard_map_along,
-        shard_map_with_inferred_input_shardings,
+        Program as CoreProgram, ProgramBatchingOutputAxesPolicy, ProgramBuilder as CoreProgramBuilder, ProjectedValue,
+        Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdateOperation, ReferenceFreezeOperation, ReferenceNew,
+        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceType, ReferenceWrite, Reshape,
+        ReshapeOperation, Shape, ShardMapBoundary, ShardMapOptions, ShardingError, Sin, Sort, SortDirection,
+        StagingContext, TracingScope, Type as CoreType, Typed, TypedProgram, UnreducedKind, Value as CoreValue,
+        ValueProjection, WhileOperation, batch, composite, differentiable_dot_product_attention, differentiate_at,
+        explicit_axes, shard_map, shard_map_along,
     };
     use ryft_pjrt::{
         BufferType, Client, ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput,
@@ -360,8 +393,6 @@ pub(crate) mod tests {
     };
 
     use crate::distributed::tests::read_addressable_f32s;
-    #[cfg(feature = "cuda-13")]
-    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     use crate::lowering::tests::{
         lower_replicated_shard_map_body, shard_map_module, static_sharded_array_type, test_manual_mesh, test_sharding,
         test_vector_type,
@@ -380,9 +411,13 @@ pub(crate) mod tests {
         TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
     };
 
+    #[cfg(feature = "cuda-13")]
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
+
     use super::*;
 
-    /// Returns the elements of the buffer that every addressable device holds for `array`, in device order.
+    /// Returns the elements of the buffer that every addressable device holds for `array`, in device order. Other test
+    /// modules call it with this infallible signature, so failures unwrap.
     pub(crate) fn read_device_f32s(array: &Array) -> Vec<Vec<f32>> {
         array
             .addressable_shards()
@@ -393,7 +428,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Four-device mesh with the manual axes `x` and `y`.
+    /// Four-device mesh with the manual axes `x` and `y`. Other test modules call it with this infallible signature, so
+    /// failures unwrap.
     pub(crate) fn test_logical_mesh_2x2() -> LogicalMesh {
         LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
@@ -421,26 +457,24 @@ pub(crate) mod tests {
     }
 
     /// Eight-device mesh with a manual `data` axis and an auto `model` axis.
-    fn test_logical_mesh_data_model() -> LogicalMesh {
-        LogicalMesh::new(vec![
-            MeshAxis::new("data", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("model", 4, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap()
+    fn test_logical_mesh_data_model() -> Result<LogicalMesh, Error> {
+        Ok(LogicalMesh::new(vec![
+            MeshAxis::new("data", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("model", 4, MeshAxisType::Auto)?,
+        ])?)
     }
 
     /// Eight-device mesh with a manual `data` axis and an explicit `model` axis.
-    fn test_logical_mesh_data_model_explicit() -> LogicalMesh {
-        LogicalMesh::new(vec![
-            MeshAxis::new("data", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("model", 4, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap()
+    fn test_logical_mesh_data_model_explicit() -> Result<LogicalMesh, Error> {
+        Ok(LogicalMesh::new(vec![
+            MeshAxis::new("data", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("model", 4, MeshAxisType::Explicit)?,
+        ])?)
     }
 
     /// Compiles `module` for `N` CPU devices, executes it with one `f32` buffer per device for every `(local_shape,
     /// device_inputs)` entry of `inputs`, holding `device_inputs[device]`, and returns the elements of the first output
-    /// of every device.
+    /// of every device. Other test modules call it with this infallible signature, so failures unwrap.
     pub(crate) fn execute_inputs_on_cpu_devices<const N: usize>(
         module: String,
         inputs: &[(&[u64], [&[f32]; N])],
@@ -492,74 +526,68 @@ pub(crate) mod tests {
     fn nonlinear_reference_shard_map_program(
         mesh: &LogicalMesh,
         replicated_reference: bool,
-    ) -> CoreProgram<Constant, Operation, Vec<Constant>, Vec<Constant>> {
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+    ) -> Result<CoreProgram<Constant, Operation, Vec<Constant>, Vec<Constant>>, Error> {
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let reference_sharding =
             if replicated_reference { Sharding::replicated(mesh.clone(), 1) } else { sharded.clone() };
         let reference_type = ArrayType::new_static(DataType::F32, [if replicated_reference { 2 } else { 4 }])
-            .with_sharding(reference_sharding.clone())
-            .unwrap();
-        let value_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap();
+            .with_sharding(reference_sharding.clone())?;
+        let value_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
         let boundary = ShardMapBoundary::new(
             mesh.clone(),
             vec![reference_sharding.clone(), sharded.clone()],
             vec![sharded.clone()],
             vec!["x".to_string()],
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         let mut body = CoreProgramBuilder::<Constant, Operation>::new();
-        let reference =
-            body.add_input(ReferenceType::new(boundary.local_input_type(0, &reference_type).unwrap()).into());
-        let value = body.add_input(boundary.local_input_type(1, &value_type).unwrap().into());
-        let state = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
+        let reference = body.add_input(
+            ReferenceType::new(boundary.local_input_type(0, &reference_type).map_err(ProgramError::from)?).into(),
+        );
+        let value = body.add_input(boundary.local_input_type(1, &value_type).map_err(ProgramError::from)?.into());
+        let state = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)?[0];
         let state = if replicated_reference {
-            body.add_instruction(ParallelVaryOperation::new("x".to_string()), Vec::new(), vec![state], None)
-                .unwrap()[0]
+            body.add_instruction(ParallelVaryOperation::new("x".to_string()), Vec::new(), vec![state], None)?[0]
         } else {
             state
         };
-        let output = body.add_instruction(MulOperation::new(), Vec::new(), vec![state, value], None).unwrap()[0];
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = body.add_instruction(MulOperation::new(), Vec::new(), vec![state, value], None)?[0];
+        let body = body.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let inputs = vec![Type::Reference(ReferenceType::new(reference_type)), Type::Array(value_type)];
-        let operation = ShardMapOperation::from_program(&body, inputs.clone(), boundary).unwrap();
+        let operation = ShardMapOperation::from_program(&body, inputs.clone(), boundary).map_err(ProgramError::from)?;
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let inputs = inputs.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
         let body = builder.import_program(body);
-        let outputs =
-            builder.add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], inputs, None).unwrap();
+        let outputs = builder.add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], inputs, None)?;
         let outputs = outputs.to_vec();
-        builder.build(outputs, vec![Placeholder; 2], vec![Placeholder]).unwrap()
+        Ok(builder.build(outputs, vec![Placeholder; 2], vec![Placeholder])?)
     }
 
     /// Builds the program `r -> shard_map(|r| r += read(r))(r)` for an unchecked map over a mesh of two devices whose
     /// reference input is reduced along the manual axis `x`, together with its referent type.
-    pub(crate) fn doubling_reduced_reference_program(
+    fn doubling_reduced_reference_program(
         logical_mesh: &LogicalMesh,
-    ) -> (CoreProgram<Constant, Operation, Vec<Constant>, Vec<Constant>>, ArrayType) {
-        let reduced = Sharding::replicated(logical_mesh.clone(), 1).with_reduced_axes(["x"]).unwrap();
+    ) -> Result<(CoreProgram<Constant, Operation, Vec<Constant>, Vec<Constant>>, ArrayType), Error> {
+        let reduced = Sharding::replicated(logical_mesh.clone(), 1).with_reduced_axes(["x"])?;
         let boundary = ShardMapBoundary::new(logical_mesh.clone(), vec![reduced.clone()], Vec::new(), Vec::new())
-            .unwrap()
+            .map_err(ProgramError::from)?
             .with_check_manual_variation(false);
-        let referent_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(reduced).unwrap();
+        let referent_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(reduced)?;
         let reference_type = Type::Reference(ReferenceType::new(referent_type.clone()));
         let mut body = CoreProgramBuilder::<Constant, Operation>::new();
-        let local_type = boundary.local_input_type(0, &referent_type).unwrap();
+        let local_type = boundary.local_input_type(0, &referent_type).map_err(ProgramError::from)?;
         let reference = body.add_input(Type::Reference(ReferenceType::new(local_type)));
-        let value = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
-        body.add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, value], None)
-            .unwrap();
-        let body = body.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
-        let operation = ShardMapOperation::from_program(&body, vec![reference_type.clone()], boundary).unwrap();
+        let value = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)?[0];
+        body.add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, value], None)?;
+        let body = body.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?;
+        let operation = ShardMapOperation::from_program(&body, vec![reference_type.clone()], boundary)
+            .map_err(ProgramError::from)?;
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let reference = builder.add_input(reference_type);
         let body = builder.import_program(body);
-        builder
-            .add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], vec![reference], None)
-            .unwrap();
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
-        (program, referent_type)
+        builder.add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], vec![reference], None)?;
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?;
+        Ok((program, referent_type))
     }
 
     /// Kind of `shard_map` program that [`shard_map_differential_program`] builds to compare the reference backend's
@@ -602,13 +630,13 @@ pub(crate) mod tests {
     /// Builds a program over `input_types` whose outputs are the atoms that `build` adds to it.
     fn build_differential_program<V: CoreValue<Type = Type>, O: CoreOperation<Type = Type>>(
         input_types: Vec<Type>,
-        build: impl FnOnce(&mut CoreProgramBuilder<V, O>, &[AtomId]) -> Vec<AtomId>,
-    ) -> CoreProgram<V, O, Vec<V>, Vec<V>> {
+        build: impl FnOnce(&mut CoreProgramBuilder<V, O>, &[AtomId]) -> Result<Vec<AtomId>, Error>,
+    ) -> Result<CoreProgram<V, O, Vec<V>, Vec<V>>, Error> {
         let mut builder = CoreProgramBuilder::<V, O>::new();
         let inputs = input_types.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
-        let outputs = build(&mut builder, &inputs);
+        let outputs = build(&mut builder, &inputs)?;
         let output_count = outputs.len();
-        builder.build(outputs, vec![Placeholder; inputs.len()], vec![Placeholder; output_count]).unwrap()
+        Ok(builder.build(outputs, vec![Placeholder; inputs.len()], vec![Placeholder; output_count])?)
     }
 
     /// Builds the program of `case` over any operation family `O` that lifts the array IR family over `A`, so that the
@@ -616,7 +644,9 @@ pub(crate) mod tests {
     /// the same program. Every program input and output is an array, because the reference of
     /// [`ShardMapDifferentialCase::Reference`] is allocated from a program input and its final value is frozen into a
     /// trailing program output.
-    fn shard_map_differential_program<A, V, O>(case: ShardMapDifferentialCase) -> CoreProgram<V, O, Vec<V>, Vec<V>>
+    fn shard_map_differential_program<A, V, O>(
+        case: ShardMapDifferentialCase,
+    ) -> Result<CoreProgram<V, O, Vec<V>, Vec<V>>, Error>
     where
         A: CoreValue<Type = ArrayType>,
         V: CoreValue<Type = Type>,
@@ -625,57 +655,56 @@ pub(crate) mod tests {
         let array_operation = CoreArrayIrOperation::<A>::from;
         let mesh = match case {
             ShardMapDifferentialCase::Nested => LogicalMesh::new(vec![
-                MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-                MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
+                MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+                MeshAxis::new("y", 2, MeshAxisType::Manual)?,
             ]),
-            _ => LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]),
-        }
-        .unwrap();
-        let sharded = |axis: &str| Sharding::new(mesh.clone(), vec![ShardingDimension::sharded([axis])]).unwrap();
+            _ => LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?]),
+        }?;
+        let sharded = |axis: &str| Sharding::new(mesh.clone(), vec![ShardingDimension::sharded([axis])]);
         let replicated = Sharding::replicated(mesh.clone(), 1);
-        let f32_type = |shape: &[usize], sharding: &Sharding| {
-            ArrayType::new_static(DataType::F32, shape.to_vec()).with_sharding(sharding.clone()).unwrap()
+        let f32_type = |shape: &[usize], sharding: &Sharding| -> Result<ArrayType, Error> {
+            Ok(ArrayType::new_static(DataType::F32, shape.to_vec()).with_sharding(sharding.clone())?)
         };
         let sum_over_x = ParallelReduceOperation::new(ReductionKind::Sum, "x".to_string()).with_mesh(mesh.clone());
         let (boundary, global_input_types, body) = match case {
             ShardMapDifferentialCase::IdentityAndSum => {
                 let boundary = ShardMapBoundary::new(
                     mesh.clone(),
-                    vec![sharded("x")],
-                    vec![sharded("x"), replicated],
+                    vec![sharded("x")?],
+                    vec![sharded("x")?, replicated],
                     vec!["x".into()],
                 )
-                .unwrap();
-                let global_type = f32_type(&[4], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[4], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, inputs| {
                     let sum = array_operation(ArrayOperation::ParallelReduce(sum_over_x));
-                    vec![inputs[0], builder.add_instruction(sum, Vec::new(), vec![inputs[0]], None).unwrap()[0]]
-                });
+                    Ok(vec![inputs[0], builder.add_instruction(sum, Vec::new(), vec![inputs[0]], None)?[0]])
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::AxisIndex => {
                 let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")], vec![sharded("x")], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[2], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")?], vec![sharded("x")?], vec!["x".into()])
+                        .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[2], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, _| {
                     let index = AxisIndexOperation::new("x".to_string()).with_mesh(mesh.clone());
                     let index = array_operation(ArrayOperation::AxisIndex(index));
-                    let index = builder.add_instruction(index, Vec::new(), Vec::new(), None).unwrap()[0];
+                    let index = builder.add_instruction(index, Vec::new(), Vec::new(), None)?[0];
                     let reshape = ReshapeOperation::new(Shape::new(Vec::new()), vec![1]);
                     let reshape = array_operation(ArrayOperation::Reshape(reshape));
-                    builder.add_instruction(reshape, Vec::new(), vec![index], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(reshape, Vec::new(), vec![index], None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::AllGather => {
                 let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")], vec![replicated], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[4], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")?], vec![replicated], vec!["x".into()])
+                        .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[4], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, inputs| {
                     let gather = ParallelAllGatherOperation::new(
                         "x".to_string(),
@@ -685,8 +714,8 @@ pub(crate) mod tests {
                         ParallelAllGatherOutputVariance::Invariant,
                     );
                     let gather = array_operation(ArrayOperation::ParallelAllGather(gather.with_mesh(mesh.clone())));
-                    builder.add_instruction(gather, Vec::new(), vec![inputs[0]], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(gather, Vec::new(), vec![inputs[0]], None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::AllToAll => {
@@ -694,71 +723,72 @@ pub(crate) mod tests {
                     Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated]);
                 let columns =
                     Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]);
-                let (rows, columns) = (rows.unwrap(), columns.unwrap());
-                let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![rows.clone()], vec![columns], vec!["x".into()]).unwrap();
-                let global_type = f32_type(&[2, 4], &rows);
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                let (rows, columns) = (rows?, columns?);
+                let boundary = ShardMapBoundary::new(mesh.clone(), vec![rows.clone()], vec![columns], vec!["x".into()])
+                    .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[2, 4], &rows)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, inputs| {
                     let exchange = ParallelAllToAllOperation::new("x".to_string(), 2, 1, 0, CollectiveOptions::tiled());
                     let exchange = array_operation(ArrayOperation::ParallelAllToAll(exchange.with_mesh(mesh.clone())));
-                    builder.add_instruction(exchange, Vec::new(), vec![inputs[0]], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(exchange, Vec::new(), vec![inputs[0]], None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::Permute => {
                 let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")], vec![sharded("x")], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[4], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")?], vec![sharded("x")?], vec!["x".into()])
+                        .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[4], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, inputs| {
                     let permute = ParallelPermuteOperation::new("x".to_string(), 2, vec![(0, 1)]);
                     let permute = array_operation(ArrayOperation::ParallelPermute(permute.with_mesh(mesh.clone())));
-                    builder.add_instruction(permute, Vec::new(), vec![inputs[0]], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(permute, Vec::new(), vec![inputs[0]], None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::Nested => {
                 let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")], vec![replicated], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[4], &sharded("x"));
-                let outer_local_type = boundary.local_input_type(0, &global_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")?], vec![replicated], vec!["x".into()])
+                        .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[4], &sharded("x")?)?;
+                let outer_local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let inner_boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("y")], vec![sharded("y")], vec!["y".into()])
-                        .unwrap();
-                let inner_local_type = inner_boundary.local_input_type(0, &outer_local_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("y")?], vec![sharded("y")?], vec!["y".into()])
+                        .map_err(ProgramError::from)?;
+                let inner_local_type =
+                    inner_boundary.local_input_type(0, &outer_local_type).map_err(ProgramError::from)?;
                 let inner_body =
                     build_differential_program::<V, O>(vec![inner_local_type.into()], |builder, inputs| {
                         let sum = array_operation(ArrayOperation::ParallelReduce(sum_over_x));
-                        builder.add_instruction(sum, Vec::new(), vec![inputs[0]], None).unwrap().to_vec()
-                    });
+                        Ok(builder.add_instruction(sum, Vec::new(), vec![inputs[0]], None)?.to_vec())
+                    })?;
                 let inner_operation =
                     ShardMapOperation::from_program(&inner_body, vec![outer_local_type.clone().into()], inner_boundary)
-                        .unwrap();
+                        .map_err(ProgramError::from)?;
                 let body = build_differential_program::<V, O>(vec![outer_local_type.into()], |builder, inputs| {
                     let inner_body = builder.import_program(inner_body);
                     let inner_operation = CoreArrayIrOperation::<A>::from(inner_operation);
-                    builder.add_instruction(inner_operation, vec![inner_body], inputs.to_vec(), None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(inner_operation, vec![inner_body], inputs.to_vec(), None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
             ShardMapDifferentialCase::Reference => {
                 let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x"); 2], vec![sharded("x")], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[4], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")?; 2], vec![sharded("x")?], vec!["x".into()])
+                        .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[4], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let input_types = vec![ReferenceType::new(local_type.clone()).into(), local_type.into()];
                 let body = build_differential_program::<V, O>(input_types, |builder, inputs| {
                     let add_update = ReferenceAddUpdateOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
                     let add_update = CoreArrayIrOperation::<A>::from(add_update);
-                    builder.add_instruction(add_update, Vec::new(), inputs.to_vec(), None).unwrap();
+                    builder.add_instruction(add_update, Vec::new(), inputs.to_vec(), None)?;
                     let read = ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
                     let read = CoreArrayIrOperation::<A>::from(read);
-                    builder.add_instruction(read, Vec::new(), vec![inputs[0]], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(read, Vec::new(), vec![inputs[0]], None)?.to_vec())
+                })?;
                 (boundary, vec![ReferenceType::new(global_type.clone()).into(), global_type.into()], body)
             }
             ShardMapDifferentialCase::VaryingIndexReference => {
@@ -766,71 +796,80 @@ pub(crate) mod tests {
                 let boundary = ShardMapBoundary::new(
                     mesh.clone(),
                     vec![table_sharding.clone()],
-                    vec![sharded("x")],
+                    vec![sharded("x")?],
                     vec!["x".into()],
                 )
-                .unwrap();
-                let global_type = f32_type(&[2, 3], &table_sharding);
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[2, 3], &table_sharding)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let input_types = vec![ReferenceType::new(local_type).into()];
                 let body = build_differential_program::<V, O>(input_types, |builder, inputs| {
                     let index = AxisIndexOperation::new("x".to_string()).with_mesh(mesh.clone());
                     let index = array_operation(ArrayOperation::AxisIndex(index));
-                    let index = builder.add_instruction(index, Vec::new(), Vec::new(), None).unwrap()[0];
+                    let index = builder.add_instruction(index, Vec::new(), Vec::new(), None)?[0];
                     let read = ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new()
                         .with_transforms(vec![ArrayReferenceTransform::Index {
                             axis: 0,
                             index: ArrayReferenceTransformIndex::Dynamic,
                         }]);
                     let read = CoreArrayIrOperation::<A>::from(read);
-                    builder.add_instruction(read, Vec::new(), vec![inputs[0], index], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(read, Vec::new(), vec![inputs[0], index], None)?.to_vec())
+                })?;
                 (boundary, vec![ReferenceType::new(global_type).into()], body)
             }
             ShardMapDifferentialCase::ReplicatedReference => {
-                let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![replicated.clone()], vec![sharded("x")], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[2], &replicated);
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
+                let boundary = ShardMapBoundary::new(
+                    mesh.clone(),
+                    vec![replicated.clone()],
+                    vec![sharded("x")?],
+                    vec!["x".into()],
+                )
+                .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[2], &replicated)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
                 let input_types = vec![ReferenceType::new(local_type).into()];
                 let body = build_differential_program::<V, O>(input_types, |builder, inputs| {
                     let read = ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
                     let read = CoreArrayIrOperation::<A>::from(read);
-                    let state = builder.add_instruction(read.clone(), Vec::new(), vec![inputs[0]], None).unwrap()[0];
+                    let state = builder.add_instruction(read.clone(), Vec::new(), vec![inputs[0]], None)?[0];
                     let add_update = ReferenceAddUpdateOperation::<ArrayType, Type, ArrayReferenceTransform>::new();
                     let add_update = CoreArrayIrOperation::<A>::from(add_update);
-                    builder.add_instruction(add_update, Vec::new(), vec![inputs[0], state], None).unwrap();
-                    let state = builder.add_instruction(read, Vec::new(), vec![inputs[0]], None).unwrap()[0];
+                    builder.add_instruction(add_update, Vec::new(), vec![inputs[0], state], None)?;
+                    let state = builder.add_instruction(read, Vec::new(), vec![inputs[0]], None)?[0];
                     let vary = array_operation(ArrayOperation::ParallelVary(ParallelVaryOperation::new("x".into())));
-                    builder.add_instruction(vary, Vec::new(), vec![state], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(vary, Vec::new(), vec![state], None)?.to_vec())
+                })?;
                 (boundary, vec![ReferenceType::new(global_type).into()], body)
             }
             ShardMapDifferentialCase::InvariantTracedCall => {
-                let boundary =
-                    ShardMapBoundary::new(mesh.clone(), vec![sharded("x")], vec![replicated.clone()], vec!["x".into()])
-                        .unwrap();
-                let global_type = f32_type(&[2], &sharded("x"));
-                let local_type = boundary.local_input_type(0, &global_type).unwrap();
-                let invariant_type = f32_type(&[1], &replicated);
+                let boundary = ShardMapBoundary::new(
+                    mesh.clone(),
+                    vec![sharded("x")?],
+                    vec![replicated.clone()],
+                    vec!["x".into()],
+                )
+                .map_err(ProgramError::from)?;
+                let global_type = f32_type(&[2], &sharded("x")?)?;
+                let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
+                let invariant_type = f32_type(&[1], &replicated)?;
                 let callee = build_differential_program::<V, O>(vec![invariant_type.into()], |builder, inputs| {
                     let vary = array_operation(ArrayOperation::ParallelVary(ParallelVaryOperation::new("x".into())));
-                    let varying = builder.add_instruction(vary, Vec::new(), inputs.to_vec(), None).unwrap()[0];
+                    let varying = builder.add_instruction(vary, Vec::new(), inputs.to_vec(), None)?[0];
                     let sum = array_operation(ArrayOperation::ParallelReduce(sum_over_x.clone()));
-                    builder.add_instruction(sum, Vec::new(), vec![varying], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(sum, Vec::new(), vec![varying], None)?.to_vec())
+                })?;
                 let body = build_differential_program::<V, O>(vec![local_type.into()], |builder, inputs| {
                     let callee = builder.import_program(callee);
                     let call = CoreArrayIrOperation::<A>::Call(CallOperation::new(0));
-                    let call = builder.add_instruction(call, vec![callee], inputs.to_vec(), None).unwrap()[0];
+                    let call = builder.add_instruction(call, vec![callee], inputs.to_vec(), None)?[0];
                     let sum = array_operation(ArrayOperation::ParallelReduce(sum_over_x));
-                    builder.add_instruction(sum, Vec::new(), vec![call], None).unwrap().to_vec()
-                });
+                    Ok(builder.add_instruction(sum, Vec::new(), vec![call], None)?.to_vec())
+                })?;
                 (boundary, vec![global_type.into()], body)
             }
         };
-        let operation = ShardMapOperation::from_program(&body, global_input_types, boundary).unwrap();
+        let operation =
+            ShardMapOperation::from_program(&body, global_input_types, boundary).map_err(ProgramError::from)?;
 
         // Reference inputs of the map are allocated from the corresponding program inputs and frozen after the map.
         let program_input_types = operation
@@ -847,18 +886,18 @@ pub(crate) mod tests {
             for (input, r#type) in map_inputs.iter_mut().zip(operation.global_input_types()) {
                 if r#type.is_reference() {
                     let new = CoreArrayIrOperation::<A>::from(ReferenceNewOperation::<ArrayType, Type>::new());
-                    *input = builder.add_instruction(new, Vec::new(), vec![*input], None).unwrap()[0];
+                    *input = builder.add_instruction(new, Vec::new(), vec![*input], None)?[0];
                     references.push(*input);
                 }
             }
             let body = builder.import_program(body);
             let operation = CoreArrayIrOperation::<A>::from(operation);
-            let mut outputs = builder.add_instruction(operation, vec![body], map_inputs, None).unwrap().to_vec();
+            let mut outputs = builder.add_instruction(operation, vec![body], map_inputs, None)?.to_vec();
             for reference in references {
                 let freeze = CoreArrayIrOperation::<A>::from(ReferenceFreezeOperation::<ArrayType, Type>::new());
-                outputs.push(builder.add_instruction(freeze, Vec::new(), vec![reference], None).unwrap()[0]);
+                outputs.push(builder.add_instruction(freeze, Vec::new(), vec![reference], None)?[0]);
             }
-            outputs
+            Ok(outputs)
         })
     }
 
@@ -866,11 +905,16 @@ pub(crate) mod tests {
     /// emulation and through XLA execution on all devices of `client`, which must match the devices of the mesh of
     /// `case`, over the same inputs with integer values, and checks that both produce exactly the same outputs,
     /// including their types.
-    fn assert_shard_map_emulation_matches_execution(client: &'static Client<'static>, case: ShardMapDifferentialCase) {
+    fn assert_shard_map_emulation_matches_execution(
+        client: &'static Client<'static>,
+        case: ShardMapDifferentialCase,
+    ) -> Result<(), Error> {
         type ArrayMember = <Constant as ValueProjection<ArrayType>>::Projected;
         let emulated_program =
-            shard_map_differential_program::<CoreArray, ArrayIrValue<CoreArray>, CoreArrayIrOperation<CoreArray>>(case);
-        let xla_program = shard_map_differential_program::<ArrayMember, Constant, Operation>(case);
+            shard_map_differential_program::<CoreArray, ArrayIrValue<CoreArray>, CoreArrayIrOperation<CoreArray>>(
+                case,
+            )?;
+        let xla_program = shard_map_differential_program::<ArrayMember, Constant, Operation>(case)?;
         let input_types = xla_program
             .input_types()
             .into_owned()
@@ -894,31 +938,32 @@ pub(crate) mod tests {
         let emulated_inputs = input_types
             .iter()
             .zip(&input_bytes)
-            .map(|(r#type, bytes)| ArrayIrValue::Array(CoreArray::from_logical_bytes(r#type.clone(), bytes).unwrap()))
-            .collect();
-        let emulated_outputs = emulated_program.interpret(emulated_inputs).unwrap();
+            .map(|(r#type, bytes)| Ok(ArrayIrValue::Array(CoreArray::from_logical_bytes(r#type.clone(), bytes)?)))
+            .collect::<Result<_, Error>>()?;
+        let emulated_outputs = emulated_program.interpret(emulated_inputs)?;
 
         // XLA compiles the map into one manual computation and executes it on the devices of `client`.
-        let devices = client.addressable_devices().unwrap();
-        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
-        let mesh = DeviceMesh::new(input_types[0].sharding().unwrap().mesh().clone(), devices).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices()?;
+        let devices = devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?;
+        let mesh = DeviceMesh::new(input_types[0].sharding().unwrap().mesh().clone(), devices)?;
+        let session = Session::builder().client(client).build()?;
         let inputs = input_types
             .into_iter()
             .zip(input_bytes)
-            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes).unwrap())
-            .collect();
-        let lowered = session.lower_program(&xla_program, 0, &Options::new(mesh)).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let outputs = session.execute_program(&compiled, inputs).unwrap();
+            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+            .collect::<Result<_, _>>()?;
+        let lowered = session.lower_program(&xla_program, 0, &Options::new(mesh))?;
+        let compiled = session.compile_program(&lowered)?;
+        let outputs = session.execute_program(&compiled, inputs)?;
         let outputs = outputs
             .iter()
             .map(|output| {
-                let bytes = output.copy_to_host_bytes().unwrap();
-                ArrayIrValue::Array(CoreArray::from_logical_bytes(output.r#type().into_owned(), &bytes).unwrap())
+                let bytes = output.copy_to_host_bytes()?;
+                Ok(ArrayIrValue::Array(CoreArray::from_logical_bytes(output.r#type().into_owned(), &bytes)?))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         assert_eq!(outputs, emulated_outputs, "`{case:?}` outputs differ between XLA and the emulation");
+        Ok(())
     }
 
     /// Linearizes the program that [`shard_map_differential_program`] builds for `case` with respect to its first
@@ -929,13 +974,15 @@ pub(crate) mod tests {
     fn assert_shard_map_pullback_emulation_matches_execution(
         client: &'static Client<'static>,
         case: ShardMapDifferentialCase,
-    ) {
+    ) -> Result<(), Error> {
         type ArrayMember = <Constant as ValueProjection<ArrayType>>::Projected;
         let emulated_program =
-            shard_map_differential_program::<CoreArray, ArrayIrValue<CoreArray>, CoreArrayIrOperation<CoreArray>>(case);
-        let xla_program = shard_map_differential_program::<ArrayMember, Constant, Operation>(case);
-        let emulated = emulated_program.entry_region_ref().linearize(&[0]).unwrap();
-        let xla = xla_program.entry_region_ref().linearize(&[0]).unwrap();
+            shard_map_differential_program::<CoreArray, ArrayIrValue<CoreArray>, CoreArrayIrOperation<CoreArray>>(
+                case,
+            )?;
+        let xla_program = shard_map_differential_program::<ArrayMember, Constant, Operation>(case)?;
+        let emulated = emulated_program.entry_region_ref().linearize(&[0])?;
+        let xla = xla_program.entry_region_ref().linearize(&[0])?;
         let array_types = |types: Vec<Type>| {
             types
                 .into_iter()
@@ -965,55 +1012,53 @@ pub(crate) mod tests {
             types
                 .iter()
                 .zip(bytes)
-                .map(|(r#type, bytes)| {
-                    ArrayIrValue::Array(CoreArray::from_logical_bytes(r#type.clone(), bytes).unwrap())
-                })
-                .collect::<Vec<_>>()
+                .map(|(r#type, bytes)| Ok(ArrayIrValue::Array(CoreArray::from_logical_bytes(r#type.clone(), bytes)?)))
+                .collect::<Result<Vec<_>, Error>>()
         };
-        let mut primal_outputs = emulated.primal().interpret(emulated_values(&input_types, &input_bytes)).unwrap();
+        let mut primal_outputs = emulated.primal().interpret(emulated_values(&input_types, &input_bytes)?)?;
         let residuals = primal_outputs.split_off(primal_outputs.len() - emulated.residual_count());
-        let mut pullback_inputs = emulated_values(&output_types, &seed_bytes);
+        let mut pullback_inputs = emulated_values(&output_types, &seed_bytes)?;
         pullback_inputs.extend(residuals);
-        let emulated_cotangents = emulated.pullback().unwrap().program().interpret(pullback_inputs).unwrap();
+        let emulated_cotangents = emulated.pullback()?.program().interpret(pullback_inputs)?;
 
         // XLA compiles each map into one manual computation and executes it on the devices of `client`.
-        let devices = client.addressable_devices().unwrap();
-        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
-        let mesh = DeviceMesh::new(input_types[0].sharding().unwrap().mesh().clone(), devices).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices()?;
+        let devices = devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?;
+        let mesh = DeviceMesh::new(input_types[0].sharding().unwrap().mesh().clone(), devices)?;
+        let session = Session::builder().client(client).build()?;
         let xla_values = |types: &[ArrayType], bytes: &[Vec<u8>]| {
             types
                 .iter()
                 .zip(bytes)
-                .map(|(r#type, bytes)| {
-                    Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, bytes).unwrap()
-                })
-                .collect::<Vec<_>>()
+                .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, bytes))
+                .collect::<Result<Vec<_>, _>>()
         };
-        let execute = |program: &FlatProgram<Session>, inputs: Vec<_>| {
-            let lowered = session.lower_program(program, 0, &Options::new(mesh.clone())).unwrap();
-            let compiled = session.compile_program(&lowered).unwrap();
-            session.execute_program(&compiled, inputs).unwrap()
+        let execute = |program: &FlatProgram<Session>, inputs: Vec<_>| -> Result<Vec<Array>, Error> {
+            let lowered = session.lower_program(program, 0, &Options::new(mesh.clone()))?;
+            let compiled = session.compile_program(&lowered)?;
+            Ok(session.execute_program(&compiled, inputs)?)
         };
-        let mut primal_outputs = execute(xla.primal(), xla_values(&input_types, &input_bytes));
+        let mut primal_outputs = execute(xla.primal(), xla_values(&input_types, &input_bytes)?)?;
         let residuals = primal_outputs.split_off(primal_outputs.len() - xla.residual_count());
-        let mut pullback_inputs = xla_values(&output_types, &seed_bytes);
+        let mut pullback_inputs = xla_values(&output_types, &seed_bytes)?;
         pullback_inputs.extend(residuals);
-        let cotangents = execute(&xla.pullback().unwrap().into_program(), pullback_inputs)
+        let cotangents = execute(&xla.pullback()?.into_program(), pullback_inputs)?
             .iter()
             .map(|cotangent| {
-                let bytes = cotangent.copy_to_host_bytes().unwrap();
-                ArrayIrValue::Array(CoreArray::from_logical_bytes(cotangent.r#type().into_owned(), &bytes).unwrap())
+                let bytes = cotangent.copy_to_host_bytes()?;
+                Ok(ArrayIrValue::Array(CoreArray::from_logical_bytes(cotangent.r#type().into_owned(), &bytes)?))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         assert_eq!(cotangents, emulated_cotangents, "`{case:?}` cotangents differ between XLA and the emulation");
+        Ok(())
     }
 
     /// Returns a session of `client`, its two global devices, and the mesh positions of the devices that the current
     /// process addresses, which select the values that a check expects of the shards that it can read. The checks that
     /// use them therefore hold for one process that addresses both devices and for two processes that address one
     /// device each, as JAX's multi-controller model requires. Every process of a job must run such a check, because
-    /// each of them executes collectives over both devices.
+    /// each of them executes collectives over both devices. The CUDA rank harness calls the checks as infallible
+    /// functions of a client, so they and their helpers unwrap failures.
     fn multi_host_session(client: &'static Client<'static>) -> (Session, Vec<Device>, Vec<usize>) {
         let process_index = client.process_index().unwrap();
         let devices = client
@@ -1115,6 +1160,7 @@ pub(crate) mod tests {
                     .unwrap(),
             )
             .unwrap();
+        // `stage` takes an infallible function, so failures inside it unwrap.
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let output = batch(
@@ -1173,7 +1219,7 @@ pub(crate) mod tests {
         // back, so each process reads `[2, 4]` from its own shards of the referent afterwards. Over a mesh that spans
         // processes, each process calls with its own reference, binds and commits only its addressable shards, and,
         // because the referent is replicated, can read the whole final state densely.
-        let (program, referent_type) = doubling_reduced_reference_program(&manual_mesh);
+        let (program, referent_type) = doubling_reduced_reference_program(&manual_mesh).unwrap();
         let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
             |inputs| {
                 let context = inputs[0].context().clone();
@@ -1201,9 +1247,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_shard_map_operation_lower_renders_auto_axes_as_open_dimension_shardings() {
+    fn test_shard_map_operation_lower() -> Result<(), Error> {
+        // Each device doubles its shard of an input that is sharded along the manual axis `x`.
+        let mesh = test_manual_mesh("x", 2);
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let module = shard_map_module::<_, ArrayType, ArrayType>(
+            |_, x| Ok(x.clone() + x),
+            ArrayType::new_static(DataType::F32, [4]),
+            mesh,
+            sharded.clone(),
+            sharded,
+            ShardMapOptions::new(),
+        )?;
+        assert_eq!(
+            module,
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=2]>
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) -> \
+                      (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{\"x\"}]>] \
+                        out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg1: tensor<2xf32>) {
+                      %1 = stablehlo.add %arg1, %arg1 : tensor<2xf32>
+                      sdy.return %1 : tensor<2xf32>
+                    } : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        assert_eq!(
+            execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[3.0, 4.0]])]),
+            vec![vec![2.0, 4.0], vec![6.0, 8.0]],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_shard_map_operation_lower_renders_auto_axes_as_open_dimension_shardings() -> Result<(), Error> {
         let global_input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(16)]));
-        let mesh = test_logical_mesh_data_model();
+        let mesh = test_logical_mesh_data_model()?;
         let input_sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["data", "model"])], vec![]);
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             |_, x| Ok(x.clone() + x),
@@ -1212,8 +1295,7 @@ pub(crate) mod tests {
             input_sharding.clone(),
             input_sharding,
             ShardMapOptions::new(),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1229,15 +1311,15 @@ pub(crate) mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_renders_nested_shard_maps() {
+    fn test_shard_map_operation_lower_renders_nested_shard_maps() -> Result<(), Error> {
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Manual)?,
+        ])?;
         let inner_mesh = mesh.clone();
         let outer_sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], vec![]);
         let inner_sharding = test_sharding(&inner_mesh, vec![ShardingDimension::sharded(["y"])], vec![]);
@@ -1262,8 +1344,7 @@ pub(crate) mod tests {
             outer_sharding.clone(),
             outer_sharding,
             ShardMapOptions::new().with_manual_axes(["x"]),
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(
             module,
@@ -1284,24 +1365,25 @@ pub(crate) mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_lowers_collectives_over_nested_meshes_that_retype_free_axes() {
+    fn test_shard_map_operation_lower_lowers_collectives_over_nested_meshes_that_retype_free_axes() -> Result<(), Error>
+    {
         // An outer map over `x` contains an inner map over `y` inside `explicit_axes`, which types the free axis `z` as
         // explicit instead of auto, so the meshes of the two maps differ in the type of `z`. A collective over both
         // manual axes communicates across both regions. Their meshes share their topology, which is all that its
         // replica groups depend on, so the groups are those of either mesh.
-        let mesh = |free_axis_type| {
-            LogicalMesh::new(vec![
-                MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-                MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-                MeshAxis::new("z", 1, free_axis_type).unwrap(),
-            ])
-            .unwrap()
+        let mesh = |free_axis_type| -> Result<LogicalMesh, Error> {
+            Ok(LogicalMesh::new(vec![
+                MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+                MeshAxis::new("y", 2, MeshAxisType::Manual)?,
+                MeshAxis::new("z", 1, free_axis_type)?,
+            ])?)
         };
-        let outer_mesh = mesh(MeshAxisType::Auto);
-        let inner_mesh = mesh(MeshAxisType::Explicit);
+        let outer_mesh = mesh(MeshAxisType::Auto)?;
+        let inner_mesh = mesh(MeshAxisType::Explicit)?;
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             {
                 let outer_mesh = outer_mesh.clone();
@@ -1334,8 +1416,7 @@ pub(crate) mod tests {
             Sharding::replicated(outer_mesh.clone(), 0),
             Sharding::replicated(outer_mesh, 1),
             ShardMapOptions::new().with_manual_axes(["x"]),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1367,21 +1448,24 @@ pub(crate) mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_lowers_derivatives_of_batched_maps_whose_retained_rules_use_manual_axes() {
+    fn test_shard_map_operation_lower_lowers_derivatives_of_batched_maps_whose_retained_rules_use_manual_axes()
+    -> Result<(), Error> {
         // The body of a map over `x` calls an identity composite of this operation family, whose retained forward mode
         // rule reduces its tangent over `x`. No instruction of the body names `x`, so only the hidden axes that the
         // composite reports show that the rule uses it. Batching the map with the batch placed on `x` must therefore
         // keep `x` manual and gather the batch along it. Otherwise, the map would have no manual axes, and
         // differentiating it afterwards would trace the rule into a map that does not bind `x`, which cannot be
         // lowered.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let replicated = Sharding::replicated(mesh.clone(), 0);
         let global_type = ArrayType::scalar(DataType::F32);
-        let boundary = ShardMapBoundary::new(mesh.clone(), vec![replicated.clone()], vec![replicated], vec![]).unwrap();
-        let local_type = boundary.local_input_type(0, &global_type).unwrap();
+        let boundary = ShardMapBoundary::new(mesh.clone(), vec![replicated.clone()], vec![replicated], vec![])
+            .map_err(ProgramError::from)?;
+        let local_type = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
         let binding = NamedAxis::Mesh { mesh: mesh.clone(), axis: 0, size: 2, checks_manual_variation: true };
         let scope = TracingScope::new(vec![("x".to_string(), binding.clone())], Some(mesh))
             .with_manual_axes(vec![("x".to_string(), binding)]);
@@ -1400,28 +1484,24 @@ pub(crate) mod tests {
         let primal = builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder]);
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(local_type.into());
-        let primal = builder.import_program(primal.unwrap());
+        let primal = builder.import_program(primal?);
         let call = CompositeOperation::<Constant, ArrayIrOperation>::new(rules.reference());
-        let outputs = builder.add_instruction(call, vec![primal], vec![input], None).unwrap().to_vec();
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let map = ShardMapOperation::from_program(&body, vec![Type::Array(global_type.clone())], boundary).unwrap();
+        let outputs = builder.add_instruction(call, vec![primal], vec![input], None)?.to_vec();
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
+        let map = ShardMapOperation::from_program(&body, vec![Type::Array(global_type.clone())], boundary)
+            .map_err(ProgramError::from)?;
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(global_type.into());
         let body = builder.import_program(body);
-        let outputs = builder.add_instruction(map, vec![body], vec![input], None).unwrap().to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let outputs = builder.add_instruction(map, vec![body], vec![input], None)?.to_vec();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let batched = program
             .batched_with_threaded_extent(
-                DimensionValue::constant(2).unwrap().r#type().into_owned(),
+                DimensionValue::constant(2)?.r#type().into_owned(),
                 ShardingDimension::sharded(["x"]),
                 &[BatchAxis::new(0)],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts()
             .0;
         let replicated = "{mesh<['x'=2:manual]>, [{}]}";
@@ -1471,7 +1551,7 @@ pub(crate) mod tests {
         );
 
         // First-class dimensions cross the boundary of a lowered function as `i64` scalars.
-        let derivative = batched.jvp().unwrap();
+        let derivative = batched.jvp()?;
         let boundary_type = |r#type: &Type| match r#type {
             Type::Array(r#type) => r#type.clone(),
             _ => ArrayType::scalar(DataType::I64),
@@ -1479,16 +1559,14 @@ pub(crate) mod tests {
         let input_types = derivative.input_types().iter().map(boundary_type).collect::<Vec<_>>();
         let output_types = derivative.output_types().iter().map(boundary_type).collect::<Vec<_>>();
         assert_eq!(
-            derivative
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&input_types)
-                        .with_output_types(&output_types)
-                        .without_boundary_shardings()
-                )
-                .unwrap(),
+            derivative.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&input_types)
+                    .with_output_types(&output_types)
+                    .without_boundary_shardings()
+            )?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -1560,15 +1638,17 @@ pub(crate) mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_rejects_nested_manual_computations_over_already_manual_axes() {
+    fn test_shard_map_operation_lower_rejects_nested_manual_computations_over_already_manual_axes() -> Result<(), Error>
+    {
         // A nested map built from its boundary (e.g., as a transformation could) bypasses the checks of the frontend
         // and makes the axis `x` of the enclosing manual region manual again. The nested input is invariant along `x`,
         // so boundary validation cannot detect the nesting, and lowering rejects the nested manual computation instead
         // of emitting an invalid module.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let replicated = test_sharding(&mesh, vec![ShardingDimension::replicated()], vec![]);
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             |_, x: ArrayTracer| {
@@ -1595,10 +1675,11 @@ pub(crate) mod tests {
                     if error.downcast_custom::<ShardMapError>() == Some(&expected),
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_rejects_shardings_naming_already_manual_axes() {
+    fn test_shard_map_operation_lower_rejects_shardings_naming_already_manual_axes() -> Result<(), Error> {
         // A nested map over `y` built from its boundary (e.g., as a transformation could) bypasses the checks of the
         // frontend, so its input and output shardings can shard along the axis `x` of the enclosing manual region.
         // Shardy cannot represent those shardings inside that region, so lowering rejects them instead of silently
@@ -1635,108 +1716,14 @@ pub(crate) mod tests {
                     if error.downcast_custom::<ShardMapError>() == Some(&expected),
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_on_cpu() {
-        let client = Platform::Cpu
-            .client(Some(ClientOptions::CPU(CpuClientOptions { device_count: Some(4), ..Default::default() })))
-            .expect("failed to create 4-device CPU client");
-        let session = Session::builder().client(client).build().unwrap();
-        let client_devices = client.addressable_devices().unwrap();
-        assert_eq!(client_devices.len(), 4);
-
-        let devices = client_devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
-        let device_mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap(),
-            devices,
-        )
-        .unwrap();
-
-        let sharding =
-            Sharding::new(device_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let global_input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let mlir_program = shard_map_module::<_, ArrayType, ArrayType>(
-            |_, x| Ok(x.clone() + x),
-            global_input_type,
-            device_mesh.logical_mesh().clone(),
-            sharding.clone(),
-            sharding.clone(),
-            ShardMapOptions::new(),
-        )
-        .unwrap();
-
-        let input_buffers = client_devices
-            .iter()
-            .enumerate()
-            .map(|(device_index, device)| {
-                let shard_values = [device_index as f32 * 2.0 + 1.0, device_index as f32 * 2.0 + 2.0];
-                client
-                    .buffer(
-                        values_to_bytes::<f32>(&shard_values).as_slice(),
-                        BufferType::F32,
-                        [2u64],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
-            })
-            .collect::<Vec<_>>();
-
-        let input_array = Array::from_addressable_buffers(
-            &session,
-            static_sharded_array_type(DataType::F32, &[8], sharding),
-            device_mesh,
-            None,
-            input_buffers,
-        )
-        .unwrap();
-        let program = PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() };
-        let executable = client.compile(&program, &test_compilation_options(client, Some(4))).unwrap();
-
-        let execution_devices = executable.addressable_devices().unwrap();
-        assert_eq!(execution_devices.len(), 4);
-        let expected_values_by_device = client_devices
-            .iter()
-            .enumerate()
-            .map(|(device_index, device)| {
-                (device.id().unwrap(), [device_index as f32 * 4.0 + 2.0, device_index as f32 * 4.0 + 4.0])
-            })
-            .collect::<HashMap<_, _>>();
-        let execution_device_ids = execution_devices.iter().map(|device| device.id().unwrap()).collect::<Vec<_>>();
-
-        let execute_arguments =
-            ExecutionArguments::from_arrays(vec![input_array], execution_device_ids.as_slice()).unwrap();
-        let outputs = executable
-            .execute(
-                execute_arguments.as_execution_device_inputs(),
-                Vec::new(),
-                0,
-                None,
-                Some(file!()),
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
-
-        assert_eq!(outputs.len(), execution_device_ids.len());
-        for (output, device_id) in outputs.into_iter().zip(execution_device_ids.iter().copied()) {
-            assert_eq!(output.outputs.len(), 1);
-            let output_bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
-            let values: [f32; 2] = values_from_bytes::<f32>(output_bytes.as_slice()).try_into().unwrap();
-            assert_eq!(values, *expected_values_by_device.get(&device_id).unwrap());
-        }
-    }
-
-    #[test]
-    fn test_shard_map_operation_lower_unchecked_output_replication_executes_on_cpu() {
+    fn test_shard_map_operation_lower_unchecked_output_replication_executes_on_cpu() -> Result<(), Error> {
         let mesh = test_logical_mesh_2x2();
-        let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
-        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])]).unwrap();
+        let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])?;
         let module = shard_map_module::<_, ArrayType, ArrayType>(
             |_, input| Ok(input),
             ArrayType::new_static(DataType::F32, [8]),
@@ -1744,8 +1731,7 @@ pub(crate) mod tests {
             input_sharding,
             output_sharding,
             ShardMapOptions::new().with_check_output_replication(false),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -1765,27 +1751,30 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(4);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .enumerate()
             .map(|(index, device)| {
                 // Coordinates along `x` contain identical copies, while coordinates along `y` contain distinct tiles.
                 let values = if index % 2 == 0 { [1f32, 2.] } else { [3f32, 4.] };
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(values_to_bytes(&values).as_slice(), BufferType::F32, [2], None, device, None)
-                            .unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        values_to_bytes(&values).as_slice(),
+                        BufferType::F32,
+                        [2],
+                        None,
+                        device,
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -1796,26 +1785,24 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 4);
         for (index, output) in outputs.into_iter().enumerate() {
             assert_eq!(output.outputs.len(), 1);
-            let bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
+            let bytes = output.outputs[0].copy_to_host(None)?.r#await()?;
             let expected = if index % 2 == 0 { vec![1f32, 2.] } else { vec![3f32, 4.] };
             assert_eq!(values_from_bytes::<f32>(&bytes), expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_transposes_unchecked_output_replication_on_cpu() {
+    fn test_shard_map_operation_lower_transposes_unchecked_output_replication_on_cpu() -> Result<(), Error> {
         let mesh = test_logical_mesh_2x2();
-        let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
-        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])]).unwrap();
-        let global_input_type =
-            ArrayType::new_static(DataType::F32, [8]).with_sharding(input_sharding.clone()).unwrap();
+        let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])?;
+        let global_input_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(input_sharding.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -1830,33 +1817,28 @@ pub(crate) mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_input_type)],
-        )
-        .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap();
+        )?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
         let input_types = pullback
             .input_types()
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
         let output_types = pullback
             .output_types()
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let module = pullback
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(output_sharding)])
-                    .with_exact_output_shardings(vec![Some(input_sharding)]),
-            )
-            .unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
+        let module = pullback.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(output_sharding)])
+                .with_exact_output_shardings(vec![Some(input_sharding)]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -1880,24 +1862,27 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(4);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .map(|device| {
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(values_to_bytes(&[1f32, 1.]).as_slice(), BufferType::F32, [2], None, device, None)
-                            .unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        values_to_bytes(&[1f32, 1.]).as_slice(),
+                        BufferType::F32,
+                        [2],
+                        None,
+                        device,
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -1908,25 +1893,25 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 4);
         for output in outputs {
             assert_eq!(output.outputs.len(), 1);
-            let bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
+            let bytes = output.outputs[0].copy_to_host(None)?.r#await()?;
             assert_eq!(values_from_bytes::<f32>(&bytes), vec![0.5, 0.5]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_manual_variation_transposes_replicated_collectives_on_cpu() {
+    fn test_shard_map_operation_lower_without_manual_variation_transposes_replicated_collectives_on_cpu()
+    -> Result<(), Error> {
         // The primal is x -> 4*x. Its reverse rule divides each replicated seed by four, transposes the physical
         // collective, and sums the replicated input contributions. Both all-reduces must survive lowering.
         let mesh = test_manual_mesh("x", 4);
         let replicated = Sharding::replicated(mesh.clone(), 0);
-        let global_type = ArrayType::scalar(DataType::F32).with_sharding(replicated.clone()).unwrap();
+        let global_type = ArrayType::scalar(DataType::F32).with_sharding(replicated.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -1941,33 +1926,28 @@ pub(crate) mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_type)],
-        )
-        .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap();
+        )?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
         let input_types = pullback
             .input_types()
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
         let output_types = pullback
             .output_types()
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let module = pullback
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(replicated.clone())])
-                    .with_exact_output_shardings(vec![Some(replicated.clone())]),
-            )
-            .unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
+        let module = pullback.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(replicated.clone())])
+                .with_exact_output_shardings(vec![Some(replicated.clone())]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -2004,24 +1984,27 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(4);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .map(|device| {
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(values_to_bytes(&[3f32]).as_slice(), BufferType::F32, [], None, device, None)
-                            .unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        values_to_bytes(&[3f32]).as_slice(),
+                        BufferType::F32,
+                        [],
+                        None,
+                        device,
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -2032,35 +2015,34 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 4);
         for output in outputs {
             assert_eq!(output.outputs.len(), 1);
-            let bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
+            let bytes = output.outputs[0].copy_to_host(None)?.r#await()?;
             assert_eq!(values_from_bytes::<f32>(&bytes), vec![12.0]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_manual_variation_executes_unreduced_outputs_on_cpu() {
+    fn test_shard_map_operation_lower_without_manual_variation_executes_unreduced_outputs_on_cpu() -> Result<(), Error>
+    {
         // Each device multiplies its shard of `x = [1, 2, 3, 4]` by the whole reduced input `r = [5, 6]` and returns
         // the product as its summand of the unreduced output, so the devices hold `[5, 12]` and `[15, 24]`, which sum
         // to the logical output.
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
         let module = shard_map_module::<_, (ArrayType, ArrayType), ArrayType>(
             |_, (x, r)| Ok(x * r),
             (ArrayType::new_static(DataType::F32, [4]), ArrayType::new_static(DataType::F32, [2])),
             mesh,
-            (sharded, replicated.clone().with_reduced_axes(["x"]).unwrap()),
-            replicated.with_unreduced_axes(["x"]).unwrap(),
+            (sharded, replicated.clone().with_reduced_axes(["x"])?),
+            replicated.with_unreduced_axes(["x"])?,
             ShardMapOptions::new().with_check_manual_variation(false),
-        )
-        .unwrap();
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -2082,35 +2064,33 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(2);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .zip([[1f32, 2.], [3., 4.]])
             .map(|(device, x)| {
                 [x.as_slice(), &[5f32, 6.]]
                     .into_iter()
-                    .map(|values| ExecutionInput {
-                        buffer: Arc::new(
-                            client
-                                .buffer(
-                                    values_to_bytes(values).as_slice(),
-                                    BufferType::F32,
-                                    [2],
-                                    None,
-                                    device.clone(),
-                                    None,
-                                )
-                                .unwrap(),
-                        ),
-                        donatable: false,
+                    .map(|values| {
+                        Ok(ExecutionInput {
+                            buffer: Arc::new(client.buffer(
+                                values_to_bytes(values).as_slice(),
+                                BufferType::F32,
+                                [2],
+                                None,
+                                device.clone(),
+                                None,
+                            )?),
+                            donatable: false,
+                        })
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Result<Vec<_>, Error>>()
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -2121,25 +2101,24 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         let summands = outputs
             .into_iter()
-            .map(|output| values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap()))
-            .collect::<Vec<_>>();
+            .map(|output| Ok(values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None)?.r#await()?)))
+            .collect::<Result<Vec<_>, Error>>()?;
         assert_eq!(summands, vec![vec![5.0, 12.0], vec![15.0, 24.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_parallel_casts_executes_on_cpu() {
+    fn test_shard_map_operation_lower_with_parallel_casts_executes_on_cpu() -> Result<(), Error> {
         // The body casts the shared `w` to reduced and then to varying, scales each device's tile of `v` by it, casts
         // the products to unreduced, and sums them. The casts lower to nothing and the sum to an all-reduce, so both
         // devices hold `w · (v₀ + v₁)`, as the same program does in JAX (`.tasks/shard_map_jax_parity_gaps/
         // m3_oracles.py`).
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
         let traced: TracedProgram<(ArrayType, ArrayType), ArrayType> = trace_with_context(
             |_, (w, v): (ArrayTracer, ArrayTracer)| {
@@ -2158,12 +2137,11 @@ pub(crate) mod tests {
                 )?)
             },
             (
-                ArrayType::new_static(DataType::F32, [2]).with_sharding(replicated.clone()).unwrap(),
-                ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
+                ArrayType::new_static(DataType::F32, [2]).with_sharding(replicated.clone())?,
+                ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
             ),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        )?;
+        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2200,7 +2178,7 @@ pub(crate) mod tests {
 
         // An unreduced output of one checked map carries the per-device summands into another checked map, whose sum
         // completes them.
-        let unreduced = replicated.clone().with_unreduced_axes(["x"]).unwrap();
+        let unreduced = replicated.clone().with_unreduced_axes(["x"])?;
         let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
             |_, x: ArrayTracer| {
                 let summands = shard_map(
@@ -2220,10 +2198,9 @@ pub(crate) mod tests {
                     ShardMapOptions::new(),
                 )?)
             },
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
+        )?;
+        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2254,22 +2231,23 @@ pub(crate) mod tests {
         );
         assert_eq!(
             execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[3.0, 4.0]])]),
-            vec![vec![4.0, 6.0]; 2]
+            vec![vec![4.0, 6.0]; 2],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_unreduced_kinds_executes_on_cpu() {
+    fn test_shard_map_operation_lower_with_unreduced_kinds_executes_on_cpu() -> Result<(), Error> {
         // An unchecked map returns each device's tile as its candidate for an output that is unreduced along `x` with
         // kind `max` (respectively, `min`), which lowers to Shardy's reduction operation of the unreduced axes, and a
         // checked map completes it with an all-reduce of that kind. Device 0 holds `[1, 7]` and device 1 holds
         // `[5, 2]`, so both devices end with `[5, 7]` (respectively, `[1, 2]`), as JAX's `unreduced_pmax` and
         // `unreduced_pmin` do (`.tasks/shard_map_jax_parity_gaps/m4_oracles.py`).
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
-        let module = |kind: UnreducedKind, reduction: ReductionKind| {
-            let unreduced = replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
+        let module = |kind: UnreducedKind, reduction: ReductionKind| -> Result<String, Error> {
+            let unreduced = replicated.clone().with_unreduced_axes(["x"])?.with_unreduced_kind(kind)?;
             let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
                 |_, x: ArrayTracer| {
                     let candidates = shard_map(
@@ -2289,12 +2267,11 @@ pub(crate) mod tests {
                         ShardMapOptions::new(),
                     )?)
                 },
-                ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-            )
-            .unwrap();
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap()
+                ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
+            )?;
+            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())
         };
-        let maximum = module(UnreducedKind::Max, ReductionKind::Max);
+        let maximum = module(UnreducedKind::Max, ReductionKind::Max)?;
         assert_eq!(
             maximum,
             indoc! {"
@@ -2326,17 +2303,18 @@ pub(crate) mod tests {
         );
         assert_eq!(
             execute_inputs_on_cpu_devices(maximum, &[(&[2], [&[1.0, 7.0], &[5.0, 2.0]])]),
-            vec![vec![5.0, 7.0]; 2]
+            vec![vec![5.0, 7.0]; 2],
         );
-        let minimum = module(UnreducedKind::Min, ReductionKind::Min);
+        let minimum = module(UnreducedKind::Min, ReductionKind::Min)?;
         assert_eq!(
             execute_inputs_on_cpu_devices(minimum, &[(&[2], [&[1.0, 7.0], &[5.0, 2.0]])]),
-            vec![vec![1.0, 2.0]; 2]
+            vec![vec![1.0, 2.0]; 2],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_parallel_cast_gradient_executes_on_cpu() {
+    fn test_shard_map_operation_lower_with_parallel_cast_gradient_executes_on_cpu() -> Result<(), Error> {
         // Each device computes exp(input), casts it to a pending sum, and sums across x. The reverse pass must
         // propagate through all three cast adjoints and sum the two device contributions, so the gradient at zero is 2.
         let mesh = test_manual_mesh("x", 2);
@@ -2362,10 +2340,9 @@ pub(crate) mod tests {
                 })?;
                 Ok(ValueProjection::<ArrayType>::into_projected(gradient)?)
             },
-            ArrayType::scalar(DataType::F32).with_sharding(replicated.clone()).unwrap(),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            ArrayType::scalar(DataType::F32).with_sharding(replicated.clone())?,
+        )?;
+        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2415,16 +2392,17 @@ pub(crate) mod tests {
             "},
         );
         assert_eq!(execute_inputs_on_cpu_devices(module, &[(&[], [&[0.0], &[0.0]])]), vec![vec![2.0]; 2]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_parallel_arg_extrema_executes_on_cpu() {
+    fn test_shard_map_operation_lower_with_parallel_arg_extrema_executes_on_cpu() -> Result<(), Error> {
         // Device 0 holds `[3, 1, 2]` and device 1 holds `[3, 5, 0]`, so the first element ties and resolves to the
         // lowest position, as JAX's `pargmax` and `pargmin` resolve it
         // (`.tasks/shard_map_jax_parity_gaps/m3_oracles.py`). The positions are converted to `f32` outside the map only
         // to read them back.
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
         for (argmax, expected) in [(true, [0.0, 1.0, 0.0]), (false, [0.0, 0.0, 1.0])] {
             let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
@@ -2439,26 +2417,26 @@ pub(crate) mod tests {
                     )?;
                     positions.convert_element_type(DataType::F32)
                 },
-                ArrayType::new_static(DataType::F32, [6]).with_sharding(sharded.clone()).unwrap(),
-            )
-            .unwrap();
-            let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+                ArrayType::new_static(DataType::F32, [6]).with_sharding(sharded.clone())?,
+            )?;
+            let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
             assert_eq!(
                 execute_inputs_on_cpu_devices(module, &[(&[3], [&[3.0, 1.0, 2.0], &[3.0, 5.0, 0.0]])]),
                 vec![expected.to_vec(); 2],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_transposes_parallel_broadcast_on_cpu() {
+    fn test_shard_map_operation_lower_transposes_parallel_broadcast_on_cpu() -> Result<(), Error> {
         // The transpose hands the sum of every device's cotangent to the source device and zeros to the other device,
         // through an all-reduce and a collective permute whose only pair sends the source's sum to itself, so it
         // executes on the CPU backend, unlike the broadcast itself. With the cotangent `[1, 2, 3, 4]` and source 1, the
         // gradient is `[0, 0, 4, 6]`, as JAX computes it (`.tasks/shard_map_jax_parity_gaps/m8_oracles.py`).
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -2473,22 +2451,19 @@ pub(crate) mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_type.clone())],
-        )
-        .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap();
+        )?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
         let global_types = [global_type];
-        let module = pullback
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&global_types)
-                    .with_output_types(&global_types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(sharded.clone())])
-                    .with_exact_output_shardings(vec![Some(sharded.clone())]),
-            )
-            .unwrap();
+        let module = pullback.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&global_types)
+                .with_output_types(&global_types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(sharded.clone())])
+                .with_exact_output_shardings(vec![Some(sharded.clone())]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -2519,52 +2494,11 @@ pub(crate) mod tests {
             execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[3.0, 4.0]])]),
             vec![vec![0.0, 0.0], vec![4.0, 6.0]],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_inferred_input_shardings_executes_on_cpu() {
-        // The input sharding comes from the input type, which is sharded along `x`, and each device doubles its shard.
-        let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
-            |_, x: ArrayTracer| {
-                Ok(shard_map_with_inferred_input_shardings(
-                    |x: ArrayTracer| Ok(x.clone() + x),
-                    x,
-                    mesh.clone(),
-                    sharded.clone(),
-                    ShardMapOptions::new(),
-                )?)
-            },
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  sdy.mesh @mesh = <[\"x\"=2]>
-                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) -> \
-                      (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
-                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{\"x\"}]>] \
-                        out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg1: tensor<2xf32>) {
-                      %1 = stablehlo.add %arg1, %arg1 : tensor<2xf32>
-                      sdy.return %1 : tensor<2xf32>
-                    } : (tensor<4xf32>) -> tensor<4xf32>
-                    return %0 : tensor<4xf32>
-                  }
-                }
-            "},
-        );
-        assert_eq!(
-            execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[3.0, 4.0]])]),
-            vec![vec![2.0, 4.0], vec![6.0, 8.0]]
-        );
-    }
-
-    #[test]
-    fn test_shard_map_operation_lower_with_shard_map_along_executes_on_cpu() {
+    fn test_shard_map_operation_lower_with_shard_map_along_executes_on_cpu() -> Result<(), Error> {
         // Each device receives one row of the input mapped along `x` at dimension 0 and returns it doubled, placed
         // along `x` at dimension 1 of the output, so the rows of the input become the column blocks of the output.
         let mesh = test_manual_mesh("x", 2);
@@ -2572,18 +2506,12 @@ pub(crate) mod tests {
             |_, x: ArrayTracer| {
                 Ok(shard_map_along(|x: ArrayTracer| Ok(x.clone() + x), x, mesh.clone(), "x", Some(0), Some(1))?)
             },
-            ArrayType::new_static(DataType::F32, [2, 3])
-                .with_sharding(
-                    Sharding::new(
-                        mesh.clone(),
-                        vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(Sharding::new(
+                mesh.clone(),
+                vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+            )?)?,
+        )?;
+        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2603,19 +2531,21 @@ pub(crate) mod tests {
         );
         assert_eq!(
             execute_inputs_on_cpu_devices(module, &[(&[1, 3], [&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]])]),
-            vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]]
+            vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_manual_variation_passes_unreduced_summands_between_maps_on_cpu() {
+    fn test_shard_map_operation_lower_without_manual_variation_passes_unreduced_summands_between_maps_on_cpu()
+    -> Result<(), Error> {
         // The first map returns each device's shard of `x = [1, 2]` as its summand of an unreduced output, and the
         // second map squares each summand of its unreduced input. The summands survive between the maps, so the
         // devices return `[1]` and `[4]`, whose sum is `5`, while the canonical decomposition of their sum (`[3]` on
         // the first device and `[0]` on the second) would give `9`.
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let unreduced = Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let unreduced = Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["x"])?;
         let options = ShardMapOptions::new().with_check_manual_variation(false);
         let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
             |_, x: ArrayTracer| {
@@ -2636,10 +2566,9 @@ pub(crate) mod tests {
                     options.clone(),
                 )?)
             },
-            ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.clone()).unwrap(),
-        )
-        .unwrap();
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.clone())?,
+        )?;
+        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2664,25 +2593,28 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(2);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .zip([1f32, 2.])
             .map(|(device, x)| {
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(values_to_bytes(&[x]).as_slice(), BufferType::F32, [1], None, device, None)
-                            .unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        values_to_bytes(&[x]).as_slice(),
+                        BufferType::F32,
+                        [1],
+                        None,
+                        device,
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -2693,27 +2625,65 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         let summands = outputs
             .into_iter()
-            .map(|output| values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap()))
-            .collect::<Vec<_>>();
+            .map(|output| Ok(values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None)?.r#await()?)))
+            .collect::<Result<Vec<_>, Error>>()?;
         assert_eq!(summands, vec![vec![1.0], vec![4.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_manual_variation_transposes_reduced_boundaries_on_cpu() {
+    fn test_shard_map_operation_lower_without_manual_variation_passes_unreduced_summands_between_eager_maps_on_cpu()
+    -> Result<(), Error> {
+        // This is the pipeline of the previous test, with each map applied eagerly to concrete arrays through the
+        // frontend. The first map returns each device's shard of `x = [1, 2]` as its summand of an unreduced output,
+        // and the second map squares each summand of that unreduced input. The devices return `[1]` and `[4]`, whose
+        // sum `5` host materialization recovers.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let logical_mesh = test_manual_mesh("x", 2);
+        let devices = client.addressable_devices()?;
+        let mesh = DeviceMesh::new(
+            logical_mesh.clone(),
+            devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
+        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let unreduced = Sharding::replicated(logical_mesh.clone(), 1).with_unreduced_axes(["x"])?;
+        let options = ShardMapOptions::new().with_check_manual_variation(false);
+        let input_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.clone())?;
+        let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[1f32, 2.]))?;
+        let summands = shard_map(Ok, input, logical_mesh.clone(), sharded, unreduced.clone(), options.clone())
+            .map_err(ProgramError::from)?;
+        let squares = shard_map(
+            |summand: ProjectedValue<ArrayType, DomainTracer<Session>>| Ok(summand.clone() * summand),
+            summands,
+            logical_mesh,
+            unreduced.clone(),
+            unreduced.clone(),
+            options,
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(squares.r#type().sharding(), Some(&unreduced));
+        assert_eq!(read_device_f32s(&squares), vec![vec![1.0], vec![4.0]]);
+        let materialized = squares.copy_to_host_bytes()?;
+        assert_eq!(values_from_bytes::<f32>(materialized.as_slice()), vec![5.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shard_map_operation_lower_without_manual_variation_transposes_reduced_boundaries_on_cpu()
+    -> Result<(), Error> {
         // The primal is `x -> 2x` over a reduced input and output. Its pullback receives one summand of the unreduced
         // seed on each device, here `[1]` and `[2]` for the seed `3`, and returns one summand of the unreduced input
         // cotangent on each device without dividing the seed or summing the cotangent, so the devices return `[2]`
         // and `[4]`, whose sum is the cotangent `6`. Dividing the seed would give `[1]` and `[2]`, and summing the
         // cotangent along `x` would give `[6]` on both devices.
         let mesh = test_manual_mesh("x", 2);
-        let reduced = Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["x"]).unwrap();
-        let global_type = ArrayType::new_static(DataType::F32, [1]).with_sharding(reduced.clone()).unwrap();
+        let reduced = Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["x"])?;
+        let global_type = ArrayType::new_static(DataType::F32, [1]).with_sharding(reduced.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -2728,33 +2698,26 @@ pub(crate) mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_type)],
-        )
-        .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap();
+        )?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
         let array_types = |types: Vec<Type>| {
-            types
-                .iter()
-                .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
+            types.iter().map(|r#type| <&ArrayType>::try_from(r#type).cloned()).collect::<Result<Vec<_>, _>>()
         };
-        let input_types = array_types(pullback.input_types().into_owned());
-        let output_types = array_types(pullback.output_types().into_owned());
+        let input_types = array_types(pullback.input_types().into_owned())?;
+        let output_types = array_types(pullback.output_types().into_owned())?;
         let shardings = |types: &[ArrayType]| types.iter().map(|r#type| r#type.sharding().unwrap().clone()).collect();
         let input_shardings: Vec<Sharding> = shardings(&input_types);
         let output_shardings: Vec<Sharding> = shardings(&output_types);
-        let module = pullback
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(input_shardings.iter().cloned().map(Some).collect())
-                    .with_exact_output_shardings(output_shardings.iter().cloned().map(Some).collect()),
-            )
-            .unwrap();
+        let module = pullback.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(input_shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(output_shardings.iter().cloned().map(Some).collect()),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -2776,25 +2739,28 @@ pub(crate) mod tests {
         );
 
         let client = cpu_client(2);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .into_iter()
             .zip([1f32, 2.])
             .map(|(device, seed)| {
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(values_to_bytes(&[seed]).as_slice(), BufferType::F32, [1], None, device, None)
-                            .unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        values_to_bytes(&[seed]).as_slice(),
+                        BufferType::F32,
+                        [1],
+                        None,
+                        device,
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?;
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
@@ -2805,107 +2771,37 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
         let summands = outputs
             .into_iter()
-            .map(|output| values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap()))
-            .collect::<Vec<_>>();
+            .map(|output| Ok(values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None)?.r#await()?)))
+            .collect::<Result<Vec<_>, Error>>()?;
         assert_eq!(summands, vec![vec![2.0], vec![4.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_manual_variation_executes_coordinate_readers_on_cpu() {
-        let mesh = test_manual_mesh("x", 4);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let module = shard_map_module::<_, (), ArrayType>(
-            |context, ()| context.axis_index("x")?.reshape([1]),
-            (),
-            mesh,
-            (),
-            sharded,
-            ShardMapOptions::new().with_check_manual_variation(false),
-        )
-        .unwrap();
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  sdy.mesh @mesh = <[\"x\"=4]>
-                  func.func @main() -> (tensor<4xui64> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
-                    %0 = sdy.manual_computation() in_shardings=[] out_shardings=[<@mesh, [{\"x\"}]>] \
-                        manual_axes={\"x\"} () {
-                      %1 = stablehlo.partition_id : tensor<ui32>
-                      %2 = stablehlo.convert %1 : (tensor<ui32>) -> tensor<ui64>
-                      %3 = stablehlo.reshape %2 : (tensor<ui64>) -> tensor<1xui64>
-                      sdy.return %3 : tensor<1xui64>
-                    } : () -> tensor<4xui64>
-                    return %0 : tensor<4xui64>
-                  }
-                }
-            "},
-        );
-
-        let client = cpu_client(4);
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
-        let outputs = executable
-            .execute(
-                executable
-                    .addressable_devices()
-                    .unwrap()
-                    .iter()
-                    .map(|_| ExecutionDeviceInputs { inputs: &[], ..Default::default() })
-                    .collect(),
-                Vec::new(),
-                0,
-                None,
-                None,
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
-        assert_eq!(outputs.len(), 4);
-        for (index, output) in outputs.into_iter().enumerate() {
-            assert_eq!(output.outputs.len(), 1);
-            let bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
-            assert_eq!(values_from_bytes::<u64>(&bytes), vec![index as u64]);
-        }
-    }
-
-    #[test]
-    fn test_shard_map_operation_lower_renders_and_executes_matmul_on_cpu() {
+    fn test_shard_map_operation_lower_executes_matmul_on_cpu() -> Result<(), Error> {
         let client = Platform::Cpu
-            .client(Some(ClientOptions::CPU(CpuClientOptions { device_count: Some(8), ..Default::default() })))
-            .expect("failed to create 8-device CPU client");
-        let session = Session::builder().client(client).build().unwrap();
-        let client_devices = client.addressable_devices().unwrap();
+            .client(Some(ClientOptions::CPU(CpuClientOptions { device_count: Some(8), ..Default::default() })))?;
+        let session = Session::builder().client(client).build()?;
+        let client_devices = client.addressable_devices()?;
         assert_eq!(client_devices.len(), 8);
 
-        let devices = client_devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
-        let device_mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 8, MeshAxisType::Manual).unwrap()]).unwrap(),
-            devices,
-        )
-        .unwrap();
+        let devices = client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let device_mesh =
+            DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 8, MeshAxisType::Manual)?])?, devices)?;
 
         let left_sharding = Sharding::new(
             device_mesh.logical_mesh().clone(),
             vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
-        )
-        .unwrap();
+        )?;
         let right_sharding = Sharding::replicated(device_mesh.logical_mesh().clone(), 2);
         let output_sharding = Sharding::new(
             device_mesh.logical_mesh().clone(),
             vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
-        )
-        .unwrap();
+        )?;
         let global_input_types = (
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8), Dimension::Static(4)])),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4), Dimension::Static(2)])),
@@ -2917,8 +2813,7 @@ pub(crate) mod tests {
             (left_sharding.clone(), right_sharding.clone()),
             output_sharding.clone(),
             ShardMapOptions::new(),
-        )
-        .unwrap();
+        )?;
 
         assert_eq!(
             mlir_program,
@@ -2941,34 +2836,30 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(row_index, device)| {
                 let row = row_index as f32;
-                client
-                    .buffer(
-                        values_to_bytes::<f32>(&[row, row + 1.0, row + 2.0, row + 3.0]).as_slice(),
-                        BufferType::F32,
-                        [1u64, 4u64],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes::<f32>(&[row, row + 1.0, row + 2.0, row + 3.0]).as_slice(),
+                    BufferType::F32,
+                    [1u64, 4u64],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         let right_values = [1.0f32, 2.0, 0.0, 1.0, 1.0, 0.0, 2.0, 1.0];
         let right_buffers = client_devices
             .iter()
             .map(|device| {
-                client
-                    .buffer(
-                        values_to_bytes::<f32>(right_values.as_slice()).as_slice(),
-                        BufferType::F32,
-                        [4u64, 2u64],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes::<f32>(right_values.as_slice()).as_slice(),
+                    BufferType::F32,
+                    [4u64, 2u64],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
 
         let left_array = Array::from_addressable_buffers(
             &session,
@@ -2976,22 +2867,20 @@ pub(crate) mod tests {
             device_mesh.clone(),
             None,
             left_buffers,
-        )
-        .unwrap();
+        )?;
         let right_array = Array::from_addressable_buffers(
             &session,
             static_sharded_array_type(DataType::F32, &[4, 2], right_sharding),
             device_mesh,
             None,
             right_buffers,
-        )
-        .unwrap();
+        )?;
         let program = PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() };
-        let executable = client.compile(&program, &test_compilation_options(client, Some(8))).unwrap();
+        let executable = client.compile(&program, &test_compilation_options(client, Some(8)))?;
 
-        let execution_devices = executable.addressable_devices().unwrap();
+        let execution_devices = executable.addressable_devices()?;
         assert_eq!(execution_devices.len(), 8);
-        let execution_device_ids = execution_devices.iter().map(|device| device.id().unwrap()).collect::<Vec<_>>();
+        let execution_device_ids = execution_devices.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
         let row_start_by_device = execution_device_ids
             .iter()
             .map(|device_id| {
@@ -3001,7 +2890,7 @@ pub(crate) mod tests {
             .collect::<HashMap<_, _>>();
 
         let execute_arguments =
-            ExecutionArguments::from_arrays(vec![left_array, right_array], execution_device_ids.as_slice()).unwrap();
+            ExecutionArguments::from_arrays(vec![left_array, right_array], execution_device_ids.as_slice())?;
         let outputs = executable
             .execute(
                 execute_arguments.as_execution_device_inputs(),
@@ -3012,42 +2901,37 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
 
         assert_eq!(outputs.len(), execution_device_ids.len());
         for (output, device_id) in outputs.into_iter().zip(execution_device_ids.iter().copied()) {
             assert_eq!(output.outputs.len(), 1);
-            let output_bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
+            let output_bytes = output.outputs[0].copy_to_host(None)?.r#await()?;
             let values: [f32; 2] = values_from_bytes::<f32>(output_bytes.as_slice()).try_into().unwrap();
             let row = *row_start_by_device.get(&device_id).unwrap() as f32;
             assert_eq!(values[0], 4.0 * row + 8.0);
             assert_eq!(values[1], 4.0 * row + 4.0);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_gradients_through_body_allocated_reference_residuals() {
+    fn test_shard_map_operation_lower_gradients_through_body_allocated_reference_residuals() -> Result<(), Error> {
         // The body allocates `r = reference_new(x)`, calls a custom `sin` whose reverse mode rule saves `r` as a
         // residual and whose backward rule scales the cotangent by the state that it reads from `r`, and then writes
         // `x * x` into `r`. The reference crosses from the primal `shard_map` to the tangent `shard_map` as a snapshot
         // of its final state, from which the tangent body allocates its own reference, so the gradient of
         // `sum(sin(x))` is `cos(x) * x * x`, as it is outside `shard_map`. Both bodies discharge their allocations.
         let client = cpu_client(2);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .into_iter()
-            .map(|device| Device::from_pjrt(device).unwrap())
-            .collect::<Vec<_>>();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let devices =
+            client.addressable_devices()?.into_iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
+        let session = Session::builder().client(client).build()?;
         let replicated = Sharding::replicated(logical_mesh.clone(), 0);
-        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap();
+        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
         type BodyTracer = Tracer;
         let function = composite(|(_, x): (BodyTracer, BodyTracer)| {
             Ok(ValueProjection::<ArrayType>::into_projected(x)?.sin()?.into_value())
@@ -3067,10 +2951,8 @@ pub(crate) mod tests {
         );
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
-                let (value, gradient) = inputs[0]
-                    .domain()
-                    .differentiate_at(inputs[0].clone())
-                    .value_and_gradient(|x| {
+                let (value, gradient) =
+                    inputs[0].domain().differentiate_at(inputs[0].clone()).value_and_gradient(|x| {
                         let x = ValueProjection::<ArrayType>::into_projected(x)?;
                         Ok(shard_map(
                             |local_x: ArrayTracer| {
@@ -3087,66 +2969,49 @@ pub(crate) mod tests {
                             sharded.clone(),
                             replicated.clone(),
                             ShardMapOptions::new(),
-                        )
-                        .unwrap()
+                        )?
                         .into_value())
-                    })
-                    .unwrap();
+                    })?;
                 Ok(vec![value, gradient])
             },
             vec![Type::Array(input_type.clone())],
-        )
-        .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
+        )?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let compiled = session.compile_program(&lowered)?;
         let inputs = [0.25f32, 0.5, 1.0, 2.0];
         let input =
-            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&inputs).as_slice())
-                .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
-        let shards = |array: &Array| {
-            array
-                .addressable_shards()
-                .map(|shard| {
-                    let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                    values_from_bytes::<f32>(bytes.as_slice())
-                })
-                .collect::<Vec<_>>()
-        };
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&inputs).as_slice())?;
+        let outputs = session.execute_program(&compiled, vec![input])?;
         let value = inputs.iter().map(|&input| f32::sin(input)).sum::<f32>();
-        for shard in shards(&outputs[0]) {
+        for shard in read_device_f32s(&outputs[0]) {
             assert!((shard[0] - value).abs() <= 1e-5, "{shard:?}");
         }
-        let gradient = shards(&outputs[1]).concat();
+        let gradient = read_device_f32s(&outputs[1]).concat();
         assert_eq!(gradient.len(), inputs.len());
         for (gradient, input) in gradient.into_iter().zip(inputs) {
             assert!((gradient - f32::cos(input) * input * input).abs() <= 1e-5, "{gradient} for {input}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_transpositions_for_callers_placed_along_manual_axes() {
+    fn test_shard_map_operation_lower_transpositions_for_callers_placed_along_manual_axes() -> Result<(), Error> {
         // The caller places its input along the manual axis `x` and the explicit axis `y`, while the map places it
         // along `x` only, so the transposed map assembles the cotangent along `x`. One `broadcast` that only changes
         // placement restores the caller's placement along both axes, which compiles to local slicing without any
         // collective, and every device receives its shard of the identity map's cotangent.
         let client = cpu_client(4);
         let logical_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .into_iter()
-            .map(|device| Device::from_pjrt(device).unwrap())
-            .collect::<Vec<_>>();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
-        let along_x = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let along_x_and_y = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
-        let caller_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(along_x_and_y).unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+        ])?;
+        let devices =
+            client.addressable_devices()?.into_iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
+        let session = Session::builder().client(client).build()?;
+        let along_x = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let along_x_and_y = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        let caller_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(along_x_and_y)?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input =
@@ -3158,20 +3023,18 @@ pub(crate) mod tests {
                     along_x.clone(),
                     along_x.clone(),
                     ShardMapOptions::new(),
-                )
-                .unwrap();
+                )?;
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(caller_type.clone())],
-        )
-        .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return]).unwrap();
-        let lowered = session.lower_program(&pullback, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
+        )?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
+        let lowered = session.lower_program(&pullback, 0, &Options::new(mesh.clone()))?;
+        let compiled = session.compile_program(&lowered)?;
 
         // The serialized optimized HLO module names the opcode of every instruction (e.g., of its `parameter`), so it
         // names no collective opcode.
-        let optimized = compiled.optimized_program().unwrap();
+        let optimized = compiled.optimized_program()?;
         let names_opcode =
             |opcode: &str| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes());
         assert!(names_opcode("parameter"));
@@ -3179,51 +3042,40 @@ pub(crate) mod tests {
             assert!(!names_opcode(opcode), "the optimized program contains a `{opcode}`");
         }
 
-        let cotangent_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(along_x).unwrap();
+        let cotangent_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(along_x)?;
         let cotangent = Array::from_host_buffer(
             &session,
             cotangent_type,
             mesh,
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).as_slice(),
-        )
-        .unwrap();
-        let outputs = session.execute_program(&compiled, vec![cotangent]).unwrap();
+        )?;
+        let outputs = session.execute_program(&compiled, vec![cotangent])?;
         assert_eq!(outputs[0].r#type().as_ref(), &caller_type);
-        let shards = outputs[0]
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect::<Vec<_>>();
+        let shards = read_device_f32s(&outputs[0]);
         assert_eq!(shards, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0], vec![7.0, 8.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_batched_along_every_manual_axis() {
+    fn test_shard_map_operation_lower_batched_along_every_manual_axis() -> Result<(), Error> {
         // The caller maps the leading dimension of its input, which it places along `x` over the mesh of the map
         // itself, over a map whose only active manual axis is `x`. The placement adds no manual variation to the batch
         // items, and batching releases `x`, which leaves a manual computation without manual axes that runs the batched
         // body once on the global values, while the boundary keeps the batch dimension placed along `x`, so each of the
         // two devices holds one batch item.
         let client = cpu_client(2);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .into_iter()
-            .map(|device| Device::from_pjrt(device).unwrap())
-            .collect::<Vec<_>>();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let devices =
+            client.addressable_devices()?.into_iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
+        let session = Session::builder().client(client).build()?;
         let replicated = Sharding::replicated(logical_mesh.clone(), 1);
         let input_sharding = Sharding::new(
             logical_mesh.clone(),
             vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
-        )
-        .unwrap();
-        let input_type = ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(input_sharding).unwrap();
+        )?;
+        let input_type = ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(input_sharding)?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let output = batch(
@@ -3247,9 +3099,8 @@ pub(crate) mod tests {
                 Ok(vec![output])
             },
             vec![Type::Array(input_type.clone())],
-        )
-        .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        )?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
         assert_eq!(
             lowered.stable_hlo(),
             indoc! {"
@@ -3267,28 +3118,22 @@ pub(crate) mod tests {
                 }
             "},
         );
-        let compiled = session.compile_program(&lowered).unwrap();
+        let compiled = session.compile_program(&lowered)?;
         let input = Array::from_host_buffer(
             &session,
             input_type,
             mesh,
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).as_slice(),
-        )
-        .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
-        let items = outputs[0]
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect::<Vec<_>>();
+        )?;
+        let outputs = session.execute_program(&compiled, vec![input])?;
+        let items = read_device_f32s(&outputs[0]);
         assert_eq!(items, vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_matches_reference_backend() {
+    fn test_shard_map_operation_lower_matches_reference_backend() -> Result<(), Error> {
         // The reference backend's lockstep emulation of `shard_map` and XLA's manual computation agree exactly on
         // boundary splitting and assembly, on every collective over the manual axis, and on reference accesses and
         // write-back (e.g., reads of a replicated reference at indices that vary across devices and invariant mutations
@@ -3296,56 +3141,59 @@ pub(crate) mod tests {
         // varies across devices, which the emulation runs at those types and XLA lowers as traced, so that both compute
         // its collectives on the value of every device.
         let client = cpu_client(2);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::IdentityAndSum);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AxisIndex);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AllGather);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AllToAll);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Permute);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Reference);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::VaryingIndexReference);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::ReplicatedReference);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::InvariantTracedCall);
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::IdentityAndSum)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AxisIndex)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AllGather)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::AllToAll)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Permute)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Reference)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::VaryingIndexReference)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::ReplicatedReference)?;
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::InvariantTracedCall)?;
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_pullback_matches_reference_backend() {
+    fn test_shard_map_operation_lower_pullback_matches_reference_backend() -> Result<(), Error> {
         // The pullback of a read of a replicated reference at indices that vary across devices scatters each device's
         // cotangent into a local buffer that varies along `x`, sums the buffers across `x`, and adds the sum into the
         // replicated cotangent reference, both in the emulation and in XLA's manual computation. The pullbacks of an
         // update of a sharded reference and of an invariant mutation of a replicated reference agree as well.
         let client = cpu_client(2);
-        assert_shard_map_pullback_emulation_matches_execution(client, ShardMapDifferentialCase::Reference);
+        assert_shard_map_pullback_emulation_matches_execution(client, ShardMapDifferentialCase::Reference)?;
         let case = ShardMapDifferentialCase::VaryingIndexReference;
-        assert_shard_map_pullback_emulation_matches_execution(client, case);
+        assert_shard_map_pullback_emulation_matches_execution(client, case)?;
         let case = ShardMapDifferentialCase::ReplicatedReference;
-        assert_shard_map_pullback_emulation_matches_execution(client, case);
+        assert_shard_map_pullback_emulation_matches_execution(client, case)?;
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_nested_matches_reference_backend() {
+    fn test_shard_map_operation_lower_nested_matches_reference_backend() -> Result<(), Error> {
         // A nested map whose inner body sums across the enclosing manual axis runs on all four devices of a 2×2 mesh,
         // both in the emulation and in XLA's nested manual computations.
         let client = cpu_client(4);
-        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Nested);
+        assert_shard_map_emulation_matches_execution(client, ShardMapDifferentialCase::Nested)?;
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_jvp_preserves_nonlinear_residuals_on_each_device() {
+    fn test_shard_map_operation_lower_with_references_jvp_preserves_nonlinear_residuals_on_each_device()
+    -> Result<(), Error> {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
-        let session = Session::builder().client(client).build().unwrap();
-        let program = nonlinear_reference_shard_map_program(&logical_mesh, false).jvp().unwrap();
+        let session = Session::builder().client(client).build()?;
+        let program = nonlinear_reference_shard_map_program(&logical_mesh, false)?.jvp()?;
         let inputs = program.input_types().into_owned();
-        let array_type = <&ReferenceType<ArrayType>>::try_from(&inputs[0]).unwrap().referent().clone();
+        let array_type = <&ReferenceType<ArrayType>>::try_from(&inputs[0])?.referent().clone();
         let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
             |inputs| program.interpret_in_context(inputs[0].context(), inputs.clone()).map_err(Into::into),
             inputs,
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let array = |values: &[f32]| {
+        )?;
+        let array = |values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(
                 &session,
                 array_type.clone(),
@@ -3353,21 +3201,19 @@ pub(crate) mod tests {
                 None,
                 values_to_bytes(values).as_slice(),
             )
-            .unwrap()
+            .map_err(Error::from)
         };
-        let reference = ArrayReference::new(array(&[2.0, 3.0, 5.0, 7.0]));
-        let tangent_reference = ArrayReference::new(array(&[23.0, 29.0, 31.0, 37.0]));
-        let outputs = compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![
-                    Value::Reference(Reference::new(reference.clone(), session.clone())),
-                    Value::Array(array(&[11.0, 13.0, 17.0, 19.0])),
-                    Value::Reference(Reference::new(tangent_reference.clone(), session.clone())),
-                    Value::Array(array(&[41.0, 43.0, 47.0, 53.0])),
-                ],
-            )
-            .unwrap();
+        let reference = ArrayReference::new(array(&[2.0, 3.0, 5.0, 7.0])?);
+        let tangent_reference = ArrayReference::new(array(&[23.0, 29.0, 31.0, 37.0])?);
+        let outputs = compiled.execute_statefully_and_wait(
+            &session,
+            vec![
+                Value::Reference(Reference::new(reference.clone(), session.clone())),
+                Value::Array(array(&[11.0, 13.0, 17.0, 19.0])?),
+                Value::Reference(Reference::new(tangent_reference.clone(), session.clone())),
+                Value::Array(array(&[41.0, 43.0, 47.0, 53.0])?),
+            ],
+        )?;
         let outputs = outputs
             .iter()
             .map(|output| match output {
@@ -3376,28 +3222,28 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(outputs, vec![vec![22.0, 39.0, 85.0, 133.0], vec![335.0, 506.0, 762.0, 1074.0]]);
-        assert_eq!(read_sharded_f32_array(&reference.read().unwrap()), vec![2.0, 3.0, 5.0, 7.0]);
-        assert_eq!(read_sharded_f32_array(&tangent_reference.read().unwrap()), vec![23.0, 29.0, 31.0, 37.0]);
+        assert_eq!(read_sharded_f32_array(&reference.read()?), vec![2.0, 3.0, 5.0, 7.0]);
+        assert_eq!(read_sharded_f32_array(&tangent_reference.read()?), vec![23.0, 29.0, 31.0, 37.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_pullback_sums_replicated_reference_contributions() {
+    fn test_shard_map_operation_lower_with_references_pullback_sums_replicated_reference_contributions()
+    -> Result<(), Error> {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
-        let session = Session::builder().client(client).build().unwrap();
-        let program = nonlinear_reference_shard_map_program(&logical_mesh, true);
+        let session = Session::builder().client(client).build()?;
+        let program = nonlinear_reference_shard_map_program(&logical_mesh, true)?;
         let mut input_types = program.input_types().into_owned();
-        let reference_type = <&ReferenceType<ArrayType>>::try_from(&input_types[0]).unwrap().referent().clone();
-        let array_type = <&ArrayType>::try_from(&input_types[1]).unwrap().clone();
+        let reference_type = <&ReferenceType<ArrayType>>::try_from(&input_types[0])?.referent().clone();
+        let array_type = <&ArrayType>::try_from(&input_types[1])?.clone();
         input_types.extend(input_types.clone());
-        let (primal, tangent, ..) = program.linearize().unwrap().into_parts();
-        let pullback = tangent
-            .transpose_with_respect_to(
-                &[0, 1],
-                &[CotangentDestinationKind::Reference, CotangentDestinationKind::Return],
-            )
-            .unwrap();
+        let (primal, tangent, ..) = program.linearize()?.into_parts();
+        let pullback = tangent.transpose_with_respect_to(
+            &[0, 1],
+            &[CotangentDestinationKind::Reference, CotangentDestinationKind::Return],
+        )?;
         let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
             |inputs| {
                 let context = inputs[0].context().clone();
@@ -3411,25 +3257,21 @@ pub(crate) mod tests {
             input_types,
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let array = |r#type: &ArrayType, values: &[f32]| {
+        )?;
+        let array = |r#type: &ArrayType, values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values).as_slice())
-                .unwrap()
         };
-        let reference = ArrayReference::new(array(&reference_type, &[2.0, 3.0]));
-        let destination = ArrayReference::new(array(&reference_type, &[5.0, 7.0]));
-        let outputs = compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![
-                    Value::Reference(Reference::new(reference.clone(), session.clone())),
-                    Value::Array(array(&array_type, &[11.0, 13.0, 17.0, 19.0])),
-                    Value::Reference(Reference::new(destination.clone(), session.clone())),
-                    Value::Array(array(&array_type, &[1.0, 2.0, 3.0, 4.0])),
-                ],
-            )
-            .unwrap();
+        let reference = ArrayReference::new(array(&reference_type, &[2.0, 3.0])?);
+        let destination = ArrayReference::new(array(&reference_type, &[5.0, 7.0])?);
+        let outputs = compiled.execute_statefully_and_wait(
+            &session,
+            vec![
+                Value::Reference(Reference::new(reference.clone(), session.clone())),
+                Value::Array(array(&array_type, &[11.0, 13.0, 17.0, 19.0])?),
+                Value::Reference(Reference::new(destination.clone(), session.clone())),
+                Value::Array(array(&array_type, &[1.0, 2.0, 3.0, 4.0])?),
+            ],
+        )?;
         let outputs = outputs
             .iter()
             .map(|output| match output {
@@ -3438,27 +3280,27 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(outputs, vec![vec![22.0, 39.0, 34.0, 57.0], vec![2.0, 6.0, 6.0, 12.0]]);
-        assert_eq!(read_sharded_f32_array(&destination.read().unwrap()), vec![67.0, 109.0, 67.0, 109.0]);
-        assert_eq!(read_sharded_f32_array(&reference.read().unwrap()), vec![2.0, 3.0, 2.0, 3.0]);
+        assert_eq!(read_sharded_f32_array(&destination.read()?), vec![67.0, 109.0, 67.0, 109.0]);
+        assert_eq!(read_sharded_f32_array(&reference.read()?), vec![2.0, 3.0, 2.0, 3.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_pullback_adds_replicated_reference_cotangents_once() {
+    fn test_shard_map_operation_lower_with_references_pullback_adds_replicated_reference_cotangents_once()
+    -> Result<(), Error> {
         // The output seed `[1, 2]` reaches the replicated reference's cotangent destination `[5, 7]` exactly once,
         // without any normalization by the size of the manual axis or duplication of the destination per device.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let sharding = Sharding::replicated(logical_mesh.clone(), 1);
-        let array_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding.clone()).unwrap();
+        let array_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding.clone())?;
         let reference_type = Type::Reference(ReferenceType::new(array_type.clone()));
         let mut body = CoreProgramBuilder::<Constant, Operation>::new();
         let reference = body.add_input(reference_type.clone());
-        let value = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
-        let body = body
-            .build::<Vec<Constant>, Vec<Constant>>(vec![value], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let value = body.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)?[0];
+        let body = body.build::<Vec<Constant>, Vec<Constant>>(vec![value], vec![Placeholder], vec![Placeholder])?;
         let operation = ShardMapOperation::from_program(
             &body,
             vec![reference_type.clone()],
@@ -3468,19 +3310,17 @@ pub(crate) mod tests {
                 vec![sharding.clone()],
                 vec!["x".to_string()],
             )
-            .unwrap(),
+            .map_err(ProgramError::from)?,
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let reference = builder.add_input(reference_type.clone());
         let body = builder.import_program(body);
-        let output = builder
-            .add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], vec![reference], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference]).unwrap();
+        let output =
+            builder.add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], vec![reference], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference])?;
         let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
             |inputs| {
                 let context = inputs[0].context().clone();
@@ -3490,9 +3330,8 @@ pub(crate) mod tests {
             vec![Type::Array(array_type.clone()), reference_type.clone()],
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let array = |values: &[f32]| {
+        )?;
+        let array = |values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(
                 &session,
                 array_type.clone(),
@@ -3500,66 +3339,32 @@ pub(crate) mod tests {
                 None,
                 values_to_bytes(values).as_slice(),
             )
-            .unwrap()
+            .map_err(Error::from)
         };
-        let destination = ArrayReference::new(array(&[5.0, 7.0]));
-        compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![
-                    Value::Array(array(&[1.0, 2.0])),
-                    Value::Reference(Reference::new(destination.clone(), session.clone())),
-                ],
-            )
-            .unwrap();
-        assert_eq!(read_sharded_f32_array(&destination.read().unwrap()), vec![6.0, 9.0, 6.0, 9.0]);
-    }
-
-    #[test]
-    fn test_shard_map_operation_lower_with_references_unchecked_writes_back_reduced_references() {
-        // Every device receives the whole reduced referent `[1, 2]`, doubles it, and writes back its copy, so both
-        // devices hold `[2, 4]` afterwards.
-        let client = cpu_client(2);
-        let mesh = two_device_mesh(client, MeshAxisType::Manual);
-        let session = Session::builder().client(client).build().unwrap();
-        let (program, referent_type) = doubling_reduced_reference_program(mesh.logical_mesh());
-        let reference_type = Type::Reference(ReferenceType::new(referent_type.clone()));
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
-            |inputs| {
-                let context = inputs[0].context().clone();
-                program.interpret_in_context(&context, inputs)?;
-                Ok(Vec::new())
-            },
-            vec![reference_type],
+        let destination = ArrayReference::new(array(&[5.0, 7.0])?);
+        compiled.execute_statefully_and_wait(
             &session,
-            Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let reference = ArrayReference::new(
-            Array::from_host_buffer(&session, referent_type, mesh, None, values_to_bytes(&[1f32, 2.0]).as_slice())
-                .unwrap(),
-        );
-        compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![Value::Reference(Reference::new(reference.clone(), session.clone()))],
-            )
-            .unwrap();
-        assert_eq!(read_sharded_f32_array(&reference.read().unwrap()), vec![2.0, 4.0, 2.0, 4.0]);
+            vec![
+                Value::Array(array(&[1.0, 2.0])?),
+                Value::Reference(Reference::new(destination.clone(), session.clone())),
+            ],
+        )?;
+        assert_eq!(read_sharded_f32_array(&destination.read()?), vec![6.0, 9.0, 6.0, 9.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_unchecked_pullback_accumulates_mutated_reduced_references() {
+    fn test_shard_map_operation_lower_with_references_unchecked_pullback_accumulates_mutated_reduced_references()
+    -> Result<(), Error> {
         // The map doubles a reduced reference in place, so the cotangent of its initial state is twice that of its
         // final state. The gradient reference is unreduced, so each device doubles its own summand in place. The
         // logical destination `[5, 7]`, uploaded as the summands `[5, 7]` and `[0, 0]`, becomes `[10, 14]`.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
-        let session = Session::builder().client(client).build().unwrap();
-        let (program, referent_type) = doubling_reduced_reference_program(mesh.logical_mesh());
-        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference]).unwrap();
-        let cotangent_type =
-            referent_type.clone().with_sharding(referent_type.sharding().unwrap().cotangent().unwrap()).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let (program, referent_type) = doubling_reduced_reference_program(mesh.logical_mesh())?;
+        let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference])?;
+        let cotangent_type = referent_type.clone().with_sharding(referent_type.sharding().unwrap().cotangent()?)?;
         let cotangent_reference_type = Type::Reference(ReferenceType::new(cotangent_type.clone()));
         let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
             |inputs| {
@@ -3570,35 +3375,36 @@ pub(crate) mod tests {
             vec![cotangent_reference_type],
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
-        let destination = ArrayReference::new(
-            Array::from_host_buffer(&session, cotangent_type, mesh, None, values_to_bytes(&[5f32, 7.0]).as_slice())
-                .unwrap(),
-        );
-        compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![Value::Reference(Reference::new(destination.clone(), session.clone()))],
-            )
-            .unwrap();
-        let destination = destination.read().unwrap();
+        )?;
+        let destination = ArrayReference::new(Array::from_host_buffer(
+            &session,
+            cotangent_type,
+            mesh,
+            None,
+            values_to_bytes(&[5f32, 7.0]).as_slice(),
+        )?);
+        compiled.execute_statefully_and_wait(
+            &session,
+            vec![Value::Reference(Reference::new(destination.clone(), session.clone()))],
+        )?;
+        let destination = destination.read()?;
         assert_eq!(read_sharded_f32_array(&destination), vec![10.0, 14.0, 0.0, 0.0]);
-        assert_eq!(destination.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![10.0, 14.0],);
+        assert_eq!(destination.copy_to_host()?.elements::<f32>()?, vec![10.0, 14.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_updates_sharded_state() {
+    fn test_shard_map_operation_lower_with_references_updates_sharded_state() -> Result<(), Error> {
         // A manual `shard_map` over a reference sharded along its manual axis runs through the stateful ABI. Each
         // device adds its shard of the update into the shard of the referent it owns and reads that shard back, so the
         // output and the committed global referent both carry every device's write in mesh order.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
-        let session = Session::builder().client(client).build().unwrap();
-        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let global_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let sharded_type = global_type.clone().with_sharding(sharded.clone()).unwrap();
+        let sharded_type = global_type.clone().with_sharding(sharded.clone())?;
 
         // The boundary is `[r: ref<f32[4]>, x: f32[4]] -> f32[4]`, everything sharded along `x`, and the local body
         // performs `add_update(r_local, x_local); read(r_local)` over the `f32[2]` shards the device owns.
@@ -3608,27 +3414,23 @@ pub(crate) mod tests {
             vec![sharded.clone()],
             vec!["x".to_string()],
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         let body = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let local_referent = boundary.local_input_type(0, &global_type).unwrap();
+            let local_referent = boundary.local_input_type(0, &global_type).map_err(ProgramError::from)?;
             let reference = builder.add_input(Type::Reference(ReferenceType::new(local_referent)));
-            let update = builder.add_input(Type::Array(boundary.local_input_type(1, &global_type).unwrap()));
-            builder
-                .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, update], None)
-                .unwrap();
-            let output =
-                builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let update =
+                builder.add_input(Type::Array(boundary.local_input_type(1, &global_type).map_err(ProgramError::from)?));
+            builder.add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, update], None)?;
+            let output = builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
         };
         let operation = ShardMapOperation::from_program(
             &body,
             vec![Type::Reference(ReferenceType::new(sharded_type.clone())), Type::Array(sharded_type.clone())],
             boundary,
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         assert_eq!(operation.global_output_types(), &[Type::Array(sharded_type.clone())]);
         let operation = Operation::ShardMap(Box::new(operation));
         let compiled = compile_statefully::<_, (Type, Type), Type>(
@@ -3640,33 +3442,26 @@ pub(crate) mod tests {
             (Type::Reference(ReferenceType::new(sharded_type.clone())), Type::Array(sharded_type.clone())),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
 
-        let reference = ArrayReference::new(
-            Array::from_host_buffer(
-                &session,
-                sharded_type.clone(),
-                mesh.clone(),
-                None,
-                values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
-            )
-            .unwrap(),
-        );
+        let reference = ArrayReference::new(Array::from_host_buffer(
+            &session,
+            sharded_type.clone(),
+            mesh.clone(),
+            None,
+            values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
+        )?);
         let update = Array::from_host_buffer(
             &session,
             sharded_type,
             mesh,
             None,
             values_to_bytes::<f32>(&[10.0, 20.0, 30.0, 40.0]).as_slice(),
-        )
-        .unwrap();
-        let Value::Array(output) = compiled
-            .execute_statefully_and_wait(
-                &session,
-                (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
-            )
-            .unwrap()
+        )?;
+        let Value::Array(output) = compiled.execute_statefully_and_wait(
+            &session,
+            (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
+        )?
         else {
             panic!("stateful shard-map output must be an array")
         };
@@ -3675,26 +3470,27 @@ pub(crate) mod tests {
         // shows that each device mutated exactly its own shard, both in the read output and in the committed referent.
         assert_eq!(output.sharding(), &sharded);
         assert_eq!(read_sharded_f32_array(&output), vec![11.0, 22.0, 33.0, 44.0]);
-        let committed = reference.read().unwrap();
+        let committed = reference.read()?;
         assert_eq!(committed.sharding(), &sharded);
         assert_eq!(read_sharded_f32_array(&committed), vec![11.0, 22.0, 33.0, 44.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_with_references_reads_replicated_reference_on_every_shard() {
+    fn test_shard_map_operation_lower_with_references_reads_replicated_reference_on_every_shard() -> Result<(), Error> {
         // A manual `shard_map` that reads a reference replicated along its manual axis runs through the stateful ABI.
         // Every device sees the whole referent and adds it to the shard of the value input it owns, while the referent
         // itself is left untouched on every device.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let logical_mesh = mesh.logical_mesh().clone();
-        let session = Session::builder().client(client).build().unwrap();
-        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(logical_mesh.clone(), 1);
         let referent_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2)]));
-        let replicated_type = referent_type.clone().with_sharding(replicated.clone()).unwrap();
+        let replicated_type = referent_type.clone().with_sharding(replicated.clone())?;
         let global_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let sharded_type = global_type.clone().with_sharding(sharded.clone()).unwrap();
+        let sharded_type = global_type.clone().with_sharding(sharded.clone())?;
 
         // The boundary is `[r: ref<f32[2]>, x: f32[4]] -> f32[4]` with `r` replicated and `x` and the output sharded
         // along `x`, and the local body performs `read(r_local) + x_local` over the whole `f32[2]` referent and the
@@ -3705,29 +3501,25 @@ pub(crate) mod tests {
             vec![sharded.clone()],
             vec!["x".to_string()],
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         let body = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let local_referent = boundary.local_input_type(0, &referent_type).unwrap();
+            let local_referent = boundary.local_input_type(0, &referent_type).map_err(ProgramError::from)?;
             let reference = builder.add_input(Type::Reference(ReferenceType::new(local_referent)));
-            let update = builder.add_input(Type::Array(boundary.local_input_type(1, &global_type).unwrap()));
+            let update =
+                builder.add_input(Type::Array(boundary.local_input_type(1, &global_type).map_err(ProgramError::from)?));
+            let state = builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)?[0];
             let state =
-                builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
-            let state = builder
-                .add_instruction(ParallelVaryOperation::new("x".to_string()), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            let output =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![state, update], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+                builder.add_instruction(ParallelVaryOperation::new("x".to_string()), Vec::new(), vec![state], None)?[0];
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![state, update], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
         };
         let operation = ShardMapOperation::from_program(
             &body,
             vec![Type::Reference(ReferenceType::new(replicated_type.clone())), Type::Array(sharded_type.clone())],
             boundary,
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         assert_eq!(operation.global_output_types(), &[Type::Array(sharded_type.clone())]);
         let operation = Operation::ShardMap(Box::new(operation));
         let compiled = compile_statefully::<_, (Type, Type), Type>(
@@ -3739,33 +3531,26 @@ pub(crate) mod tests {
             (Type::Reference(ReferenceType::new(replicated_type.clone())), Type::Array(sharded_type.clone())),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
 
-        let reference = ArrayReference::new(
-            Array::from_host_buffer(
-                &session,
-                replicated_type,
-                mesh.clone(),
-                None,
-                values_to_bytes::<f32>(&[100.0, 200.0]).as_slice(),
-            )
-            .unwrap(),
-        );
+        let reference = ArrayReference::new(Array::from_host_buffer(
+            &session,
+            replicated_type,
+            mesh.clone(),
+            None,
+            values_to_bytes::<f32>(&[100.0, 200.0]).as_slice(),
+        )?);
         let update = Array::from_host_buffer(
             &session,
             sharded_type,
             mesh,
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
-        )
-        .unwrap();
-        let Value::Array(output) = compiled
-            .execute_statefully_and_wait(
-                &session,
-                (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
-            )
-            .unwrap()
+        )?;
+        let Value::Array(output) = compiled.execute_statefully_and_wait(
+            &session,
+            (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
+        )?
         else {
             panic!("stateful shard-map output must be an array")
         };
@@ -3774,49 +3559,26 @@ pub(crate) mod tests {
         // read here as the copy of each device in mesh order, is unchanged on both devices.
         assert_eq!(output.sharding(), &sharded);
         assert_eq!(read_sharded_f32_array(&output), vec![101.0, 202.0, 103.0, 204.0]);
-        assert_eq!(read_sharded_f32_array(&reference.read().unwrap()), vec![100.0, 200.0, 100.0, 200.0]);
+        assert_eq!(read_sharded_f32_array(&reference.read()?), vec![100.0, 200.0, 100.0, 200.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_without_inputs_executes_on_cpu() {
+    fn test_shard_map_operation_lower_without_inputs_executes_on_cpu() -> Result<(), Error> {
         // This mirrors JAX's `test_axis_index`. A body without inputs reads the coordinate of each device along `x`
         // through its context, and the output sharding tiles the coordinates along `x`, so the global output is
-        // `[0, 1, 2, 3]`. The `shard_map` lowers to an `sdy.manual_computation` without operands, and the traced
-        // program takes no inputs because `trace_with_context` passes the tracing context to its function.
+        // `[0, 1, 2, 3]`. The `shard_map` lowers to an `sdy.manual_computation` without operands.
         let client = cpu_client(4);
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let traced: TracedProgram<(), ArrayType> = trace_with_context(
-            {
-                let sharded = sharded.clone();
-                move |context, ()| {
-                    Ok(context
-                        .shard_map(
-                            |context: &ProjectedContext<
-                                DomainTracingContext<DomainTracingContext<Session>>,
-                                ArrayType,
-                            >,
-                             ()| { context.axis_index("x")?.reshape([1]) },
-                            (),
-                            mesh,
-                            (),
-                            sharded,
-                            ShardMapOptions::new(),
-                        )
-                        .unwrap())
-                }
-            },
+        let mesh = test_manual_mesh("x", 4);
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let program = shard_map_module::<_, (), ArrayType>(
+            |context, ()| context.axis_index("x")?.reshape([1]),
             (),
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings(Vec::new())
-                    .with_output_shardings((&[sharded]).to_vec()),
-            )
-            .unwrap();
+            mesh,
+            (),
+            sharded,
+            ShardMapOptions::new(),
+        )?;
         assert_eq!(
             program,
             indoc! {r#"
@@ -3835,9 +3597,10 @@ pub(crate) mod tests {
             "#},
         );
 
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let outputs = executable
             .execute(
                 (0..4).map(|_| ExecutionDeviceInputs::default()).collect(),
@@ -3848,37 +3611,101 @@ pub(crate) mod tests {
                 None,
                 None,
                 &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            )?
+            .block_until_ready()?;
 
         // Device `d` holds shard `d` of the output, which is its own coordinate along `x`.
         let values = outputs
             .into_iter()
-            .flat_map(|output| {
+            .map(|output| {
                 assert_eq!(output.outputs.len(), 1);
-                values_from_bytes::<u64>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap())
+                Ok(values_from_bytes::<u64>(&output.outputs[0].copy_to_host(None)?.r#await()?))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, Error>>()?
+            .concat();
         assert_eq!(values, vec![0, 1, 2, 3]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_checked_variation_gradients_on_cpu() {
+    fn test_shard_map_operation_lower_without_inputs_without_manual_variation_executes_on_cpu() -> Result<(), Error> {
+        // The coordinate reader of the previous test in a map that does not check manual variation, whose body types
+        // are ordinary, passes the unchecked validation of the lowering and lowers and executes as the checked map does.
+        let client = cpu_client(4);
+        let mesh = test_manual_mesh("x", 4);
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let program = shard_map_module::<_, (), ArrayType>(
+            |context, ()| context.axis_index("x")?.reshape([1]),
+            (),
+            mesh,
+            (),
+            sharded,
+            ShardMapOptions::new().with_check_manual_variation(false),
+        )?;
+        assert_eq!(
+            program,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=4]>
+                  func.func @main() -> (tensor<4xui64> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) {
+                    %0 = sdy.manual_computation() in_shardings=[] out_shardings=[<@mesh, [{"x"}]>] manual_axes={"x"} () {
+                      %1 = stablehlo.partition_id : tensor<ui32>
+                      %2 = stablehlo.convert %1 : (tensor<ui32>) -> tensor<ui64>
+                      %3 = stablehlo.reshape %2 : (tensor<ui64>) -> tensor<1xui64>
+                      sdy.return %3 : tensor<1xui64>
+                    } : () -> tensor<4xui64>
+                    return %0 : tensor<4xui64>
+                  }
+                }
+            "#},
+        );
+
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
+        let outputs = executable
+            .execute(
+                (0..4).map(|_| ExecutionDeviceInputs::default()).collect(),
+                Vec::new(),
+                0,
+                None,
+                Some(file!()),
+                None,
+                None,
+                &[],
+            )?
+            .block_until_ready()?;
+
+        assert_eq!(outputs.len(), 4);
+        // Device `d` holds shard `d` of the output, which is its own coordinate along `x`.
+        let values = outputs
+            .into_iter()
+            .map(|output| {
+                assert_eq!(output.outputs.len(), 1);
+                Ok(values_from_bytes::<u64>(&output.outputs[0].copy_to_host(None)?.r#await()?))
+            })
+            .collect::<Result<Vec<_>, Error>>()?
+            .concat();
+        assert_eq!(values, vec![0, 1, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_shard_map_operation_lower_executes_checked_variation_gradients_on_cpu() -> Result<(), Error> {
         for device_count in [1, 2] {
             let client = cpu_client(device_count);
-            let session = Session::builder().client(client).build().unwrap();
-            let client_devices = client.addressable_devices().unwrap();
+            let session = Session::builder().client(client).build()?;
+            let client_devices = client.addressable_devices()?;
             assert_eq!(client_devices.len(), device_count);
-            let mesh = LogicalMesh::new(vec![MeshAxis::new("x", device_count, MeshAxisType::Manual).unwrap()]).unwrap();
+            let mesh = LogicalMesh::new(vec![MeshAxis::new("x", device_count, MeshAxisType::Manual)?])?;
             let device_mesh = DeviceMesh::new(
                 mesh.clone(),
-                client_devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-            )
-            .unwrap();
+                client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+            )?;
             let replicated = Sharding::replicated(mesh.clone(), 0);
-            let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+            let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+            // `trace` takes an infallible function, so failures inside it unwrap.
             let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
                 {
                     let replicated = replicated.clone();
@@ -3903,8 +3730,7 @@ pub(crate) mod tests {
                                     (replicated.clone(), sharded.clone()),
                                     replicated.clone(),
                                     ShardMapOptions::new(),
-                                )
-                                .unwrap()
+                                )?
                                 .into_value())
                             })
                             .unwrap();
@@ -3926,8 +3752,7 @@ pub(crate) mod tests {
                                     sharded.clone(),
                                     replicated.clone(),
                                     ShardMapOptions::new(),
-                                )
-                                .unwrap()
+                                )?
                                 .into_value())
                             })
                             .unwrap();
@@ -3938,11 +3763,8 @@ pub(crate) mod tests {
                             .differentiate_at(inputs[0].clone().into_value())
                             .with_captures(inputs[1].clone().into_value())
                             .gradient(|shared, weights| {
-                                Ok(shared
-                                    .domain()
-                                    .differentiate_at(shared.clone())
-                                    .with_captures(weights)
-                                    .gradient(|shared, weights| {
+                                Ok(shared.domain().differentiate_at(shared.clone()).with_captures(weights).gradient(
+                                    |shared, weights| {
                                         let shared = ValueProjection::<ArrayType>::into_projected(shared)?;
                                         let weights = ValueProjection::<ArrayType>::into_projected(weights)?;
                                         Ok(shard_map(
@@ -3956,11 +3778,10 @@ pub(crate) mod tests {
                                             (replicated.clone(), sharded.clone()),
                                             replicated.clone(),
                                             ShardMapOptions::new(),
-                                        )
-                                        .unwrap()
+                                        )?
                                         .into_value())
-                                    })
-                                    .unwrap())
+                                    },
+                                )?)
                             })
                             .unwrap();
                         let (_, pullback) = inputs[0]
@@ -3980,8 +3801,7 @@ pub(crate) mod tests {
                                     (replicated.clone(), sharded.clone()),
                                     sharded.clone(),
                                     ShardMapOptions::new(),
-                                )
-                                .unwrap()
+                                )?
                                 .into_value())
                             })
                             .unwrap();
@@ -4005,8 +3825,7 @@ pub(crate) mod tests {
                                         (replicated.clone(), sharded.clone()),
                                         sharded.clone(),
                                         ShardMapOptions::new(),
-                                    )
-                                    .unwrap()
+                                    )?
                                     .into_value())
                                 },
                             )
@@ -4023,8 +3842,7 @@ pub(crate) mod tests {
                                         let shared = ValueProjection::<ArrayType>::into_projected(shared)?;
                                         let weights = ValueProjection::<ArrayType>::into_projected(weights)?;
                                         Ok((shared.clone() * shared * weights)
-                                            .reduce(&[0], ReductionKind::Sum)
-                                            .unwrap()
+                                            .reduce(&[0], ReductionKind::Sum)?
                                             .into_value())
                                     })?;
                                 Ok(ValueProjection::<ArrayType>::into_projected(derivative)?)
@@ -4064,51 +3882,44 @@ pub(crate) mod tests {
                 },
                 vec![
                     ArrayType::scalar(DataType::F32),
-                    ArrayType::new_static(DataType::F32, [device_count]).with_sharding(sharded.clone()).unwrap(),
+                    ArrayType::new_static(DataType::F32, [device_count]).with_sharding(sharded.clone())?,
                 ],
-            )
-            .unwrap();
-            let program = traced
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .with_input_shardings((&[replicated.clone(), sharded.clone()]).to_vec())
-                        .with_output_shardings(
-                            (&[
-                                replicated.clone(),
-                                replicated.clone(),
-                                sharded.clone(),
-                                replicated.clone(),
-                                sharded.clone(),
-                                replicated.clone(),
-                                replicated.clone(),
-                                sharded.clone(),
-                                sharded.clone(),
-                                replicated.clone(),
-                            ])
-                                .to_vec(),
-                        ),
-                )
-                .unwrap();
-            let executable = client
-                .compile(
-                    &PjrtProgram::Mlir { bytecode: program.into_bytes() },
-                    &test_compilation_options(client, Some(device_count)),
-                )
-                .unwrap();
+            )?;
+            let program = traced.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .with_input_shardings((&[replicated.clone(), sharded.clone()]).to_vec())
+                    .with_output_shardings(
+                        (&[
+                            replicated.clone(),
+                            replicated.clone(),
+                            sharded.clone(),
+                            replicated.clone(),
+                            sharded.clone(),
+                            replicated.clone(),
+                            replicated.clone(),
+                            sharded.clone(),
+                            sharded.clone(),
+                            replicated.clone(),
+                        ])
+                            .to_vec(),
+                    ),
+            )?;
+            let executable = client.compile(
+                &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+                &test_compilation_options(client, Some(device_count)),
+            )?;
             let shared_buffers = client_devices
                 .iter()
-                .map(|device| {
-                    client.buffer(&3.0f32.to_ne_bytes(), BufferType::F32, [], None, device.clone(), None).unwrap()
-                })
-                .collect();
+                .map(|device| client.buffer(&3.0f32.to_ne_bytes(), BufferType::F32, [], None, device.clone(), None))
+                .collect::<Result<Vec<_>, _>>()?;
             let weight_buffers = client_devices
                 .iter()
                 .zip([2.0f32, 5.0])
                 .map(|(device, weight)| {
-                    client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None).unwrap()
+                    client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None)
                 })
-                .collect();
+                .collect::<Result<Vec<_>, _>>()?;
             let inputs = vec![
                 Array::from_addressable_buffers(
                     &session,
@@ -4116,35 +3927,27 @@ pub(crate) mod tests {
                     device_mesh.clone(),
                     None,
                     shared_buffers,
-                )
-                .unwrap(),
+                )?,
                 Array::from_addressable_buffers(
                     &session,
                     static_sharded_array_type(DataType::F32, &[device_count], sharded),
                     device_mesh,
                     None,
                     weight_buffers,
-                )
-                .unwrap(),
+                )?,
             ];
-            let device_ids = executable
-                .addressable_devices()
-                .unwrap()
-                .iter()
-                .map(|device| device.id().unwrap())
-                .collect::<Vec<_>>();
-            let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+            let device_ids =
+                executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+            let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
             let outputs = executable
-                .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-                .unwrap()
-                .block_until_ready()
-                .unwrap();
+                .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+                .block_until_ready()?;
             assert_eq!(outputs.len(), device_count);
             let expected_varying_gradients = client_devices
                 .iter()
                 .zip([4.0, 10.0])
-                .map(|(device, gradient)| (device.id().unwrap(), gradient))
-                .collect::<HashMap<_, _>>();
+                .map(|(device, gradient)| Ok((device.id()?, gradient)))
+                .collect::<Result<HashMap<_, _>, Error>>()?;
             let total_weight = if device_count == 1 { 2.0 } else { 7.0 };
             let squared_weight_sum = if device_count == 1 { 4.0 } else { 29.0 };
             let mut output_pairing = 0.0;
@@ -4155,8 +3958,8 @@ pub(crate) mod tests {
                 let values = output
                     .outputs
                     .iter()
-                    .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                    .collect::<Vec<_>>();
+                    .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                    .collect::<Result<Vec<_>, Error>>()?;
                 let weight = expected_varying_gradient / 2.0;
                 output_pairing += weight * values[8][0];
                 input_pairing += weight * values[7][0];
@@ -4185,28 +3988,28 @@ pub(crate) mod tests {
             assert_eq!(input_pairing, output_pairing);
             assert_eq!(output_pairing, 27.0 * squared_weight_sum);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_nested_variation_gradients_on_cpu() {
+    fn test_shard_map_operation_lower_executes_nested_variation_gradients_on_cpu() -> Result<(), Error> {
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let client_devices = client.addressable_devices().unwrap();
+        let session = Session::builder().client(client).build()?;
+        let client_devices = client.addressable_devices()?;
         assert_eq!(client_devices.len(), 4);
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Manual)?,
+        ])?;
         let device_mesh = DeviceMesh::new(
             mesh.clone(),
-            client_devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
+            client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let replicated = Sharding::replicated(mesh.clone(), 0);
-        let outer = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let inner = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])]).unwrap();
-        let global = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
+        let outer = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let inner = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])?;
+        let global = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
             {
                 let replicated = replicated.clone();
@@ -4240,8 +4043,7 @@ pub(crate) mod tests {
                                 (replicated.clone(), outer.clone()),
                                 replicated.clone(),
                                 ShardMapOptions::new().with_manual_axes(["x"]),
-                            )
-                            .unwrap()
+                            )?
                             .into_value())
                         })
                         .unwrap();
@@ -4253,32 +4055,28 @@ pub(crate) mod tests {
                 }
             },
             vec![ArrayType::scalar(DataType::F32), ArrayType::new_static(DataType::F32, [4])],
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings((&[replicated.clone(), global.clone()]).to_vec())
-                    .with_output_shardings((&[replicated.clone(), replicated.clone(), global.clone()]).to_vec()),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings((&[replicated.clone(), global.clone()]).to_vec())
+                .with_output_shardings((&[replicated.clone(), replicated.clone(), global.clone()]).to_vec()),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let shared_buffers = client_devices
             .iter()
-            .map(|device| {
-                client.buffer(&3.0f32.to_ne_bytes(), BufferType::F32, [], None, device.clone(), None).unwrap()
-            })
-            .collect();
+            .map(|device| client.buffer(&3.0f32.to_ne_bytes(), BufferType::F32, [], None, device.clone(), None))
+            .collect::<Result<Vec<_>, _>>()?;
         let weight_buffers = client_devices
             .iter()
             .zip([1.0f32, 2.0, 3.0, 4.0])
             .map(|(device, weight)| {
-                client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None).unwrap()
+                client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let inputs = vec![
             Array::from_addressable_buffers(
                 &session,
@@ -4286,66 +4084,57 @@ pub(crate) mod tests {
                 device_mesh.clone(),
                 None,
                 shared_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::F32, &[4], global),
                 device_mesh,
                 None,
                 weight_buffers,
-            )
-            .unwrap(),
+            )?,
         ];
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 4);
         let expected_weight_gradients = client_devices
             .iter()
             .zip([18.0, 36.0, 54.0, 72.0])
-            .map(|(device, gradient)| (device.id().unwrap(), gradient))
-            .collect::<HashMap<_, _>>();
+            .map(|(device, gradient)| Ok((device.id()?, gradient)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
         for (output, device_id) in outputs.into_iter().zip(device_ids) {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             assert_eq!(values, vec![vec![270.0], vec![180.0], vec![expected_weight_gradients[&device_id]]]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_mixed_variation_gradients_on_cpu() {
+    fn test_shard_map_operation_lower_executes_mixed_variation_gradients_on_cpu() -> Result<(), Error> {
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let client_devices = client.addressable_devices().unwrap();
+        let session = Session::builder().client(client).build()?;
+        let client_devices = client.addressable_devices()?;
         assert_eq!(client_devices.len(), 4);
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("z", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("z", 2, MeshAxisType::Explicit)?,
+        ])?;
         let device_mesh = DeviceMesh::new(
             mesh.clone(),
-            client_devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
+            client_devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
         let replicated = Sharding::replicated(mesh.clone(), 0);
-        let shared_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["z"])]).unwrap();
+        let shared_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["z"])])?;
         let global =
-            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::sharded(["z"])])
-                .unwrap();
+            Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::sharded(["z"])])?;
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
             {
                 let replicated = replicated.clone();
@@ -4371,8 +4160,7 @@ pub(crate) mod tests {
                                 (shared_sharding.clone(), global.clone()),
                                 replicated.clone(),
                                 ShardMapOptions::new().with_manual_axes(["x"]),
-                            )
-                            .unwrap()
+                            )?
                             .into_value())
                         })
                         .unwrap();
@@ -4384,36 +4172,34 @@ pub(crate) mod tests {
                 }
             },
             vec![
-                ArrayType::new_static(DataType::F32, [2]).with_sharding(shared_sharding.clone()).unwrap(),
-                ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(global.clone()).unwrap(),
+                ArrayType::new_static(DataType::F32, [2]).with_sharding(shared_sharding.clone())?,
+                ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(global.clone())?,
             ],
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings((&[shared_sharding.clone(), global.clone()]).to_vec())
-                    .with_output_shardings((&[replicated.clone(), shared_sharding.clone(), global.clone()]).to_vec()),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings((&[shared_sharding.clone(), global.clone()]).to_vec())
+                .with_output_shardings((&[replicated.clone(), shared_sharding.clone(), global.clone()]).to_vec()),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let shared_buffers = client_devices
             .iter()
             .zip([3.0f32, 4.0, 3.0, 4.0])
             .map(|(device, shared)| {
-                client.buffer(&shared.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None).unwrap()
+                client.buffer(&shared.to_ne_bytes(), BufferType::F32, [1], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let weight_buffers = client_devices
             .iter()
             .zip([2.0f32, 3.0, 5.0, 7.0])
             .map(|(device, weight)| {
-                client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1, 1], None, device.clone(), None).unwrap()
+                client.buffer(&weight.to_ne_bytes(), BufferType::F32, [1, 1], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let inputs = vec![
             Array::from_addressable_buffers(
                 &session,
@@ -4421,64 +4207,57 @@ pub(crate) mod tests {
                 device_mesh.clone(),
                 None,
                 shared_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::F32, &[2, 2], global),
                 device_mesh,
                 None,
                 weight_buffers,
-            )
-            .unwrap(),
+            )?,
         ];
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 4);
         let expected_gradients = client_devices
             .iter()
             .zip([(42.0, 9.0), (80.0, 16.0), (42.0, 9.0), (80.0, 16.0)])
-            .map(|(device, gradient)| (device.id().unwrap(), gradient))
-            .collect::<HashMap<_, _>>();
+            .map(|(device, gradient)| Ok((device.id()?, gradient)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
         for (output, device_id) in outputs.into_iter().zip(device_ids) {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             assert_eq!(
                 values,
                 vec![vec![223.0], vec![expected_gradients[&device_id].0], vec![expected_gradients[&device_id].1]],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_gather_gradient_with_varying_indices_on_cpu() {
+    fn test_shard_map_operation_lower_executes_gather_gradient_with_varying_indices_on_cpu() -> Result<(), Error> {
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let device_mesh =
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap();
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let input_types = vec![
             ArrayType::new_static(DataType::F32, [3]),
-            ArrayType::new_static(DataType::I32, [4]).with_sharding(sharded.clone()).unwrap(),
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
+            ArrayType::new_static(DataType::I32, [4]).with_sharding(sharded.clone())?,
+            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
         ];
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
             {
                 let mesh = mesh.clone();
@@ -4503,8 +4282,7 @@ pub(crate) mod tests {
                                 (replicated.clone(), sharded.clone()),
                                 sharded.clone(),
                                 ShardMapOptions::new(),
-                            )
-                            .unwrap()
+                            )?
                             .into_value())
                         })
                         .unwrap();
@@ -4531,54 +4309,46 @@ pub(crate) mod tests {
                 }
             },
             input_types,
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings((&[replicated.clone(), sharded.clone(), sharded.clone()]).to_vec())
-                    .with_output_shardings(
-                        (&[sharded.clone(), replicated.clone(), replicated.clone(), sharded.clone()]).to_vec(),
-                    ),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings((&[replicated.clone(), sharded.clone(), sharded.clone()]).to_vec())
+                .with_output_shardings(
+                    (&[sharded.clone(), replicated.clone(), replicated.clone(), sharded.clone()]).to_vec(),
+                ),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let data_buffers = devices
             .iter()
             .map(|device| {
-                client
-                    .buffer(
-                        values_to_bytes(&[11.0f32, 13.0, 17.0]).as_slice(),
-                        BufferType::F32,
-                        [3],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes(&[11.0f32, 13.0, 17.0]).as_slice(),
+                    BufferType::F32,
+                    [3],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let index_buffers = devices
             .iter()
             .zip([[0i32, 1], [0, 2]])
             .map(|(device, indices)| {
-                client
-                    .buffer(values_to_bytes(&indices).as_slice(), BufferType::I32, [2], None, device.clone(), None)
-                    .unwrap()
+                client.buffer(values_to_bytes(&indices).as_slice(), BufferType::I32, [2], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let seed_buffers = devices
             .iter()
             .zip([[2.0f32, 3.0], [5.0, 7.0]])
             .map(|(device, seeds)| {
-                client
-                    .buffer(values_to_bytes(&seeds).as_slice(), BufferType::F32, [2], None, device.clone(), None)
-                    .unwrap()
+                client.buffer(values_to_bytes(&seeds).as_slice(), BufferType::F32, [2], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let inputs = vec![
             Array::from_addressable_buffers(
                 &session,
@@ -4586,73 +4356,65 @@ pub(crate) mod tests {
                 device_mesh.clone(),
                 None,
                 data_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::I32, &[4], sharded.clone()),
                 device_mesh.clone(),
                 None,
                 index_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::F32, &[4], sharded),
                 device_mesh,
                 None,
                 seed_buffers,
-            )
-            .unwrap(),
+            )?,
         ];
         let expected = devices
             .iter()
             .zip([[11.0f32, 13.0], [11.0, 17.0]])
-            .map(|(device, values)| (device.id().unwrap(), values))
-            .collect::<HashMap<_, _>>();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+            .map(|(device, values)| Ok((device.id()?, values)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 2);
         for (output, device_id) in outputs.into_iter().zip(device_ids) {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             // Index zero occurs on both devices, so its unequal seed contributions must be added exactly once.
             assert_eq!(
                 values,
                 vec![expected[&device_id].to_vec(), vec![7.0, 3.0, 7.0], vec![5.0, 7.0], vec![5.0, 7.0]],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_sort_jvp_with_varying_keys_on_cpu() {
+    fn test_shard_map_operation_lower_executes_sort_jvp_with_varying_keys_on_cpu() -> Result<(), Error> {
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let device_mesh =
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap();
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
         let replicated = Sharding::replicated(mesh.clone(), 1);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let input_types = vec![
             ArrayType::new_static(DataType::F32, [2]),
-            ArrayType::new_static(DataType::I32, [4]).with_sharding(sharded.clone()).unwrap(),
+            ArrayType::new_static(DataType::I32, [4]).with_sharding(sharded.clone())?,
             ArrayType::new_static(DataType::F32, [2]),
         ];
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
             {
                 let mesh = mesh.clone();
@@ -4677,8 +4439,7 @@ pub(crate) mod tests {
                                 (replicated.clone(), sharded.clone()),
                                 sharded.clone(),
                                 ShardMapOptions::new(),
-                            )
-                            .unwrap()
+                            )?
                             .into_value())
                         })
                         .unwrap();
@@ -4689,52 +4450,44 @@ pub(crate) mod tests {
                 }
             },
             input_types,
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings((&[replicated.clone(), sharded.clone(), replicated.clone()]).to_vec())
-                    .with_output_shardings((&[sharded.clone(), sharded.clone()]).to_vec()),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings((&[replicated.clone(), sharded.clone(), replicated.clone()]).to_vec())
+                .with_output_shardings((&[sharded.clone(), sharded.clone()]).to_vec()),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let data_buffers = devices
             .iter()
             .map(|device| {
-                client
-                    .buffer(
-                        values_to_bytes(&[11.0f32, 13.0]).as_slice(),
-                        BufferType::F32,
-                        [2],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes(&[11.0f32, 13.0]).as_slice(),
+                    BufferType::F32,
+                    [2],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let index_buffers = devices
             .iter()
             .zip([[2i32, 1], [1, 2]])
             .map(|(device, indices)| {
-                client
-                    .buffer(values_to_bytes(&indices).as_slice(), BufferType::I32, [2], None, device.clone(), None)
-                    .unwrap()
+                client.buffer(values_to_bytes(&indices).as_slice(), BufferType::I32, [2], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let seed_buffers = devices
             .iter()
             .zip([[2.0f32, 3.0], [2.0, 3.0]])
             .map(|(device, seeds)| {
-                client
-                    .buffer(values_to_bytes(&seeds).as_slice(), BufferType::F32, [2], None, device.clone(), None)
-                    .unwrap()
+                client.buffer(values_to_bytes(&seeds).as_slice(), BufferType::F32, [2], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let inputs = vec![
             Array::from_addressable_buffers(
                 &session,
@@ -4742,70 +4495,61 @@ pub(crate) mod tests {
                 device_mesh.clone(),
                 None,
                 data_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::I32, &[4], sharded.clone()),
                 device_mesh.clone(),
                 None,
                 index_buffers,
-            )
-            .unwrap(),
+            )?,
             Array::from_addressable_buffers(
                 &session,
                 static_sharded_array_type(DataType::F32, &[2], replicated),
                 device_mesh,
                 None,
                 seed_buffers,
-            )
-            .unwrap(),
+            )?,
         ];
         let expected = devices
             .iter()
             .zip([[13.0f32, 11.0], [11.0, 13.0]])
-            .map(|(device, values)| (device.id().unwrap(), values))
-            .collect::<HashMap<_, _>>();
+            .map(|(device, values)| Ok((device.id()?, values)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
         let expected_tangents = devices
             .iter()
             .zip([[3.0f32, 2.0], [2.0, 3.0]])
-            .map(|(device, values)| (device.id().unwrap(), values))
-            .collect::<HashMap<_, _>>();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+            .map(|(device, values)| Ok((device.id()?, values)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 2);
         for (output, device_id) in outputs.into_iter().zip(device_ids) {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             // The invariant passenger and its tangent follow each device's distinct key permutation.
             assert_eq!(values, vec![expected[&device_id].to_vec(), expected_tangents[&device_id].to_vec()]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_attention_gradient_with_varying_keys_on_cpu() {
+    fn test_shard_map_operation_lower_executes_attention_gradient_with_varying_keys_on_cpu() -> Result<(), Error> {
         type AttentionDomain = EagerContext<ArrayConstant, ArrayOperation<ArrayConstant>>;
 
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let device_mesh =
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap();
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
         let replicated = Sharding::replicated(mesh.clone(), 4);
         let sharded = Sharding::new(
             mesh.clone(),
@@ -4815,21 +4559,22 @@ pub(crate) mod tests {
                 ShardingDimension::Replicated,
                 ShardingDimension::Replicated,
             ],
-        )
-        .unwrap();
-        let query_type = ArrayType::new_static(DataType::F32, [1, 1, 1, 1]).with_sharding(replicated.clone()).unwrap();
-        let key_type = ArrayType::new_static(DataType::F32, [2, 2, 1, 1]).with_sharding(sharded.clone()).unwrap();
-        let value_type = ArrayType::new_static(DataType::F32, [1, 2, 1, 1]).with_sharding(replicated.clone()).unwrap();
-        let seed_type = ArrayType::new_static(DataType::F32, [2, 1, 1, 1]).with_sharding(sharded.clone()).unwrap();
+        )?;
+        let query_type = ArrayType::new_static(DataType::F32, [1, 1, 1, 1]).with_sharding(replicated.clone())?;
+        let key_type = ArrayType::new_static(DataType::F32, [2, 2, 1, 1]).with_sharding(sharded.clone())?;
+        let value_type = ArrayType::new_static(DataType::F32, [1, 2, 1, 1]).with_sharding(replicated.clone())?;
+        let seed_type = ArrayType::new_static(DataType::F32, [2, 1, 1, 1]).with_sharding(sharded.clone())?;
         let input_types = vec![query_type.clone(), key_type.clone(), value_type.clone(), seed_type.clone()];
         let input_shardings = vec![replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()];
         let output_shardings = vec![sharded.clone(), replicated.clone()];
-        let boundary = ShardMapBoundary::new(mesh.clone(), input_shardings, output_shardings, vec![]).unwrap();
+        let boundary = ShardMapBoundary::new(mesh.clone(), input_shardings, output_shardings, vec![])
+            .map_err(ProgramError::from)?;
         let local_input_types = input_types
             .iter()
             .enumerate()
-            .map(|(index, input)| boundary.local_input_type(index, input).unwrap())
-            .collect::<Vec<_>>();
+            .map(|(index, input)| boundary.local_input_type(index, input))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
         // Trace the composite in its homogeneous universe, then lift the complete program. Promoting the whole program
         // preserves the primal region of the call and converts its retained rules into the lifted family.
         let (_, body) = DomainTracingContext::<AttentionDomain>::trace_with_named_axes(
@@ -4840,9 +4585,8 @@ pub(crate) mod tests {
                 let (output, pullback) = inputs[0]
                     .domain()
                     .differentiate_at(AttentionInputs::new(inputs[0].clone(), inputs[1].clone(), inputs[2].clone()))
-                    .vjp(|inputs| function.call(inputs))
-                    .unwrap();
-                let gradient = pullback.apply_materialized(inputs[3].clone()).unwrap();
+                    .vjp(|inputs| function.call(inputs))?;
+                let gradient = pullback.apply_materialized(inputs[3].clone())?;
                 // The query component of the full VJP is the partial derivative with respect to the query, and
                 // making key and value cotangents available does not change this component.
                 Ok(vec![output, gradient.query])
@@ -4852,12 +4596,12 @@ pub(crate) mod tests {
                 "x".to_string(),
                 NamedAxis::Mesh { mesh: mesh.clone(), axis: 0, size: 2, checks_manual_variation: true },
             )],
-        )
-        .unwrap();
-        let body = body.into_flat_program().into_unprojected::<Constant, Operation>().unwrap();
+        )?;
+        let body = body.into_flat_program().into_unprojected::<Constant, Operation>()?;
         let operation =
             ShardMapOperation::from_program(&body, input_types.iter().cloned().map(Type::Array).collect(), boundary)
-                .unwrap();
+                .map_err(ProgramError::from)?;
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<Vec<ArrayType>, Vec<ArrayType>> = trace(
             move |inputs: Vec<ArrayTracer>| {
                 let inputs = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
@@ -4870,76 +4614,66 @@ pub(crate) mod tests {
                     .collect::<Vec<_>>()
             },
             input_types,
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings(
-                        (&[replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()]).to_vec(),
-                    )
-                    .with_output_shardings((&[sharded, replicated]).to_vec()),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(2)))
-            .unwrap();
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings(
+                    (&[replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()]).to_vec(),
+                )
+                .with_output_shardings((&[sharded, replicated]).to_vec()),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(2)),
+        )?;
         let inputs = vec![
-            Array::from_host_buffer(&session, query_type, device_mesh.clone(), None, values_to_bytes(&[0.0f32]))
-                .unwrap(),
+            Array::from_host_buffer(&session, query_type, device_mesh.clone(), None, values_to_bytes(&[0.0f32]))?,
             Array::from_host_buffer(
                 &session,
                 key_type,
                 device_mesh.clone(),
                 None,
                 values_to_bytes(&[0.0f32, 1.0, 0.0, 3.0]),
-            )
-            .unwrap(),
-            Array::from_host_buffer(&session, value_type, device_mesh.clone(), None, values_to_bytes(&[2.0f32, 6.0]))
-                .unwrap(),
-            Array::from_host_buffer(&session, seed_type, device_mesh, None, values_to_bytes(&[2.0f32, 5.0])).unwrap(),
+            )?,
+            Array::from_host_buffer(&session, value_type, device_mesh.clone(), None, values_to_bytes(&[2.0f32, 6.0]))?,
+            Array::from_host_buffer(&session, seed_type, device_mesh, None, values_to_bytes(&[2.0f32, 5.0]))?,
         ];
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids).unwrap();
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 2);
         for output in outputs {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             // At query zero the attention weights are equal. The query derivatives are 1 and 3, so the distinct
             // output seeds give one shared cotangent of 2*1 + 5*3 = 17, rather than either local contribution.
             assert_eq!(values, vec![vec![4.0], vec![17.0]]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_executes_varying_while_predicate_gradient_on_cpu() {
+    fn test_shard_map_operation_lower_executes_varying_while_predicate_gradient_on_cpu() -> Result<(), Error> {
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
         let device_mesh =
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap();
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
         let replicated = Sharding::replicated(mesh.clone(), 0);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
 
         // Each device squares its shard while the shard is below `10`, so the loop predicate varies over `x` and the
         // devices run different numbers of iterations. Inputs `1.5`, `2`, `3`, and `20` take three, two, two, and zero
         // iterations. Reverse mode stores residual stacks and validity masks per device, with the same variation.
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<ArrayType, Vec<ArrayType>> = trace(
             {
                 let sharded = sharded.clone();
@@ -4965,46 +4699,43 @@ pub(crate) mod tests {
                                     let condition = {
                                         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
                                         let state = builder.add_input(Type::Array(local_type.clone()));
-                                        let state = builder
-                                            .add_instruction(
-                                                ReduceOperation::new(vec![0], ReductionKind::Sum),
-                                                Vec::new(),
-                                                vec![state],
-                                                None,
-                                            )
-                                            .unwrap()[0];
-                                        let limit = CoreArray::from_elements(limit_type, &[10f32]).unwrap();
-                                        let limit = builder
-                                            .add_instruction(
-                                                ConstantOperation::new(limit),
-                                                Vec::new(),
-                                                Vec::new(),
-                                                None,
-                                            )
-                                            .unwrap()[0];
-                                        let predicate = builder
-                                            .add_instruction(
-                                                Operation::Array(ArrayOperation::Compare(CompareOperation::new(
-                                                    ComparisonDirection::LessThan,
-                                                ))),
-                                                Vec::new(),
-                                                vec![state, limit],
-                                                None,
-                                            )
-                                            .unwrap()[0];
-                                        builder.build(vec![predicate], vec![Placeholder], vec![Placeholder]).unwrap()
+                                        let state = builder.add_instruction(
+                                            ReduceOperation::new(vec![0], ReductionKind::Sum),
+                                            Vec::new(),
+                                            vec![state],
+                                            None,
+                                        )?[0];
+                                        let limit = CoreArray::from_elements(limit_type, &[10f32])?;
+                                        let limit = builder.add_instruction(
+                                            ConstantOperation::new(limit),
+                                            Vec::new(),
+                                            Vec::new(),
+                                            None,
+                                        )?[0];
+                                        let predicate = builder.add_instruction(
+                                            Operation::Array(ArrayOperation::Compare(CompareOperation::new(
+                                                ComparisonDirection::LessThan,
+                                            ))),
+                                            Vec::new(),
+                                            vec![state, limit],
+                                            None,
+                                        )?[0];
+                                        builder.build(vec![predicate], vec![Placeholder], vec![Placeholder])?
                                     };
                                     let body = {
                                         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
                                         let state = builder.add_input(Type::Array(local_type));
-                                        let next_state = builder
-                                            .add_instruction(MulOperation::new(), Vec::new(), vec![state, state], None)
-                                            .unwrap()[0];
-                                        builder.build(vec![next_state], vec![Placeholder], vec![Placeholder]).unwrap()
+                                        let next_state = builder.add_instruction(
+                                            MulOperation::new(),
+                                            Vec::new(),
+                                            vec![state, state],
+                                            None,
+                                        )?[0];
+                                        builder.build(vec![next_state], vec![Placeholder], vec![Placeholder])?
                                     };
                                     let context = local_x.value().context().clone();
                                     let mut outputs = context.stage_operation(
-                                        Operation::While(WhileOperation::new().with_iteration_bound(4).unwrap()),
+                                        Operation::While(WhileOperation::new().with_iteration_bound(4)?),
                                         vec![condition, body],
                                         &[local_x.into_value()],
                                     )?;
@@ -5015,10 +4746,8 @@ pub(crate) mod tests {
                                 sharded.clone(),
                                 sharded.clone(),
                                 ShardMapOptions::new(),
-                            )
-                            .unwrap()
-                            .reduce(&[0], ReductionKind::Sum)
-                            .unwrap()
+                            )?
+                            .reduce(&[0], ReductionKind::Sum)?
                             .into_value())
                         })
                         .unwrap();
@@ -5028,70 +4757,61 @@ pub(crate) mod tests {
                     ]
                 }
             },
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-        )
-        .unwrap();
-        let program = traced
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_shardings((std::slice::from_ref(&sharded)).to_vec())
-                    .with_output_shardings((&[replicated, sharded.clone()]).to_vec()),
-            )
-            .unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(4)))
-            .unwrap();
+            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
+        )?;
+        let program = traced.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_shardings((std::slice::from_ref(&sharded)).to_vec())
+                .with_output_shardings((&[replicated, sharded.clone()]).to_vec()),
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
         let inputs = [1.5f32, 2.0, 3.0, 20.0];
         let buffers = devices
             .iter()
             .zip(inputs)
             .map(|(device, input)| {
-                client
-                    .buffer(values_to_bytes(&[input]).as_slice(), BufferType::F32, [1], None, device.clone(), None)
-                    .unwrap()
+                client.buffer(values_to_bytes(&[input]).as_slice(), BufferType::F32, [1], None, device.clone(), None)
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let input = Array::from_addressable_buffers(
             &session,
             static_sharded_array_type(DataType::F32, &[4], sharded),
             device_mesh,
             None,
             buffers,
-        )
-        .unwrap();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids).unwrap();
+        )?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
 
         // Each shard computes `x^(2^k)` after `k` iterations, whose derivative is `2^k x^(2^k - 1)`.
         let expected_gradients = devices
             .iter()
-            .map(|device| device.id().unwrap())
+            .map(|device| device.id())
             .zip([8.0 * 1.5f32.powi(7), 4.0 * 2f32.powi(3), 4.0 * 3f32.powi(3), 1.0])
-            .collect::<HashMap<_, _>>();
+            .map(|(id, gradient)| Ok((id?, gradient)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
         assert_eq!(outputs.len(), 4);
         for (output, device_id) in outputs.into_iter().zip(device_ids) {
             let values = output
                 .outputs
                 .iter()
-                .map(|buffer| values_from_bytes::<f32>(&buffer.copy_to_host(None).unwrap().r#await().unwrap()))
-                .collect::<Vec<_>>();
+                .map(|buffer| Ok(values_from_bytes::<f32>(&buffer.copy_to_host(None)?.r#await()?)))
+                .collect::<Result<Vec<_>, Error>>()?;
             assert_eq!(values, vec![vec![1.5f32.powi(8) + 16.0 + 81.0 + 20.0], vec![expected_gradients[&device_id]]]);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_batched_matches_per_item_results_on_cpu() {
+    fn test_shard_map_operation_lower_batched_matches_per_item_results_on_cpu() -> Result<(), Error> {
         // Batching a `shard_map` that sums its local shards across the four devices along `x` over a leading axis of
         // three items yields, for every item, what the unbatched `shard_map` yields for that item alone. The batch
         // dimension is an unpartitioned leading dimension of the boundary, so every device holds all three items of its
@@ -5101,16 +4821,15 @@ pub(crate) mod tests {
             DomainTracer<BatchingContext<DomainTracingContext<Session>, ArrayIrBatchingPolicy>>,
         >;
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
         let device_mesh =
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap();
-        let item_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
+        let item_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let batched_sharding =
-            Sharding::new(mesh.clone(), vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])])
-                .unwrap();
+            Sharding::new(mesh.clone(), vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])])?;
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<ArrayType, ArrayType> = trace(
             {
                 let mesh = mesh.clone();
@@ -5139,9 +4858,8 @@ pub(crate) mod tests {
                 }
             },
             ArrayType::new_static(DataType::F32, [3, 8]),
-        )
-        .unwrap();
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        )?;
+        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             mlir_program,
             indoc! {r#"
@@ -5170,49 +4888,36 @@ pub(crate) mod tests {
             .enumerate()
             .map(|(device_index, device)| {
                 let values = (0..3).flat_map(|item| shard(item, device_index)).collect::<Vec<_>>();
-                client
-                    .buffer(
-                        values_to_bytes::<f32>(&values).as_slice(),
-                        BufferType::F32,
-                        [3u64, 2u64],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes::<f32>(&values).as_slice(),
+                    BufferType::F32,
+                    [3u64, 2u64],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let input = Array::from_addressable_buffers(
             &session,
             static_sharded_array_type(DataType::F32, &[3, 8], batched_sharding),
             device_mesh,
             None,
             buffers,
-        )
-        .unwrap();
-        let executable = client
-            .compile(
-                &PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() },
-                &test_compilation_options(client, Some(4)),
-            )
-            .unwrap();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids).unwrap();
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap()
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?
             .into_iter()
-            .map(|output| {
-                values_from_bytes::<f32>(output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap().as_slice())
-            })
-            .collect::<Vec<_>>();
+            .map(|output| Ok(values_from_bytes::<f32>(output.outputs[0].copy_to_host(None)?.r#await()?.as_slice())))
+            .collect::<Result<Vec<_>, Error>>()?;
         for item in 0..3 {
             let item_outputs = execute_parallel_reduce_on_cpu(
                 ReductionKind::Sum,
@@ -5220,7 +4925,7 @@ pub(crate) mod tests {
                 BufferType::F32,
                 2,
                 std::array::from_fn(|device| values_to_bytes::<f32>(&shard(item, device))),
-            );
+            )?;
             for (device_outputs, item_output) in outputs.iter().zip(item_outputs) {
                 assert_eq!(
                     &device_outputs[2 * item..2 * item + 2],
@@ -5228,10 +4933,12 @@ pub(crate) mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_operation_lower_batched_along_a_free_manual_axis_matches_per_item_results_on_cpu() {
+    fn test_shard_map_operation_lower_batched_along_a_free_manual_axis_matches_per_item_results_on_cpu()
+    -> Result<(), Error> {
         // Batching a `shard_map` over the manual axes `x` and `y` of four CPU devices, whose body sums its local shards
         // along `x` only, over a leading axis of four items that the input places on `y` (i.e., the analogue of JAX's
         // `spmd_axis_name`) makes `y` free in the batched `shard_map`. Every device holds the two items of its
@@ -5241,27 +4948,24 @@ pub(crate) mod tests {
             DomainTracer<BatchingContext<DomainTracingContext<Session>, ArrayIrBatchingPolicy>>,
         >;
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client.addressable_devices().unwrap();
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Manual)?,
+        ])?;
         let caller_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+        ])?;
         let device_mesh = DeviceMesh::new(
             caller_mesh.clone(),
-            devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
-        let item_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+            devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
+        let item_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let batched_sharding =
-            Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])])
-                .unwrap();
+            Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["y"]), ShardingDimension::sharded(["x"])])?;
+        // `trace` takes an infallible function, so failures inside it unwrap.
         let traced: TracedProgram<ArrayType, ArrayType> = trace(
             {
                 let mesh = mesh.clone();
@@ -5290,9 +4994,8 @@ pub(crate) mod tests {
                 }
             },
             static_sharded_array_type(DataType::F32, &[4, 8], batched_sharding.clone()),
-        )
-        .unwrap();
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        )?;
+        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             mlir_program,
             indoc! {r#"
@@ -5325,49 +5028,36 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .map(|(device_index, device)| {
-                client
-                    .buffer(
-                        values_to_bytes::<f32>(&shard(device_index)).as_slice(),
-                        BufferType::F32,
-                        [2u64, 4u64],
-                        None,
-                        device.clone(),
-                        None,
-                    )
-                    .unwrap()
+                client.buffer(
+                    values_to_bytes::<f32>(&shard(device_index)).as_slice(),
+                    BufferType::F32,
+                    [2u64, 4u64],
+                    None,
+                    device.clone(),
+                    None,
+                )
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let input = Array::from_addressable_buffers(
             &session,
             static_sharded_array_type(DataType::F32, &[4, 8], batched_sharding),
             device_mesh,
             None,
             buffers,
-        )
-        .unwrap();
-        let executable = client
-            .compile(
-                &PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() },
-                &test_compilation_options(client, Some(4)),
-            )
-            .unwrap();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
-        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids).unwrap();
+        )?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: mlir_program.into_bytes() },
+            &test_compilation_options(client, Some(4)),
+        )?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids)?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap()
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?
             .into_iter()
-            .map(|output| {
-                values_from_bytes::<f32>(output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap().as_slice())
-            })
-            .collect::<Vec<_>>();
+            .map(|output| Ok(values_from_bytes::<f32>(output.outputs[0].copy_to_host(None)?.r#await()?.as_slice())))
+            .collect::<Result<Vec<_>, Error>>()?;
 
         // The unbatched `shard_map` for item `b` sums the two column blocks of that item along `x`, so its output holds
         // `(8 · b + c) + (8 · b + 4 + c) = 16 · b + 2 · c + 4` at column `c` of every block. The device at mesh
@@ -5379,29 +5069,27 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(device_outputs, &expected);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_device_ordered_effects_cross_manual_computation_boundary() {
+    fn test_shard_map_operation_lower_threads_device_ordered_effect_tokens() -> Result<(), Error> {
         let vector_type = test_vector_type(4);
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(vector_type.into());
         for label in ["first", "second"] {
-            builder
-                .add_instruction(
-                    CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, Vec::new())
-                        .with_attribute("label", label)
-                        .with_effect_class(EffectClass::DeviceOrderedIo),
-                    Vec::new(),
-                    vec![input],
-                    None,
-                )
-                .unwrap();
+            builder.add_instruction(
+                CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, Vec::new())
+                    .with_attribute("label", label)
+                    .with_effect_class(EffectClass::DeviceOrderedIo),
+                Vec::new(),
+                vec![input],
+                None,
+            )?;
         }
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let module = lower_replicated_shard_map_body(program, 2).unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
+        let module = lower_replicated_shard_map_body(program, 2)?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -5419,65 +5107,63 @@ pub(crate) mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_device_ordered_effects_execute_on_two_cpu_devices() {
+    fn test_shard_map_operation_lower_threads_device_ordered_effect_tokens_on_cpu() -> Result<(), Error> {
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(test_vector_type(4).into());
-        let device_index = builder
-            .add_instruction(
-                AxisIndexOperation::new("x".to_string()).with_mesh(test_manual_mesh("x", 2)),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-            .unwrap()[0];
-        let device_index = builder
-            .add_instruction(
-                ConvertElementTypeOperation::<ArrayType>::new(DataType::F64, false),
+        let device_index = builder.add_instruction(
+            AxisIndexOperation::new("x".to_string()).with_mesh(test_manual_mesh("x", 2)),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?[0];
+        let device_index = builder.add_instruction(
+            ConvertElementTypeOperation::<ArrayType>::new(DataType::F64, false),
+            Vec::new(),
+            vec![device_index],
+            None,
+        )?[0];
+        for label in ["first", "second"] {
+            builder.add_instruction(
+                CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, Vec::new())
+                    .with_attribute("label", label)
+                    .with_effect_class(EffectClass::DeviceOrderedIo),
                 Vec::new(),
                 vec![device_index],
                 None,
-            )
-            .unwrap()[0];
-        for label in ["first", "second"] {
-            builder
-                .add_instruction(
-                    CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, Vec::new())
-                        .with_attribute("label", label)
-                        .with_effect_class(EffectClass::DeviceOrderedIo),
-                    Vec::new(),
-                    vec![device_index],
-                    None,
-                )
-                .unwrap();
+            )?;
         }
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let module = lower_replicated_shard_map_body(program, 2).unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
+        let module = lower_replicated_shard_map_body(program, 2)?;
         let client = cpu_client(2);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let options = test_compilation_options(client, Some(2));
-        let executable = client.compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &options).unwrap();
+        let executable = client.compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &options)?;
         let values = [1.0f32, 2.0, 3.0, 4.0];
         let bytes = values_to_bytes(&values);
         let inputs = executable
-            .addressable_devices()
-            .unwrap()
+            .addressable_devices()?
             .iter()
             .map(|device| {
-                vec![ExecutionInput {
-                    buffer: Arc::new(
-                        client.buffer(bytes.as_slice(), BufferType::F32, [4], None, device.clone(), None).unwrap(),
-                    ),
+                Ok(vec![ExecutionInput {
+                    buffer: Arc::new(client.buffer(
+                        bytes.as_slice(),
+                        BufferType::F32,
+                        [4],
+                        None,
+                        device.clone(),
+                        None,
+                    )?),
                     donatable: false,
-                }]
+                }])
             })
-            .collect::<Vec<_>>();
-        let (outputs, lines) = with_captured_prints(|| {
-            executable
+            .collect::<Result<Vec<_>, Error>>()?;
+        let (outputs, lines) = with_captured_prints(|| -> Result<_, Error> {
+            Ok(executable
                 .execute(
                     inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
                     Vec::new(),
@@ -5487,15 +5173,14 @@ pub(crate) mod tests {
                     None,
                     None,
                     &[],
-                )
-                .unwrap()
-                .block_until_ready()
-                .unwrap()
+                )?
+                .block_until_ready()?)
         });
+        let outputs = outputs?;
         assert_eq!(outputs.len(), 2);
         for output in outputs {
             assert_eq!(output.outputs.len(), 1);
-            let bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
+            let bytes = output.outputs[0].copy_to_host(None)?.r#await()?;
             assert_eq!(values_from_bytes::<f32>(&bytes), values);
         }
         assert_eq!(lines.len(), 4);
@@ -5504,243 +5189,11 @@ pub(crate) mod tests {
             let second = lines.iter().position(|line| line == &format!("second: {device}.0")).unwrap();
             assert!(first < second);
         }
+        Ok(())
     }
 
     #[test]
-    fn test_shardy_tensor_sharding_per_value() {
-        let context = MlirContext::new();
-        let mesh = test_logical_mesh_2x2();
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], Vec::new())],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"x"}], replicated={"y"}>]>"#,
-        );
-    }
-
-    #[test]
-    fn test_shardy_tensor_sharding_per_value_leaves_inactive_manual_axes_open() {
-        // Manual axes outside the selected subset are free axes of the manual computation, so they stay open, unless
-        // an enclosing manual region already bound them, in which case they are omitted.
-        let context = MlirContext::new();
-        let mesh = test_logical_mesh_2x2();
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x", "y"])], Vec::new())],
-            Vec::new(),
-            vec!["x".into()],
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"x", "y", ?}]>]>"#,
-        );
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["y"])], Vec::new())],
-            Vec::new(),
-            vec!["y".into()],
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"y", ?}], replicated={"x"}>]>"#,
-        );
-        assert_eq!(
-            shardy_tensor_sharding_per_value(
-                boundary.input_shardings(),
-                boundary.manual_axes(),
-                &["x".to_string()],
-                &context
-            )
-            .unwrap()
-            .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"y"}]>]>"#,
-        );
-    }
-
-    #[test]
-    fn test_shardy_tensor_sharding_per_value_renders_free_axes_as_open_dimension_shardings() {
-        let context = MlirContext::new();
-        let mesh = test_logical_mesh_data_model();
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            vec![
-                test_sharding(&mesh, vec![ShardingDimension::sharded(["data", "model"])], Vec::new()),
-                test_sharding(&mesh, vec![ShardingDimension::sharded(["data"])], Vec::new()),
-            ],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"data", ?}]>, <@mesh, [{"data", ?}]>]>"#,
-        );
-    }
-
-    #[test]
-    fn test_shardy_tensor_sharding_per_value_keeps_explicit_axes() {
-        let context = MlirContext::new();
-        let mesh = test_logical_mesh_data_model_explicit();
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["data", "model"])], Vec::new())],
-            Vec::new(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{"data", "model", ?}]>]>"#,
-        );
-    }
-
-    #[test]
-    fn test_shardy_tensor_sharding_per_value_renders_replicated_manual_axes() {
-        let context = MlirContext::new();
-        let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
-        let boundary = ShardMapBoundary::new(
-            mesh.clone(),
-            Vec::new(),
-            vec![test_sharding(&mesh, vec![ShardingDimension::replicated()], Vec::new())],
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            shardy_tensor_sharding_per_value(boundary.output_shardings(), boundary.manual_axes(), &[], &context)
-                .unwrap()
-                .to_string(),
-            r#"#sdy.sharding_per_value<[<@mesh, [{?}], replicated={"x"}>]>"#,
-        );
-    }
-
-    #[test]
-    fn test_eager_shard_map_without_manual_variation_passes_unreduced_summands_between_maps_on_cpu() {
-        // This is the pipeline of the previous test, with each map applied eagerly to concrete arrays through the
-        // frontend. The first map returns each device's shard of `x = [1, 2]` as its summand of an unreduced output,
-        // and the second map squares each summand of that unreduced input. The devices return `[1]` and `[4]`, whose
-        // sum `5` host materialization recovers.
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let logical_mesh = test_manual_mesh("x", 2);
-        let devices = client.addressable_devices().unwrap();
-        let mesh = DeviceMesh::new(
-            logical_mesh.clone(),
-            devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
-        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let unreduced = Sharding::replicated(logical_mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap();
-        let options = ShardMapOptions::new().with_check_manual_variation(false);
-        let input_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.clone()).unwrap();
-        let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[1f32, 2.])).unwrap();
-        let summands = shard_map(Ok, input, logical_mesh.clone(), sharded, unreduced.clone(), options.clone()).unwrap();
-        let squares = shard_map(
-            |summand: ProjectedValue<ArrayType, DomainTracer<Session>>| Ok(summand.clone() * summand),
-            summands,
-            logical_mesh,
-            unreduced.clone(),
-            unreduced.clone(),
-            options,
-        )
-        .unwrap();
-        assert_eq!(squares.r#type().sharding(), Some(&unreduced));
-        assert_eq!(read_device_f32s(&squares), vec![vec![1.0], vec![4.0]]);
-        let materialized = squares.copy_to_host_bytes().unwrap();
-        assert_eq!(values_from_bytes::<f32>(materialized.as_slice()), vec![5.0]);
-    }
-
-    #[test]
-    fn test_shard_map_batched_along_every_manual_axis_executes_for_callers_over_explicit_meshes_on_cpu() {
-        // The caller types its input over an `Explicit` copy of the mesh of the map, which differs from it only in axis
-        // types, and maps its leading dimension along `x`, the only active manual axis of the map. Batching releases
-        // `x`, so the map has no active manual axes, and its outputs are typed over the `Manual` mesh of the map, which
-        // the caller's device mesh accepts because both meshes have the same topology. Each device holds one doubled
-        // item.
-        let client = cpu_client(2);
-        let map_mesh = test_manual_mesh("x", 2);
-        let caller_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let mesh = DeviceMesh::new(
-            caller_mesh.clone(),
-            devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
-        let replicated = Sharding::replicated(map_mesh.clone(), 1);
-        let input_type = ArrayType::new_static(DataType::F32, [2, 3])
-            .with_sharding(
-                Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
-                    .unwrap(),
-            )
-            .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
-            |input| {
-                let output = batch(
-                    |item| {
-                        let item = ValueProjection::<ArrayType>::into_projected(item)?;
-                        let output = shard_map(
-                            |x| Ok(x.clone() + x),
-                            item,
-                            map_mesh.clone(),
-                            replicated.clone(),
-                            replicated.clone(),
-                            ShardMapOptions::new(),
-                        )?;
-                        Ok(output.into_value())
-                    },
-                    input.into_value(),
-                    BatchAxis::new(0),
-                    BatchAxis::new(0),
-                    None,
-                )
-                .unwrap();
-                ValueProjection::<ArrayType>::into_projected(output).unwrap()
-            },
-            input_type.clone(),
-            Options::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner();
-        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-        let input =
-            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[1f32, 2., 3., 4., 5., 6.]))
-                .unwrap();
-        let Value::Array(output) = compiled.executable().execute(&session, Value::Array(input)).unwrap() else {
-            panic!("the compiled function returned a dimension");
-        };
-        let items = output
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(items, vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]]);
-    }
-
-    #[test]
-    fn test_shard_map_batched_along_a_used_manual_axis_executes_with_gathered_batches_on_cpu() {
+    fn test_shard_map_operation_lower_batched_along_a_used_manual_axis_gathers_batches_on_cpu() -> Result<(), Error> {
         // The caller maps the items `[1, 2, 3, 4]` along `b`, which its input places on `x`, through a map over `x`
         // whose body reduces over both `b` and `x`. The body uses `x`, so the batch is gathered along `x` on entry,
         // every device computes `sum_b(a) + sum_x(a) = 10 + 2 * a` for every item, and each device keeps the block of
@@ -5748,18 +5201,17 @@ pub(crate) mod tests {
         // `spmd_axis_name` does, would make the reduction over `x` add different items.
         let client = cpu_client(2);
         let map_mesh = test_manual_mesh("x", 2);
-        let caller_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let devices = client.addressable_devices().unwrap();
+        let caller_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let devices = client.addressable_devices()?;
         let mesh = DeviceMesh::new(
             caller_mesh.clone(),
-            devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+            devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?,
+        )?;
+        let session = Session::builder().client(client).build()?;
         let replicated = Sharding::replicated(map_mesh.clone(), 0);
         let input_type = ArrayType::new_static(DataType::F32, [4])
-            .with_sharding(Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
+            .with_sharding(Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["x"])])?)?;
+        // `stage` takes an infallible function, so failures inside it unwrap.
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let output = batch(
@@ -5788,73 +5240,64 @@ pub(crate) mod tests {
             },
             input_type.clone(),
             Options::new(mesh.clone()),
-        )
-        .unwrap()
+        )?
         .into_inner();
-        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-        let input =
-            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[1f32, 2., 3., 4.])).unwrap();
-        let Value::Array(output) = compiled.executable().execute(&session, Value::Array(input)).unwrap() else {
+        let compiled = staged.lower(&session)?.compile(&session)?;
+        let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[1f32, 2., 3., 4.]))?;
+        let Value::Array(output) = compiled.executable().execute(&session, Value::Array(input))? else {
             panic!("the compiled function returned a dimension");
         };
-        let blocks = output
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect::<Vec<_>>();
+        let blocks = read_device_f32s(&output);
         assert_eq!(blocks, vec![vec![12.0, 14.0], vec![16.0, 18.0]]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_compilation_requires_one_mesh_topology_on_cpu() {
+    fn test_shard_map_operation_lower_requires_one_mesh_topology_on_cpu() -> Result<(), Error> {
         // Two inputless maps each read the coordinate of every device along `x` and tile it along `x`. The module
         // declares one mesh, which assigns device ids to coordinates, while `axis_index` computes coordinates from the
         // axis order of the mesh of its own map, so maps over meshes with other axis orders must not share a module.
         let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = test_logical_mesh_2x2();
         let reordered_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
-        let device_mesh = |logical_mesh: &LogicalMesh| {
-            let devices = client.addressable_devices().unwrap();
-            DeviceMesh::new(
-                logical_mesh.clone(),
-                devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect(),
-            )
-            .unwrap()
+            MeshAxis::new("y", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+        ])?;
+        let device_mesh = |logical_mesh: &LogicalMesh| -> Result<DeviceMesh, Error> {
+            let devices = client.addressable_devices()?;
+            Ok(DeviceMesh::new(logical_mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?)?)
         };
-        let coordinate_map = |mesh: &LogicalMesh| {
+        let coordinate_map = |mesh: &LogicalMesh| -> Result<_, Error> {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let coordinate = builder
-                .add_instruction(AxisIndexOperation::new("x".into()).with_mesh(mesh.clone()), vec![], vec![], None)
-                .unwrap()[0];
-            let coordinate = builder
-                .add_instruction(
-                    ReshapeOperation::new(Shape::new(vec![]), Shape::new(vec![Dimension::Static(1)])),
-                    vec![],
-                    vec![coordinate],
-                    None,
-                )
-                .unwrap()[0];
-            let body =
-                builder.build::<Vec<Constant>, Vec<Constant>>(vec![coordinate], vec![], vec![Placeholder]).unwrap();
-            let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-            let boundary = ShardMapBoundary::new(mesh.clone(), vec![], vec![output_sharding], vec![]).unwrap();
-            (ShardMapOperation::from_program(&body, Vec::<Type>::new(), boundary).unwrap(), body)
+            let coordinate = builder.add_instruction(
+                AxisIndexOperation::new("x".into()).with_mesh(mesh.clone()),
+                vec![],
+                vec![],
+                None,
+            )?[0];
+            let coordinate = builder.add_instruction(
+                ReshapeOperation::new(Shape::new(vec![]), Shape::new(vec![Dimension::Static(1)])),
+                vec![],
+                vec![coordinate],
+                None,
+            )?[0];
+            let body = builder.build::<Vec<Constant>, Vec<Constant>>(vec![coordinate], vec![], vec![Placeholder])?;
+            let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+            let boundary = ShardMapBoundary::new(mesh.clone(), vec![], vec![output_sharding], vec![])
+                .map_err(ProgramError::from)?;
+            let operation =
+                ShardMapOperation::from_program(&body, Vec::<Type>::new(), boundary).map_err(ProgramError::from)?;
+            Ok((operation, body))
         };
-        let input_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh.clone(), 0)).unwrap();
-        let output_type = ArrayType::new_static(DataType::U64, [2])
-            .with_sharding(Sharding::replicated(mesh.clone(), 1))
-            .unwrap();
+        let input_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh.clone(), 0))?;
+        let output_type =
+            ArrayType::new_static(DataType::U64, [2]).with_sharding(Sharding::replicated(mesh.clone(), 1))?;
         let compile_maps = |second_mesh: &LogicalMesh, device_mesh: DeviceMesh| {
-            let (first, first_body) = coordinate_map(&mesh);
-            let (second, second_body) = coordinate_map(second_mesh);
+            let (first, first_body) = coordinate_map(&mesh)?;
+            let (second, second_body) = coordinate_map(second_mesh)?;
             let output_type = output_type.clone();
+            // `compile` takes an infallible function, so failures inside it unwrap.
             crate::compile::<_, ArrayType, (ArrayType, ArrayType)>(
                 move |input| {
                     let context = input.into_value().domain();
@@ -5875,65 +5318,68 @@ pub(crate) mod tests {
         };
 
         // Maps over meshes with the same axis order agree on the coordinates of every device.
-        let compiled = compile_maps(&mesh, device_mesh(&mesh)).unwrap();
-        let input = Array::from_host_buffer(&session, input_type.clone(), device_mesh(&mesh), None, 0f32.to_ne_bytes())
-            .unwrap();
-        let (first, second) = compiled.executable().execute(&session, input).unwrap();
-        assert_eq!(first.copy_to_host().unwrap().elements::<u64>().unwrap(), vec![0, 1]);
-        assert_eq!(second.copy_to_host().unwrap().elements::<u64>().unwrap(), vec![0, 1]);
+        let compiled = compile_maps(&mesh, device_mesh(&mesh)?)?;
+        let input =
+            Array::from_host_buffer(&session, input_type.clone(), device_mesh(&mesh)?, None, 0f32.to_ne_bytes())?;
+        let (first, second) = compiled.executable().execute(&session, input)?;
+        assert_eq!(first.copy_to_host()?.elements::<u64>()?, vec![0, 1]);
+        assert_eq!(second.copy_to_host()?.elements::<u64>()?, vec![0, 1]);
 
         // A map over the reordered mesh is rejected instead of computing coordinates that do not match the device ids.
         assert!(matches!(
-            compile_maps(&reordered_mesh, device_mesh(&mesh)),
+            compile_maps(&reordered_mesh, device_mesh(&mesh)?),
             Err(Error::Lowering(crate::LoweringError::MeshTopologyMismatch { expected, actual }))
                 if expected == mesh && actual == reordered_mesh,
         ));
 
         // A program whose module mesh is not the topology of the device mesh that it compiles for is rejected too.
         assert!(matches!(
-            compile_maps(&mesh, device_mesh(&reordered_mesh)),
+            compile_maps(&mesh, device_mesh(&reordered_mesh)?),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Sharding(ShardingError::MeshMismatch { expected, actual })
                     if expected == &reordered_mesh && actual == &mesh,
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_compilation_replicates_unplaced_outputs_on_cpu() {
+    fn test_shard_map_operation_lower_replicates_unplaced_outputs_on_cpu() -> Result<(), Error> {
         // An inputless map reads the coordinate of every device along `x` and tiles it along `x`. Broadcasting its
         // output to a type without a sharding leaves the program output without a placement, which execution treats as
         // replicated, so lowering must annotate the output as replicated as well. Otherwise, the compiler keeps the
         // output tiled like the output of the map, and every device returns one element instead of both. The first
         // output has no placement and the second one is replicated explicitly.
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let device_mesh = || {
-            let devices = client.addressable_devices().unwrap();
-            DeviceMesh::new(mesh.clone(), devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect())
-                .unwrap()
+        let session = Session::builder().client(client).build()?;
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let device_mesh = || -> Result<DeviceMesh, Error> {
+            let devices = client.addressable_devices()?;
+            Ok(DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<_, _>>()?)?)
         };
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let coordinate = builder
-            .add_instruction(AxisIndexOperation::new("x".into()).with_mesh(mesh.clone()), vec![], vec![], None)
-            .unwrap()[0];
-        let coordinate = builder
-            .add_instruction(
-                ReshapeOperation::new(Shape::new(vec![]), Shape::new(vec![Dimension::Static(1)])),
-                vec![],
-                vec![coordinate],
-                None,
-            )
-            .unwrap()[0];
-        let body = builder.build::<Vec<Constant>, Vec<Constant>>(vec![coordinate], vec![], vec![Placeholder]).unwrap();
-        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let boundary = ShardMapBoundary::new(mesh.clone(), vec![], vec![output_sharding], vec![]).unwrap();
-        let map = ShardMapOperation::from_program(&body, Vec::<Type>::new(), boundary).unwrap();
-        let input_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh.clone(), 0)).unwrap();
+        let coordinate = builder.add_instruction(
+            AxisIndexOperation::new("x".into()).with_mesh(mesh.clone()),
+            vec![],
+            vec![],
+            None,
+        )?[0];
+        let coordinate = builder.add_instruction(
+            ReshapeOperation::new(Shape::new(vec![]), Shape::new(vec![Dimension::Static(1)])),
+            vec![],
+            vec![coordinate],
+            None,
+        )?[0];
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(vec![coordinate], vec![], vec![Placeholder])?;
+        let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let boundary =
+            ShardMapBoundary::new(mesh.clone(), vec![], vec![output_sharding], vec![]).map_err(ProgramError::from)?;
+        let map = ShardMapOperation::from_program(&body, Vec::<Type>::new(), boundary).map_err(ProgramError::from)?;
+        let input_type = ArrayType::scalar(DataType::F32).with_sharding(Sharding::replicated(mesh.clone(), 0))?;
         let unplaced_type = ArrayType::new_static(DataType::U64, [2]);
-        let replicated_type = unplaced_type.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        let replicated_type = unplaced_type.clone().with_sharding(Sharding::replicated(mesh.clone(), 1))?;
+        // `compile` takes an infallible function, so failures inside it unwrap.
         let compiled = crate::compile::<_, ArrayType, (ArrayType, ArrayType)>(
             move |input| {
                 let context = input.into_value().domain();
@@ -5947,17 +5393,17 @@ pub(crate) mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(device_mesh()),
-        )
-        .unwrap();
-        let input = Array::from_host_buffer(&session, input_type, device_mesh(), None, 0f32.to_ne_bytes()).unwrap();
-        let (unplaced, replicated) = compiled.executable().execute(&session, input).unwrap();
-        assert_eq!(unplaced.copy_to_host().unwrap().elements::<u64>().unwrap(), vec![0, 1]);
-        assert_eq!(replicated.copy_to_host().unwrap().elements::<u64>().unwrap(), vec![0, 1]);
+            Options::new(device_mesh()?),
+        )?;
+        let input = Array::from_host_buffer(&session, input_type, device_mesh()?, None, 0f32.to_ne_bytes())?;
+        let (unplaced, replicated) = compiled.executable().execute(&session, input)?;
+        assert_eq!(unplaced.copy_to_host()?.elements::<u64>()?, vec![0, 1]);
+        assert_eq!(replicated.copy_to_host()?.elements::<u64>()?, vec![0, 1]);
+        Ok(())
     }
 
     #[test]
-    fn test_shard_map_compilation_agrees_with_its_types_on_memory_on_cpu() {
+    fn test_shard_map_operation_lower_annotates_output_memory_on_cpu() -> Result<(), Error> {
         // The body of a map receives an input in the memory of the caller's value and gives the global output the
         // memory of its own output, as the body of a JAX `shard_map` keeps `f32<host>` and returns `pinned_host`. The
         // buffers that an execution returns live in the memory that the output types record, also for the derivatives
@@ -5969,24 +5415,26 @@ pub(crate) mod tests {
         }
 
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let manual = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let manual_split = Sharding::new(manual.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let manual = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
+        let manual_split = Sharding::new(manual.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let pinned = Memory::Host { pinned: true };
-        let memory_kind = |shard: &ArrayShard| shard.buffer().unwrap().memory().unwrap().kind().unwrap().into_owned();
-        let observe = |array: &Array| {
-            array.block_until_ready().unwrap();
-            (array.r#type().memory(), array.shards().iter().map(memory_kind).collect::<Vec<_>>())
+        let memory_kind = |shard: &ArrayShard| -> Result<String, Error> {
+            Ok(shard.buffer().unwrap().memory()?.kind()?.into_owned())
         };
-        let upload = |shape: &[usize], sharding: &Sharding, memory: Memory, values: &[f32]| {
-            let r#type = ArrayType::new_static(DataType::F32, shape.to_vec()).with_sharding(sharding.clone()).unwrap();
-            let array = Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(values)).unwrap();
-            match memory {
+        let observe = |array: &Array| -> Result<_, Error> {
+            array.block_until_ready()?;
+            Ok((array.r#type().memory(), array.shards().iter().map(memory_kind).collect::<Result<Vec<_>, _>>()?))
+        };
+        let upload = |shape: &[usize], sharding: &Sharding, memory: Memory, values: &[f32]| -> Result<Array, Error> {
+            let r#type = ArrayType::new_static(DataType::F32, shape.to_vec()).with_sharding(sharding.clone())?;
+            let array = Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(values))?;
+            Ok(match memory {
                 Memory::Device => array,
-                memory => session.place(array, PlacementOptions::to(memory)).unwrap(),
-            }
+                memory => session.place(array, PlacementOptions::to(memory))?,
+            })
         };
         let rows = [
             ("identity body on a pinned host input", Body::Identity, pinned, pinned),
@@ -6001,8 +5449,9 @@ pub(crate) mod tests {
         let mut outcomes = Vec::new();
         let mut expected_outcomes = Vec::new();
         for (name, body, input_memory, output_memory) in rows {
-            let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(split.clone()).unwrap();
-            let input = upload(&[4], &split, input_memory, &[1.0, 2.0, 3.0, 4.0]);
+            let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(split.clone())?;
+            let input = upload(&[4], &split, input_memory, &[1.0, 2.0, 3.0, 4.0])?;
+            // `compile` takes an infallible function, so failures inside it unwrap.
             let function = crate::compile::<_, ArrayType, ArrayType>(
                 |x| {
                     shard_map(
@@ -6021,51 +5470,48 @@ pub(crate) mod tests {
                 input_type.clone().with_memory(input_memory),
                 &session,
                 Options::new(mesh.clone()),
-            )
-            .unwrap();
+            )?;
             let output_type = |memory: Memory| input_type.clone().with_memory(memory);
             assert_eq!(function.output_types(), &[output_type(output_memory)], "{name}");
-            let output = function.executable().execute(&session, input.clone()).unwrap();
+            let output = function.executable().execute(&session, input.clone())?;
             assert_eq!(read_device_f32s(&output), vec![vec![1.0, 2.0], vec![3.0, 4.0]], "{name}");
-            let (primal, tangent) = function
-                .jvp(&session)
-                .unwrap()
-                .executable()
-                .execute(&session, (input.clone(), input.clone()))
-                .unwrap();
+            let (primal, tangent) =
+                function.jvp(&session)?.executable().execute(&session, (input.clone(), input.clone()))?;
             let (vjp_output, pullback) = session
                 .differentiate_at(Value::Array(input.clone()))
-                .vjp(|x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()))
-                .unwrap();
-            let cotangent = pullback.apply_materialized(vjp_output.clone()).unwrap();
+                .vjp(|x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()))?;
+            let cotangent = pullback.apply_materialized(vjp_output.clone())?;
             let batch_sharding = Sharding::new(
                 mesh.logical_mesh().clone(),
                 vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])],
-            )
-            .unwrap();
+            )?;
             let batched_input =
-                upload(&[2, 4], &batch_sharding, input_memory, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+                upload(&[2, 4], &batch_sharding, input_memory, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?;
             let batched = function
-                .batch(&session, BatchAxis::new(0), BatchAxis::new(0), BatchAxisSpecification::default().with_extent(2))
-                .unwrap()
+                .batch(
+                    &session,
+                    BatchAxis::new(0),
+                    BatchAxis::new(0),
+                    BatchAxisSpecification::default().with_extent(2),
+                )?
                 .executable()
-                .execute(&session, batched_input)
-                .unwrap();
-            let array = |value: Value| ValueProjection::<ArrayType>::into_projected(value).unwrap();
+                .execute(&session, batched_input)?;
+            let array = |value: Value| ValueProjection::<ArrayType>::into_projected(value);
             for (column, array, memory) in [
                 ("execution", output, output_memory),
                 ("JVP primal", primal, output_memory),
                 ("JVP tangent", tangent, output_memory),
-                ("VJP primal", array(vjp_output), output_memory),
-                ("VJP cotangent", array(cotangent), input_memory),
+                ("VJP primal", array(vjp_output)?, output_memory),
+                ("VJP cotangent", array(cotangent)?, input_memory),
                 ("batching", batched, output_memory),
             ] {
-                outcomes.push(format!("{name}, {column}: {:?}", observe(&array)));
+                outcomes.push(format!("{name}, {column}: {:?}", observe(&array)?));
                 let kind = if memory == Memory::Device { "device" } else { "pinned_host" };
                 expected_outcomes.push(format!("{name}, {column}: {:?}", (memory, vec![kind.to_string(); 2])));
             }
         }
         assert_eq!(outcomes.join("\n"), expected_outcomes.join("\n"));
+        Ok(())
     }
 
     #[test]
@@ -6144,5 +5590,130 @@ pub(crate) mod tests {
         run_cuda_rank_pair(
             "operations::sharding::shard_map::tests::test_shard_map_updates_reduced_reference_cuda_process_helper",
         );
+    }
+
+    #[test]
+    fn test_shardy_tensor_sharding_per_value() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let mesh = test_logical_mesh_2x2();
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], Vec::new())],
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"x"}], replicated={"y"}>]>"#,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_shardy_tensor_sharding_per_value_leaves_inactive_manual_axes_open() -> Result<(), Error> {
+        // Manual axes outside the selected subset are free axes of the manual computation, so they stay open, unless
+        // an enclosing manual region already bound them, in which case they are omitted.
+        let mlir_context = MlirContext::new();
+        let mesh = test_logical_mesh_2x2();
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x", "y"])], Vec::new())],
+            Vec::new(),
+            vec!["x".into()],
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"x", "y", ?}]>]>"#,
+        );
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["y"])], Vec::new())],
+            Vec::new(),
+            vec!["y".into()],
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"y", ?}], replicated={"x"}>]>"#,
+        );
+        assert_eq!(
+            shardy_tensor_sharding_per_value(
+                boundary.input_shardings(),
+                boundary.manual_axes(),
+                &["x".to_string()],
+                &mlir_context
+            )?
+            .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"y"}]>]>"#,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_shardy_tensor_sharding_per_value_renders_free_axes_as_open_dimension_shardings() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let mesh = test_logical_mesh_data_model()?;
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            vec![
+                test_sharding(&mesh, vec![ShardingDimension::sharded(["data", "model"])], Vec::new()),
+                test_sharding(&mesh, vec![ShardingDimension::sharded(["data"])], Vec::new()),
+            ],
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"data", ?}]>, <@mesh, [{"data", ?}]>]>"#,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_shardy_tensor_sharding_per_value_keeps_explicit_axes() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let mesh = test_logical_mesh_data_model_explicit()?;
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["data", "model"])], Vec::new())],
+            Vec::new(),
+            Vec::new(),
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.input_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{"data", "model", ?}]>]>"#,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_shardy_tensor_sharding_per_value_renders_replicated_manual_axes() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
+        let boundary = ShardMapBoundary::new(
+            mesh.clone(),
+            Vec::new(),
+            vec![test_sharding(&mesh, vec![ShardingDimension::replicated()], Vec::new())],
+            Vec::new(),
+        )
+        .map_err(ProgramError::from)?;
+        assert_eq!(
+            shardy_tensor_sharding_per_value(boundary.output_shardings(), boundary.manual_axes(), &[], &mlir_context)?
+                .to_string(),
+            r#"#sdy.sharding_per_value<[<@mesh, [{?}], replicated={"x"}>]>"#,
+        );
+        Ok(())
     }
 }
