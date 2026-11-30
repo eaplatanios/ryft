@@ -14,78 +14,6 @@ use crate::{
     ProgramLoweringOperation, Type,
 };
 
-/// Provides lowering support for the bit generators of [`RandomAlgorithm`]s to StableHLO.
-trait RandomAlgorithmLoweringExtension {
-    /// Lowers one random bit generation like [`RandomAlgorithmLoweringExtension::lower_unplaced_bit_generator`] and
-    /// applies the declared memory placement of `bits_type` to the generated bits when that placement is not the device
-    /// memory. The advanced state keeps the placement of the input state.
-    fn lower_bit_generator<'b, 'c: 'b, 't: 'c>(
-        self,
-        bits_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-
-    /// Lowers one random bit generation with this algorithm to a `stablehlo.rng_bit_generator` that produces bits of
-    /// type `bits_type`, mapping the algorithm to the corresponding StableHLO algorithm attribute. The two results are
-    /// the advanced generator state and the bits. The bits type is the instruction's output type, which may be refined,
-    /// rather than the operation's declared one, whose dynamic axes exact extent inputs may have refined to static
-    /// axes. The bits stay in the memory where they are generated, which suits callers that consume them inside their
-    /// own lowering.
-    fn lower_unplaced_bit_generator<'b, 'c: 'b, 't: 'c>(
-        self,
-        bits_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl RandomAlgorithmLoweringExtension for RandomAlgorithm {
-    fn lower_bit_generator<'b, 'c: 'b, 't: 'c>(
-        self,
-        bits_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let mut generated =
-            self.lower_unplaced_bit_generator(bits_type, input_values, block, mlir_context, location)?;
-        let memory = bits_type.memory();
-        if memory != Memory::Device {
-            generated[1] = memory.lower_transfer(&[generated[1]], block, mlir_context, location)?[0];
-        }
-        Ok(generated)
-    }
-
-    fn lower_unplaced_bit_generator<'b, 'c: 'b, 't: 'c>(
-        self,
-        bits_type: &ArrayType,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        check_count!("input", input_values, 1, ProgramError);
-        let algorithm = match self {
-            RandomAlgorithm::ThreeFry => stable_hlo::RngAlgorithm::ThreeFry,
-            RandomAlgorithm::Philox => stable_hlo::RngAlgorithm::Philox,
-        };
-        let output_type = bits_type.lower(mlir_context, location)?;
-        let generated = block.append_operation(stable_hlo::rng_bit_generator(
-            input_values[0],
-            algorithm,
-            output_type,
-            location,
-        )?)?;
-        Ok(vec![generated.result(0)?.as_ref(), generated.result(1)?.as_ref()])
-    }
-}
-
 impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -95,7 +23,8 @@ impl LowerableOperation for RngBitGeneratorOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = (input_types, output_types);
-        self.algorithm().lower_bit_generator(
+        lower_bit_generator(
+            self.algorithm(),
             self.output_type(),
             input_values,
             &mut context.block(),
@@ -159,7 +88,7 @@ impl LowerableOperation for RngBitGeneratorOperation<Type> {
             location,
         )?;
 
-        self.algorithm().lower_bit_generator(bits_type, &input_values[..1], block, mlir_context, location)
+        lower_bit_generator(self.algorithm(), bits_type, &input_values[..1], block, mlir_context, location)
     }
 }
 
@@ -208,7 +137,7 @@ impl LowerableOperation for DropoutOperation {
         };
 
         let mask_type = self.mask_type(input_type)?;
-        let generated = algorithm.lower_unplaced_bit_generator(&mask_type, &[state], block, mlir_context, location)?;
+        let generated = lower_unplaced_bit_generator(algorithm, &mask_type, &[state], block, mlir_context, location)?;
         let threshold = mask_type.lower_i64_splat(i64::from(self.drop_threshold()), block, location)?;
         let keep = block
             .append_operation(stable_hlo::compare(
@@ -246,6 +175,51 @@ impl LowerableOperation for DropoutOperation {
 
         Ok(std::iter::once(output).chain(input_values.get(1).map(|_| generated[0])).collect())
     }
+}
+
+/// Lowers one random bit generation like [`lower_unplaced_bit_generator`] and applies the declared memory placement
+/// of `bits_type` to the generated bits when that placement is not the device memory. The advanced state keeps the
+/// placement of the input state.
+fn lower_bit_generator<'b, 'c: 'b, 't: 'c>(
+    algorithm: RandomAlgorithm,
+    bits_type: &ArrayType,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    let mut generated =
+        lower_unplaced_bit_generator(algorithm, bits_type, input_values, block, mlir_context, location)?;
+    let memory = bits_type.memory();
+    if memory != Memory::Device {
+        generated[1] = memory.lower_transfer(&[generated[1]], block, mlir_context, location)?[0];
+    }
+    Ok(generated)
+}
+
+/// Lowers one random bit generation with this algorithm to a `stablehlo.rng_bit_generator` that produces bits of
+/// type `bits_type`, mapping the algorithm to the corresponding StableHLO algorithm attribute. The two results are
+/// the advanced generator state and the bits. The bits type is the instruction's output type, which may be refined,
+/// rather than the operation's declared one, whose dynamic axes exact extent inputs may have refined to static
+/// axes. The bits stay in the memory where they are generated, which suits callers that consume them inside their
+/// own lowering.
+fn lower_unplaced_bit_generator<'b, 'c: 'b, 't: 'c>(
+    algorithm: RandomAlgorithm,
+    bits_type: &ArrayType,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    check_count!("input", input_values, 1, ProgramError);
+    let algorithm = match algorithm {
+        RandomAlgorithm::ThreeFry => stable_hlo::RngAlgorithm::ThreeFry,
+        RandomAlgorithm::Philox => stable_hlo::RngAlgorithm::Philox,
+    };
+    let output_type = bits_type.lower(mlir_context, location)?;
+    let generated =
+        block.append_operation(stable_hlo::rng_bit_generator(input_values[0], algorithm, output_type, location)?)?;
+    Ok(vec![generated.result(0)?.as_ref(), generated.result(1)?.as_ref()])
 }
 
 #[cfg(test)]
@@ -986,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn test_random_algorithm_lower_bit_generator() -> Result<(), Error> {
+    fn test_lower_bit_generator() -> Result<(), Error> {
         // Bits declared in host memory are transferred there, and bits declared in device memory stay where they are
         // generated.
         let context = MlirContext::new();
@@ -997,8 +971,9 @@ mod tests {
         let location = location.as_ref();
         let bits_type = ArrayType::new_static(DataType::U32, [4]);
         let device =
-            RandomAlgorithm::ThreeFry.lower_bit_generator(&bits_type, &[state], &mut block_ref, &context, location)?;
-        let host = RandomAlgorithm::ThreeFry.lower_bit_generator(
+            lower_bit_generator(RandomAlgorithm::ThreeFry, &bits_type, &[state], &mut block_ref, &context, location)?;
+        let host = lower_bit_generator(
+            RandomAlgorithm::ThreeFry,
             &bits_type.with_memory(Memory::Host { pinned: false }),
             &[state],
             &mut block_ref,
@@ -1024,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn test_random_algorithm_lower_unplaced_bit_generator() -> Result<(), Error> {
+    fn test_lower_unplaced_bit_generator() -> Result<(), Error> {
         // Each algorithm maps to the StableHLO algorithm attribute of the same name, and the bits stay in device memory
         // even when they are declared elsewhere.
         let context = MlirContext::new();
@@ -1038,7 +1013,7 @@ mod tests {
         let location = location.as_ref();
         let bits_type = ArrayType::new_static(DataType::U64, [3]).with_memory(Memory::Host { pinned: true });
         for (algorithm, state) in [RandomAlgorithm::ThreeFry, RandomAlgorithm::Philox].into_iter().zip(states) {
-            algorithm.lower_unplaced_bit_generator(&bits_type, &[state], &mut block_ref, &context, location)?;
+            lower_unplaced_bit_generator(algorithm, &bits_type, &[state], &mut block_ref, &context, location)?;
         }
         assert_eq!(
             block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
@@ -1052,7 +1027,8 @@ mod tests {
 
         // A generator consumes exactly one state.
         assert!(matches!(
-            RandomAlgorithm::ThreeFry.lower_unplaced_bit_generator(
+            lower_unplaced_bit_generator(
+                RandomAlgorithm::ThreeFry,
                 &bits_type,
                 &states,
                 &mut block_ref,

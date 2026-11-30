@@ -13,7 +13,7 @@ use crate::operations::arithmetic::{
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::complex::lower_select_wrapped_phase_if_out_of_range;
-use crate::operations::manipulation::conversions::{lower_bf16_to_f64, lower_conversion_round_to_odd};
+use crate::operations::manipulation::conversions::lower_convert_element_type;
 use crate::operations::{AccuracyLoweringExtension, lower_subnormal_fraction, normalize_binary_elementwise_inputs};
 use crate::{ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation};
 
@@ -1028,11 +1028,12 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
 
     let output_tensor_type = output_type.lower(mlir_context, location)?;
     let narrow = !matches!(data_type, DataType::F32 | DataType::F64);
-    let (left, right) = if data_type == DataType::BF16 {
+    let bf16_working_type = (data_type == DataType::BF16).then(|| output_type.clone().with_data_type(DataType::F64));
+    let (left, right) = if let Some(working_type) = bf16_working_type.as_ref() {
         // `BF16` subnormals and exponential tails can flush to zero in an `F32` working type.
         (
-            lower_bf16_to_f64(left, output_type, block, mlir_context, location)?,
-            lower_bf16_to_f64(right, output_type, block, mlir_context, location)?,
+            lower_convert_element_type(left, output_type, working_type, block, mlir_context, location)?,
+            lower_convert_element_type(right, output_type, working_type, block, mlir_context, location)?,
         )
     } else if narrow {
         let working_type = output_type.clone().with_data_type(DataType::F32).lower(mlir_context, location)?;
@@ -1079,15 +1080,11 @@ pub(super) fn lower_log_add_exp<'b, 'c: 'b, 't: 'c>(
 
     let result = block.append_operation(stable_hlo::select(is_nan, naive, stable, location)?)?;
     let output = result.result(0)?.as_ref();
-    let output = if data_type == DataType::BF16 {
-        lower_conversion_round_to_odd(
-            output,
-            &output_type.clone().with_data_type(DataType::F64),
-            block,
-            mlir_context,
-            location,
-        )?
-    } else if data_type == DataType::F6E2M3FN {
+    if let Some(working_type) = bf16_working_type.as_ref() {
+        return lower_convert_element_type(output, working_type, output_type, block, mlir_context, location);
+    }
+
+    let output = if data_type == DataType::F6E2M3FN {
         // This finite-only format can exceed its rounding range at the top of a log-add-exp sum.
         let largest =
             lower_float_splat_like(7.5, output, &output_type.clone().with_data_type(DataType::F32), block, location)?;
@@ -1975,6 +1972,9 @@ mod tests {
             replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[bf16::from_f32(-88.0)]));
         assert_eq!(zero.log_add_exp(&negative)?.copy_to_host_bytes()?, values_to_bytes(&[0x0042u16]));
         let tiny = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[1u16]));
+        let bf16_identity =
+            replicated_array(&session, &mesh, DataType::BF16, &[], &values_to_bytes(&[bf16::NEG_INFINITY]));
+        assert_eq!(tiny.log_add_exp(&bf16_identity)?.copy_to_host_bytes()?, values_to_bytes(&[1u16]));
         let identity = replicated_array(&session, &mesh, DataType::F64, &[], &values_to_bytes(&[f64::NEG_INFINITY]));
         assert_eq!(tiny.log_add_exp(&identity)?.copy_to_host()?.elements::<f64>()?, [2.0f64.powi(-133)]);
 

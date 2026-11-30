@@ -20,144 +20,6 @@ use crate::{
     ValueRefExtension, lower_index_constant,
 };
 
-/// Provides lowering support for t[`DimensionOperation`]s to StableHLO.
-trait DimensionOperationLoweringExtension {
-    /// Lowers one first-class dimension arithmetic operation on scalar `i64` extents. Arithmetic that the input bounds
-    /// do not prove safe keeps the checked eager semantics through a runtime assertion on the ordered assertion chain.
-    fn lower_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[DimensionType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl DimensionOperationLoweringExtension for DimensionOperation<DimensionValue> {
-    fn lower_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[DimensionType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let mlir_context = context.mlir_context();
-        let location = context.location();
-        let block = &mut context.block();
-        let effect_tokens = context.effect_tokens_mut();
-
-        let [left, right] = input_values else {
-            return Err(ProgramError::InvalidInputCount { expected: 2, actual: input_values.len() }.into());
-        };
-
-        let [left_type, right_type] = input_types else {
-            return Err(ProgramError::InvalidInputCount { expected: 2, actual: input_types.len() }.into());
-        };
-
-        // Arithmetic that the bounds prove safe lowers without assertion overhead. Otherwise, preserve the checked
-        // eager semantics with one diagnostic runtime check on the ordered assertion chain.
-        let requires_runtime_assertion = self.effects().classes().contains(EffectClass::OrderedAssertion);
-        if requires_runtime_assertion {
-            let kind = match self {
-                DimensionOperation::Add(_) => Some(ASSERT_ADD_KIND),
-                DimensionOperation::Sub(_) => Some(ASSERT_SUB_KIND),
-                DimensionOperation::Mul(_) => Some(ASSERT_MUL_KIND),
-                DimensionOperation::Div(_) => Some(ASSERT_DIV_KIND),
-                DimensionOperation::Rem(_) => Some(ASSERT_REM_KIND),
-                DimensionOperation::Pow(_) => Some(ASSERT_POW_KIND),
-                _ => None,
-            };
-
-            if let Some(kind) = kind {
-                let predicate = lower_deliberately_false_assertion_predicate(*left, block, location)?;
-                let left_name = left_type.dimension().to_string();
-                let right_name = right_type.dimension().to_string();
-                let backend_config = mlir_context.dictionary_attribute(&[
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                        mlir_context.string_attribute(self.name()),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                        mlir_context.string_attribute(kind),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
-                        mlir_context.string_attribute(left_name.as_str()),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_RIGHT_ATTRIBUTE),
-                        mlir_context.string_attribute(right_name.as_str()),
-                    ),
-                ]);
-                lower_assertion_custom_call(
-                    predicate,
-                    &[*left, *right],
-                    backend_config,
-                    effect_tokens,
-                    block,
-                    mlir_context,
-                    location,
-                )?;
-            }
-        }
-
-        // A runtime assertion and the arithmetic operation do not have a StableHLO data dependency. Select a valid
-        // divisor for the data operation so speculative or reordered execution cannot evaluate division by zero before
-        // the host callback reports the original inputs.
-        let safe_right =
-            if requires_runtime_assertion && matches!(self, DimensionOperation::Div(_) | DimensionOperation::Rem(_)) {
-                let zero = lower_index_constant(0, block, location)?;
-                let one = lower_index_constant(1, block, location)?;
-                let positive = ComparisonDirection::GreaterThan.lower_comparison(*right, zero, block, location)?;
-                block.append_operation(stable_hlo::select(positive, *right, one, location)?)?.result(0)?.as_ref()
-            } else {
-                *right
-            };
-
-        let result = match self {
-            DimensionOperation::Constant(_) => {
-                unreachable!("dimension constants lower through their own `LowerableOperation` implementation")
-            }
-            DimensionOperation::Max(_) => block.append_operation(stable_hlo::maximum(*left, *right, location)?)?,
-            DimensionOperation::Min(_) => block.append_operation(stable_hlo::minimum(*left, *right, location)?)?,
-            DimensionOperation::Add(_) => block.append_operation(stable_hlo::add(*left, *right, location)?)?,
-            DimensionOperation::Sub(_) => block.append_operation(stable_hlo::subtract(*left, *right, location)?)?,
-            DimensionOperation::SaturatingSub(_) => {
-                let difference = block.append_operation(stable_hlo::subtract(*left, *right, location)?)?;
-                let difference = difference.result(0)?.as_ref();
-                let zero = lower_index_constant(0, block, location)?;
-                block.append_operation(stable_hlo::maximum(difference, zero, location)?)?
-            }
-            DimensionOperation::Mul(_) => block.append_operation(stable_hlo::multiply(*left, *right, location)?)?,
-            DimensionOperation::Div(_) => block.append_operation(stable_hlo::divide(*left, safe_right, location)?)?,
-            DimensionOperation::Rem(_) => {
-                block.append_operation(stable_hlo::remainder(*left, safe_right, location)?)?
-            }
-            DimensionOperation::Pow(_) => block.append_operation(stable_hlo::power(*left, *right, location)?)?,
-        };
-
-        // Because of the same missing data dependency, an unproven subtraction can hand a negative extent to consumers
-        // such as `set_dimension_size`, and an unproven addition, multiplication, or power can hand them a wrapped
-        // negative, failing inside XLA before the host callback reports the original inputs. Clamping the unproven
-        // data path to zero keeps it well-defined, so that the assertion owns the diagnostic.
-        let result = if requires_runtime_assertion
-            && matches!(
-                self,
-                DimensionOperation::Add(_)
-                    | DimensionOperation::Sub(_)
-                    | DimensionOperation::Mul(_)
-                    | DimensionOperation::Pow(_)
-            ) {
-            let zero = lower_index_constant(0, block, location)?;
-            let raw = result.result(0)?.as_ref();
-            block.append_operation(stable_hlo::maximum(raw, zero, location)?)?
-        } else {
-            result
-        };
-
-        Ok(vec![result.result(0)?.as_ref()])
-    }
-}
-
 impl LowerableOperation for SaturatingSubOperation<DimensionType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -167,7 +29,7 @@ impl LowerableOperation for SaturatingSubOperation<DimensionType> {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::SaturatingSub(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::SaturatingSub(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -196,7 +58,7 @@ impl LowerableOperation for DimensionAddOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Add(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Add(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -209,7 +71,7 @@ impl LowerableOperation for DimensionDivOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Div(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Div(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -301,7 +163,7 @@ impl LowerableOperation for DimensionMaxOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Max(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Max(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -314,7 +176,7 @@ impl LowerableOperation for DimensionMinOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Min(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Min(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -327,7 +189,7 @@ impl LowerableOperation for DimensionMulOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Mul(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Mul(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -340,7 +202,7 @@ impl LowerableOperation for DimensionPowOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Pow(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Pow(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -353,7 +215,7 @@ impl LowerableOperation for DimensionRemOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Rem(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Rem(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -405,7 +267,7 @@ impl LowerableOperation for DimensionSubOperation {
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
-        DimensionOperation::Sub(self.clone()).lower_arithmetic(context, input_values, input_types)
+        lower_dimension_arithmetic(&DimensionOperation::Sub(self.clone()), context, input_values, input_types)
     }
 }
 
@@ -425,10 +287,136 @@ impl LowerableOperation for DimensionToScalarOperation {
     }
 }
 
+/// Lowers one first-class dimension arithmetic operation on scalar `i64` extents. Arithmetic that the input bounds
+/// do not prove safe keeps the checked eager semantics through a runtime assertion on the ordered assertion chain.
+fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    operation: &DimensionOperation<DimensionValue>,
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[DimensionType],
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    let mlir_context = context.mlir_context();
+    let location = context.location();
+    let block = &mut context.block();
+    let effect_tokens = context.effect_tokens_mut();
+
+    let [left, right] = input_values else {
+        return Err(ProgramError::InvalidInputCount { expected: 2, actual: input_values.len() }.into());
+    };
+
+    let [left_type, right_type] = input_types else {
+        return Err(ProgramError::InvalidInputCount { expected: 2, actual: input_types.len() }.into());
+    };
+
+    // Arithmetic that the bounds prove safe lowers without assertion overhead. Otherwise, preserve the checked
+    // eager semantics with one diagnostic runtime check on the ordered assertion chain.
+    let requires_runtime_assertion = operation.effects().classes().contains(EffectClass::OrderedAssertion);
+    if requires_runtime_assertion {
+        let kind = match operation {
+            DimensionOperation::Add(_) => Some(ASSERT_ADD_KIND),
+            DimensionOperation::Sub(_) => Some(ASSERT_SUB_KIND),
+            DimensionOperation::Mul(_) => Some(ASSERT_MUL_KIND),
+            DimensionOperation::Div(_) => Some(ASSERT_DIV_KIND),
+            DimensionOperation::Rem(_) => Some(ASSERT_REM_KIND),
+            DimensionOperation::Pow(_) => Some(ASSERT_POW_KIND),
+            _ => None,
+        };
+
+        if let Some(kind) = kind {
+            let predicate = lower_deliberately_false_assertion_predicate(*left, block, location)?;
+            let left_name = left_type.dimension().to_string();
+            let right_name = right_type.dimension().to_string();
+            let backend_config = mlir_context.dictionary_attribute(&[
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
+                    mlir_context.string_attribute(operation.name()),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
+                    mlir_context.string_attribute(kind),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
+                    mlir_context.string_attribute(left_name.as_str()),
+                ),
+                mlir_context.named_attribute(
+                    mlir_context.identifier(ASSERT_RIGHT_ATTRIBUTE),
+                    mlir_context.string_attribute(right_name.as_str()),
+                ),
+            ]);
+
+            lower_assertion_custom_call(
+                predicate,
+                &[*left, *right],
+                backend_config,
+                effect_tokens,
+                block,
+                mlir_context,
+                location,
+            )?;
+        }
+    }
+
+    // A runtime assertion and the arithmetic operation do not have a StableHLO data dependency. Select a valid
+    // divisor for the data operation so speculative or reordered execution cannot evaluate division by zero before
+    // the host callback reports the original inputs.
+    let safe_right =
+        if requires_runtime_assertion && matches!(operation, DimensionOperation::Div(_) | DimensionOperation::Rem(_)) {
+            let zero = lower_index_constant(0, block, location)?;
+            let one = lower_index_constant(1, block, location)?;
+            let positive = ComparisonDirection::GreaterThan.lower_comparison(*right, zero, block, location)?;
+            block.append_operation(stable_hlo::select(positive, *right, one, location)?)?.result(0)?.as_ref()
+        } else {
+            *right
+        };
+
+    let result = match operation {
+        DimensionOperation::Constant(_) => {
+            unreachable!("dimension constants lower through their own `LowerableOperation` implementation")
+        }
+        DimensionOperation::Max(_) => block.append_operation(stable_hlo::maximum(*left, *right, location)?)?,
+        DimensionOperation::Min(_) => block.append_operation(stable_hlo::minimum(*left, *right, location)?)?,
+        DimensionOperation::Add(_) => block.append_operation(stable_hlo::add(*left, *right, location)?)?,
+        DimensionOperation::Sub(_) => block.append_operation(stable_hlo::subtract(*left, *right, location)?)?,
+        DimensionOperation::SaturatingSub(_) => {
+            let difference = block.append_operation(stable_hlo::subtract(*left, *right, location)?)?;
+            let difference = difference.result(0)?.as_ref();
+            let zero = lower_index_constant(0, block, location)?;
+            block.append_operation(stable_hlo::maximum(difference, zero, location)?)?
+        }
+        DimensionOperation::Mul(_) => block.append_operation(stable_hlo::multiply(*left, *right, location)?)?,
+        DimensionOperation::Div(_) => block.append_operation(stable_hlo::divide(*left, safe_right, location)?)?,
+        DimensionOperation::Rem(_) => block.append_operation(stable_hlo::remainder(*left, safe_right, location)?)?,
+        DimensionOperation::Pow(_) => block.append_operation(stable_hlo::power(*left, *right, location)?)?,
+    };
+
+    // Because of the same missing data dependency, an unproven subtraction can hand a negative extent to consumers
+    // such as `set_dimension_size`, and an unproven addition, multiplication, or power can hand them a wrapped
+    // negative, failing inside XLA before the host callback reports the original inputs. Clamping the unproven
+    // data path to zero keeps it well-defined, so that the assertion owns the diagnostic.
+    let result = if requires_runtime_assertion
+        && matches!(
+            operation,
+            DimensionOperation::Add(_)
+                | DimensionOperation::Sub(_)
+                | DimensionOperation::Mul(_)
+                | DimensionOperation::Pow(_)
+        ) {
+        let zero = lower_index_constant(0, block, location)?;
+        let raw = result.result(0)?.as_ref();
+        block.append_operation(stable_hlo::maximum(raw, zero, location)?)?
+    } else {
+        result
+    };
+
+    Ok(vec![result.result(0)?.as_ref()])
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array as CoreArray, CompilationCacheDomain, DimensionBounds, DimensionFromScalar, DimensionVariable,
         Placeholder, ProgramBuilder, Shape, i1,
@@ -466,7 +454,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_operation_lower_arithmetic() -> Result<(), Error> {
+    fn test_lower_dimension_arithmetic() -> Result<(), Error> {
         // Unproven arithmetic keeps a diagnostic assertion on the ordered assertion chain. The assertion custom call
         // has no StableHLO data dependency on the arithmetic, so a subtraction clamps its data path at zero and a
         // division selects a positive divisor, which keeps both well defined until the host callback reports the
@@ -522,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_operation_lower_arithmetic_chains_assertions() -> Result<(), Error> {
+    fn test_lower_dimension_arithmetic_chains_assertions() -> Result<(), Error> {
         // The assertion of an unproven subtraction joins the ordered assertion chain after the bounds assertions of
         // the gateways that produce its inputs, so that the host reports the first failure in program order.
         let scalar_type = ArrayType::scalar(DataType::I64);
@@ -590,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_operation_lower_arithmetic_preserves_checked_diagnostics() -> Result<(), Error> {
+    fn test_lower_dimension_arithmetic_preserves_checked_diagnostics() -> Result<(), Error> {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());

@@ -105,7 +105,7 @@ pub(crate) mod tests {
 
     use ryft_core::{
         ArrayType, DataType, Device, DeviceMesh, Dimension, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
-        StaticShape,
+        ShardingDimension, StaticShape,
     };
     use ryft_pjrt::extensions::ffi::{
         FfiAttribute, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
@@ -320,6 +320,24 @@ pub(crate) mod tests {
             MeshAxis::new("z", 1, MeshAxisType::Auto).unwrap(),
         ])
         .unwrap()
+    }
+
+    /// Returns the mesh with the manual axis `m`, the explicit axis `x`, and the auto axis `y`, each of size two.
+    pub(crate) fn mixed_axis_mesh() -> LogicalMesh {
+        LogicalMesh::new(vec![
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap()
+    }
+
+    /// Returns an `f32[4, 2]` type sharded along `x` on its first dimension on [`mixed_axis_mesh`].
+    pub(crate) fn mixed_axis_matrix_type() -> ArrayType {
+        let sharding =
+            Sharding::new(mixed_axis_mesh(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
+                .unwrap();
+        ArrayType::new_static(DataType::F32, [4, 2]).with_sharding(sharding).unwrap()
     }
 
     /// Returns [`logical_mesh_2x2`] over devices 0 and 1 of process 0 and devices 2 and 3 of process 1.

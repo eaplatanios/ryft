@@ -73,9 +73,8 @@ mod tests {
     use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::contexts::ProgramLoweringContext;
-    use crate::lowering::sharding::tests::{test_input_type, test_mesh};
     use crate::sessions::tests::two_device_mesh;
-    use crate::tests::{cpu_client, shard_values, values_to_bytes};
+    use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh, shard_values, values_to_bytes};
     use crate::{
         Array, ArrayTypeLoweringExtension, CompiledFunction, FromPjrt, LoweringError, Operation, Options, Session,
         compile,
@@ -86,9 +85,9 @@ mod tests {
     #[test]
     fn test_constrain_sharding_operation_lower() -> Result<(), Error> {
         // The constraint along the auto axis `y` is merged with the tracked placement along the explicit axis `x`.
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let constraint =
-            Sharding::new(test_mesh(), vec![ShardingDimension::replicated(), ShardingDimension::sharded(["y"])])?;
+            Sharding::new(mixed_axis_mesh(), vec![ShardingDimension::replicated(), ShardingDimension::sharded(["y"])])?;
         let operation = ConstrainShardingOperation::new(constraint);
         let output_types = operation.infer_output_types(std::slice::from_ref(&input_type), &[])?;
         let context = MlirContext::new();
@@ -114,7 +113,7 @@ mod tests {
     fn test_constrain_sharding_operation_lower_omits_bound_manual_axes() -> Result<(), Error> {
         // Inside a manual region over `m`, the constraint names neither `m` nor its unreduced state. Dropping every
         // unreduced axis also drops the kind of the pending reduction, which falls back to the default sum kind.
-        let mesh = test_mesh();
+        let mesh = mixed_axis_mesh();
         let input_type = ArrayType::new_static(DataType::F32, [4, 2]).with_sharding(
             Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])?
                 .with_unreduced_axes(["m"])?
@@ -221,10 +220,12 @@ mod tests {
     fn test_lower_declared_sharding_constraint() -> Result<(), Error> {
         // Every dimension that the declared sharding places is closed, including a replicated one on a mesh with an
         // auto axis, while an unconstrained dimension stays open. Introducing a pending sum is allowed.
-        let input_type = test_input_type();
-        let declared =
-            Sharding::new(test_mesh(), vec![ShardingDimension::replicated(), ShardingDimension::unconstrained()])?
-                .with_unreduced_axes(["y"])?;
+        let input_type = mixed_axis_matrix_type();
+        let declared = Sharding::new(
+            mixed_axis_mesh(),
+            vec![ShardingDimension::replicated(), ShardingDimension::unconstrained()],
+        )?
+        .with_unreduced_axes(["y"])?;
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = input_type.lower(&context, location)?;
@@ -247,9 +248,9 @@ mod tests {
     #[test]
     fn test_lower_declared_sharding_constraint_rejects_introduced_pending_extrema() -> Result<(), Error> {
         // XLA aborts the process on a sharding that introduces a pending maximum, so nothing is emitted for it.
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let declared =
-            Sharding::new(test_mesh(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])?
+            Sharding::new(mixed_axis_mesh(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])?
                 .with_unreduced_axes(["y"])?
                 .with_unreduced_kind(UnreducedKind::Max)?;
         let context = MlirContext::new();

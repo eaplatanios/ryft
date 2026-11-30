@@ -1205,11 +1205,10 @@ mod tests {
     use ryft_mlir::{Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::rules::tests::DefaultLoweringRule;
-    use crate::lowering::sharding::tests::{test_input_type, test_mesh};
     use crate::lowering::tests::test_matrix_type;
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::sessions::tests::{domain_mesh, f32_scalar};
-    use crate::tests::cpu_client;
+    use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh};
     use crate::{
         ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session, TracedProgram, Tracer,
         Type, trace,
@@ -1272,7 +1271,7 @@ mod tests {
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
         let block = context.block(&[(tensor_type, location); 2]);
         let captures = [0, 1].map(|index| block.argument(index).unwrap().as_ref());
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let mut scope: LoweringContext =
             LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .enter_manual_region(boundary.clone(), block.as_ref())
@@ -1294,7 +1293,7 @@ mod tests {
 
     #[test]
     fn test_lowering_context_enter_manual_region() {
-        let mesh = test_mesh().with_axis_types(["x", "y"], MeshAxisType::Manual).unwrap();
+        let mesh = mixed_axis_mesh().with_axis_types(["x", "y"], MeshAxisType::Manual).unwrap();
         let boundary =
             |axis: &str| ShardMapBoundary::new(mesh.clone(), Vec::new(), Vec::new(), vec![axis.to_string()]).unwrap();
         let context = MlirContext::new();
@@ -1347,7 +1346,7 @@ mod tests {
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
                 .with_session_constants(&[constant])
                 .with_captured_values(&captures);
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let child: LoweringContext = root.enter_manual_region(boundary, block.as_ref());
         assert!(child.session_constant_values().is_empty());
         assert_eq!(root.session_constant_values(), &[captures[1]]);
@@ -1446,7 +1445,7 @@ mod tests {
         let inlining_context: LoweringContext =
             LoweringContext::new(program_context, block.as_ref(), location).without_shared_functions();
         assert!(inlining_context.shared_function(&"key").is_none());
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = lowering_context.enter_manual_region(boundary, block.as_ref());
         assert!(region_context.shared_function(&"key").is_none());
     }
@@ -1454,7 +1453,7 @@ mod tests {
     #[test]
     fn test_lowering_context_lower_sharding_constraint() {
         // The constraints are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let sharding = input_type.sharding().unwrap();
         let context = MlirContext::new();
         let location = context.unknown_location();
@@ -1468,17 +1467,17 @@ mod tests {
         let output = lowering_context
             .lower_sharding_constraint(sharding, input, OpenDimensions::None, &mut block_ref, location)
             .unwrap();
-        assert_eq!(lowering_context.program().mesh(), Some(test_mesh()));
+        assert_eq!(lowering_context.program().mesh(), Some(mixed_axis_mesh()));
 
         // An axis that an enclosing manual region binds is left out of the constraint, whose mesh is still recorded.
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let lowering_context: LoweringContext =
             LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, location)
                 .enter_manual_region(boundary, block_ref);
         lowering_context
             .lower_sharding_constraint(sharding, input, OpenDimensions::None, &mut block_ref, location)
             .unwrap();
-        assert_eq!(lowering_context.program().mesh(), Some(test_mesh()));
+        assert_eq!(lowering_context.program().mesh(), Some(mixed_axis_mesh()));
 
         // A sharding over a mesh of another topology cannot be lowered into the module, and nothing is emitted for it.
         let other = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
@@ -1491,7 +1490,7 @@ mod tests {
                 &mut block_ref,
                 location,
             ),
-            Err(Error::Lowering(LoweringError::MeshTopologyMismatch { expected: test_mesh(), actual: other })),
+            Err(Error::Lowering(LoweringError::MeshTopologyMismatch { expected: mixed_axis_mesh(), actual: other })),
         );
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(output, operations[0].result(0).unwrap().as_ref());
@@ -1507,7 +1506,7 @@ mod tests {
     #[test]
     fn test_lowering_context_lower_replication_constraint() {
         // The constraints are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let sharding = input_type.sharding().unwrap();
         let context = MlirContext::new();
         let location = context.unknown_location();
@@ -1521,17 +1520,17 @@ mod tests {
         let output = lowering_context
             .lower_replication_constraint(sharding, input, &[0], &mut block_ref, location)
             .unwrap();
-        assert_eq!(lowering_context.program().mesh(), Some(test_mesh()));
+        assert_eq!(lowering_context.program().mesh(), Some(mixed_axis_mesh()));
 
         // An axis that an enclosing manual region binds is left out of the constraint, whose mesh is still recorded.
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let lowering_context: LoweringContext =
             LoweringContext::<Operation>::new(ProgramLoweringContext::new(), block_ref, location)
                 .enter_manual_region(boundary, block_ref);
         lowering_context
             .lower_replication_constraint(sharding, input, &[0], &mut block_ref, location)
             .unwrap();
-        assert_eq!(lowering_context.program().mesh(), Some(test_mesh()));
+        assert_eq!(lowering_context.program().mesh(), Some(mixed_axis_mesh()));
         let operations = block.operations().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(output, operations[0].result(0).unwrap().as_ref());
         assert_eq!(
@@ -1547,7 +1546,7 @@ mod tests {
     fn test_lowering_context_lower_pending_reduction_constraint() {
         // The constraints are rendered outside any function, so their detached inputs print as unknown SSA values.
         let sharding =
-            Sharding::new(test_mesh(), vec![ShardingDimension::unconstrained(), ShardingDimension::replicated()])
+            Sharding::new(mixed_axis_mesh(), vec![ShardingDimension::unconstrained(), ShardingDimension::replicated()])
                 .unwrap()
                 .with_unreduced_axes(["x"])
                 .unwrap();
@@ -1567,7 +1566,7 @@ mod tests {
             .unwrap();
 
         // An axis that an enclosing manual region binds is left out of the constraint.
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let lowering_context: LoweringContext = lowering_context.enter_manual_region(boundary, block_ref);
         lowering_context
             .lower_pending_reduction_constraint(&sharding, input, &mut block_ref, location)
@@ -1631,7 +1630,7 @@ mod tests {
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
         let scope: LoweringContext = LoweringContext::new(lowering_context, block.as_ref(), location);
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = scope.enter_manual_region(boundary, block.as_ref());
         assert!(region_context.program().lowering_rule("add").is_some());
     }
@@ -1656,7 +1655,7 @@ mod tests {
         let block = context.block_with_no_arguments();
         let location = context.unknown_location().as_ref();
         let scope: LoweringContext = LoweringContext::new(lowering_context.clone(), block.as_ref(), location);
-        let boundary = ShardMapBoundary::new(test_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
+        let boundary = ShardMapBoundary::new(mixed_axis_mesh(), Vec::new(), Vec::new(), vec!["m".to_string()]).unwrap();
         let region_context: LoweringContext = scope.enter_manual_region(boundary, block.as_ref());
         let region_program = region_context.program();
         assert_eq!(symbol(region_program.require_function("second", "f", body)), Ok("f_1".to_string()));

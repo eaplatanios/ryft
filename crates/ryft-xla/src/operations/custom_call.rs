@@ -35,7 +35,8 @@ impl LowerableOperation for CustomCallOperation {
             context.add_runtime_requirement(requirement)?;
         }
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-        let results = self.lower_to_mlir(
+        let results = lower_custom_call(
+            self,
             input_values,
             input_types,
             output_types,
@@ -144,7 +145,8 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             {
                 let mut true_block = true_block.as_ref();
                 let mut true_tokens = *effect_tokens;
-                let mut outputs = self.lower_to_mlir(
+                let mut outputs = lower_custom_call(
+                    self,
                     &physical_inputs,
                     &physical_input_types,
                     &physical_output_types,
@@ -188,7 +190,8 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             }
             (0..physical_output_types.len()).map(|index| guarded.result(index).unwrap().as_ref()).collect()
         } else {
-            self.lower_to_mlir(
+            lower_custom_call(
+                self,
                 &physical_inputs,
                 &physical_input_types,
                 &physical_output_types,
@@ -254,163 +257,149 @@ fn lower_custom_call_output_memories<'b, 'c: 'b, 't: 'c>(
         .collect()
 }
 
-/// Lowering of a [`CustomCallOperation`] for its values.
-trait CustomCallOperationLoweringExtension {
-    /// Lowers one custom call to a `stablehlo.custom_call` using the typed FFI calling convention (i.e., `api_version =
-    /// 4`). Typed attributes become the `backend_config` dictionary. Array layouts, which are the declared input
-    /// layouts or else the input and output types' own layouts, become complete StableHLO operand and result layout
-    /// lists, and flat input and output aliases become StableHLO output operand aliases. A call with an ordered effect
-    /// class additionally consumes and produces the current token of its ordering domain, which is the ordered
-    /// assertion chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and
-    /// [`EffectClass::DeviceOrderedIo`]. Calls in that class therefore remain ordered even when their array results do
-    /// not carry a data dependency, and their handlers receive a trailing token argument and result. An
-    /// [`EffectClass::UnorderedIo`] call is only marked `has_side_effect = true`, which keeps it alive without ordering
-    /// it and gives its handler the same ABI without tokens as a pure call, matching JAX's `has_side_effect=True`. The
-    /// XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
-    /// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl CustomCallOperationLoweringExtension for CustomCallOperation {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let token_class = custom_call_token_class(self)?;
-        let has_token = token_class.is_some();
-        check_count!("input", input_types, input_values.len(), ProgramError);
-        // Input type layouts describe the incoming values. The kernel receives the call's declared layouts instead,
-        // with omitted declarations and `None` entries requesting dense row-major storage.
-        let input_types = input_types
-            .iter()
-            .enumerate()
-            .map(|(index, input_type)| {
-                input_type.clone().with_layout(self.input_layouts().get(index).cloned().flatten())
-            })
-            .collect::<Vec<_>>();
-        let input_types = input_types.as_slice();
-        let attributes = lower_custom_call_attributes(
-            self.attributes().iter().filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE),
-            mlir_context,
-            location,
-        )?;
-        let backend_config = mlir_context.dictionary_attribute(&attributes);
-        // Supply complete layouts, with dense row-major storage for unspecified layouts.
-        let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
-            let Some(layout) = array_type.layout() else {
-                return Ok((0..array_type.rank()).rev().collect());
-            };
-            let Layout::Tiled(layout) = layout else {
-                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                    reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
-                }));
-            };
-            if !layout.tiles().is_empty() {
-                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                    reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
-                }));
-            }
-            if layout.rank() != array_type.rank()
-                || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
-                || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
-            {
-                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                    reason: format!(
-                        "`{CUSTOM_CALL_OPERATION_NAME}` with invalid array layout `{layout}` for rank-{} type `{array_type}`",
-                        array_type.rank(),
-                    ),
-                }));
-            }
-            Ok(layout.minor_to_major().to_vec())
+/// Lowers one custom call to a `stablehlo.custom_call` using the typed FFI calling convention (i.e., `api_version =
+/// 4`). Typed attributes become the `backend_config` dictionary. Array layouts, which are the declared input
+/// layouts or else the input and output types' own layouts, become complete StableHLO operand and result layout
+/// lists, and flat input and output aliases become StableHLO output operand aliases. A call with an ordered effect
+/// class additionally consumes and produces the current token of its ordering domain, which is the ordered
+/// assertion chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and
+/// [`EffectClass::DeviceOrderedIo`]. Calls in that class therefore remain ordered even when their array results do
+/// not carry a data dependency, and their handlers receive a trailing token argument and result. An
+/// [`EffectClass::UnorderedIo`] call is only marked `has_side_effect = true`, which keeps it alive without ordering
+/// it and gives its handler the same ABI without tokens as a pure call, matching JAX's `has_side_effect=True`. The
+/// XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
+/// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
+#[allow(clippy::too_many_arguments)]
+fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
+    operation: &CustomCallOperation,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[ArrayType],
+    output_types: &[ArrayType],
+    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    let token_class = custom_call_token_class(operation)?;
+    let has_token = token_class.is_some();
+    check_count!("input", input_types, input_values.len(), ProgramError);
+    // Input type layouts describe the incoming values. The kernel receives the call's declared layouts instead,
+    // with omitted declarations and `None` entries requesting dense row-major storage.
+    let input_types = input_types
+        .iter()
+        .enumerate()
+        .map(|(index, input_type)| {
+            input_type.clone().with_layout(operation.input_layouts().get(index).cloned().flatten())
+        })
+        .collect::<Vec<_>>();
+    let input_types = input_types.as_slice();
+    let attributes = lower_custom_call_attributes(
+        operation.attributes().iter().filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE),
+        mlir_context,
+        location,
+    )?;
+    let backend_config = mlir_context.dictionary_attribute(&attributes);
+    // Supply complete layouts, with dense row-major storage for unspecified layouts.
+    let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
+        let Some(layout) = array_type.layout() else {
+            return Ok((0..array_type.rank()).rev().collect());
         };
-        let mut operands = input_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
-        let mut results = output_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
-        if has_token {
-            operands.push(Vec::new());
-            results.push(Vec::new());
-        }
-        let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
-        #[cfg(feature = "mosaic-gpu")]
-        let memory_layouts = if self.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET {
-            let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "mosaic GPU")?;
-            if has_token {
-                layouts.operands.push(Vec::new());
-                layouts.results.push(Vec::new());
-            }
-            Some(layouts)
-        } else {
-            memory_layouts
+        let Layout::Tiled(layout) = layout else {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
+            }));
         };
-        // Compiler-provided static strides require fixed layouts even when the logical array type leaves them implicit.
-        let memory_layouts = if self.attributes().iter().any(|(name, value)| {
-            matches!(name.as_str(), "ryft.cuda.row_major" | "ryft.rocm.row_major")
-                && *value == CustomCallAttribute::Boolean(true)
-        }) {
-            let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "kernel")?;
-            if has_token {
-                layouts.operands.push(Vec::new());
-                layouts.results.push(Vec::new());
-            }
-            Some(layouts)
-        } else {
-            memory_layouts
-        };
-        let mut lowered_inputs = input_values.to_vec();
-        if let Some(token_class) = token_class {
-            lowered_inputs.push(effect_tokens.get_or_create(token_class, block, location)?);
+        if !layout.tiles().is_empty() {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
+            }));
         }
-        let mut lowered_output_types = output_types
-            .iter()
-            .map(|output_type| output_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
-            .collect::<Result<Vec<_>, _>>()?;
-        if has_token {
-            lowered_output_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
+        if layout.rank() != array_type.rank()
+            || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
+            || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
+        {
+            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+                reason: format!(
+                    "`{CUSTOM_CALL_OPERATION_NAME}` with invalid array layout `{layout}` for rank-{} type `{array_type}`",
+                    array_type.rank(),
+                ),
+            }));
         }
-        let output_operand_aliases = self
-            .input_output_aliases()
-            .iter()
-            .map(|alias| {
-                let output_tuple_indices =
-                    if lowered_output_types.len() == 1 { Vec::new() } else { vec![alias.output_index()] };
-                mlir_context.stable_hlo_output_operand_alias(output_tuple_indices.as_slice(), alias.input_index(), &[])
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let lowered = block.append_operation(stable_hlo::custom_call(
-            lowered_inputs.as_slice(),
-            self.target_name(),
-            self.has_side_effect(),
-            Some(backend_config.as_ref()),
-            CustomCallApiVersion::TypedFfi,
-            &[],
-            memory_layouts,
-            output_operand_aliases.as_slice(),
-            None,
-            &lowered_output_types,
-            location,
-        )?)?;
-        if let Some(token_class) = token_class {
-            effect_tokens.set(token_class, lowered.result(output_types.len()).unwrap().as_ref());
-        }
-        Ok((0..output_types.len()).map(|index| lowered.result(index).unwrap().as_ref()).collect())
+        Ok(layout.minor_to_major().to_vec())
+    };
+    let mut operands = input_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
+    let mut results = output_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
+    if has_token {
+        operands.push(Vec::new());
+        results.push(Vec::new());
     }
+    let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
+    #[cfg(feature = "mosaic-gpu")]
+    let memory_layouts = if operation.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET
+    {
+        let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "mosaic GPU")?;
+        if has_token {
+            layouts.operands.push(Vec::new());
+            layouts.results.push(Vec::new());
+        }
+        Some(layouts)
+    } else {
+        memory_layouts
+    };
+    // Compiler-provided static strides require fixed layouts even when the logical array type leaves them implicit.
+    let memory_layouts = if operation.attributes().iter().any(|(name, value)| {
+        matches!(name.as_str(), "ryft.cuda.row_major" | "ryft.rocm.row_major")
+            && *value == CustomCallAttribute::Boolean(true)
+    }) {
+        let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "kernel")?;
+        if has_token {
+            layouts.operands.push(Vec::new());
+            layouts.results.push(Vec::new());
+        }
+        Some(layouts)
+    } else {
+        memory_layouts
+    };
+    let mut lowered_inputs = input_values.to_vec();
+    if let Some(token_class) = token_class {
+        lowered_inputs.push(effect_tokens.get_or_create(token_class, block, location)?);
+    }
+    let mut lowered_output_types = output_types
+        .iter()
+        .map(|output_type| output_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if has_token {
+        lowered_output_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
+    }
+    let output_operand_aliases = operation
+        .input_output_aliases()
+        .iter()
+        .map(|alias| {
+            let output_tuple_indices =
+                if lowered_output_types.len() == 1 { Vec::new() } else { vec![alias.output_index()] };
+            mlir_context.stable_hlo_output_operand_alias(output_tuple_indices.as_slice(), alias.input_index(), &[])
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let lowered = block.append_operation(stable_hlo::custom_call(
+        lowered_inputs.as_slice(),
+        operation.target_name(),
+        operation.has_side_effect(),
+        Some(backend_config.as_ref()),
+        CustomCallApiVersion::TypedFfi,
+        &[],
+        memory_layouts,
+        output_operand_aliases.as_slice(),
+        None,
+        &lowered_output_types,
+        location,
+    )?)?;
+    if let Some(token_class) = token_class {
+        effect_tokens.set(token_class, lowered.result(output_types.len()).unwrap().as_ref());
+    }
+    Ok((0..output_types.len()).map(|index| lowered.result(index).unwrap().as_ref()).collect())
 }
 
 /// Returns the class of the effect token that a custom call threads for its effect class. That is the ordered
@@ -466,7 +455,7 @@ fn custom_call_physical_type(r#type: &ArrayType, role: &str) -> Result<ArrayType
 }
 
 /// Lowers named custom call attributes to MLIR named attributes, in declaration order. Refer to
-/// [`CustomCallAttributeLoweringExtension::lower`] for the encoding of each attribute kind.
+/// [`lower_custom_call_attribute`] for the encoding of each attribute kind.
 fn lower_custom_call_attributes<'o, 'c, 't: 'c>(
     attributes: impl IntoIterator<Item = &'o (String, CustomCallAttribute)>,
     mlir_context: &'c MlirContext<'t>,
@@ -475,105 +464,90 @@ fn lower_custom_call_attributes<'o, 'c, 't: 'c>(
     attributes
         .into_iter()
         .map(|(name, value)| {
-            let value = value.lower(mlir_context, location)?;
+            let value = lower_custom_call_attribute(value, mlir_context, location)?;
             Ok(mlir_context.named_attribute(mlir_context.identifier(name.as_str()), value))
         })
         .collect()
 }
 
-/// Lowering of a [`CustomCallAttribute`] to an MLIR attribute.
-trait CustomCallAttributeLoweringExtension {
-    /// Lowers one typed custom call attribute to the MLIR attribute that XLA's typed FFI decodes into the matching
-    /// handler attribute type, as implemented in XLA's
-    /// [`xla/ffi/attribute_map.cc`](https://github.com/openxla/xla/blob/main/xla/ffi/attribute_map.cc). Signed integers
-    /// become signless integer attributes and unsigned integers become unsigned integer attributes of the same width,
-    /// because the FFI decodes integer signedness from the attribute type. Signed integer and floating-point arrays
-    /// become dense array attributes, while unsigned arrays become dense elements attributes of a rank-1 unsigned
-    /// tensor type, which is the only unsigned array encoding that the FFI decodes. Binary data becomes a string
-    /// attribute holding the exact bytes, and dictionaries recurse.
-    fn lower<'c, 't: 'c>(
-        &self,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<AttributeRef<'c, 't>, Error>;
-}
-
-impl CustomCallAttributeLoweringExtension for CustomCallAttribute {
-    fn lower<'c, 't: 'c>(
-        &self,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<AttributeRef<'c, 't>, Error> {
-        let unsigned_tensor_type = |bit_width: usize, length: usize| {
-            mlir_context.tensor_type(
-                mlir_context.unsigned_integer_type(bit_width),
-                &[MlirSize::Static(length)],
-                None,
-                location,
-            )
-        };
-        Ok(match self {
-            CustomCallAttribute::String(string) => mlir_context.string_attribute(string.as_str()).as_ref(),
-            CustomCallAttribute::Bytes(bytes) => {
-                mlir_context.string_attribute(StringRef::from(bytes.as_slice())).as_ref()
+/// Lowers one typed custom call attribute to the MLIR attribute that XLA's typed FFI decodes into the matching
+/// handler attribute type, as implemented in XLA's
+/// [`xla/ffi/attribute_map.cc`](https://github.com/openxla/xla/blob/main/xla/ffi/attribute_map.cc). Signed integers
+/// become signless integer attributes and unsigned integers become unsigned integer attributes of the same width,
+/// because the FFI decodes integer signedness from the attribute type. Signed integer and floating-point arrays
+/// become dense array attributes, while unsigned arrays become dense elements attributes of a rank-1 unsigned
+/// tensor type, which is the only unsigned array encoding that the FFI decodes. Binary data becomes a string
+/// attribute holding the exact bytes, and dictionaries recurse.
+fn lower_custom_call_attribute<'c, 't: 'c>(
+    attribute: &CustomCallAttribute,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<AttributeRef<'c, 't>, Error> {
+    let unsigned_tensor_type = |bit_width: usize, length: usize| {
+        mlir_context.tensor_type(
+            mlir_context.unsigned_integer_type(bit_width),
+            &[MlirSize::Static(length)],
+            None,
+            location,
+        )
+    };
+    Ok(match attribute {
+        CustomCallAttribute::String(string) => mlir_context.string_attribute(string.as_str()).as_ref(),
+        CustomCallAttribute::Bytes(bytes) => mlir_context.string_attribute(StringRef::from(bytes.as_slice())).as_ref(),
+        CustomCallAttribute::Boolean(boolean) => mlir_context.boolean_attribute(*boolean).as_ref(),
+        CustomCallAttribute::I8(integer) => {
+            mlir_context.integer_attribute(mlir_context.signless_integer_type(8), i64::from(*integer)).as_ref()
+        }
+        CustomCallAttribute::I16(integer) => {
+            mlir_context.integer_attribute(mlir_context.signless_integer_type(16), i64::from(*integer)).as_ref()
+        }
+        CustomCallAttribute::I32(integer) => {
+            mlir_context.integer_attribute(mlir_context.signless_integer_type(32), i64::from(*integer)).as_ref()
+        }
+        CustomCallAttribute::I64(integer) => {
+            mlir_context.integer_attribute(mlir_context.signless_integer_type(64), *integer).as_ref()
+        }
+        CustomCallAttribute::U8(integer) => {
+            mlir_context.integer_attribute(mlir_context.unsigned_integer_type(8), i64::from(*integer)).as_ref()
+        }
+        CustomCallAttribute::U16(integer) => {
+            mlir_context.integer_attribute(mlir_context.unsigned_integer_type(16), i64::from(*integer)).as_ref()
+        }
+        CustomCallAttribute::U32(integer) => {
+            mlir_context.integer_attribute(mlir_context.unsigned_integer_type(32), i64::from(*integer)).as_ref()
+        }
+        // MLIR stores integer attributes as 64-bit words and the unsigned type reinterprets their bits.
+        CustomCallAttribute::U64(integer) => mlir_context
+            .integer_attribute(mlir_context.unsigned_integer_type(64), integer.cast_signed())
+            .as_ref(),
+        CustomCallAttribute::F32(float) => {
+            mlir_context.float_attribute(mlir_context.float32_type(), f64::from(*float)).as_ref()
+        }
+        CustomCallAttribute::F64(float) => mlir_context.float_attribute(mlir_context.float64_type(), *float).as_ref(),
+        CustomCallAttribute::Array(array) => match array {
+            CustomCallArrayAttribute::I8(values) => mlir_context.dense_i8_array_attribute(values)?.as_ref(),
+            CustomCallArrayAttribute::I16(values) => mlir_context.dense_i16_array_attribute(values)?.as_ref(),
+            CustomCallArrayAttribute::I32(values) => mlir_context.dense_i32_array_attribute(values)?.as_ref(),
+            CustomCallArrayAttribute::I64(values) => mlir_context.dense_i64_array_attribute(values)?.as_ref(),
+            CustomCallArrayAttribute::U8(values) => {
+                mlir_context.dense_u8_elements_attribute(unsigned_tensor_type(8, values.len())?, values)?.as_ref()
             }
-            CustomCallAttribute::Boolean(boolean) => mlir_context.boolean_attribute(*boolean).as_ref(),
-            CustomCallAttribute::I8(integer) => {
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(8), i64::from(*integer)).as_ref()
+            CustomCallArrayAttribute::U16(values) => {
+                mlir_context.dense_u16_elements_attribute(unsigned_tensor_type(16, values.len())?, values)?.as_ref()
             }
-            CustomCallAttribute::I16(integer) => {
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(16), i64::from(*integer)).as_ref()
+            CustomCallArrayAttribute::U32(values) => {
+                mlir_context.dense_u32_elements_attribute(unsigned_tensor_type(32, values.len())?, values)?.as_ref()
             }
-            CustomCallAttribute::I32(integer) => {
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(32), i64::from(*integer)).as_ref()
+            CustomCallArrayAttribute::U64(values) => {
+                mlir_context.dense_u64_elements_attribute(unsigned_tensor_type(64, values.len())?, values)?.as_ref()
             }
-            CustomCallAttribute::I64(integer) => {
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(64), *integer).as_ref()
-            }
-            CustomCallAttribute::U8(integer) => {
-                mlir_context.integer_attribute(mlir_context.unsigned_integer_type(8), i64::from(*integer)).as_ref()
-            }
-            CustomCallAttribute::U16(integer) => {
-                mlir_context.integer_attribute(mlir_context.unsigned_integer_type(16), i64::from(*integer)).as_ref()
-            }
-            CustomCallAttribute::U32(integer) => {
-                mlir_context.integer_attribute(mlir_context.unsigned_integer_type(32), i64::from(*integer)).as_ref()
-            }
-            // MLIR stores integer attributes as 64-bit words and the unsigned type reinterprets their bits.
-            CustomCallAttribute::U64(integer) => mlir_context
-                .integer_attribute(mlir_context.unsigned_integer_type(64), integer.cast_signed())
-                .as_ref(),
-            CustomCallAttribute::F32(float) => {
-                mlir_context.float_attribute(mlir_context.float32_type(), f64::from(*float)).as_ref()
-            }
-            CustomCallAttribute::F64(float) => {
-                mlir_context.float_attribute(mlir_context.float64_type(), *float).as_ref()
-            }
-            CustomCallAttribute::Array(array) => match array {
-                CustomCallArrayAttribute::I8(values) => mlir_context.dense_i8_array_attribute(values)?.as_ref(),
-                CustomCallArrayAttribute::I16(values) => mlir_context.dense_i16_array_attribute(values)?.as_ref(),
-                CustomCallArrayAttribute::I32(values) => mlir_context.dense_i32_array_attribute(values)?.as_ref(),
-                CustomCallArrayAttribute::I64(values) => mlir_context.dense_i64_array_attribute(values)?.as_ref(),
-                CustomCallArrayAttribute::U8(values) => {
-                    mlir_context.dense_u8_elements_attribute(unsigned_tensor_type(8, values.len())?, values)?.as_ref()
-                }
-                CustomCallArrayAttribute::U16(values) => {
-                    mlir_context.dense_u16_elements_attribute(unsigned_tensor_type(16, values.len())?, values)?.as_ref()
-                }
-                CustomCallArrayAttribute::U32(values) => {
-                    mlir_context.dense_u32_elements_attribute(unsigned_tensor_type(32, values.len())?, values)?.as_ref()
-                }
-                CustomCallArrayAttribute::U64(values) => {
-                    mlir_context.dense_u64_elements_attribute(unsigned_tensor_type(64, values.len())?, values)?.as_ref()
-                }
-                CustomCallArrayAttribute::F32(values) => mlir_context.dense_f32_array_attribute(values)?.as_ref(),
-                CustomCallArrayAttribute::F64(values) => mlir_context.dense_f64_array_attribute(values)?.as_ref(),
-            },
-            CustomCallAttribute::Dictionary(attributes) => mlir_context
-                .dictionary_attribute(&lower_custom_call_attributes(attributes, mlir_context, location)?)
-                .as_ref(),
-        })
-    }
+            CustomCallArrayAttribute::F32(values) => mlir_context.dense_f32_array_attribute(values)?.as_ref(),
+            CustomCallArrayAttribute::F64(values) => mlir_context.dense_f64_array_attribute(values)?.as_ref(),
+        },
+        CustomCallAttribute::Dictionary(attributes) => mlir_context
+            .dictionary_attribute(&lower_custom_call_attributes(attributes, mlir_context, location)?)
+            .as_ref(),
+    })
 }
 
 #[cfg(test)]

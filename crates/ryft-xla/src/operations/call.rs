@@ -51,7 +51,6 @@ use crate::lowering::programs::{
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::operations::control_flow::lowered_effect_classes;
-use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::operations::{Operation, cached_unread_lifted_captures};
 use crate::{
@@ -810,7 +809,7 @@ impl LowerableOperation for CallOperation<Type> {
                 .zip(input_types.iter().zip(callee_input_types.iter()))
                 .map(|(&value, (r#type, declared))| match r#type == declared {
                     true => Ok(value),
-                    false => r#type.lower_cast_shape(value, declared, &mut block, mlir_context, location),
+                    false => r#type.lower_cast(value, declared, &mut block, mlir_context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             // Pure callees can share a private function. Effectful callees inline and thread the caller's tokens.
@@ -838,7 +837,7 @@ impl LowerableOperation for CallOperation<Type> {
                 .zip(callee.output_types().iter().zip(output_types))
                 .map(|(value, (declared, r#type))| match declared == r#type {
                     true => Ok(value),
-                    false => declared.lower_cast_shape(value, r#type, &mut block, mlir_context, location),
+                    false => declared.lower_cast(value, r#type, &mut block, mlir_context, location),
                 })
                 .collect::<Result<Vec<_>, Error>>()?
         };

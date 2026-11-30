@@ -534,7 +534,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, BatchAxis, Device, DeviceMesh, Dimension, Layout, LogicalMesh, MeshAxis, MeshAxisType,
-        Placeholder, Print, Shape, Sharding, ShardingDimension, TiledLayout, batch,
+        Placeholder, Print, Shape, ShardMapOptions, Sharding, ShardingDimension, TiledLayout, batch,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
     #[cfg(feature = "cuda-13")]
@@ -543,13 +543,14 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     use crate::Platform;
-    use crate::lowering::tests::{ProgramBuilder, unproject_plain_program};
+    use crate::lowering::tests::{ProgramBuilder, shard_map_module, test_sharding, unproject_plain_program};
+    use crate::operations::tests::execute_inputs_on_cpu_devices;
     use crate::sessions::tests::{domain_mesh, f64_vector, read_first_shard};
     use crate::tests::{
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions,
+        Array, ArrayConstant, ArrayTracer, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions,
         RuntimeError, Session, compile, stage,
     };
 
@@ -938,6 +939,36 @@ mod tests {
                     assert_eq!(output.copy_to_host()?.elements::<f64>()?, values, "{sharding} {effect_class}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_print_operation_lower_executes_once_per_shard_of_partially_manual_regions() -> Result<(), Error> {
+        // The body of a map over `x` alone runs once for each shard along `x`, and each run spans the devices along
+        // the auto axis `y`, so a print in the body runs once for each of the two shards, on their first devices.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
+        let sharding = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], Vec::new());
+        ensure_print_handler_registered(cpu_client(4))?;
+        for effect_class in [EffectClass::DeviceOrderedIo, EffectClass::UnorderedIo] {
+            let module = shard_map_module::<_, ArrayType, ArrayType>(
+                move |_, x: ArrayTracer| x.print_with_effect_class("shard", effect_class),
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                sharding.clone(),
+                sharding.clone(),
+                ShardMapOptions::new(),
+            )?;
+            let (outputs, mut lines) = with_captured_prints(|| {
+                execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[1.0, 2.0], &[3.0, 4.0], &[3.0, 4.0]])])
+            });
+            // The shards along `x` run independently, so their lines have no order.
+            lines.sort();
+            assert_eq!(lines, vec!["shard: [1.0, 2.0]", "shard: [3.0, 4.0]"], "{effect_class}");
+            assert_eq!(outputs, vec![vec![1.0, 2.0], vec![1.0, 2.0], vec![3.0, 4.0], vec![3.0, 4.0]], "{effect_class}");
         }
         Ok(())
     }

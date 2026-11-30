@@ -2672,9 +2672,9 @@ mod tests {
     use crate::{ExecutionError, FromPjrt, PlaceInput, Placeable, PlacementOptions};
 
     #[cfg(feature = "cuda-13")]
-    use crate::distributed::tests::{read_addressable_f32s, run_as_cuda_rank, run_cuda_rank_pair};
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     #[cfg(feature = "cuda-13")]
-    use crate::tests::cuda_client;
+    use crate::tests::{cuda_client, read_addressable_f32s};
 
     use super::*;
 

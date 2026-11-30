@@ -2224,7 +2224,9 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use crate::arrays::tests::{cuda_rank_session, explicit_mesh};
     #[cfg(feature = "cuda-13")]
-    use crate::distributed::tests::{read_addressable_f32s, run_as_cuda_rank, run_cuda_rank_pair};
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
+    #[cfg(feature = "cuda-13")]
+    use crate::tests::read_addressable_f32s;
 
     use super::*;
 

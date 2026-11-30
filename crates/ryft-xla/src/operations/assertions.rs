@@ -22,11 +22,11 @@ use ryft_pjrt::{Client, Error as PjrtError};
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::manipulation::conversions::TypeCastLoweringExtension;
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
     Error, ExecutionError, LowerableOperation, LoweringContext, LoweringError, ProgramLoweringOperation,
-    RuntimeExtension, RuntimeProvider, RuntimeRequirement, Type, ValueRefExtension, lower_index_constant,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, Type, TypeLoweringExtension, ValueRefExtension,
+    lower_index_constant,
 };
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -861,7 +861,7 @@ fn output_extent_checks<'o>(
 }
 
 /// Lowers a [`GuardOperation`] instruction by emitting its check with [`lower_guard`], making every output depend on
-/// the check, and converting each input's shape with [`TypeCastLoweringExtension::lower_cast_shape`]. The conversions
+/// the check, and converting each input's shape with [`TypeLoweringExtension::lower_cast`]. The conversions
 /// only re-describe values that the check has related, including outputs that narrow some axes and give others a
 /// [retained](GuardOperation::retained_identities) identity. Guards preserve their inputs' layout and sharding.
 fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -896,7 +896,7 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         .zip(input_types)
         .zip(output_types)
         .map(|((&value, input_type), output_type)| {
-            input_type.lower_cast_shape(
+            input_type.lower_cast(
                 value,
                 output_type,
                 &mut lowering_context.block(),

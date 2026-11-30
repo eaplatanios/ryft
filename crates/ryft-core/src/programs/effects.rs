@@ -33,9 +33,10 @@ pub enum EffectClass {
     /// no promised relative order. Operations with this effect must not be folded away or get eliminated. Every device
     /// participating in a multi-device execution runs its own copy of the effect and preserves program order among the
     /// ordered I/O effects it executes, so this class is the one to declare for effects that tolerate replicated
-    /// per-device execution (e.g., inside the body of a [`ShardMapOperation`](crate::ShardMapOperation)). Outside of
-    /// such a body, where a value is one logical array that a backend may split across devices, a backend may instead
-    /// run the effect once for the whole value (e.g., on the first device of the mesh).
+    /// per-device execution (e.g., inside the body of a [`ShardMapOperation`](crate::ShardMapOperation)). Where a value
+    /// is one logical array that a backend may split across devices (i.e., outside of such a body, and inside of one
+    /// along the mesh axes that it does not bind), a backend may instead run the effect once for the whole value (e.g.,
+    /// on the first of the devices that the value spans).
     DeviceOrderedIo,
 
     /// Observable input/output (e.g., printing) [`EffectClass`] whose execution order relative to independent
@@ -45,7 +46,7 @@ pub enum EffectClass {
     /// that precedes it in program order, which only ordered effects are guaranteed to follow. As with
     /// [`DeviceOrderedIo`](Self::DeviceOrderedIo), every device participating in a multi-device execution
     /// runs its own copy of the effect, and those per-device occurrences must not be eliminated either,
-    /// with the same exception for effects outside of the bodies of shard maps.
+    /// with the same exception for values that span several devices.
     UnorderedIo,
 
     /// Observable access to mutable state whose execution order relative to other [`OrderedState`](Self::OrderedState)
