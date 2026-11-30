@@ -1,7 +1,7 @@
 //! Lowering of [`WhileOperation`] to [StableHLO `while`](https://openxla.org/stablehlo/spec#while).
 //!
-//! A while loop lowers only from the [`Type`] operation family, which stores its condition and body regions. The
-//! homogeneous [`ArrayType`] payload carries no regions and is rejected. The loop state of the lowered
+//! A while loop lowers only from the [`Type`] operation family, which stores its condition and body regions.
+//! The homogeneous [`ArrayType`] payload carries no regions and is rejected. The loop state of the lowered
 //! `stablehlo.while` is `[counter?, states..., predicate?, tokens...]`, which holds an `i64` iteration counter when the
 //! loop has an iteration bound, the loop states, the carried predicate when the loop threads its predicate through its
 //! state, and one token per ordered effect class that either region uses. The predicate is threaded for a batched
@@ -10,9 +10,10 @@
 //! bound is reached. A threaded predicate is evaluated once before the loop and once after each body run, while the
 //! pure condition of an unbounded loop with a scalar predicate is evaluated in the condition region directly. An entry
 //! guard checks the input relationships that the actual input types leave unproven before the loop, the outputs are
-//! normalized to the refined output types of the loop, and outputs whose types place them over explicit mesh axes are
-//! constrained to that placement. Reference state is discharged before lowering.
+//! normalized to the refined output types of the loop, and outputs whose types place them over explicit mesh axes
+//! are constrained to that placement. Reference state is discharged before lowering.
 
+use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, ComparisonDirection, DataType, EffectClasses, Operation, ProgramError, ReductionKind, TypedProgram,
     WhileOperation,
@@ -20,23 +21,21 @@ use ryft_core::{
 use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{Block, Operation as MlirOperation, Region, Type as MlirType, Value as MlirValue, ValueRef};
 
-use crate::lowering::effects::EffectTokens;
+use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::lowering::types::{ArrayTypeLoweringExtension, PhysicalStoragePadding, TypeLoweringExtension};
+use crate::lowering::types::lower_to_dynamic_shape;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::control_flow::{
-    ControlFlowRegionLoweringExtension, append_loop_effect_tokens, lower_explicit_sharding_constraints,
-    lower_refined_region_input, lower_refined_region_outputs, lower_region_guard, lowered_effect_classes,
-    set_threaded_effect_tokens, threaded_effect_token_values, validate_unthreaded_effect_tokens,
+    append_loop_effect_tokens, lower_control_flow_region, lower_explicit_sharding_constraints,
+    lower_refined_region_outputs, lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
+    threaded_effect_token_values, validate_unthreaded_effect_tokens,
 };
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
-    ArrayTypeExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type, ValueRefExtension,
-    lower_i64_vector, lower_index_constant,
+    ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
+    ProgramLoweringOperation, Type, TypeLoweringExtension, ValueRefExtension, lower_i64_vector, lower_index_constant,
 };
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for WhileOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -85,17 +84,19 @@ impl LowerableOperation for WhileOperation<Type> {
         // report it.
         context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
         self.validate_region_count(context.regions().len())?;
+
         let (mlir_context, location) = (context.mlir_context(), context.location());
         let block = &mut context.block();
         let regions = context.replace_regions(Vec::new());
         let (condition, body) = (&regions[0], &regions[1]);
         let state_types = body.input_types();
         let state_count = state_types.len();
-        for actual in [input_values.len(), input_types.len()] {
-            if actual != state_count {
-                return Err(ProgramError::InvalidInputCount { expected: state_count, actual }.into());
-            }
-        }
+        check_count!("input", input_values, state_count, ProgramError);
+        check_count!("input", input_types, state_count, ProgramError);
+        check_count!("output", body.output_types(), state_count, ProgramError);
+
+        let condition_output_types = condition.output_types();
+        check_count!("output", condition_output_types, 1, ProgramError);
 
         // The condition and the body share the loop state's declared types. Guarding the initial entry before the loop
         // checks what eager entry validation checks, because later iterations enter with the body's own typed outputs.
@@ -109,16 +110,18 @@ impl LowerableOperation for WhileOperation<Type> {
             mlir_context,
             location,
         )?;
+
         // Inputs only need to refine the state types, so each one is converted to the lowered type of its state first.
         let input_values = input_values
             .iter()
             .zip(input_types)
             .zip(state_types.iter())
             .map(|((value, input_type), state_type)| {
-                lower_refined_region_input(*value, input_type, state_type, block, mlir_context, location)
+                lower_to_dynamic_shape(*value, input_type, state_type, block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let input_values = input_values.as_slice();
+
         // A batched (i.e., non-scalar) predicate lowers with the masked semantics owned by this primitive, mirroring
         // JAX's `_while_lowering`. Rather than re-evaluating the condition in both regions, the predicate of each batch
         // item is threaded through the loop state as one extra carried value, as in JAX's `(pred, ..., carry)` layout.
@@ -127,11 +130,11 @@ impl LowerableOperation for WhileOperation<Type> {
         // predicate of the incoming state, then recomputes the predicate on the updated state for the next iteration.
         // The condition is therefore evaluated exactly once per iteration, plus once before the loop to seed the
         // initial predicate, and never twice. A loop with a batched predicate is always pure, because the while
-        // signature validation rejects its effects, which cannot be masked for finished batch items. Predicate
-        // threading and token threading therefore never coexist.
-        let condition_output_types = condition.output_types();
+        // signature validation rejects its effects, which cannot be masked for finished batch items. The only
+        // tokens that such a loop threads are those of the assertions that lowering synthesizes.
         let predicate_type = <&ArrayType>::try_from(&condition_output_types[0]).map_err(ProgramError::from)?.clone();
         let batched_predicate = predicate_type.rank() > 0;
+
         // The condition region of a StableHLO `while` can return only the continuation predicate, not updated effect
         // tokens. Therefore, an effectful scalar condition is evaluated before the loop and after each body execution,
         // with its predicate carried through the loop state. This runs the condition effects exactly once per
@@ -139,21 +142,25 @@ impl LowerableOperation for WhileOperation<Type> {
         // the same way for masking.
         let condition_effects = lowered_effect_classes(condition)?;
         let iteration_bound = self.iteration_bound();
+
         // Bounded loops also thread pure predicates so reaching the bound skips the condition computation entirely,
         // including any nested pure loop that would otherwise diverge on the final state.
         let threaded_predicate = batched_predicate || !condition_effects.is_empty() || iteration_bound.is_some();
         let predicate_dimensions = (0..predicate_type.rank()).collect::<Vec<_>>();
         let predicate_offset = if threaded_predicate { 1 } else { 0 };
+
         // A semantic iteration bound is enforced by threading an internal `i64` iteration counter through the
         // `stablehlo.while` state as element 0, which starts at zero and is incremented once per body run, and by
         // conjoining `counter < bound` into the lowered condition. The counter is internal extra state, so the
-        // operation's outputs remain exactly the original state elements. Unbounded loops emit no counter machinery at
-        // all.
+        // operation's outputs remain exactly the original state elements. Unbounded loops emit no counter
+        // machinery at all.
         let counter_offset = if iteration_bound.is_some() { 1 } else { 0 };
+
         // Carry one trailing token for each ordered class used by either nested program. Each class advances
         // independently through the body, and a body that is pure for one active class returns that class's entry
         // token unchanged.
         let threaded_effects = condition_effects.union(lowered_effect_classes(body)?);
+
         // The loop state is laid out as `[counter?, states..., predicate?, tokens...]`, with one token per threaded
         // ordered effect class.
         let predicate_index = counter_offset + state_count;
@@ -192,245 +199,255 @@ impl LowerableOperation for WhileOperation<Type> {
             location,
         )?;
         let block_arguments = lowered_state_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>();
+        let token_count = threaded_effects.threaded_token_classes().count();
 
         let mut condition_region = mlir_context.region();
         let condition_block = mlir_context.block(block_arguments.as_slice());
-        {
-            let mut condition_block_ref = condition_block.as_ref();
-            // A threaded predicate is read from the loop state. Batched predicates are reduced with Boolean `or`, so
-            // the loop continues while any batch item remains active. Effectful scalar predicates are already scalar.
-            // Pure unbounded scalar predicates retain the smaller representation and are evaluated directly in this
-            // region.
-            let loop_predicate = if threaded_predicate {
-                let carried_predicate = condition_block_ref.argument(predicate_index).unwrap().as_ref();
-                if batched_predicate {
-                    ReductionKind::Any.lower(
-                        predicate_dimensions.as_slice(),
-                        carried_predicate,
-                        &ArrayType::scalar(DataType::Boolean),
-                        FloatExtremumForm::TotalOrder,
-                        &mut condition_block_ref,
-                        mlir_context,
-                        location,
-                    )?
-                } else {
-                    carried_predicate
-                }
+        let mut condition_block_ref = condition_block.as_ref();
+
+        // A threaded predicate is read from the loop state. Batched predicates are reduced with Boolean `or`, so
+        // the loop continues while any batch item remains active. Effectful scalar predicates are already scalar.
+        // Pure unbounded scalar predicates retain the smaller representation and are evaluated directly in this
+        // region.
+        let loop_predicate = if threaded_predicate {
+            let carried_predicate = condition_block_ref.argument(predicate_index)?.as_ref();
+            if batched_predicate {
+                ReductionKind::Any.lower(
+                    predicate_dimensions.as_slice(),
+                    carried_predicate,
+                    &ArrayType::scalar(DataType::Boolean),
+                    FloatExtremumForm::TotalOrder,
+                    &mut condition_block_ref,
+                    mlir_context,
+                    location,
+                )?
             } else {
-                let condition_inputs = (counter_offset..counter_offset + state_count)
-                    .map(|index| condition_block_ref.argument(index).unwrap().as_ref())
-                    .collect::<Vec<_>>();
-                let mut condition_effect_tokens = EffectTokens::default();
-                set_threaded_effect_tokens(&mut condition_effect_tokens, threaded_effects, |offset| {
-                    condition_block_ref.argument(token_start_index + offset).unwrap().as_ref()
-                });
-                let entry_effect_tokens = condition_effect_tokens;
-                let mut condition_context =
-                    context.with_block(condition_block_ref).with_effect_tokens(condition_effect_tokens);
-                let condition_outputs = condition.lower_inline(&mut condition_context, condition_inputs.as_slice())?;
-                let condition_effect_tokens = *condition_context.effect_tokens();
-                // The condition region of a `stablehlo.while` returns only the predicate, so it threads no token.
-                validate_unthreaded_effect_tokens(entry_effect_tokens, condition_effect_tokens, EffectClasses::NONE)?;
-                condition_outputs[0]
-            };
-            let predicate = match iteration_bound {
-                Some(bound) => {
-                    let counter = condition_block_ref.argument(0).unwrap().as_ref();
-                    let bound_constant = lower_index_constant(bound, &mut condition_block_ref, location)?;
-                    let counter_predicate = ComparisonDirection::LessThan.lower_comparison(
-                        counter,
-                        bound_constant,
-                        &mut condition_block_ref,
-                        location,
-                    )?;
-                    let fused = condition_block_ref.append_operation(stable_hlo::and(
-                        loop_predicate,
-                        counter_predicate,
-                        location,
-                    )?)?;
-                    fused.result(0).unwrap().as_ref()
-                }
-                None => loop_predicate,
-            };
-            condition_block_ref.append_operation(stable_hlo::r#return(&[predicate], location)?)?;
-        }
+                carried_predicate
+            }
+        } else {
+            let condition_inputs = (counter_offset..counter_offset + state_count)
+                .map(|index| Ok(condition_block_ref.argument(index)?.as_ref()))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let tokens = (token_start_index..token_start_index + token_count)
+                .map(|index| Ok(condition_block_ref.argument(index)?.as_ref()))
+                .collect::<Result<Vec<_>, Error>>()?;
+            let mut condition_effect_tokens = EffectTokens::default();
+            set_threaded_effect_tokens(&mut condition_effect_tokens, threaded_effects, |offset| tokens[offset]);
+            let entry_effect_tokens = condition_effect_tokens;
+            let mut condition_context =
+                context.with_block(condition_block_ref).with_effect_tokens(condition_effect_tokens);
+            let condition_outputs = condition.lower_inline(&mut condition_context, condition_inputs.as_slice())?;
+            let condition_effect_tokens = *condition_context.effect_tokens();
+            // The condition region of a `stablehlo.while` returns only the predicate, so it threads no token.
+            validate_unthreaded_effect_tokens(entry_effect_tokens, condition_effect_tokens, EffectClasses::NONE)?;
+            condition_outputs[0]
+        };
+
+        let predicate = match iteration_bound {
+            Some(bound) => {
+                let counter = condition_block_ref.argument(0)?.as_ref();
+                let bound_constant = lower_index_constant(bound, &mut condition_block_ref, location)?;
+                let counter_predicate = ComparisonDirection::LessThan.lower_comparison(
+                    counter,
+                    bound_constant,
+                    &mut condition_block_ref,
+                    location,
+                )?;
+                let fused = condition_block_ref.append_operation(stable_hlo::and(
+                    loop_predicate,
+                    counter_predicate,
+                    location,
+                )?)?;
+                fused.result(0)?.as_ref()
+            }
+            None => loop_predicate,
+        };
+
+        condition_block_ref.append_operation(stable_hlo::r#return(&[predicate], location)?)?;
         condition_region.append_block(condition_block)?;
 
         let mut body_region = mlir_context.region();
         let body_block = mlir_context.block(block_arguments.as_slice());
-        {
-            let mut body_block_ref = body_block.as_ref();
-            let body_inputs = (counter_offset..counter_offset + state_count)
-                .map(|index| body_block_ref.argument(index).unwrap().as_ref())
-                .collect::<Vec<_>>();
-            let mut body_effect_tokens = EffectTokens::default();
-            set_threaded_effect_tokens(&mut body_effect_tokens, threaded_effects, |offset| {
-                body_block_ref.argument(token_start_index + offset).unwrap().as_ref()
-            });
-            let entry_effect_tokens = body_effect_tokens;
-            let mut body_context = context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
-            let body_outputs = body.lower_inline(&mut body_context, body_inputs.as_slice())?;
-            body_effect_tokens = *body_context.effect_tokens();
-            // For a batched predicate, mask each carry update under the carried predicate of the incoming state, so
-            // finished batch items freeze. A scalar loop uses the body outputs directly.
-            let next_state_values = if batched_predicate {
-                let carried_predicate = body_block_ref.argument(predicate_index).unwrap().as_ref();
-                body_outputs
-                    .into_iter()
-                    .zip(body_inputs.iter())
-                    .zip(state_types.iter())
-                    .map(|((candidate, carried), state_type)| {
-                        // A first-class dimension carry is loop invariant under a batched predicate, which is the
-                        // contract that `WhileType` documents, so masking it is the identity and the body's candidate
-                        // output is threaded on directly. This matches eager interpretation, whose `select` returns
-                        // equal dimension carries unchanged.
-                        if matches!(state_type, Type::Dimension(_)) {
-                            return Ok(candidate);
-                        }
-                        let state_type = <&ArrayType>::try_from(state_type).map_err(ProgramError::from)?;
-                        // The predicate broadcasts to each state element's shape along its leading axes, and a state
-                        // element already shaped like the predicate reuses it directly.
-                        let element_mask = if state_type.shape() == predicate_type.shape() {
-                            carried_predicate
-                        } else {
-                            let mask_type = ArrayType::new(DataType::Boolean, state_type.shape().clone());
-                            if state_type.static_shape().is_some() {
-                                let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
-                                    carried_predicate,
-                                    mask_type.lower(mlir_context, location)?,
-                                    predicate_dimensions.as_slice(),
-                                    location,
-                                )?)?;
-                                broadcast.result(0).unwrap().as_ref()
-                            } else if let Ok(physical_type) = mask_type.physical_bound_type() {
-                                // Broadcast bounded storage, then restore every logical extent from the carry. A
-                                // predicate cannot supply the dynamic sizes of trailing state axes, and native bounded
-                                // broadcast results admit at most one dynamic axis.
-                                let predicate = predicate_type.lower_padded_physical_storage(
-                                    carried_predicate,
-                                    PhysicalStoragePadding::Constant(0.0),
-                                    &mut body_block_ref,
-                                    mlir_context,
-                                    location,
-                                )?;
-                                let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
-                                    predicate,
-                                    physical_type.lower(mlir_context, location)?,
-                                    predicate_dimensions.as_slice(),
-                                    location,
-                                )?)?;
-                                let sources = (0..state_type.rank()).map(|axis| (*carried, axis)).collect::<Vec<_>>();
-                                mask_type.restore_dynamic_dimensions(
-                                    broadcast.result(0).unwrap().as_ref(),
-                                    &sources,
-                                    &mut body_block_ref,
-                                    mlir_context,
-                                    location,
-                                )?
-                            } else {
-                                let extents = (0..state_type.rank())
-                                    .map(|axis| carried.widen_dimension_to_i64(axis, &mut body_block_ref, location))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                let shape = lower_i64_vector(&extents, &mut body_block_ref, location)?;
-                                let broadcast = body_block_ref.append_operation(stable_hlo::dynamic_broadcast(
-                                    carried_predicate,
-                                    shape,
-                                    predicate_dimensions.as_slice(),
-                                    None,
-                                    None,
-                                    location,
-                                )?)?;
-                                let result = broadcast.result(0).unwrap().as_ref();
-                                let expected_type = mask_type.lower(mlir_context, location)?;
-                                if result.r#type()? == expected_type.as_ref() {
-                                    result
-                                } else {
-                                    body_block_ref
-                                        .append_operation(tensor::cast(result, expected_type, location)?)?
-                                        .result(0)
-                                        .unwrap()
-                                        .as_ref()
-                                }
-                            }
-                        };
-                        let select = body_block_ref.append_operation(stable_hlo::select(
-                            element_mask,
-                            candidate,
-                            *carried,
-                            location,
-                        )?)?;
-                        Ok(select.result(0).unwrap().as_ref())
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?
-            } else {
-                body_outputs
-            };
-            let next_counter = if iteration_bound.is_some() {
-                let counter = body_block_ref.argument(0).unwrap().as_ref();
-                let one = lower_index_constant(1, &mut body_block_ref, location)?;
-                let next_counter = body_block_ref.append_operation(stable_hlo::add(counter, one, location)?)?;
-                Some(next_counter.result(0).unwrap().as_ref())
-            } else {
-                None
-            };
-            // Recompute a threaded predicate after the body. At the semantic bound, the condition must not run again,
-            // because eager interpretation checks the bound before evaluating it. An extra evaluation could cause
-            // observable effects or diverge even when the condition is pure.
-            // The guarded branch returns the predicate and every active token, forwarding the incoming tokens unchanged
-            // when the bound is reached. The carried predicate is immaterial then because the counter ends the loop.
-            let next_predicate = if threaded_predicate {
-                if let Some(bound) = iteration_bound {
-                    let bound_constant = lower_index_constant(bound, &mut body_block_ref, location)?;
-                    let evaluate_condition = ComparisonDirection::LessThan.lower_comparison(
-                        next_counter.unwrap(),
-                        bound_constant,
-                        &mut body_block_ref,
-                        location,
-                    )?;
-                    let condition_region = condition.lower_control_flow_region(
-                        &body_context,
-                        next_state_values.as_slice(),
-                        &condition_output_types,
-                        body_effect_tokens,
-                        threaded_effects,
-                    )?;
-                    let mut finished_region = mlir_context.region();
-                    let finished_block = mlir_context.block_with_no_arguments();
-                    {
-                        let mut finished_block_ref = finished_block.as_ref();
-                        let mut finished_outputs = vec![body_block_ref.argument(predicate_index).unwrap().as_ref()];
-                        finished_outputs.extend(threaded_effect_token_values(body_effect_tokens, threaded_effects));
-                        finished_block_ref
-                            .append_operation(stable_hlo::r#return(finished_outputs.as_slice(), location)?)?;
+        let mut body_block_ref = body_block.as_ref();
+        let body_inputs = (counter_offset..counter_offset + state_count)
+            .map(|index| Ok(body_block_ref.argument(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tokens = (token_start_index..token_start_index + token_count)
+            .map(|index| Ok(body_block_ref.argument(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let mut body_effect_tokens = EffectTokens::default();
+        set_threaded_effect_tokens(&mut body_effect_tokens, threaded_effects, |offset| tokens[offset]);
+        let entry_effect_tokens = body_effect_tokens;
+        let mut body_context = context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
+        let body_outputs = body.lower_inline(&mut body_context, body_inputs.as_slice())?;
+        body_effect_tokens = *body_context.effect_tokens();
+
+        // For a batched predicate, mask each carry update under the carried predicate of the incoming state,
+        // so finished batch items freeze. A scalar loop uses the body outputs directly.
+        let next_state_values = if batched_predicate {
+            let carried_predicate = body_block_ref.argument(predicate_index)?.as_ref();
+            body_outputs
+                .into_iter()
+                .zip(body_inputs.iter())
+                .zip(state_types.iter())
+                .map(|((candidate, carried), state_type)| {
+                    // A first-class dimension carry is loop invariant under a batched predicate, which is the contract
+                    // that `WhileType` documents, so masking it is the identity and the body's candidate output is
+                    // threaded on directly. This matches eager interpretation, whose `select` returns equal dimension
+                    // carries unchanged.
+                    if matches!(state_type, Type::Dimension(_)) {
+                        return Ok(candidate);
                     }
-                    finished_region.append_block(finished_block)?;
-                    let guarded_condition = body_block_ref.append_operation(stable_hlo::r#if(
-                        evaluate_condition,
-                        condition_region,
-                        finished_region,
+
+                    let state_type = <&ArrayType>::try_from(state_type).map_err(ProgramError::from)?;
+
+                    // The predicate broadcasts to each state element's shape along its leading axes, and a state
+                    // element already shaped like the predicate reuses it directly.
+                    let element_mask = if state_type.shape() == predicate_type.shape() {
+                        carried_predicate
+                    } else {
+                        let mask_type = ArrayType::new(DataType::Boolean, state_type.shape().clone());
+                        if state_type.static_shape().is_some() {
+                            let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
+                                carried_predicate,
+                                mask_type.lower(mlir_context, location)?,
+                                predicate_dimensions.as_slice(),
+                                location,
+                            )?)?;
+                            broadcast.result(0)?.as_ref()
+                        } else if let Ok(physical_type) = mask_type.physical_bound_type() {
+                            // Broadcast bounded storage, then restore every logical extent from the carry. A predicate
+                            // cannot supply the dynamic sizes of trailing state axes, and native bounded broadcast
+                            // results admit at most one dynamic axis.
+                            let predicate = predicate_type.lower_padded_physical_storage(
+                                carried_predicate,
+                                PhysicalStoragePadding::Constant(0.0),
+                                &mut body_block_ref,
+                                mlir_context,
+                                location,
+                            )?;
+                            let broadcast = body_block_ref.append_operation(stable_hlo::broadcast(
+                                predicate,
+                                physical_type.lower(mlir_context, location)?,
+                                predicate_dimensions.as_slice(),
+                                location,
+                            )?)?;
+                            let sources = (0..state_type.rank()).map(|axis| (*carried, axis)).collect::<Vec<_>>();
+                            mask_type.restore_dynamic_dimensions(
+                                broadcast.result(0)?.as_ref(),
+                                &sources,
+                                &mut body_block_ref,
+                                mlir_context,
+                                location,
+                            )?
+                        } else {
+                            let extents = (0..state_type.rank())
+                                .map(|axis| carried.widen_dimension_to_i64(axis, &mut body_block_ref, location))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let shape = lower_i64_vector(&extents, &mut body_block_ref, location)?;
+                            let broadcast = body_block_ref.append_operation(stable_hlo::dynamic_broadcast(
+                                carried_predicate,
+                                shape,
+                                predicate_dimensions.as_slice(),
+                                None,
+                                None,
+                                location,
+                            )?)?;
+                            let result = broadcast.result(0)?.as_ref();
+                            let expected_type = mask_type.lower(mlir_context, location)?;
+                            if result.r#type()? == expected_type.as_ref() {
+                                result
+                            } else {
+                                body_block_ref
+                                    .append_operation(tensor::cast(result, expected_type, location)?)?
+                                    .result(0)?
+                                    .as_ref()
+                            }
+                        }
+                    };
+
+                    let select = body_block_ref.append_operation(stable_hlo::select(
+                        element_mask,
+                        candidate,
+                        *carried,
                         location,
                     )?)?;
-                    set_threaded_effect_tokens(&mut body_effect_tokens, threaded_effects, |offset| {
-                        guarded_condition.result(1 + offset).unwrap().as_ref()
-                    });
-                    Some(guarded_condition.result(0).unwrap().as_ref())
-                } else {
-                    *body_context.effect_tokens_mut() = body_effect_tokens;
-                    let next_predicate = condition.lower_inline(&mut body_context, next_state_values.as_slice())?;
-                    body_effect_tokens = *body_context.effect_tokens();
-                    Some(next_predicate[0])
-                }
+
+                    Ok(select.result(0)?.as_ref())
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        } else {
+            body_outputs
+        };
+
+        let next_counter = if iteration_bound.is_some() {
+            let counter = body_block_ref.argument(0)?.as_ref();
+            let one = lower_index_constant(1, &mut body_block_ref, location)?;
+            let next_counter = body_block_ref.append_operation(stable_hlo::add(counter, one, location)?)?;
+            Some(next_counter.result(0)?.as_ref())
+        } else {
+            None
+        };
+
+        // Recompute a threaded predicate after the body. At the semantic bound, the condition must not run again,
+        // because eager interpretation checks the bound before evaluating it. An extra evaluation could cause
+        // observable effects or diverge even when the condition is pure. The guarded branch returns the predicate and
+        // every active token, forwarding the incoming tokens unchanged when the bound is reached. The carried predicate
+        // is immaterial then because the counter ends the loop.
+        let next_predicate = if threaded_predicate {
+            if let (Some(bound), Some(next_counter)) = (iteration_bound, next_counter) {
+                let bound_constant = lower_index_constant(bound, &mut body_block_ref, location)?;
+                let evaluate_condition = ComparisonDirection::LessThan.lower_comparison(
+                    next_counter,
+                    bound_constant,
+                    &mut body_block_ref,
+                    location,
+                )?;
+                let condition_region = lower_control_flow_region(
+                    condition,
+                    &body_context,
+                    next_state_values.as_slice(),
+                    &condition_output_types,
+                    body_effect_tokens,
+                    threaded_effects,
+                )?;
+                let mut finished_region = mlir_context.region();
+                let finished_block = mlir_context.block_with_no_arguments();
+                let mut finished_outputs = vec![body_block_ref.argument(predicate_index)?.as_ref()];
+                finished_outputs.extend(threaded_effect_token_values(body_effect_tokens, threaded_effects));
+                finished_block
+                    .as_ref()
+                    .append_operation(stable_hlo::r#return(finished_outputs.as_slice(), location)?)?;
+                finished_region.append_block(finished_block)?;
+                let guarded_condition = body_block_ref.append_operation(stable_hlo::r#if(
+                    evaluate_condition,
+                    condition_region,
+                    finished_region,
+                    location,
+                )?)?;
+                let tokens = (1..1 + token_count)
+                    .map(|index| Ok(guarded_condition.result(index)?.as_ref()))
+                    .collect::<Result<Vec<_>, Error>>()?;
+                set_threaded_effect_tokens(&mut body_effect_tokens, threaded_effects, |offset| tokens[offset]);
+                Some(guarded_condition.result(0)?.as_ref())
             } else {
-                None
-            };
-            validate_unthreaded_effect_tokens(entry_effect_tokens, body_effect_tokens, threaded_effects)?;
-            let mut next_state = Vec::with_capacity(lowered_state_types.len());
-            next_state.extend(next_counter);
-            next_state.extend(next_state_values);
-            next_state.extend(next_predicate);
-            next_state.extend(threaded_effect_token_values(body_effect_tokens, threaded_effects));
-            body_block_ref.append_operation(stable_hlo::r#return(next_state.as_slice(), location)?)?;
-        }
+                *body_context.effect_tokens_mut() = body_effect_tokens;
+                let next_predicate = condition.lower_inline(&mut body_context, next_state_values.as_slice())?;
+                body_effect_tokens = *body_context.effect_tokens();
+                Some(next_predicate[0])
+            }
+        } else {
+            None
+        };
+
+        validate_unthreaded_effect_tokens(entry_effect_tokens, body_effect_tokens, threaded_effects)?;
+
+        let mut next_state = Vec::with_capacity(lowered_state_types.len());
+        next_state.extend(next_counter);
+        next_state.extend(next_state_values);
+        next_state.extend(next_predicate);
+        next_state.extend(threaded_effect_token_values(body_effect_tokens, threaded_effects));
+        body_block_ref.append_operation(stable_hlo::r#return(next_state.as_slice(), location)?)?;
         body_region.append_block(body_block)?;
 
         let operation = block.append_operation(stable_hlo::r#while(
@@ -439,11 +456,16 @@ impl LowerableOperation for WhileOperation<Type> {
             body_region,
             location,
         )?)?;
-        set_threaded_effect_tokens(context.effect_tokens_mut(), threaded_effects, |offset| {
-            operation.result(token_start_index + offset).unwrap().as_ref()
-        });
-        let results =
-            (0..state_count).map(|index| operation.result(counter_offset + index).unwrap().as_ref()).collect();
+
+        let tokens = (token_start_index..token_start_index + token_count)
+            .map(|index| Ok(operation.result(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        set_threaded_effect_tokens(context.effect_tokens_mut(), threaded_effects, |offset| tokens[offset]);
+
+        let results = (counter_offset..counter_offset + state_count)
+            .map(|index| Ok(operation.result(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
         let results = lower_refined_region_outputs(results, &state_types, output_types, block, mlir_context, location)?;
         lower_explicit_sharding_constraints(context, results, output_types, block, location)
     }
@@ -453,6 +475,7 @@ impl LowerableOperation for WhileOperation<Type> {
 mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, AddOperation, AssertOperation, BatchAxis, Compare, CompareOperation, Dimension, DimensionBounds,
         DimensionSizeOperation, DimensionType, DimensionVariable, DynamicBroadcastOperation, Error as CoreError,
@@ -477,7 +500,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_while_operation_lower() {
+    fn test_while_operation_lower() -> Result<(), Error> {
         // An unbounded loop with a pure scalar condition evaluates its condition in the condition region and threads
         // only its states through the loop.
         let state_type = ArrayType::scalar(DataType::Boolean);
@@ -485,18 +508,15 @@ mod tests {
         let condition_region = builder.import_program(unproject_plain_program(identity_branch(state_type.clone())));
         let body_region = builder.import_program(unproject_plain_program(identity_branch(state_type.clone())));
         let state = builder.add_input(state_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new()),
-                vec![condition_region, body_region],
-                vec![state],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            vec![state],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -513,17 +533,18 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_rejects_malformed_instructions() {
+    fn test_while_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
         let state_type = ArrayType::scalar(DataType::Boolean);
         let regions = vec![
             unproject_plain_program(identity_branch(state_type.clone())),
-            unproject_plain_program(identity_branch(state_type)),
+            unproject_plain_program(identity_branch(state_type.clone())),
         ];
 
         // The plain array family cannot carry the condition and body regions, so loops lower only from the array IR
@@ -555,7 +576,7 @@ mod tests {
 
         // It also needs one input per loop state.
         let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(regions);
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(regions.clone());
         assert!(matches!(
             WhileOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
             Err(Error::Core(core_error)) if matches!(
@@ -563,27 +584,58 @@ mod tests {
                 CoreError::Program(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
             ),
         ));
+
+        // The body returns one output per loop state, and the condition returns only the predicate.
+        let state_block = context.block(&[(state_type.lower(&context, location)?, location)]);
+        let state = state_block.as_ref().argument(0)?.as_ref();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(state_type.clone().into());
+        let two_outputs = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![input, input],
+            vec![Placeholder],
+            vec![Placeholder; 2],
+        )?;
+        for regions in [vec![regions[0].clone(), two_outputs.clone()], vec![two_outputs, regions[1].clone()]] {
+            let mut lowering_context =
+                LoweringContext::new(ProgramLoweringContext::new(), state_block.as_ref(), location)
+                    .with_regions(regions);
+            assert!(matches!(
+                WhileOperation::<Type>::new().lower(
+                    &mut lowering_context,
+                    &[state],
+                    &[state_type.clone().into()],
+                    &[state_type.clone().into()],
+                ),
+                Err(Error::Core(core_error)) if matches!(
+                    core_error.as_ref(),
+                    CoreError::Program(ProgramError::InvalidOutputCount { expected: 1, actual: 2 }),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_bounded() {
+    fn test_while_operation_lower_bounded() -> Result<(), Error> {
         // A semantic iteration bound threads an internal `i64` counter through the `stablehlo.while` state. The
         // condition region conjoins `counter < bound` into the original predicate via `stablehlo.compare` plus
         // `stablehlo.and`, and the body region increments the counter via `stablehlo.add`. The operation's outputs
         // remain the original state elements.
         let state_type = ArrayType::scalar(DataType::Boolean);
-        let while_operation = WhileOperation::new().with_iteration_bound(3).unwrap();
+        let while_operation = WhileOperation::new().with_iteration_bound(3)?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_program(unproject_plain_program(identity_branch(state_type.clone())));
         let body_region = builder.import_program(unproject_plain_program(identity_branch(state_type.clone())));
         let state = builder.add_input(state_type.clone().into());
-        let output = builder
-            .add_instruction(Operation::While(while_operation), vec![condition_region, body_region], vec![state], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::While(while_operation),
+            vec![condition_region, body_region],
+            vec![state],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -614,11 +666,12 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_forwards_dimension_carries() {
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+    fn test_while_operation_lower_forwards_dimension_carries() -> Result<(), Error> {
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
         let extent_type = DimensionType::from(extent.clone());
         let dynamic_vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
         let scalar_type = ArrayType::scalar(DataType::F32);
@@ -626,24 +679,18 @@ mod tests {
         let condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let extent = builder.add_input(extent_type.clone().into());
-            let predicate = builder
-                .add_instruction(
-                    Operation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
-                    Vec::new(),
-                    vec![extent, extent],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let predicate = builder.add_instruction(
+                Operation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
+                Vec::new(),
+                vec![extent, extent],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])?
         };
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let extent = builder.add_input(extent_type.into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![extent], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![extent], vec![Placeholder], vec![Placeholder])?
         };
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -651,29 +698,30 @@ mod tests {
         let body_region = builder.import_region(body.entry_region_ref());
         let vector = builder.add_input(dynamic_vector_type.clone().into());
         let scalar = builder.add_input(scalar_type.clone().into());
-        let extent = builder
-            .add_instruction(
-                DimensionSizeOperation::new(&dynamic_vector_type, 0).unwrap(),
-                Vec::new(),
-                vec![vector],
-                None,
-            )
-            .unwrap()[0];
-        let carried_extent = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new()),
-                vec![condition_region, body_region],
-                vec![extent],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, carried_extent], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let extent = builder.add_instruction(
+            DimensionSizeOperation::new(&dynamic_vector_type, 0)?,
+            Vec::new(),
+            vec![vector],
+            None,
+        )?[0];
+        let carried_extent = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            vec![extent],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            DynamicBroadcastOperation::new(Vec::new()),
+            Vec::new(),
+            vec![scalar, carried_extent],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -703,10 +751,11 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_execution_converts_refined_static_state_inputs() {
+    fn test_while_operation_lower_execution_converts_refined_static_state_inputs() -> Result<(), Error> {
         // A loop input only needs to refine its state type, so a static `f64[3]` initial state feeds a loop state with
         // the bounded dynamic type `f64[rows]`. The static input is padded to the bound of the state type and given its
         // extent as its runtime size before it enters the loop. Because `rows` is loop invariant, the outputs take its
@@ -719,20 +768,19 @@ mod tests {
             builder.add_input(state_type.clone().into());
             builder.add_input(state_type.clone().into());
             let predicate = builder.add_constant(Constant::Boolean(true));
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])?
         };
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let first = builder.add_input(state_type.clone().into());
             let second = builder.add_input(state_type.clone().into());
-            let sum = builder
-                .add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![first, sum], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let sum =
+                builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![first, sum],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition = builder.import_region(condition.entry_region_ref());
@@ -741,19 +789,17 @@ mod tests {
         let static_input = builder.add_input(static_type.clone().into());
         let outputs = builder
             .add_instruction(
-                Operation::While(WhileOperation::new().with_iteration_bound(1).unwrap()),
+                Operation::While(WhileOperation::new().with_iteration_bound(1)?),
                 vec![condition, body],
                 vec![dynamic_input, static_input],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
-        assert_eq!(program.output_types(), vec![Type::Array(static_type.clone()), Type::Array(static_type.clone())],);
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
+        assert_eq!(program.output_types(), vec![Type::Array(static_type.clone()), Type::Array(static_type.clone())]);
 
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -813,8 +859,7 @@ mod tests {
                     MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3])
                 ],
                 &[3],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Array(vec![11.0, 22.0, 33.0], vec![3]),],
         );
         let error = execute_mixed_program(
@@ -827,10 +872,11 @@ mod tests {
         .to_string();
         // The runtime appends its own context to the assertion message.
         assert!(error.contains("input dimension `rows` must have one extent at the entry of `while`"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_execution_converts_partially_refined_state_inputs() {
+    fn test_while_operation_lower_execution_converts_partially_refined_state_inputs() -> Result<(), Error> {
         // The second state has the type `f64[rows, cols]` and is fed an `f64[rows, 3]` input, so only `cols` is refined
         // while `rows` stays dynamic. The input conversion keeps the runtime size of `rows` and gives `cols` its static
         // extent, and the outputs take the type `f64[rows, 3]`, so the results are sliced along `cols` while keeping
@@ -848,20 +894,19 @@ mod tests {
             builder.add_input(state_type.clone().into());
             builder.add_input(state_type.clone().into());
             let predicate = builder.add_constant(Constant::Boolean(true));
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])?
         };
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let first = builder.add_input(state_type.clone().into());
             let second = builder.add_input(state_type.clone().into());
-            let sum = builder
-                .add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![first, sum], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let sum =
+                builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![first, sum],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition = builder.import_region(condition.entry_region_ref());
@@ -870,16 +915,14 @@ mod tests {
         let refined_input = builder.add_input(input_type.into());
         let outputs = builder
             .add_instruction(
-                Operation::While(WhileOperation::new().with_iteration_bound(1).unwrap()),
+                Operation::While(WhileOperation::new().with_iteration_bound(1)?),
                 vec![condition, body],
                 vec![dynamic_input, refined_input],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         let first = [1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let second = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(
@@ -888,8 +931,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(first.to_vec(), vec![4, 4]), MixedValue::Array(second.to_vec(), vec![4, 3])],
                 &[2, 3, 2],
-            )
-            .unwrap(),
+            )?,
             vec![
                 MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]),
                 MixedValue::Array(vec![11.0, 22.0, 33.0, 44.0, 55.0, 66.0], vec![2, 3]),
@@ -897,10 +939,11 @@ mod tests {
                 MixedValue::Dimension(2),
             ],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_threads_effectful_conditions() {
+    fn test_while_operation_lower_threads_effectful_conditions() -> Result<(), Error> {
         // StableHLO condition regions cannot return tokens. The lowering therefore evaluates an effectful scalar
         // condition once before the loop and once after each body execution, carrying its predicate through the loop
         // state so assertions and prints remain on their independent enclosing effect chains.
@@ -908,32 +951,33 @@ mod tests {
         let condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let state = builder.add_input(state_type.clone().into());
-            builder
-                .add_instruction(AssertOperation::<Type>::new("condition must be true"), Vec::new(), vec![state], None)
-                .unwrap();
-            let predicate = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("condition"), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            builder.add_instruction(
+                AssertOperation::<Type>::new("condition must be true"),
+                Vec::new(),
+                vec![state],
+                None,
+            )?;
+            let predicate = builder.add_instruction(
+                PrintOperation::<ArrayType>::new("condition"),
+                Vec::new(),
+                vec![state],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(condition.entry_region_ref());
         let body_region = builder.import_program(unproject_plain_program(identity_branch(state_type.clone())));
         let state = builder.add_input(state_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new().with_iteration_bound(1).unwrap()),
-                vec![condition_region, body_region],
-                vec![state],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::While(WhileOperation::new().with_iteration_bound(1)?),
+            vec![condition_region, body_region],
+            vec![state],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -982,68 +1026,76 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_execution_stops_condition_effects_at_the_bound() {
-        // A false entry predicate runs the condition once, natural termination runs it once more than the body,
-        // and truncation at the bound runs it only before each permitted body execution.
+    fn test_while_operation_lower_execution_orders_condition_and_body_effects() -> Result<(), Error> {
+        // A false entry predicate runs the condition once and the body never, natural termination runs the condition
+        // once more than the body, and truncation at the bound runs it only before each permitted body execution. An
+        // unbounded loop re-evaluates its effectful condition directly in the body, and a bounded one does so in a
+        // conditional that skips it at the bound.
         let state_type = ArrayType::scalar(DataType::F64);
         let condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let state = builder.add_input(state_type.clone().into());
-            let state = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("condition"), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            let predicate = positive(&mut builder, state);
+            let state = builder.add_instruction(
+                PrintOperation::<ArrayType>::new("condition"),
+                Vec::new(),
+                vec![state],
+                None,
+            )?[0];
+            let predicate = positive(&mut builder, state)?;
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])
-        }
-        .unwrap();
+        }?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let state = builder.add_input(state_type.clone().into());
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None).unwrap()[0];
-            let next = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("body"), Vec::new(), vec![next], None)
-                .unwrap()[0];
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)?[0];
+            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None)?[0];
+            let next =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("body"), Vec::new(), vec![next], None)?[0];
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder], vec![Placeholder])
-        }
-        .unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let condition_region = builder.import_region(condition.entry_region_ref());
-        let body_region = builder.import_region(body.entry_region_ref());
-        let state = builder.add_input(state_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new().with_iteration_bound(2).unwrap()),
+        }?;
+        let program = |iteration_bound: Option<usize>| -> Result<_, Error> {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let condition_region = builder.import_region(condition.entry_region_ref());
+            let body_region = builder.import_region(body.entry_region_ref());
+            let state = builder.add_input(state_type.clone().into());
+            let output = builder.add_instruction(
+                Operation::While(WhileOperation::new().with_iteration_bound(iteration_bound)?),
                 vec![condition_region, body_region],
                 vec![state],
                 None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+            )?[0];
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?)
+        };
+        let (unbounded, bounded) = (program(None)?, program(Some(2))?);
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
-        for (input, expected, expected_lines) in [
-            (-1.0, -1.0, vec!["condition: -1.0"]),
-            (1.0, 0.0, vec!["condition: 1.0", "body: 0.0", "condition: 0.0"]),
-            (5.0, 3.0, vec!["condition: 5.0", "body: 4.0", "condition: 4.0", "body: 3.0"]),
+        ensure_print_handler_registered(client)?;
+        for (program, input, expected, expected_lines) in [
+            (&unbounded, -1.0, -1.0, vec!["condition: -1.0"]),
+            (
+                &unbounded,
+                2.0,
+                0.0,
+                vec!["condition: 2.0", "body: 1.0", "condition: 1.0", "body: 0.0", "condition: 0.0"],
+            ),
+            (&bounded, -1.0, -1.0, vec!["condition: -1.0"]),
+            (&bounded, 1.0, 0.0, vec!["condition: 1.0", "body: 0.0", "condition: 0.0"]),
+            (&bounded, 5.0, 3.0, vec!["condition: 5.0", "body: 4.0", "condition: 4.0", "body: 3.0"]),
         ] {
             let (outputs, lines) = with_captured_prints(|| {
-                execute_mixed_program(client, &program, &[MixedValue::Array(vec![input], vec![])], &[])
+                execute_mixed_program(client, program, &[MixedValue::Array(vec![input], vec![])], &[])
             });
-            assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![expected], vec![])], "input {input}",);
+            assert_eq!(outputs?, vec![MixedValue::Array(vec![expected], vec![])], "input {input}");
             assert_eq!(lines, expected_lines, "input {input}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_execution_batched_predicate() {
+    fn test_while_operation_lower_execution_batched_predicate() -> Result<(), Error> {
         // A batched predicate, which holds one value per batch item, lowers with masked semantics. The loop carries the
         // `bool[3]` predicate through its state, so the condition is evaluated once before the loop and once after
         // each body run, the condition region `or`-reduces the carried predicate into the scalar continuation
@@ -1056,37 +1108,30 @@ mod tests {
         let condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let state = builder.add_input(state_type.clone().into());
-            let predicate = positive(&mut builder, state);
+            let predicate = positive(&mut builder, state)?;
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])
-        }
-        .unwrap();
+        }?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let state = builder.add_input(state_type.clone().into());
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None).unwrap()[0];
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)?[0];
+            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None)?[0];
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder], vec![Placeholder])
-        }
-        .unwrap();
+        }?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(condition.entry_region_ref());
         let body_region = builder.import_region(body.entry_region_ref());
         let state = builder.add_input(state_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new()),
-                vec![condition_region, body_region],
-                vec![state],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            vec![state],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<3xf64>) -> tensor<3xf64> {
@@ -1120,14 +1165,14 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![3.0, 1.0, 2.0], vec![3])],
                 &[]
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![0.0, 0.0, 0.0], vec![3])],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_batched_predicate_broadcasts_masks_over_dynamic_axes() {
+    fn test_while_operation_lower_batched_predicate_broadcasts_masks_over_dynamic_axes() -> Result<(), Error> {
         // A bounded state axis gives each dynamic mask axis the actual extent of the state with
         // `stablehlo.set_dimension_size`, rather than its capacity, and an unbounded one broadcasts the mask to the
         // runtime shape of the state with `stablehlo.dynamic_broadcast_in_dim`.
@@ -1253,55 +1298,52 @@ mod tests {
                 let mut builder = ProgramBuilder::<Constant, Operation>::new();
                 let predicate = builder.add_input(predicate_type.clone().into());
                 builder.add_input(state_type.clone().into());
-                builder
-                    .build::<Vec<Constant>, Vec<Constant>>(
-                        vec![predicate],
-                        vec![Placeholder, Placeholder],
-                        vec![Placeholder],
-                    )
-                    .unwrap()
+                builder.build::<Vec<Constant>, Vec<Constant>>(
+                    vec![predicate],
+                    vec![Placeholder, Placeholder],
+                    vec![Placeholder],
+                )?
             };
             let body = {
                 let mut builder = ProgramBuilder::<Constant, Operation>::new();
                 let predicate = builder.add_input(predicate_type.clone().into());
                 let state = builder.add_input(state_type.clone().into());
-                builder
-                    .build::<Vec<Constant>, Vec<Constant>>(
-                        vec![predicate, state],
-                        vec![Placeholder, Placeholder],
-                        vec![Placeholder, Placeholder],
-                    )
-                    .unwrap()
+                builder.build::<Vec<Constant>, Vec<Constant>>(
+                    vec![predicate, state],
+                    vec![Placeholder, Placeholder],
+                    vec![Placeholder, Placeholder],
+                )?
             };
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let condition = builder.import_region(condition.entry_region_ref());
             let body = builder.import_region(body.entry_region_ref());
             let predicate = builder.add_input(predicate_type.clone().into());
             let state = builder.add_input(state_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    Operation::While(WhileOperation::new().with_iteration_bound(2).unwrap()),
-                    vec![condition, body],
-                    vec![predicate, state],
-                    None,
-                )
-                .unwrap()[1];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap();
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            let output = builder.add_instruction(
+                Operation::While(WhileOperation::new().with_iteration_bound(2)?),
+                vec![condition, body],
+                vec![predicate, state],
+                None,
+            )?[1];
+            let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder],
+            )?;
+            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
             assert_eq!(module, expected, "upper bound {upper_bound:?}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_batched_predicate_passes_loop_invariant_dimensions() {
+    fn test_while_operation_lower_batched_predicate_passes_loop_invariant_dimensions() -> Result<(), Error> {
         // A loop with a batched predicate may also carry a first-class dimension, which the relaxed `WhileType`
         // contract requires to be loop invariant. Masking a carry that is loop invariant is the identity, so the
         // lowering threads the body's dimension output on directly. Only the array carry gets a `stablehlo.select`,
         // while the condition region still `or`-reduces the batched predicate into the scalar continuation decision.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
         let extent_type = DimensionType::from(extent.clone());
         let dynamic_vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let state_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)]));
@@ -1309,54 +1351,48 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(extent_type.clone().into());
             let state = builder.add_input(state_type.clone().into());
-            let predicate = positive(&mut builder, state);
+            let predicate = positive(&mut builder, state)?;
             builder.build::<Vec<Constant>, Vec<Constant>>(
                 vec![predicate],
                 vec![Placeholder, Placeholder],
                 vec![Placeholder],
             )
-        }
-        .unwrap();
+        }?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let carried_extent = builder.add_input(extent_type.into());
             let state = builder.add_input(state_type.clone().into());
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)
-                .unwrap()[0];
-            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None).unwrap()[0];
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![state], None)?[0];
+            let next = builder.add_instruction(SubOperation::new(), Vec::new(), vec![state, one], None)?[0];
             builder.build::<Vec<Constant>, Vec<Constant>>(
                 vec![carried_extent, next],
                 vec![Placeholder, Placeholder],
                 vec![Placeholder, Placeholder],
             )
-        }
-        .unwrap();
+        }?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(condition.entry_region_ref());
         let body_region = builder.import_region(body.entry_region_ref());
         let vector = builder.add_input(dynamic_vector_type.clone().into());
         let state = builder.add_input(state_type.clone().into());
-        let extent = builder
-            .add_instruction(
-                DimensionSizeOperation::new(&dynamic_vector_type, 0).unwrap(),
-                Vec::new(),
-                vec![vector],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new()),
-                vec![condition_region, body_region],
-                vec![extent, state],
-                None,
-            )
-            .unwrap()[1];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let extent = builder.add_instruction(
+            DimensionSizeOperation::new(&dynamic_vector_type, 0)?,
+            Vec::new(),
+            vec![vector],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            vec![extent, state],
+            None,
+        )?[1];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         // The condition region `or`-reduces the carried `tensor<3xi1>` predicate, the array carry takes one
         // `stablehlo.select` against the carried predicate, and the dimension carry (i.e., `%iterArg`) is returned
@@ -1392,56 +1428,55 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_constrains_explicit_output_shardings() {
+    fn test_while_operation_lower_constrains_explicit_output_shardings() -> Result<(), Error> {
         // The body negates an `f32[8]` vector sharded over the explicit mesh axis `x` while it counts its iterations up
         // to a replicated limit. Each output of the loop is constrained to the placement that its type states.
-        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit);
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
         let scalar_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let vector_sharding =
-            Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let scalar_type = ArrayType::scalar(DataType::F32).with_sharding(scalar_sharding.clone()).unwrap();
-        let vector_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(vector_sharding.clone()).unwrap();
+        let vector_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let scalar_type = ArrayType::scalar(DataType::F32).with_sharding(scalar_sharding.clone())?;
+        let vector_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(vector_sharding.clone())?;
         let state_types = [scalar_type.clone(), scalar_type.clone(), vector_type.clone()];
         let loop_condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-            let predicate = builder
-                .add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![inputs[0], inputs[1]], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 3], vec![Placeholder])
-                .unwrap()
+            let predicate = builder.add_instruction(
+                compare(ComparisonDirection::LessThan),
+                Vec::new(),
+                vec![inputs[0], inputs[1]],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 3], vec![Placeholder])?
         };
         let loop_body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
             let (index, limit, vector) = (inputs[0], inputs[1], inputs[2]);
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)
-                .unwrap()[0];
-            let index = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None).unwrap()[0];
-            let vector = builder.add_instruction(NegOperation::new(), Vec::new(), vec![vector], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![index, limit, vector],
-                    vec![Placeholder; 3],
-                    vec![Placeholder; 3],
-                )
-                .unwrap()
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)?[0];
+            let index = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None)?[0];
+            let vector = builder.add_instruction(NegOperation::new(), Vec::new(), vec![vector], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![index, limit, vector],
+                vec![Placeholder; 3],
+                vec![Placeholder; 3],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(loop_condition.entry_region_ref());
         let body_region = builder.import_region(loop_body.entry_region_ref());
         let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-        let vector = builder
-            .add_instruction(Operation::While(WhileOperation::new()), vec![condition_region, body_region], inputs, None)
-            .unwrap()[2];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![vector], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let vector = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            inputs,
+            None,
+        )?[2];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![vector], vec![Placeholder; 3], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             formatdoc!(
@@ -1467,24 +1502,22 @@ mod tests {
                 predicate = "bool[][sharding={mesh<['x'=2:explicit]>, []}]",
             ),
         );
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&state_types.to_vec())
-                    .with_output_types(&vec![vector_type.clone()])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(
-                        (&[scalar_sharding.clone(), scalar_sharding, vector_sharding.clone()])
-                            .iter()
-                            .cloned()
-                            .map(Some)
-                            .collect(),
-                    )
-                    .with_exact_output_shardings(vec![Some(vector_sharding)]),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&state_types.to_vec())
+                .with_output_types(&vec![vector_type.clone()])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(
+                    (&[scalar_sharding.clone(), scalar_sharding, vector_sharding.clone()])
+                        .iter()
+                        .cloned()
+                        .map(Some)
+                        .collect(),
+                )
+                .with_exact_output_shardings(vec![Some(vector_sharding)]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -1522,18 +1555,102 @@ mod tests {
                 &mesh,
                 &module,
                 &[(&scalar_type, None, &[0.0]), (&scalar_type, None, &[3.0]), (&vector_type, None, &values)],
-            ),
+            )?,
             vec![vec![vec![-1.0, -2.0, -3.0, -4.0]], vec![vec![-5.0, -6.0, -7.0, -8.0]]],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_while_operation_lower_execution_batched_under_eager_parent() {
+    fn test_while_operation_lower_execution_prints_once_on_two_devices() -> Result<(), Error> {
+        // A module-level pass runs every print of a module that spans several devices on its first device only,
+        // including the prints in the condition and body regions of a loop, so each evaluation prints one line.
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
+        ensure_print_handler_registered(client)?;
+        let scalar_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let vector_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let scalar_type = ArrayType::scalar(DataType::F32).with_sharding(scalar_sharding.clone())?;
+        let vector_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(vector_sharding.clone())?;
+        let state_types = [scalar_type.clone(), scalar_type.clone(), vector_type.clone()];
+        let loop_condition = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
+            let index = builder.add_instruction(
+                PrintOperation::<ArrayType>::new("condition"),
+                Vec::new(),
+                vec![inputs[0]],
+                None,
+            )?[0];
+            let predicate = builder.add_instruction(
+                compare(ComparisonDirection::LessThan),
+                Vec::new(),
+                vec![index, inputs[1]],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 3], vec![Placeholder])?
+        };
+        let loop_body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
+            let (index, limit, vector) = (inputs[0], inputs[1], inputs[2]);
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)?[0];
+            let index = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None)?[0];
+            let index =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("body"), Vec::new(), vec![index], None)?[0];
+            let vector = builder.add_instruction(NegOperation::new(), Vec::new(), vec![vector], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![index, limit, vector],
+                vec![Placeholder; 3],
+                vec![Placeholder; 3],
+            )?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let condition_region = builder.import_region(loop_condition.entry_region_ref());
+        let body_region = builder.import_region(loop_body.entry_region_ref());
+        let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
+        let vector = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            inputs,
+            None,
+        )?[2];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![vector], vec![Placeholder; 3], vec![Placeholder])?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&state_types.to_vec())
+                .with_output_types(&vec![vector_type.clone()])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![
+                    Some(scalar_sharding.clone()),
+                    Some(scalar_sharding),
+                    Some(vector_sharding.clone()),
+                ])
+                .with_exact_output_shardings(vec![Some(vector_sharding)]),
+        )?;
+        let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+        let (outputs, lines) = with_captured_prints(|| {
+            execute_on_two_devices(
+                client,
+                &mesh,
+                &module,
+                &[(&scalar_type, None, &[0.0]), (&scalar_type, None, &[2.0]), (&vector_type, None, &values)],
+            )
+        });
+        assert_eq!(outputs?, vec![vec![vec![1.0, 2.0, 3.0, 4.0]], vec![vec![5.0, 6.0, 7.0, 8.0]]]);
+        assert_eq!(lines, vec!["condition: 0.0", "body: 1.0", "condition: 1.0", "body: 2.0", "condition: 2.0"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_while_operation_lower_execution_batched_under_eager_parent() -> Result<(), Error> {
         // Batching over eager array IR values threads the batch extent through the loop state, so the batched loop that
         // eager dispatch compiles returns that first-class dimension, which eager dispatch rebuilds on the host.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let value = |dimensions: &[usize], values: &[f32]| {
             Value::Array(replicated_array(&session, &mesh, DataType::F32, dimensions, &values_to_bytes(values)))
         };
@@ -1554,9 +1671,9 @@ mod tests {
             (BatchAxis::new(0), BatchAxis::new(0)),
             (BatchAxis::new(0), BatchAxis::new(0)),
             None,
-        )
-        .unwrap();
+        )?;
         assert_eq!(read(state), (vec![3], vec![1.0, 8.0, 32.0]));
         assert_eq!(read(limit), (vec![3], vec![1.0, 8.0, 20.0]));
+        Ok(())
     }
 }

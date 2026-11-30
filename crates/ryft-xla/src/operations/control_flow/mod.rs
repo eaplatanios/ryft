@@ -401,7 +401,8 @@ mod tests {
         AddOperation, ArrayOperation, AtomId, CallOperation, CompareOperation, ComparisonDirection, CompositeJvpRule,
         CompositeOperation, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionFromScalarOperation,
         DimensionType, DimensionValue, DimensionVariable, Error as CoreError, LogicalMesh, MeshAxis, Placeholder,
-        PrintOperation, ProgramBuilder, Shape, ShardMapBoundary, Sharding, ShardingDimension, ZeroLikeOperation,
+        PrintOperation, ProgramBuilder, RandomAlgorithm, Shape, ShardMapBoundary, Sharding, ShardingDimension,
+        ZeroLikeOperation,
     };
     use ryft_mlir::{Location, Operation as MlirOperation, Value as MlirValue};
     use ryft_pjrt::{Client, Program as PjrtProgram};
@@ -414,7 +415,7 @@ mod tests {
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayTypeLoweringExtension, ExecutionArguments, FromPjrt, ProgramLoweringExtension,
-        ProgramLoweringOptions, RuntimeRequirement, Session, lower_index_constant,
+        ProgramLoweringOptions, RuntimeRequirement, Session, TypeLoweringExtension, lower_index_constant,
     };
 
     use super::*;
@@ -569,7 +570,8 @@ mod tests {
         ])?;
         let sharding = Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["m"])?;
         let pending = [ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding)?.into()];
-        let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), vec!["m".to_string()])?;
+        let boundary =
+            ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), vec!["m".to_string()]).map_err(ProgramError::from)?;
         let region: LoweringContext = root.enter_manual_region(boundary, block.as_ref());
 
         assert_eq!(region.validate_pending_reductions_across_regions(WHILE_OPERATION_NAME, &pending, &pending), Ok(()));
@@ -625,6 +627,52 @@ mod tests {
         assert_eq!(guarded.effects().classes(), EffectClasses::NONE);
         assert_eq!(lowered_effect_classes(&guarded)?, EffectClasses::single(EffectClass::OrderedAssertion));
         assert_eq!(lowered_effect_classes(&program(state_types)?)?, EffectClasses::NONE);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowered_effect_classes_detects_refined_constructor_and_rng_extents() -> Result<(), Error> {
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?);
+        let declared_type =
+            ArrayType::new(DataType::U32, Shape::new(vec![extent.clone().into(), extent.clone().into()]));
+        let refined_type = ArrayType::new_static(DataType::U32, [3, 3]).into();
+        let algorithm = RandomAlgorithm::ThreeFry;
+        for (operation, state_type) in [
+            (Operation::from(ZeroOperation::new(declared_type.clone())), None),
+            (Operation::from(OneOperation::new(declared_type.clone())), None),
+            (Operation::from(IotaOperation::new(declared_type.clone(), 0).map_err(ProgramError::from)?), None),
+            (
+                Operation::RngBitGenerator(RngBitGeneratorOperation::new(algorithm, declared_type)),
+                Some(algorithm.state_type()),
+            ),
+        ] {
+            let name = operation.name().to_string();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let mut inputs = Vec::new();
+            if let Some(state_type) = state_type {
+                inputs.push(builder.add_input(state_type.into()));
+            }
+            let symbolic = builder.add_input(DimensionType::from(extent.clone()).into());
+            let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+            let input_count = inputs.len() + 1;
+            inputs.extend([symbolic, exact]);
+            let outputs = builder.add_instruction(operation, Vec::new(), inputs, None)?.to_vec();
+            let output_count = outputs.len();
+            let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+                outputs,
+                vec![Placeholder; input_count],
+                vec![Placeholder; output_count],
+            )?;
+
+            // The exact input refines both axes, so lowering must check the symbolic input against that extent.
+            assert_eq!(program.output_types().last(), Some(&refined_type), "{name}");
+            assert_eq!(program.effects().classes(), EffectClasses::NONE, "{name}");
+            assert_eq!(
+                lowered_effect_classes(&program)?,
+                EffectClasses::single(EffectClass::OrderedAssertion),
+                "{name}"
+            );
+        }
         Ok(())
     }
 
@@ -962,9 +1010,9 @@ mod tests {
         let location = context.unknown_location().as_ref();
         let token_type = context.stable_hlo_token_type()?;
         let block = context.block(&[
-            (scalar_type.lower(&context, location)?, location),
-            (token_type, location),
-            (token_type, location),
+            (scalar_type.lower(&context, location)?.as_ref(), location),
+            (token_type.as_ref(), location),
+            (token_type.as_ref(), location),
         ]);
         let block = block.as_ref();
         let input = block.argument(0)?.as_ref();
@@ -1125,7 +1173,7 @@ mod tests {
         let location = context.unknown_location().as_ref();
         let state_type = ArrayType::scalar(DataType::F32).lower(&context, location)?;
         let token_type = context.stable_hlo_token_type()?;
-        let block = context.block(&[(state_type, location), (token_type, location)]);
+        let block = context.block(&[(state_type.as_ref(), location), (token_type.as_ref(), location)]);
         let mut block = block.as_ref();
         let state = block.argument(0)?.as_ref();
         let io_token = block.argument(1)?.as_ref();
@@ -1209,348 +1257,140 @@ mod tests {
     }
 
     #[test]
-    fn test_program_to_rendered_mlir_lowers_differentiated_array_ir_control_flow() -> Result<(), Error> {
-        let scalar_boolean = ArrayType::scalar(DataType::Boolean);
-        let scalar_f32 = ArrayType::scalar(DataType::F32);
-        let vector_f32 = test_vector_type(2);
-
-        let branch = |double: bool| -> Result<_, Error> {
+    fn test_differentiated_control_flow_in_call_executes_primal_and_pullback() -> Result<(), Error> {
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let items_type = ArrayType::new_static(DataType::F64, [2]);
+        let identity = unproject_plain_program(identity_branch(scalar_type.clone()));
+        let double = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(scalar_f32.clone().into());
-            let output = if double {
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0]
-            } else {
-                input
-            };
-            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?)
+            let input = builder.add_input(scalar_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
         };
-
-        let mut scan_body_builder = ProgramBuilder::<Constant, Operation>::new();
-        scan_body_builder.add_input(ArrayType::scalar(DataType::I64).into());
-        let carry = scan_body_builder.add_input(scalar_f32.clone().into());
-        let item = scan_body_builder.add_input(scalar_f32.clone().into());
-        let next_carry =
-            scan_body_builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None)?[0];
-        let scan_body = scan_body_builder.build::<Vec<Constant>, Vec<Constant>>(
-            vec![next_carry, next_carry],
-            vec![Placeholder; 3],
-            vec![Placeholder; 2],
-        )?;
-
-        let mut while_condition_builder = ProgramBuilder::<Constant, Operation>::new();
-        let state = while_condition_builder.add_input(scalar_f32.clone().into());
-        let while_predicate = while_condition_builder.add_instruction(
-            compare(ComparisonDirection::LessThan),
-            Vec::new(),
-            vec![state, state],
-            None,
-        )?[0];
-        let while_condition = while_condition_builder.build::<Vec<Constant>, Vec<Constant>>(
-            vec![while_predicate],
-            vec![Placeholder],
-            vec![Placeholder],
-        )?;
-        let mut while_body_builder = ProgramBuilder::<Constant, Operation>::new();
-        let state = while_body_builder.add_input(scalar_f32.clone().into());
-        let next_state =
-            while_body_builder.add_instruction(AddOperation::new(), Vec::new(), vec![state, state], None)?[0];
-        let while_body = while_body_builder.build::<Vec<Constant>, Vec<Constant>>(
-            vec![next_state],
-            vec![Placeholder],
-            vec![Placeholder],
-        )?;
-
+        let sum_step = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let item = builder.add_input(scalar_type.clone().into());
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder; 3], vec![Placeholder])?
+        };
+        let below_one = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let state = builder.add_input(scalar_type.clone().into());
+            let one = builder.add_instruction(OneOperation::new(scalar_type.clone()), Vec::new(), Vec::new(), None)?[0];
+            let predicate =
+                builder.add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![state, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder], vec![Placeholder])?
+        };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(true)?.entry_region_ref());
-        let false_region = builder.import_region(branch(false)?.entry_region_ref());
-        let scan_region = builder.import_region(scan_body.entry_region_ref());
-        let while_condition_region = builder.import_region(while_condition.entry_region_ref());
-        let while_body_region = builder.import_region(while_body.entry_region_ref());
-        let predicate = builder.add_input(scalar_boolean.clone().into());
-        let input = builder.add_input(scalar_f32.clone().into());
-        let items = builder.add_input(vector_f32.clone().into());
+        let true_region = builder.import_region(double.entry_region_ref());
+        let false_region = builder.import_region(identity.entry_region_ref());
+        let scan_body = builder.import_region(sum_step.entry_region_ref());
+        let while_condition = builder.import_region(below_one.entry_region_ref());
+        let while_body = builder.import_region(double.entry_region_ref());
+        let selector = builder.add_input(scalar_type.clone().into());
+        let initial = builder.add_input(scalar_type.clone().into());
+        let items = builder.add_input(items_type.clone().into());
+        let predicate = positive(&mut builder, selector)?;
         let selected = builder.add_instruction(
             Operation::Condition(ConditionOperation::new()),
             vec![true_region, false_region],
-            vec![predicate, input],
+            vec![predicate, initial],
             None,
         )?[0];
-        let scan_outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 2)), vec![scan_region], vec![selected, items], None)?
-            .to_vec();
-        let final_state = builder.add_instruction(
+        let sum = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(1, 2)),
+            vec![scan_body],
+            vec![selected, items],
+            None,
+        )?[0];
+        let final_value = builder.add_instruction(
             Operation::While(WhileOperation::new().with_iteration_bound(2)?),
-            vec![while_condition_region, while_body_region],
-            vec![scan_outputs[0]],
+            vec![while_condition, while_body],
+            vec![sum],
             None,
         )?[0];
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
-            vec![final_state, scan_outputs[1]],
+        let callee = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![final_value],
             vec![Placeholder; 3],
-            vec![Placeholder; 2],
+            vec![Placeholder],
         )?;
 
-        // Keep the complete mixed control flow program behind one compiled call boundary. Linearization must preserve
-        // that boundary while deriving its primal and pullback callees, and lowering must still reach the nested
-        // condition and loop operations.
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let callee = builder.import_region(program.entry_region_ref());
-        let predicate = builder.add_input(scalar_boolean.clone().into());
-        let input = builder.add_input(scalar_f32.clone().into());
-        let items = builder.add_input(vector_f32.clone().into());
-        let outputs = builder
-            .add_instruction(Operation::Call(CallOperation::new(0)), vec![callee], vec![predicate, input, items], None)?
-            .to_vec();
+        let callee = builder.import_region(callee.entry_region_ref());
+        let selector = builder.add_input(scalar_type.clone().into());
+        let initial = builder.add_input(scalar_type.clone().into());
+        let items = builder.add_input(items_type.clone().into());
+        let output = builder.add_instruction(
+            Operation::Call(CallOperation::new(0)),
+            vec![callee],
+            vec![selector, initial, items],
+            None,
+        )?[0];
         let program =
-            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])?;
 
-        let linearization = program.linearize()?;
+        let linearization = program.linearize_with_respect_to(&[1, 2])?;
         let primal = linearization.primal();
-        let primal_module = primal.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         let pullback = linearization.pullback()?.into_program();
-        let pullback_module = pullback.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
-        // The primal returns the predicate of the condition and the predicate of each loop iteration as residuals, and
-        // the pullback replays the loop and the condition backwards over them.
-        assert_eq!(
-            primal.to_string(),
-            indoc! {"
-                lambda %0:bool[], %1:f32[], %2:f32[2] .
-                let %3:f32[], %4:f32[2], %5:bool[], %6:bool[2] = call [derived_input_shardings=[_, _, _]] %0 %1 %2 [
-                    callee={
-                        lambda %0:bool[], %1:f32[], %2:f32[2] .
-                        let %3:f32[] = condition %0 %1 [
-                            true={
-                                lambda %0:f32[] .
-                                let %1:f32[] = add %0 %0
-                                in (%1)
-                            },
-                            false={
-                                lambda %0:f32[] .
-                                in (%0)
-                            },
-                        ]
-                            %4:f32[], %5:f32[2] = scan [carry_count=1, iteration_count=2, reverse=false] %3 %2 [
-                                body={
-                                    lambda %0:i64[], %1:f32[], %2:f32[] .
-                                    let %3:f32[] = add %1 %2
-                                    in (%3, %3)
-                                },
-                            ]
-                            %6:i64[] = zero [type=i64[]]
-                            %7:bool[2] = zero [type=bool[2]]
-                            %8:f32[], %9:i64[], %10:bool[2] = while [iteration_bound=2] %4 %6 %7 [
-                                condition={
-                                    lambda %0:f32[], %1:i64[], %2:bool[2] .
-                                    let %3:bool[] = compare [direction=LessThan] %0 %0
-                                    in (%3)
-                                },
-                                body={
-                                    lambda %0:f32[], %1:i64[], %2:bool[2] .
-                                    let %3:f32[] = add %0 %0
-                                        %4:i64[] = one [type=i64[]]
-                                        %5:i64[] = add %1 %4
-                                        %6:bool[] = one [type=bool[]]
-                                        %7:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %6
-                                        %8:bool[2] = dynamic_update_slice %2 %7 %1
-                                    in (%3, %5, %8)
-                                },
-                            ]
-                        in (%8, %5, %0, %10)
-                    },
-                ]
-                in (%3, %4, %5, %6)"},
-        );
-        assert_eq!(
-            primal_module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<f32>, %arg2: tensor<2xf32>) -> (tensor<f32>, \
-                tensor<2xf32>, tensor<i1>, tensor<2xi1>) {
-                    %0 = \"stablehlo.if\"(%arg0) ({
-                      %6 = stablehlo.add %arg1, %arg1 : tensor<f32>
-                      stablehlo.return %6 : tensor<f32>
-                    }, {
-                      stablehlo.return %arg1 : tensor<f32>
-                    }) : (tensor<i1>) -> tensor<f32>
-                    %c = stablehlo.constant dense<0> : tensor<i64>
-                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2xf32>
-                    %2:4 = stablehlo.while(%iterArg = %c, %iterArg_3 = %0, %iterArg_4 = %arg2, %iterArg_5 = %1) : \
-                tensor<i64>, tensor<f32>, tensor<2xf32>, tensor<2xf32>
-                    cond {
-                      %c_6 = stablehlo.constant dense<2> : tensor<i64>
-                      %6 = stablehlo.compare LT, %iterArg, %c_6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      stablehlo.return %6 : tensor<i1>
-                    } do {
-                      %6 = stablehlo.dynamic_slice %iterArg_4, %iterArg, sizes = [1] : (tensor<2xf32>, tensor<i64>) -> \
-                tensor<1xf32>
-                      %7 = stablehlo.reshape %6 : (tensor<1xf32>) -> tensor<f32>
-                      %8 = stablehlo.add %iterArg_3, %7 : tensor<f32>
-                      %9 = stablehlo.reshape %8 : (tensor<f32>) -> tensor<1xf32>
-                      %10 = stablehlo.dynamic_update_slice %iterArg_5, %9, %iterArg : (tensor<2xf32>, tensor<1xf32>, \
-                tensor<i64>) -> tensor<2xf32>
-                      %c_6 = stablehlo.constant dense<1> : tensor<i64>
-                      %11 = stablehlo.add %iterArg, %c_6 : tensor<i64>
-                      stablehlo.return %11, %8, %iterArg_4, %10 : tensor<i64>, tensor<f32>, tensor<2xf32>, tensor<2xf32>
-                    }
-                    %c_0 = stablehlo.constant dense<0> : tensor<i64>
-                    %c_1 = stablehlo.constant dense<false> : tensor<i1>
-                    %3 = stablehlo.broadcast_in_dim %c_1, dims = [] : (tensor<i1>) -> tensor<2xi1>
-                    %c_2 = stablehlo.constant dense<0> : tensor<i64>
-                    %4 = stablehlo.compare LT, %2#1, %2#1, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-                    %5:5 = stablehlo.while(%iterArg = %c_2, %iterArg_3 = %2#1, %iterArg_4 = %c_0, %iterArg_5 = %3, \
-                %iterArg_6 = %4) : tensor<i64>, tensor<f32>, tensor<i64>, tensor<2xi1>, tensor<i1>
-                    cond {
-                      %c_7 = stablehlo.constant dense<2> : tensor<i64>
-                      %6 = stablehlo.compare LT, %iterArg, %c_7, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %7 = stablehlo.and %iterArg_6, %6 : tensor<i1>
-                      stablehlo.return %7 : tensor<i1>
-                    } do {
-                      %6 = stablehlo.add %iterArg_3, %iterArg_3 : tensor<f32>
-                      %c_7 = stablehlo.constant dense<1> : tensor<i64>
-                      %7 = stablehlo.add %iterArg_4, %c_7 : tensor<i64>
-                      %c_8 = stablehlo.constant dense<true> : tensor<i1>
-                      %8 = stablehlo.broadcast_in_dim %c_8, dims = [] : (tensor<i1>) -> tensor<1xi1>
-                      %c_9 = stablehlo.constant dense<0> : tensor<i64>
-                      %c_10 = stablehlo.constant dense<2> : tensor<i64>
-                      %9 = stablehlo.compare LT, %iterArg_4, %c_9, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %10 = stablehlo.add %iterArg_4, %c_10 : tensor<i64>
-                      %11 = stablehlo.select %9, %10, %iterArg_4 : tensor<i1>, tensor<i64>
-                      %12 = stablehlo.dynamic_update_slice %iterArg_5, %8, %11 : (tensor<2xi1>, tensor<1xi1>, \
-                tensor<i64>) -> tensor<2xi1>
-                      %c_11 = stablehlo.constant dense<1> : tensor<i64>
-                      %13 = stablehlo.add %iterArg, %c_11 : tensor<i64>
-                      %c_12 = stablehlo.constant dense<2> : tensor<i64>
-                      %14 = stablehlo.compare LT, %13, %c_12, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %15 = \"stablehlo.if\"(%14) ({
-                        %16 = stablehlo.compare LT, %6, %6, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
-                        stablehlo.return %16 : tensor<i1>
-                      }, {
-                        stablehlo.return %iterArg_6 : tensor<i1>
-                      }) : (tensor<i1>) -> tensor<i1>
-                      stablehlo.return %13, %6, %7, %12, %15 : tensor<i64>, tensor<f32>, tensor<i64>, tensor<2xi1>, \
-                tensor<i1>
-                    }
-                    return %5#1, %2#3, %arg0, %5#3 : tensor<f32>, tensor<2xf32>, tensor<i1>, tensor<2xi1>
-                  }
-                }
-            "},
-        );
-        assert_eq!(
-            pullback.to_string(),
-            indoc! {"
-                lambda %0:f32[], %1:f32[2], %2:bool[], %3:bool[2] .
-                let %4:f32[], %5:f32[2] = call [derived_input_shardings=[_, _, _, _]] %0 %1 %2 %3 [
-                    callee={
-                        lambda %0:f32[], %1:f32[2], %2:bool[], %3:bool[2] .
-                        let %4:f32[] = scan [carry_count=1, iteration_count=2, reverse=true] %0 %3 [
-                            body={
-                                lambda %0:i64[], %1:f32[], %2:bool[] .
-                                let %3:f32[] = condition %2 %1 [
-                                    true={
-                                        lambda %0:f32[] .
-                                        let %1:f32[] = add %0 %0
-                                        in (%1)
-                                    },
-                                    false={
-                                        lambda %0:f32[] .
-                                        in (%0)
-                                    },
-                                ]
-                                in (%3)
-                            },
-                        ]
-                            %5:f32[], %6:f32[2] = scan [carry_count=1, iteration_count=2, reverse=true] %4 %1 [
-                                body={
-                                    lambda %0:i64[], %1:f32[], %2:f32[] .
-                                    let %3:f32[] = add %1 %2
-                                    in (%3, %3)
-                                },
-                            ]
-                            %7:f32[] = condition %2 %5 [
-                                true={
-                                    lambda %0:f32[] .
-                                    let %1:f32[] = add %0 %0
-                                    in (%1)
-                                },
-                                false={
-                                    lambda %0:f32[] .
-                                    in (%0)
-                                },
-                            ]
-                        in (%7, %6)
-                    },
-                ]
-                in (%4, %5)"},
-        );
-        assert_eq!(
-            pullback_module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<2xf32>, %arg2: tensor<i1>, %arg3: tensor<2xi1>) -> \
-                (tensor<f32>, tensor<2xf32>) {
-                    %c = stablehlo.constant dense<0> : tensor<i64>
-                    %0:3 = stablehlo.while(%iterArg = %c, %iterArg_1 = %arg0, %iterArg_2 = %arg3) : tensor<i64>, \
-                tensor<f32>, tensor<2xi1>
-                    cond {
-                      %c_3 = stablehlo.constant dense<2> : tensor<i64>
-                      %4 = stablehlo.compare LT, %iterArg, %c_3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      stablehlo.return %4 : tensor<i1>
-                    } do {
-                      %c_3 = stablehlo.constant dense<2> : tensor<i64>
-                      %c_4 = stablehlo.constant dense<1> : tensor<i64>
-                      %4 = stablehlo.subtract %c_3, %c_4 : tensor<i64>
-                      %5 = stablehlo.subtract %4, %iterArg : tensor<i64>
-                      %6 = stablehlo.dynamic_slice %iterArg_2, %5, sizes = [1] : (tensor<2xi1>, tensor<i64>) -> \
-                tensor<1xi1>
-                      %7 = stablehlo.reshape %6 : (tensor<1xi1>) -> tensor<i1>
-                      %8 = \"stablehlo.if\"(%7) ({
-                        %10 = stablehlo.add %iterArg_1, %iterArg_1 : tensor<f32>
-                        stablehlo.return %10 : tensor<f32>
-                      }, {
-                        stablehlo.return %iterArg_1 : tensor<f32>
-                      }) : (tensor<i1>) -> tensor<f32>
-                      %c_5 = stablehlo.constant dense<1> : tensor<i64>
-                      %9 = stablehlo.add %iterArg, %c_5 : tensor<i64>
-                      stablehlo.return %9, %8, %iterArg_2 : tensor<i64>, tensor<f32>, tensor<2xi1>
-                    }
-                    %c_0 = stablehlo.constant dense<0> : tensor<i64>
-                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2xf32>
-                    %2:4 = stablehlo.while(%iterArg = %c_0, %iterArg_1 = %0#1, %iterArg_2 = %arg1, %iterArg_3 = %1) : \
-                tensor<i64>, tensor<f32>, tensor<2xf32>, tensor<2xf32>
-                    cond {
-                      %c_4 = stablehlo.constant dense<2> : tensor<i64>
-                      %4 = stablehlo.compare LT, %iterArg, %c_4, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      stablehlo.return %4 : tensor<i1>
-                    } do {
-                      %c_4 = stablehlo.constant dense<2> : tensor<i64>
-                      %c_5 = stablehlo.constant dense<1> : tensor<i64>
-                      %4 = stablehlo.subtract %c_4, %c_5 : tensor<i64>
-                      %5 = stablehlo.subtract %4, %iterArg : tensor<i64>
-                      %6 = stablehlo.dynamic_slice %iterArg_2, %5, sizes = [1] : (tensor<2xf32>, tensor<i64>) -> \
-                tensor<1xf32>
-                      %7 = stablehlo.reshape %6 : (tensor<1xf32>) -> tensor<f32>
-                      %8 = stablehlo.add %iterArg_1, %7 : tensor<f32>
-                      %9 = stablehlo.reshape %8 : (tensor<f32>) -> tensor<1xf32>
-                      %10 = stablehlo.dynamic_update_slice %iterArg_3, %9, %5 : (tensor<2xf32>, tensor<1xf32>, \
-                tensor<i64>) -> tensor<2xf32>
-                      %c_6 = stablehlo.constant dense<1> : tensor<i64>
-                      %11 = stablehlo.add %iterArg, %c_6 : tensor<i64>
-                      stablehlo.return %11, %8, %iterArg_2, %10 : tensor<i64>, tensor<f32>, tensor<2xf32>, tensor<2xf32>
-                    }
-                    %3 = \"stablehlo.if\"(%arg2) ({
-                      %4 = stablehlo.add %2#1, %2#1 : tensor<f32>
-                      stablehlo.return %4 : tensor<f32>
-                    }, {
-                      stablehlo.return %2#1 : tensor<f32>
-                    }) : (tensor<i1>) -> tensor<f32>
-                    return %3, %2#3 : tensor<f32>, tensor<2xf32>
-                  }
-                }
-            "},
-        );
+        assert!(matches!(
+            primal.instructions(),
+            [instruction] if matches!(instruction.operation(), Operation::Call(_)),
+        ));
+        assert!(matches!(
+            pullback.instructions(),
+            [instruction] if matches!(instruction.operation(), Operation::Call(_)),
+        ));
         assert_eq!(linearization.residual_count(), 2);
+
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let selector = builder.add_input(scalar_type.clone().into());
+        let initial = builder.add_input(scalar_type.clone().into());
+        let items = builder.add_input(items_type.into());
+        let primal_outputs = builder.splice_program(primal, &[selector, initial, items])?;
+        let seed = builder.add_instruction(OneOperation::new(scalar_type), Vec::new(), Vec::new(), None)?[0];
+        let mut pullback_inputs = vec![seed];
+        pullback_inputs.extend_from_slice(&primal_outputs[1..]);
+        let gradients = builder.splice_program(&pullback, &pullback_inputs)?;
+        let with_gradient = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![primal_outputs[0], gradients[0], gradients[1]],
+            vec![Placeholder; 3],
+            vec![Placeholder; 3],
+        )?;
+
+        let client = execution_client();
+        let execute = |selector| {
+            execute_mixed_program(
+                client,
+                &with_gradient,
+                &[
+                    MixedValue::Array(vec![selector], vec![]),
+                    MixedValue::Array(vec![0.1875], vec![]),
+                    MixedValue::Array(vec![0.125, 0.125], vec![2]),
+                ],
+                &[],
+            )
+        };
+
+        // The true branch doubles the initial value before the scan, so the loop doubles the sum once.
+        assert_eq!(
+            execute(1.0)?,
+            vec![
+                MixedValue::Array(vec![1.25], vec![]),
+                MixedValue::Array(vec![4.0], vec![]),
+                MixedValue::Array(vec![2.0, 2.0], vec![2]),
+            ],
+        );
+        // The false branch starts the scan at the original value, so the loop doubles the smaller sum twice.
+        assert_eq!(
+            execute(-1.0)?,
+            vec![
+                MixedValue::Array(vec![1.75], vec![]),
+                MixedValue::Array(vec![4.0], vec![]),
+                MixedValue::Array(vec![4.0, 4.0], vec![2]),
+            ],
+        );
         Ok(())
     }
 }
