@@ -372,6 +372,17 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// Returns the elements of the buffer of every shard of `array` that the current process addresses, in mesh order.
+    pub(crate) fn read_addressable_f32s(array: &Array) -> Vec<Vec<f32>> {
+        array
+            .addressable_shards()
+            .map(|shard| {
+                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
+                values_from_bytes::<f32>(bytes.as_slice())
+            })
+            .collect()
+    }
+
     /// Returns the `f32` values that the devices of `array` hold, in the device order of its mesh.
     pub(crate) fn shard_values(array: &Array) -> Vec<Vec<f32>> {
         array

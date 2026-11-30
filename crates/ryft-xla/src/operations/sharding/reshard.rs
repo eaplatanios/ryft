@@ -44,9 +44,8 @@ mod tests {
     use ryft_pjrt::Client;
 
     use crate::lowering::tests::{dynamic_dimension, shard_map_module};
-    use crate::operations::sharding::shard_map::tests::read_device_f32s;
     use crate::sessions::tests::{read_first_shard, two_device_mesh};
-    use crate::tests::{cpu_client, shard_values, values_from_bytes, values_to_bytes};
+    use crate::tests::{cpu_client, read_addressable_f32s, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayTracer, CompileTracer, CompiledFunction, Error, FromPjrt, Options, ProgramLoweringExtension,
         ProgramLoweringOptions, Session, TracedProgram, compile, trace,
@@ -499,7 +498,7 @@ mod tests {
         )?;
         let output = compiled.executable().execute(&session, input.clone())?;
         assert_eq!(output.r#type().sharding(), Some(&output_sharding));
-        assert_eq!(read_device_f32s(&output), expected);
+        assert_eq!(read_addressable_f32s(&output), expected);
 
         let output = auto_axes(
             |input: Array| {
@@ -512,7 +511,7 @@ mod tests {
         )
         .map_err(ProgramError::from)?;
         assert_eq!(output.r#type().sharding(), Some(&output_sharding));
-        assert_eq!(read_device_f32s(&output), expected);
+        assert_eq!(read_addressable_f32s(&output), expected);
         Ok(())
     }
 
@@ -553,7 +552,7 @@ mod tests {
         // whose column its position along `y` selects.
         let expected =
             [[0.0f32, -0.7568025], [0.9092974, -0.2794155], [0.98935825, -0.53657292], [-0.544_021_1, 0.990_607_4]];
-        let actual = read_device_f32s(&output);
+        let actual = read_addressable_f32s(&output);
         assert_eq!(actual.len(), expected.len());
         for (actual, expected) in actual.iter().zip(expected) {
             assert_eq!(actual.len(), expected.len());

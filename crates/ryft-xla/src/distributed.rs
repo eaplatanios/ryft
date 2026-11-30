@@ -836,11 +836,11 @@ pub(crate) mod tests {
         Program as PjrtProgram, load_cuda_13_plugin,
     };
 
-    use crate::tests::{loopback_address, values_from_bytes, values_to_bytes};
+    use crate::tests::{loopback_address, read_addressable_f32s, values_to_bytes};
     use crate::{Array, Error, Platform, Session};
 
     #[cfg(feature = "cuda-13")]
-    use crate::tests::test_compilation_options;
+    use crate::tests::{test_compilation_options, values_from_bytes};
 
     use super::{
         ARTIFACT_EXCHANGE_SCHEMA_VERSION, CompilationArtifactManifest, CompilationCompatibilityManifest,
@@ -1110,17 +1110,6 @@ pub(crate) mod tests {
         };
 
         run_test_processes(helper, 2, &environment, Duration::from_secs(300));
-    }
-
-    /// Returns the elements of the buffer of every shard of `array` that the current process addresses, in mesh order.
-    pub(crate) fn read_addressable_f32s(array: &Array) -> Vec<Vec<f32>> {
-        array
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect()
     }
 
     #[test]

@@ -359,7 +359,7 @@ fn shardy_tensor_sharding_per_value<'c, 't>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -392,19 +392,20 @@ pub(crate) mod tests {
         Program as PjrtProgram, load_cpu_plugin,
     };
 
-    use crate::distributed::tests::read_addressable_f32s;
     use crate::lowering::tests::{
         lower_replicated_shard_map_body, shard_map_module, static_sharded_array_type, test_manual_mesh, test_sharding,
         test_vector_type,
     };
-    use crate::operations::assertions::ensure_assertion_handler_registered;
-    use crate::operations::collectives::parallel_reduce::tests::execute_parallel_reduce_on_cpu;
     use crate::operations::debugging::{
         PRINT_CUSTOM_CALL_TARGET, ensure_print_handler_registered, with_captured_prints,
     };
+    use crate::operations::tests::{execute_inputs_on_cpu_devices, execute_parallel_reduce_on_cpu, manual_mesh_2x2};
     use crate::operations::{Operation, Operation as ArrayIrOperation};
     use crate::sessions::tests::{read_sharded_f32_array, two_device_mesh};
-    use crate::tests::{cpu_client, loopback_address, test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::tests::{
+        cpu_client, loopback_address, read_addressable_f32s, test_compilation_options, values_from_bytes,
+        values_to_bytes,
+    };
     use crate::{
         Array, ArrayConstant, ArrayShard, ArrayTracer, Constant, DistributedRuntime, ExecutionArguments, FromPjrt,
         Options, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions, Reference, Session,
@@ -415,28 +416,6 @@ pub(crate) mod tests {
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
 
     use super::*;
-
-    /// Returns the elements of the buffer that every addressable device holds for `array`, in device order. Other test
-    /// modules call it with this infallible signature, so failures unwrap.
-    pub(crate) fn read_device_f32s(array: &Array) -> Vec<Vec<f32>> {
-        array
-            .addressable_shards()
-            .map(|shard| {
-                let bytes = shard.buffer().unwrap().copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<f32>(bytes.as_slice())
-            })
-            .collect()
-    }
-
-    /// Four-device mesh with the manual axes `x` and `y`. Other test modules call it with this infallible signature, so
-    /// failures unwrap.
-    pub(crate) fn test_logical_mesh_2x2() -> LogicalMesh {
-        LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap()
-    }
 
     /// Binds a `shard_map` with `boundary` over `x` in the context of `x`, whose body doubles its local input. The map
     /// is built from its boundary through [`ShardMapOperation::from_program`], so it bypasses the checks that the
@@ -470,55 +449,6 @@ pub(crate) mod tests {
             MeshAxis::new("data", 2, MeshAxisType::Manual)?,
             MeshAxis::new("model", 4, MeshAxisType::Explicit)?,
         ])?)
-    }
-
-    /// Compiles `module` for `N` CPU devices, executes it with one `f32` buffer per device for every `(local_shape,
-    /// device_inputs)` entry of `inputs`, holding `device_inputs[device]`, and returns the elements of the first output
-    /// of every device. Other test modules call it with this infallible signature, so failures unwrap.
-    pub(crate) fn execute_inputs_on_cpu_devices<const N: usize>(
-        module: String,
-        inputs: &[(&[u64], [&[f32]; N])],
-    ) -> Vec<Vec<f32>> {
-        let client = cpu_client(N);
-        ensure_assertion_handler_registered(client).unwrap();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(N)))
-            .unwrap();
-        let inputs = executable
-            .addressable_devices()
-            .unwrap()
-            .into_iter()
-            .enumerate()
-            .map(|(index, device)| {
-                inputs
-                    .iter()
-                    .map(|(local_shape, device_inputs)| {
-                        let bytes = values_to_bytes(device_inputs[index]);
-                        let buffer = client
-                            .buffer(bytes.as_slice(), BufferType::F32, *local_shape, None, device.clone(), None)
-                            .unwrap();
-                        ExecutionInput { buffer: Arc::new(buffer), donatable: false }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        executable
-            .execute(
-                inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
-                Vec::new(),
-                0,
-                None,
-                None,
-                None,
-                None,
-                &[],
-            )
-            .unwrap()
-            .block_until_ready()
-            .unwrap()
-            .into_iter()
-            .map(|output| values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap()))
-            .collect()
     }
 
     /// Builds a nonlinear reference body with reads and products on each device. Its derivatives require saved values
@@ -1684,7 +1614,7 @@ pub(crate) mod tests {
         // frontend, so its input and output shardings can shard along the axis `x` of the enclosing manual region.
         // Shardy cannot represent those shardings inside that region, so lowering rejects them instead of silently
         // dropping `x` from them.
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let replicated = test_sharding(&mesh, vec![ShardingDimension::replicated()], vec![]);
         let sharded = test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], vec![]);
         let module = shard_map_module::<_, ArrayType, ArrayType>(
@@ -1721,7 +1651,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_shard_map_operation_lower_unchecked_output_replication_executes_on_cpu() -> Result<(), Error> {
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
         let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])?;
         let module = shard_map_module::<_, ArrayType, ArrayType>(
@@ -1799,7 +1729,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_shard_map_operation_lower_transposes_unchecked_output_replication_on_cpu() -> Result<(), Error> {
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let input_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
         let output_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])?;
         let global_input_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(input_sharding.clone())?;
@@ -2667,7 +2597,7 @@ pub(crate) mod tests {
         )
         .map_err(ProgramError::from)?;
         assert_eq!(squares.r#type().sharding(), Some(&unreduced));
-        assert_eq!(read_device_f32s(&squares), vec![vec![1.0], vec![4.0]]);
+        assert_eq!(read_addressable_f32s(&squares), vec![vec![1.0], vec![4.0]]);
         let materialized = squares.copy_to_host_bytes()?;
         assert_eq!(values_from_bytes::<f32>(materialized.as_slice()), vec![5.0]);
         Ok(())
@@ -2983,10 +2913,10 @@ pub(crate) mod tests {
             Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&inputs).as_slice())?;
         let outputs = session.execute_program(&compiled, vec![input])?;
         let value = inputs.iter().map(|&input| f32::sin(input)).sum::<f32>();
-        for shard in read_device_f32s(&outputs[0]) {
+        for shard in read_addressable_f32s(&outputs[0]) {
             assert!((shard[0] - value).abs() <= 1e-5, "{shard:?}");
         }
-        let gradient = read_device_f32s(&outputs[1]).concat();
+        let gradient = read_addressable_f32s(&outputs[1]).concat();
         assert_eq!(gradient.len(), inputs.len());
         for (gradient, input) in gradient.into_iter().zip(inputs) {
             assert!((gradient - f32::cos(input) * input * input).abs() <= 1e-5, "{gradient} for {input}");
@@ -3052,7 +2982,7 @@ pub(crate) mod tests {
         )?;
         let outputs = session.execute_program(&compiled, vec![cotangent])?;
         assert_eq!(outputs[0].r#type().as_ref(), &caller_type);
-        let shards = read_device_f32s(&outputs[0]);
+        let shards = read_addressable_f32s(&outputs[0]);
         assert_eq!(shards, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0], vec![7.0, 8.0]]);
         Ok(())
     }
@@ -3127,7 +3057,7 @@ pub(crate) mod tests {
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).as_slice(),
         )?;
         let outputs = session.execute_program(&compiled, vec![input])?;
-        let items = read_device_f32s(&outputs[0]);
+        let items = read_addressable_f32s(&outputs[0]);
         assert_eq!(items, vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]]);
         Ok(())
     }
@@ -5247,7 +5177,7 @@ pub(crate) mod tests {
         let Value::Array(output) = compiled.executable().execute(&session, Value::Array(input))? else {
             panic!("the compiled function returned a dimension");
         };
-        let blocks = read_device_f32s(&output);
+        let blocks = read_addressable_f32s(&output);
         assert_eq!(blocks, vec![vec![12.0, 14.0], vec![16.0, 18.0]]);
         Ok(())
     }
@@ -5259,7 +5189,7 @@ pub(crate) mod tests {
         // axis order of the mesh of its own map, so maps over meshes with other axis orders must not share a module.
         let client = cpu_client(4);
         let session = Session::builder().client(client).build()?;
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let reordered_mesh = LogicalMesh::new(vec![
             MeshAxis::new("y", 2, MeshAxisType::Manual)?,
             MeshAxis::new("x", 2, MeshAxisType::Manual)?,
@@ -5474,7 +5404,7 @@ pub(crate) mod tests {
             let output_type = |memory: Memory| input_type.clone().with_memory(memory);
             assert_eq!(function.output_types(), &[output_type(output_memory)], "{name}");
             let output = function.executable().execute(&session, input.clone())?;
-            assert_eq!(read_device_f32s(&output), vec![vec![1.0, 2.0], vec![3.0, 4.0]], "{name}");
+            assert_eq!(read_addressable_f32s(&output), vec![vec![1.0, 2.0], vec![3.0, 4.0]], "{name}");
             let (primal, tangent) =
                 function.jvp(&session)?.executable().execute(&session, (input.clone(), input.clone()))?;
             let (vjp_output, pullback) = session
@@ -5595,7 +5525,7 @@ pub(crate) mod tests {
     #[test]
     fn test_shardy_tensor_sharding_per_value() -> Result<(), Error> {
         let mlir_context = MlirContext::new();
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let boundary = ShardMapBoundary::new(
             mesh.clone(),
             vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x"])], Vec::new())],
@@ -5616,7 +5546,7 @@ pub(crate) mod tests {
         // Manual axes outside the selected subset are free axes of the manual computation, so they stay open, unless
         // an enclosing manual region already bound them, in which case they are omitted.
         let mlir_context = MlirContext::new();
-        let mesh = test_logical_mesh_2x2();
+        let mesh = manual_mesh_2x2();
         let boundary = ShardMapBoundary::new(
             mesh.clone(),
             vec![test_sharding(&mesh, vec![ShardingDimension::sharded(["x", "y"])], Vec::new())],

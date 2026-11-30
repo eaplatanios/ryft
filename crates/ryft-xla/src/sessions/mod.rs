@@ -3318,11 +3318,11 @@ pub(crate) mod tests {
 
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
-    use crate::operations::sharding::shard_map::tests::read_device_f32s;
     use crate::sessions::effects::EffectCallbackGuard;
     use crate::tests::{
         assert_send_sync, cpu_client, device_mesh_2x2, execution_client, loopback_address, other_cpu_client,
-        peer_devices, replicated_array, session_with_remote_devices, values_from_bytes, values_to_bytes,
+        peer_devices, read_addressable_f32s, replicated_array, session_with_remote_devices, values_from_bytes,
+        values_to_bytes,
     };
     use crate::{
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
@@ -5155,7 +5155,7 @@ pub(crate) mod tests {
         let read = |array: Result<Array, String>| {
             let array = array?;
             let sine = array.sin().map_err(|error| error.to_string())?;
-            Ok::<_, String>((array.sharding().to_string(), read_device_f32s(&array), sine.sharding().to_string()))
+            Ok::<_, String>((array.sharding().to_string(), read_addressable_f32s(&array), sine.sharding().to_string()))
         };
         let read_value = |value: Result<Value, ProgramError>| {
             let array = value.and_then(|value| Ok(ValueProjection::<ArrayType>::into_projected(value)?));
@@ -5231,7 +5231,8 @@ pub(crate) mod tests {
             values_to_bytes(&[2f32, 3.]),
         )
         .unwrap();
-        let observe = |array: Array| (array.sharding().to_string(), read_device_f32s(&array), array.is_committed());
+        let observe =
+            |array: Array| (array.sharding().to_string(), read_addressable_f32s(&array), array.is_committed());
         for (sharding, shards) in [
             (replicated.clone().with_unreduced_axes(["x"]).unwrap(), vec![vec![2f32, 3.], vec![0., 0.]]),
             (replicated.clone().with_reduced_axes(["x"]).unwrap(), vec![vec![2., 3.], vec![2., 3.]]),
@@ -8021,9 +8022,9 @@ pub(crate) mod tests {
         };
         let sum = add(left.clone(), right.clone());
         assert_eq!(sum.r#type().sharding(), Some(&sharded));
-        assert_eq!(read_device_f32s(&sum), vec![vec![11.0, 22.0], vec![13.0, 24.0]]);
+        assert_eq!(read_addressable_f32s(&sum), vec![vec![11.0, 22.0], vec![13.0, 24.0]]);
         let program_count = session.cached_program_count();
-        assert_eq!(read_device_f32s(&add(left.clone(), right.clone())), vec![vec![11.0, 22.0], vec![13.0, 24.0]]);
+        assert_eq!(read_addressable_f32s(&add(left.clone(), right.clone())), vec![vec![11.0, 22.0], vec![13.0, 24.0]]);
         assert_eq!(session.cached_program_count(), program_count);
 
         let inferred = shard_map_with_inferred_input_shardings(
@@ -8037,7 +8038,7 @@ pub(crate) mod tests {
             ShardMapOptions::new(),
         )
         .unwrap();
-        assert_eq!(read_device_f32s(&inferred), vec![vec![10.0, 40.0], vec![30.0, 80.0]]);
+        assert_eq!(read_addressable_f32s(&inferred), vec![vec![10.0, 40.0], vec![30.0, 80.0]]);
 
         let doubled = shard_map_along(
             |x: ProjectedValue<ArrayType, DomainTracer<Session>>| Ok(x.clone() + x),
@@ -8049,7 +8050,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(doubled.r#type().sharding(), Some(&sharded));
-        assert_eq!(read_device_f32s(&doubled), vec![vec![2.0, 4.0], vec![6.0, 8.0]]);
+        assert_eq!(read_addressable_f32s(&doubled), vec![vec![2.0, 4.0], vec![6.0, 8.0]]);
     }
 
     #[test]
@@ -8094,7 +8095,10 @@ pub(crate) mod tests {
             ShardMapOptions::new().with_manual_axes(["x"]),
         )
         .unwrap();
-        assert_eq!(read_device_f32s(&doubled), vec![vec![2.0, 4.0], vec![2.0, 4.0], vec![6.0, 8.0], vec![6.0, 8.0]]);
+        assert_eq!(
+            read_addressable_f32s(&doubled),
+            vec![vec![2.0, 4.0], vec![2.0, 4.0], vec![6.0, 8.0], vec![6.0, 8.0]]
+        );
         let missing = shard_map(
             |x: ProjectedValue<ArrayType, DomainTracer<Session>>| Ok(x),
             input,
@@ -8119,7 +8123,10 @@ pub(crate) mod tests {
             ShardMapOptions::new().with_manual_axes(["x"]),
         )
         .unwrap();
-        assert_eq!(read_device_f32s(&doubled), vec![vec![2.0, 4.0], vec![2.0, 4.0], vec![6.0, 8.0], vec![6.0, 8.0]]);
+        assert_eq!(
+            read_addressable_f32s(&doubled),
+            vec![vec![2.0, 4.0], vec![2.0, 4.0], vec![6.0, 8.0], vec![6.0, 8.0]]
+        );
     }
 
     #[test]
@@ -8815,7 +8822,7 @@ pub(crate) mod tests {
         let result = derivative.to_placement(&destination, target).unwrap();
         assert_eq!(result.mesh(), &mesh);
         assert!(result.is_committed() && !result.is_locally_assigned());
-        assert_eq!(read_device_f32s(&result), vec![vec![3., 4.]]);
+        assert_eq!(read_addressable_f32s(&result), vec![vec![3., 4.]]);
     }
 
     #[test]

@@ -11,7 +11,7 @@ pub mod slicing;
 pub mod transposition;
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{ArrayType, DataType, FlatProgram, Linearization, TypedProgram, ValueProjection};
@@ -25,7 +25,7 @@ pub(crate) mod tests {
     /// at an all-ones output cotangent of `output_shape`, and returns the primal output and the gradient with respect
     /// to that input after checking their shapes. The input holds `0, 1, 2, ...` and the remaining inputs are
     /// `indices` with a trailing unit axis, the scalars one and zero, and all-ones updates of `updates_shape`.
-    pub(crate) fn execute_primal_and_pullback(
+    pub(super) fn execute_primal_and_pullback(
         program: &FlatProgram<Session>,
         linearization: &Linearization<Constant, Operation>,
         pullback: &FlatProgram<Session>,

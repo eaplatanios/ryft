@@ -1209,7 +1209,7 @@ where
         // A module whose boundary is placed on several devices is partitioned, and the partitioner must know where
         // each host callback runs. A module without boundary shardings runs whole on each device instead.
         if is_partitioned {
-            lower_host_callbacks_on_first_device(module_block, mesh)?;
+            lower_host_callbacks_on_first_device(module_block, mesh, &[])?;
         }
     }
 

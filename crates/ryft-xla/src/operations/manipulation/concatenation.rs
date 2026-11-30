@@ -210,12 +210,12 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array as CoreArray, Concatenate, ConstantOperation, Device, DeviceMesh, DimensionBounds, DimensionOperation,
-        DimensionValue, DimensionVariable, EffectClasses, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType,
-        Placeholder, ProgramBuilder as ArrayIrProgramBuilder, Sharding, ShardingDimension, Typed, TypedProgram,
-        ValueProjection,
+        Array as CoreArray, Concatenate, ConstantOperation, DataType, Device, DeviceMesh, DimensionBounds,
+        DimensionOperation, DimensionValue, DimensionVariable, EffectClasses, Error as CoreError, LogicalMesh,
+        MeshAxis, MeshAxisType, Placeholder, ProgramBuilder as ArrayIrProgramBuilder, Sharding, ShardingDimension,
+        Typed, TypedProgram, ValueProjection,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::tests::{

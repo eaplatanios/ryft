@@ -1522,28 +1522,28 @@ mod tests {
         AttentionConfiguration, AttentionImplementation, AttentionInputs, BatchableOperation, BatchingContext,
         CallOperation, CaptureReference, CapturingContext, Compare, CompareOperation, ComparisonDirection,
         CompositeJvpRule, CompositeOperation, CompositeTransposeOperation, Concatenate, ConditionOperation, Context,
-        Cos, CumulativeKind, CustomRuleDefinition, CustomRuleRegistration, DataType, DeviceMesh, DifferentiableType,
-        Differentiate, Dimension, DimensionBounds, DimensionDivOperation, DimensionFromScalarOperation,
-        DimensionOperation, DimensionOperations, DimensionType, DimensionValue, DimensionVariable, DivOperation,
-        DomainTracingContext, DotDimensionNumbers, DotsSavable, DotsWithNoBatchDimensionsSavable,
-        DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver, ErasedOperation, EverythingSavable,
-        Exp, ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
-        MeshAxisType, MulOperation, NothingSavable, OffloadDotsWithNoBatchDimensions, Operation as CoreOperation,
-        OperationPayloadProjection, OrOperation, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder,
-        ProgramError, REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation,
-        ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult, ReferenceDischargeTarget,
-        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource,
-        ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem, RematerializationOptimizationBarrier,
-        RematerializeOperation, ResidualPolicy, ResidualPolicyReference, ResidualZeroProvider, Rsqrt,
-        SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames, ScanOperation, SelectOperation, Shape,
-        Sign, Sin, SinOperation, Sqrt, StagingContext, StaticShape, TagOperation, Tanh, Tolerance,
-        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TransposedProgramCotangent, Typed,
-        TypedProgram, UnreducedKind, ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
-        differentiable_dot_product_attention, rematerialize,
+        Cos, CumulativeKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh,
+        DifferentiableType, Differentiate, Dimension, DimensionBounds, DimensionDivOperation,
+        DimensionFromScalarOperation, DimensionOperation, DimensionOperations, DimensionType, DimensionValue,
+        DimensionVariable, DivOperation, DomainTracingContext, DotDimensionNumbers, DotsSavable,
+        DotsWithNoBatchDimensionsSavable, DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver,
+        ErasedOperation, EverythingSavable, Exp, ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log,
+        LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, MulOperation, NothingSavable,
+        OffloadDotsWithNoBatchDimensions, Operation as CoreOperation, OperationPayloadProjection, OrOperation,
+        ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
+        REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
+        ReferenceDischargeResult, ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceSource, ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem,
+        RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicy, ResidualPolicyReference,
+        ResidualZeroProvider, Rsqrt, SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames,
+        ScanOperation, SelectOperation, Shape, ShardMapOptions, Sign, Sin, SinOperation, Sqrt, StagingContext,
+        StaticShape, TagOperation, Tanh, Tolerance, Tracer as CoreTracer, TracingContext, TransferToMemoryOperation,
+        TransposedProgramCotangent, Typed, TypedProgram, UnreducedKind, ValueProjection, ValueResolution,
+        WhileOperation, XorOperation, ZeroOperation, differentiable_dot_product_attention, rematerialize, shard_map,
     };
     use ryft_mlir::Region as MlirRegion;
     use ryft_mlir::dialects::func;
-    use ryft_pjrt::{Client, ExecutionDeviceInputs, Program as PjrtProgram};
+    use ryft_pjrt::{BufferType, Client, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
@@ -1553,18 +1553,138 @@ mod tests {
     use crate::lowering::tests::{
         MixedValue, ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, dynamic_dimension,
         execute_mixed_program, lower_replicated_shard_map_body, lower_unreduced_application, lowered_unary_module,
-        test_vector_type, unproject_plain_program,
+        static_sharded_array_type, test_manual_mesh, test_vector_type, unproject_plain_program,
     };
+    use crate::operations::assertions::ensure_assertion_handler_registered;
     use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
     use crate::tests::{
-        cpu_client, execution_client, replicated_array, test_compilation_options, values_to_bytes, vector_type,
+        cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
+        vector_type,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompiledProgram, Constant, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Tracer, Type,
+        Array, ArrayConstant, ArrayTracer, CompiledProgram, Constant, ExecutionArguments, FromPjrt, Options,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, Type, trace_with_context,
     };
 
     use super::*;
+
+    /// Four-device mesh with the manual axes `x` and `y`. Other test modules call it with this infallible signature, so
+    /// failures unwrap.
+    pub(super) fn manual_mesh_2x2() -> LogicalMesh {
+        LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap()
+    }
+
+    /// Compiles `module` for `N` CPU devices, executes it with one `f32` buffer per device for every `(local_shape,
+    /// device_inputs)` entry of `inputs`, holding `device_inputs[device]`, and returns the elements of the first output
+    /// of every device. Other test modules call it with this infallible signature, so failures unwrap.
+    pub(super) fn execute_inputs_on_cpu_devices<const N: usize>(
+        module: String,
+        inputs: &[(&[u64], [&[f32]; N])],
+    ) -> Vec<Vec<f32>> {
+        let client = cpu_client(N);
+        ensure_assertion_handler_registered(client).unwrap();
+        let executable = client
+            .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(N)))
+            .unwrap();
+        let inputs = executable
+            .addressable_devices()
+            .unwrap()
+            .into_iter()
+            .enumerate()
+            .map(|(index, device)| {
+                inputs
+                    .iter()
+                    .map(|(local_shape, device_inputs)| {
+                        let bytes = values_to_bytes(device_inputs[index]);
+                        let buffer = client
+                            .buffer(bytes.as_slice(), BufferType::F32, *local_shape, None, device.clone(), None)
+                            .unwrap();
+                        ExecutionInput { buffer: Arc::new(buffer), donatable: false }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        executable
+            .execute(
+                inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
+                Vec::new(),
+                0,
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .unwrap()
+            .block_until_ready()
+            .unwrap()
+            .into_iter()
+            .map(|output| values_from_bytes::<f32>(&output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap()))
+            .collect()
+    }
+
+    /// Executes `local.parallel_reduce(kind, "x")` inside a `shard_map` over the manual axis `"x"` of four CPU devices,
+    /// on the global vector of `4 · shard_size` elements of `data_type` whose device shards hold the raw `shards`, and
+    /// returns the raw bytes of every device's output shard in device order.
+    pub(super) fn execute_parallel_reduce_on_cpu(
+        kind: ReductionKind,
+        data_type: DataType,
+        buffer_type: BufferType,
+        shard_size: usize,
+        shards: [Vec<u8>; 4],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = test_manual_mesh("x", 4);
+        let device_mesh =
+            DeviceMesh::new(mesh.clone(), devices.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?)?;
+        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
+            |_, x: ArrayTracer| {
+                Ok(shard_map(
+                    |local_x: ArrayTracer| local_x.parallel_reduce(kind, "x"),
+                    x,
+                    mesh.clone(),
+                    sharding.clone(),
+                    sharding.clone(),
+                    ShardMapOptions::new(),
+                )?)
+            },
+            ArrayType::new_static(data_type, [4 * shard_size]),
+        )?;
+        let program = PjrtProgram::Mlir {
+            bytecode: traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?.into_bytes(),
+        };
+        let executable = client.compile(&program, &test_compilation_options(client, Some(4)))?;
+        let buffers = devices
+            .iter()
+            .zip(shards)
+            .map(|(device, shard)| {
+                client.buffer(shard.as_slice(), buffer_type, [shard_size as u64], None, device.clone(), None)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input = Array::from_addressable_buffers(
+            &session,
+            static_sharded_array_type(data_type, &[4 * shard_size], sharding),
+            device_mesh,
+            None,
+            buffers,
+        )?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(vec![input], &device_ids)?;
+        executable
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?
+            .into_iter()
+            .map(|output| Ok(output.outputs[0].copy_to_host(None)?.r#await()?))
+            .collect()
+    }
 
     /// Reads the first addressable shard of `array` as `bfloat16` values converted to `f32`.
     fn read_bf16s(client: &Client<'_>, array: &Array) -> Vec<f32> {

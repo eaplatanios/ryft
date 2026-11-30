@@ -2,8 +2,8 @@ use ryft_core::{DataType, LogicalMesh, MeshAxisType, ProgramError, Sharding, Sha
 use ryft_mlir::dialects::stable_hlo::CustomCallOperation;
 use ryft_mlir::dialects::{shardy, stable_hlo};
 use ryft_mlir::{
-    Block, BlockRef, Location, LocationRef, OpRef, Operation as MlirOperation, Region, Size as MlirSize, TensorTypeRef,
-    Type as MlirType, Value as MlirValue, ValueRef,
+    Attribute, Block, BlockRef, Location, LocationRef, OpRef, Operation as MlirOperation, Region, Size as MlirSize,
+    TensorTypeRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
 use crate::Error;
@@ -424,30 +424,51 @@ pub(super) fn validate_pending_reduction_change<'a, I: IntoIterator<Item = &'a S
 }
 
 /// Rewrites every host callback in `block`, and in the blocks nested in its operations, so that it runs once,
-/// on the first device of `mesh`, which is the mesh of the module. A host callback is a `stablehlo.custom_call` to
-/// [`PRINT_CUSTOM_CALL_TARGET`] or to [`ASSERT_CUSTOM_CALL_TARGET`], which has side effects and whose only result is
-/// a token. Outside of manual computations such a callback observes whole logical values, so in a module that is
-/// partitioned over several devices it must run once, on a device that holds those values. XLA's partitioner rejects
-/// a custom call with side effects whose device it does not know, and its Shardy pipeline discards the sharding of
-/// every custom call other than the Python callbacks of JAX, so a callback cannot be pinned to a device with a sharding
-/// like JAX pins its own. Each callback therefore moves into a manual computation over every axis of `mesh`. That
-/// computation receives the operands of the callback replicated, which completes their pending reductions and gathers
-/// their shards, and one shard of an `iota` over the devices, which is the index of the device that runs it, and it
-/// runs the callback only where that index is zero. The callbacks in the body of a manual computation are left as they
-/// are. They run on every device when the computation binds every axis of `mesh`.
+/// on the first of the devices that its values span. `mesh` is the mesh of the module, and `manual_axes` are the axes
+/// that the manual computations around `block` bind, which are none for the body of the module. A host callback is a
+/// `stablehlo.custom_call` to [`PRINT_CUSTOM_CALL_TARGET`] or to [`ASSERT_CUSTOM_CALL_TARGET`], which has side effects
+/// and whose only result is a token. Such a callback observes whole values, which span the devices along every axis of
+/// `mesh` that no enclosing manual computation binds, so in a module that is partitioned over several devices it must
+/// run once for those devices, on one that holds the values. XLA's partitioner rejects a custom call with side effects
+/// whose device it does not know, and its Shardy pipeline discards the sharding of every custom call other than the
+/// Python callbacks of JAX, so a callback cannot be pinned to a device with a sharding like JAX pins its own. Each
+/// callback therefore moves into a manual computation over the axes that are not bound yet. That computation receives
+/// the operands of the callback replicated, which completes their pending reductions and gathers their shards, and
+/// one shard of an `iota` over the devices along those axes, which is the index of the device that runs it, and it
+/// runs the callback only where that index is zero. A callback in the body of a manual computation that binds only
+/// some axes therefore runs once for each shard along those axes, as the callbacks of JAX do, and a callback in a
+/// body around which every axis is bound runs on every device and is left as it is.
 pub(crate) fn lower_host_callbacks_on_first_device<'b, 'c: 'b, 't: 'c>(
     mut block: BlockRef<'b, 'c, 't>,
     mesh: &LogicalMesh,
+    manual_axes: &[String],
 ) -> Result<(), Error> {
     let context = block.context();
     let token_type = context.stable_hlo_token_type()?;
     let index_element_type = context.signless_integer_type(64);
     let mesh_reference = context.flat_symbol_ref_attribute(SHARDY_MESH_SYMBOL_NAME);
-    let axis_names = mesh.axes().iter().map(|axis| axis.name()).collect::<Vec<_>>();
+    let free_axes = mesh.axes().iter().filter(|axis| !manual_axes.iter().any(|name| name == axis.name()));
+    let (axis_names, axis_sizes): (Vec<_>, Vec<_>) = free_axes.map(|axis| (axis.name(), axis.size())).unzip();
+    let device_count = axis_sizes.iter().product::<usize>();
     let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
     for (index, operation) in operations.iter().enumerate() {
         let name = operation.name();
         if name.as_str() == Ok("sdy.manual_computation") {
+            // The body of a manual computation runs once for each shard along the axes that it binds.
+            let mut manual_axes = manual_axes.to_vec();
+            let bound_axes = operation.attribute(shardy::MANUAL_AXES_ATTRIBUTE)?;
+            if let Some(bound_axes) = bound_axes.and_then(|axes| axes.cast::<shardy::ManualAxesAttributeRef>()) {
+                for axis in bound_axes.axes() {
+                    manual_axes.push(axis.to_string());
+                }
+            }
+
+            for region in operation.regions() {
+                for nested_block in region?.blocks()? {
+                    lower_host_callbacks_on_first_device(nested_block?, mesh, manual_axes.as_slice())?;
+                }
+            }
+
             continue;
         }
 
@@ -465,11 +486,12 @@ pub(crate) fn lower_host_callbacks_on_first_device<'b, 'c: 'b, 't: 'c>(
             None => false,
         };
 
-        // A callback is never the last operation of its block, which is the terminator of the block.
-        if !is_host_callback || index + 1 == operations.len() {
+        // A callback is never the last operation of its block, which is the terminator of the block, and one whose
+        // values span a single device already runs once for them.
+        if !is_host_callback || index + 1 == operations.len() || device_count <= 1 {
             for region in operation.regions() {
                 for nested_block in region?.blocks()? {
-                    lower_host_callbacks_on_first_device(nested_block?, mesh)?;
+                    lower_host_callbacks_on_first_device(nested_block?, mesh, manual_axes)?;
                 }
             }
             continue;
@@ -480,9 +502,10 @@ pub(crate) fn lower_host_callbacks_on_first_device<'b, 'c: 'b, 't: 'c>(
         let mut inputs = operation.operand_values().collect::<Result<Vec<_>, _>>()?;
         let operand_types = inputs.iter().map(|operand| operand.r#type()).collect::<Result<Vec<_>, _>>()?;
 
-        // The devices split an `iota` over them along every axis of the mesh, so each one receives its own index.
+        // The devices split an `iota` over them along every axis that is not bound yet, so each one receives its own
+        // index among the devices that the values of the callback span.
         let indices_type =
-            context.tensor_type(index_element_type, &[MlirSize::Static(mesh.device_count())], None, location)?;
+            context.tensor_type(index_element_type, &[MlirSize::Static(device_count)], None, location)?;
         let index_type = context.tensor_type(index_element_type, &[MlirSize::Static(1)], None, location)?;
         let indices = stable_hlo::iota(indices_type, 0, location)?;
         inputs.push(indices.result(0)?.as_ref());
@@ -603,7 +626,7 @@ pub(crate) fn lower_host_callbacks_on_first_device<'b, 'c: 'b, 't: 'c>(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
@@ -622,31 +645,13 @@ pub(crate) mod tests {
         UnreducedApplication, UnreducedInput, lower_unreduced_application, test_matrix_type, test_vector_type,
     };
     use crate::lowering::types::ArrayTypeLoweringExtension;
-    use crate::tests::{cpu_client, logical_mesh_3x2x1, values_to_bytes};
+    use crate::tests::{cpu_client, logical_mesh_3x2x1, mixed_axis_matrix_type, values_to_bytes};
     use crate::{
         ArrayTracer, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation, Options, ProgramLoweringExtension,
         ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
     };
 
     use super::*;
-
-    /// Returns the mesh with the manual axis `m`, the explicit axis `x`, and the auto axis `y`, each of size two.
-    pub(crate) fn test_mesh() -> LogicalMesh {
-        LogicalMesh::new(vec![
-            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap()
-    }
-
-    /// Returns the `f32[4, 2]` type placed along `x` on its first dimension.
-    pub(crate) fn test_input_type() -> ArrayType {
-        let sharding =
-            Sharding::new(test_mesh(), vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()])
-                .unwrap();
-        ArrayType::new_static(DataType::F32, [4, 2]).with_sharding(sharding).unwrap()
-    }
 
     #[test]
     fn test_logical_mesh_lower() {
@@ -662,6 +667,82 @@ pub(crate) mod tests {
                 .to_string(),
             format!("sdy.mesh @{SHARDY_MESH_SYMBOL_NAME} = <[\"x\"=3, \"y\"=2, \"z\"=1]>"),
         );
+    }
+
+    #[test]
+    fn test_lower_host_callbacks_on_first_device_in_partially_manual_computations() -> Result<(), Error> {
+        let context = MlirContext::new();
+        context.load_dialect(DialectHandle::func()?)?;
+        context.load_dialect(DialectHandle::stable_hlo()?)?;
+        context.load_dialect(DialectHandle::shardy()?)?;
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
+
+        // The body of a manual computation over `x` alone runs once for each shard along `x`, and its values span the
+        // two devices along `y`, so its callback moves into a manual computation over `y` that runs it on the first
+        // of them. With one device along `y` the values of the callback span a single device, so it stays as it is.
+        let module = |mesh: &str| {
+            format!(
+                indoc! {r#"
+                    module {{
+                      sdy.mesh @mesh = <{mesh}>
+                      func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<i1>) -> tensor<4xf32> {{
+                        %0 = stablehlo.after_all : !stablehlo.token
+                        %1 = sdy.manual_computation(%arg0, %arg1, %0) in_shardings=[<@mesh, [{{"x"}}]>, <@mesh, []>, <@mesh, []>] out_shardings=[<@mesh, []>] manual_axes={{"x"}} (%arg2: tensor<2xf32>, %arg3: tensor<i1>, %arg4: !stablehlo.token) {{
+                          %2 = stablehlo.custom_call @ryft.assert(%arg3, %arg2, %arg4) {{api_version = 4 : i32, backend_config = {{kind = "generic"}}, has_side_effect = true}} : (tensor<i1>, tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+                          sdy.return %2 : !stablehlo.token
+                        }} : (tensor<4xf32>, tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                        return %arg0 : tensor<4xf32>
+                      }}
+                    }}
+                "#},
+                mesh = mesh,
+            )
+        };
+        let rewritten = context.parse_module(module(r#"["x"=2, "y"=2]"#))?;
+        lower_host_callbacks_on_first_device(rewritten.body()?, &mesh, &[])?;
+        assert!(rewritten.verify()?);
+        assert_eq!(
+            rewritten.to_string(),
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2, "y"=2]>
+                  func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<i1>) -> tensor<4xf32> {
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1 = sdy.manual_computation(%arg0, %arg1, %0) in_shardings=[<@mesh, [{"x"}]>, <@mesh, []>, <@mesh, []>] out_shardings=[<@mesh, []>] manual_axes={"x"} (%arg2: tensor<2xf32>, %arg3: tensor<i1>, %arg4: !stablehlo.token) {
+                      %2 = stablehlo.iota dim = 0 : tensor<2xi64>
+                      %3 = sdy.manual_computation(%arg3, %arg2, %arg4, %2) in_shardings=[<@mesh, []>, <@mesh, [{}]>, <@mesh, []>, <@mesh, [{"y"}]>] out_shardings=[<@mesh, []>] manual_axes={"y"} (%arg5: tensor<i1>, %arg6: tensor<2xf32>, %arg7: !stablehlo.token, %arg8: tensor<1xi64>) {
+                        %c = stablehlo.constant dense<0> : tensor<1xi64>
+                        %4 = stablehlo.compare EQ, %arg8, %c, SIGNED : (tensor<1xi64>, tensor<1xi64>) -> tensor<1xi1>
+                        %5 = stablehlo.reshape %4 : (tensor<1xi1>) -> tensor<i1>
+                        %6 = "stablehlo.if"(%5) ({
+                          %7 = stablehlo.custom_call @ryft.assert(%arg5, %arg6, %arg7) {api_version = 4 : i32, backend_config = {kind = "generic"}, has_side_effect = true} : (tensor<i1>, tensor<2xf32>, !stablehlo.token) -> !stablehlo.token
+                          stablehlo.return %7 : !stablehlo.token
+                        }, {
+                          %7 = stablehlo.after_all %arg7 : !stablehlo.token
+                          stablehlo.return %7 : !stablehlo.token
+                        }) : (tensor<i1>) -> !stablehlo.token
+                        sdy.return %6 : !stablehlo.token
+                      } : (tensor<i1>, tensor<2xf32>, !stablehlo.token, tensor<2xi64>) -> !stablehlo.token
+                      sdy.return %3 : !stablehlo.token
+                    } : (tensor<4xf32>, tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                    return %arg0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+
+        let single = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 1, MeshAxisType::Auto)?,
+        ])?;
+        let unchanged = context.parse_module(module(r#"["x"=2, "y"=1]"#))?;
+        let expected = unchanged.to_string();
+        lower_host_callbacks_on_first_device(unchanged.body()?, &single, &[])?;
+        assert_eq!(unchanged.to_string(), expected);
+        Ok(())
     }
 
     #[test]
@@ -748,7 +829,7 @@ pub(crate) mod tests {
     #[test]
     fn test_sharding_lower_constraint() {
         // The constraints are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let sharding = input_type.sharding().unwrap();
         let context = MlirContext::new();
         let location = context.unknown_location();
@@ -792,7 +873,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_sharding_lower_replication_constraint() {
-        let input_type = test_input_type();
+        let input_type = mixed_axis_matrix_type();
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = input_type.lower(&context, location).unwrap();
@@ -2004,7 +2085,7 @@ pub(crate) mod tests {
               }
             }
         "#})?;
-        lower_host_callbacks_on_first_device(module.body()?, &mesh)?;
+        lower_host_callbacks_on_first_device(module.body()?, &mesh, &[])?;
         assert!(module.verify()?);
         assert_eq!(
             module.to_string(),
