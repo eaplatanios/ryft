@@ -8,10 +8,8 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::collectives::CollectiveLoweringExtension;
+use crate::operations::collectives::{CollectiveLoweringExtension, unbound_manual_axis_error};
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Session, Tracer, Type};
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ParallelBroadcastOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -21,9 +19,14 @@ impl LowerableOperation for ParallelBroadcastOperation {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let input_count = if self.source() == ParallelBroadcastSource::Dynamic(()) { 2 } else { 1 };
+        let input_count = match self.source() {
+            ParallelBroadcastSource::Static(_) => 1,
+            ParallelBroadcastSource::Dynamic(()) => 2,
+        };
+
         check_count!("input", input_values, input_count, ProgramError);
         check_count!("output", output_types, 1, ProgramError);
+
         context.validate_manual_collective(
             self.name(),
             self.axes(),
@@ -38,66 +41,73 @@ impl LowerableOperation for ParallelBroadcastOperation {
                 operation.infer_output_types(input_types, &[])
             },
         )?;
-        if self.source() == ParallelBroadcastSource::Dynamic(()) {
-            // Trace the operation's canonical checked interpretation in the actual manual-axis environment. The
-            // decomposition retains exact copies and assertion tokens on targets without native root support.
-            let axes = context
-                .bound_manual_axes()
-                .iter()
-                .map(|name| {
-                    let boundary = context.manual_axis_region(name).unwrap();
-                    let mesh = boundary.mesh().clone();
-                    let axis = mesh.axis_index(name).unwrap();
-                    (
-                        name.clone(),
-                        NamedAxis::Mesh {
-                            size: mesh.axes()[axis].size(),
-                            axis,
-                            mesh,
-                            checks_manual_variation: boundary.checks_manual_variation(),
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-            let (_, program) = DomainTracingContext::<Session>::trace_with_named_axes(
-                |inputs: Vec<Tracer>| {
-                    let inputs = inputs
-                        .into_iter()
-                        .map(ValueProjection::<ArrayType>::into_projected)
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let outputs = self.interpret(&inputs[0].domain(), &EmptyRegionDriver, &inputs)?;
-                    Ok(outputs.into_iter().map(|value| value.into_value()).collect::<Vec<_>>())
-                },
-                input_types.iter().cloned().map(Type::from).collect::<Vec<_>>(),
-                axes,
-            )?;
-            // The traced program has no captures of its own and inlines its calls. It is lowered into the block of
-            // this instruction, so it continues the effect chains of the enclosing scope.
-            let mut program_context = context
-                .with_block(context.block())
-                .without_shared_functions()
-                .with_captured_values(&[])
-                .with_effect_tokens(*context.effect_tokens());
-            let outputs = program.lower_inline(&mut program_context, input_values)?;
-            *context.effect_tokens_mut() = *program_context.effect_tokens();
-            return Ok(outputs);
-        }
+
+        let source = match self.source() {
+            ParallelBroadcastSource::Static(source) => source,
+            ParallelBroadcastSource::Dynamic(()) => {
+                // Trace the operation's canonical checked interpretation in the actual manual axis environment. The
+                // decomposition retains exact copies and assertion tokens on targets without native root support.
+                let axes = context
+                    .bound_manual_axes()
+                    .iter()
+                    .map(|name| {
+                        let boundary =
+                            context.manual_axis_region(name).ok_or_else(|| unbound_manual_axis_error(name))?;
+                        let mesh = boundary.mesh().clone();
+                        let axis = mesh.axis_index(name).ok_or_else(|| unbound_manual_axis_error(name))?;
+                        Ok((
+                            name.clone(),
+                            NamedAxis::Mesh {
+                                size: mesh.axes()[axis].size(),
+                                axis,
+                                mesh,
+                                checks_manual_variation: boundary.checks_manual_variation(),
+                            },
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+
+                let (_, program) = DomainTracingContext::<Session>::trace_with_named_axes(
+                    |inputs: Vec<Tracer>| {
+                        let inputs = inputs
+                            .into_iter()
+                            .map(ValueProjection::<ArrayType>::into_projected)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let outputs = self.interpret(&inputs[0].domain(), &EmptyRegionDriver, &inputs)?;
+                        Ok(outputs.into_iter().map(|value| value.into_value()).collect::<Vec<_>>())
+                    },
+                    input_types.iter().cloned().map(Type::from).collect::<Vec<_>>(),
+                    axes,
+                )?;
+
+                // The traced program has no captures of its own and inlines its calls. It is lowered into the block of
+                // this instruction, so it continues the effect chains of the enclosing scope.
+                let mut program_context = context
+                    .with_block(context.block())
+                    .without_shared_functions()
+                    .with_captured_values(&[])
+                    .with_effect_tokens(*context.effect_tokens());
+                let outputs = program.lower_inline(&mut program_context, input_values)?;
+                *context.effect_tokens_mut() = *program_context.effect_tokens();
+                return Ok(outputs);
+            }
+        };
 
         // A single participant already has the broadcast value. For larger groups, XLA's CPU thunk emitter rejects
         // `collective_broadcast`. Lowering without target information leaves that check to XLA.
         if self.axis_size() == 1 {
             return Ok(vec![input_values[0]]);
         }
+
         if context.target_platform().is_some_and(|platform| platform.eq_ignore_ascii_case("cpu")) {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!("`{PARALLEL_BROADCAST_OPERATION_NAME}` is not supported by the XLA CPU backend"),
             }
             .into());
         }
+
         let (replica_groups, _) = context.replica_groups(self.axes(), self.axis_size(), None)?;
-        let ParallelBroadcastSource::Static(source) = self.source() else {
-            unreachable!();
-        };
+
         // `collective_broadcast` takes the first member of each group as its source. Put the source first and keep
         // the other members in axis order, as JAX's GPU lowering does.
         let replica_groups = replica_groups
@@ -110,6 +120,7 @@ impl LowerableOperation for ParallelBroadcastOperation {
             })
             .collect::<Vec<_>>();
         let replica_groups = replica_groups.iter().map(Vec::as_slice).collect::<Vec<_>>();
+
         // A device-to-device channel and global device IDs address partitions of a replica inside `shard_map`.
         let result = context.block().append_operation(stable_hlo::collective_broadcast(
             &input_values[..1],
@@ -119,7 +130,8 @@ impl LowerableOperation for ParallelBroadcastOperation {
             Some(stable_hlo::ChannelHandleType::DeviceToDevice),
             context.location(),
         )?)?;
-        Ok(vec![result.result(0).unwrap().as_ref()])
+
+        Ok(vec![result.result(0)?.as_ref()])
     }
 }
 
@@ -127,35 +139,38 @@ impl LowerableOperation for ParallelBroadcastOperation {
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ConvertElementType, DataType, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, ParallelBroadcast,
-        ShardMapOptions, Sharding, ShardingDimension, shard_map,
+        Reshape, ShardMapOptions, Sharding, ShardingDimension, shard_map,
     };
-    #[cfg(feature = "cuda-13")]
-    use ryft_core::{Device, DeviceMesh};
     use ryft_pjrt::Program as PjrtProgram;
 
     #[cfg(feature = "cuda-13")]
-    use crate::distributed::tests::{read_addressable_f32s, run_as_cuda_rank, run_cuda_rank_pair};
-    use crate::lowering::tests::test_manual_mesh;
-    use crate::operations::sharding::shard_map::tests::{execute_inputs_on_cpu_devices, test_logical_mesh_2x2};
-    #[cfg(feature = "cuda-13")]
-    use crate::tests::values_to_bytes;
+    use ryft_core::{Device, DeviceMesh};
+
+    use crate::lowering::tests::{shard_map_module, test_manual_mesh};
+    use crate::operations::tests::{execute_inputs_on_cpu_devices, manual_mesh_2x2};
     use crate::tests::{cpu_client, test_compilation_options};
+    use crate::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace_with_context};
+
+    #[cfg(feature = "cuda-13")]
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
+    #[cfg(feature = "cuda-13")]
+    use crate::tests::{read_addressable_f32s, values_to_bytes};
     #[cfg(feature = "cuda-13")]
     use crate::{Array, FromPjrt, Options, Value, stage};
-    use crate::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace_with_context};
 
     use super::*;
 
     #[test]
-    fn test_parallel_broadcast_operation_lower() {
+    fn test_parallel_broadcast_operation_lower() -> Result<(), Error> {
         // Every device receives the shard of the device at the source position. The replica group is reordered so that
         // the source comes first, which yields the module that JAX's GPU lowering of `pbroadcast` emits
         // (`.tasks/shard_map_jax_parity_gaps/m8/pbroadcast.mlir`).
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -170,22 +185,19 @@ mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_type.clone())],
-        )
-        .unwrap();
+        )?;
         let types = [global_type];
         let shardings = [sharded];
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&types)
-                    .with_output_types(&types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
-                    .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -210,7 +222,10 @@ mod tests {
         // for a CPU target fails earlier with a precise error.
         let client = cpu_client(2);
         assert!(matches!(
-            client.compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2))),
+            client.compile(
+                &PjrtProgram::Mlir { bytecode: module.into_bytes() },
+                &test_compilation_options(client, Some(2)),
+            ),
             Err(ryft_pjrt::Error::Unimplemented { message, .. })
                 if message.contains("HLO opcode `collective-broadcast` is not supported by XLA:CPU"),
         ));
@@ -235,16 +250,19 @@ mod tests {
                     ),
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_broadcast_operation_lower_dynamic_source_executes_on_cpu() {
+    fn test_parallel_broadcast_operation_lower_dynamic_source_executes_on_cpu() -> Result<(), Error> {
+        // A runtime source lowers through the traced interpretation of the operation, which checks that the sources of
+        // the participants agree and are in bounds, gathers the shards, and selects the shard of the source.
         let mesh = test_manual_mesh("x", 2);
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let replicated = Sharding::replicated(mesh.clone(), 0);
         let input_types = [
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-            ArrayType::scalar(DataType::F32).with_sharding(replicated.clone()).unwrap(),
+            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
+            ArrayType::scalar(DataType::F32).with_sharding(replicated.clone())?,
         ];
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
@@ -263,20 +281,17 @@ mod tests {
                 Ok(vec![output.into_value()])
             },
             input_types.iter().cloned().map(Type::from).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&[input_types[0].clone()])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(sharded.clone()), Some(replicated)])
-                    .with_exact_output_shardings(vec![Some(sharded)]),
-            )
-            .unwrap();
+        )?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&[input_types[0].clone()])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(sharded.clone()), Some(replicated)])
+                .with_exact_output_shardings(vec![Some(sharded)]),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -359,19 +374,55 @@ mod tests {
             output.into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>(),
             vec![(-0.0f32).to_bits(), nan.to_bits(), (-0.0f32).to_bits(), nan.to_bits()],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_broadcast_operation_lower_degenerate_executes_on_cpu() {
+    fn test_parallel_broadcast_operation_lower_dynamic_source_several_axes_executes_on_cpu() -> Result<(), Error> {
+        // Device `(x, y)` of a 2x2 mesh holds `2 * x + y + 1` and the source of its row `x` along `y`. Along `y`, the
+        // devices of each row form one group, so a source of zero in the first row and of one in the second row gives
+        // the rows `1` and `4`. Along `("y", "x")`, all four devices form one group, which orders them with `y` major,
+        // so source 1 is device `(1, 0)`, which holds `3`.
+        let mesh = manual_mesh_2x2();
+        let value_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        let source_sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let module = |axes: &'static [&'static str]| {
+            shard_map_module::<_, (ArrayType, ArrayType), ArrayType>(
+                move |_, (value, source)| {
+                    value.parallel_broadcast(axes, &source.reshape([0usize; 0])?.convert_element_type(DataType::U64)?)
+                },
+                (ArrayType::new_static(DataType::F32, [4]), ArrayType::new_static(DataType::F32, [2])),
+                mesh.clone(),
+                (value_sharding.clone(), source_sharding.clone()),
+                value_sharding.clone(),
+                ShardMapOptions::new(),
+            )
+        };
+        let values: [&[f32]; 4] = [&[1.0], &[2.0], &[3.0], &[4.0]];
+        assert_eq!(
+            execute_inputs_on_cpu_devices(module(&["y"])?, &[(&[1], values), (&[1], [&[0.0], &[0.0], &[1.0], &[1.0]])]),
+            vec![vec![1f32], vec![1.0], vec![4.0], vec![4.0]],
+        );
+        assert_eq!(
+            execute_inputs_on_cpu_devices(
+                module(&["y", "x"])?,
+                &[(&[1], values), (&[1], [&[1.0], &[1.0], &[1.0], &[1.0]])],
+            ),
+            vec![vec![3f32], vec![3.0], vec![3.0], vec![3.0]],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_broadcast_operation_lower_degenerate_executes_on_cpu() -> Result<(), Error> {
         // A broadcast over the single device of axis `y` is the identity, so it lowers to nothing and also executes on
         // the CPU backend, which cannot compile `collective-broadcast`.
         let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
-            MeshAxis::new("y", 1, MeshAxisType::Manual).unwrap(),
-        ])
-        .unwrap();
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
-        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap();
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 1, MeshAxisType::Manual)?,
+        ])?;
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
+        let global_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?;
         let (_, program) = DomainTracingContext::<Session>::trace(
             |inputs: Vec<Tracer>| {
                 let input = ValueProjection::<ArrayType>::into_projected(inputs[0].clone())?;
@@ -386,8 +437,7 @@ mod tests {
                 Ok(vec![output.into_value()])
             },
             vec![Type::Array(global_type.clone())],
-        )
-        .unwrap();
+        )?;
         let types = [global_type];
         let shardings = [sharded];
         let module = program
@@ -401,22 +451,22 @@ mod tests {
                     .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
                     .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect())
                     .with_target_platform(Some("cpu")),
-            )
-            .unwrap()
+            )?
             .into_stable_hlo();
         assert_eq!(
             execute_inputs_on_cpu_devices(module, &[(&[2], [&[1.0, 2.0], &[3.0, 4.0]])]),
             vec![vec![1.0, 2.0], vec![3.0, 4.0]],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_parallel_broadcast_operation_lower_multi_axis() {
+    fn test_parallel_broadcast_operation_lower_multi_axis() -> Result<(), Error> {
         // On a 2x2 mesh, device `(x, y)` has ID `2x + y`. Source 2 along `("x", "y")` is device `(1, 0)`, whose ID is
         // 2, and along `("y", "x")` it is device `(0, 1)`, whose ID is 1, so each single replica group starts with that
         // device. Along `y` alone, every row of the mesh forms its own group, which starts with its device at `y = 1`.
-        let mesh = test_logical_mesh_2x2();
-        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])]).unwrap();
+        let mesh = manual_mesh_2x2();
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x", "y"])])?;
         let traced: TracedProgram<ArrayType, ArrayType> = trace_with_context(
             |_, x: ArrayTracer| {
                 Ok(shard_map(
@@ -432,11 +482,10 @@ mod tests {
                     ShardMapOptions::new(),
                 )?)
             },
-            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone()).unwrap(),
-        )
-        .unwrap();
+            ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
+        )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=2, \"y\"=2]>
@@ -460,6 +509,7 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     // Worker of `test_parallel_broadcast_on_two_cuda_processes`, which returns immediately unless that test launched
