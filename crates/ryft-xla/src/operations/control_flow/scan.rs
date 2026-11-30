@@ -1,26 +1,27 @@
 //! Lowering of [`ScanOperation`] to [StableHLO `while`](https://openxla.org/stablehlo/spec#while).
 //!
-//! A scan lowers only from the [`Type`] operation family, which stores its body region. The homogeneous
-//! [`ArrayType`] payload carries no region and is rejected. StableHLO has no scan primitive, so a scan lowers to a
-//! `stablehlo.while` over the loop state `[counter, carries..., stacks..., stacked_output_values...]`, which holds an
-//! `i64` counter, the carries, the stacked inputs, and one zero accumulator per stacked output, preallocated at the
-//! declared stacked output type. Logical iteration `i` reads one slice of every stacked input at its iteration index
-//! (i.e., `i`, or `length - 1 - i` when the scan is reversed) with `stablehlo.dynamic_slice`, inlines the body program
-//! over `[index, carries..., slices...]`, and writes each stacked output slice into its accumulator with
+//! A scan lowers only from the [`Type`] operation family, which stores its body region. The homogeneous [`ArrayType`]
+//! payload carries no region and is rejected. StableHLO has no scan primitive, so a scan lowers to a `stablehlo.while`
+//! over the loop state `[counter, carries..., stacks..., stacked_output_values...]`, which holds an `i64` counter, the
+//! carries, the stacked inputs, and one zero accumulator per stacked output, preallocated at the declared stacked
+//! output type. Logical iteration `i` reads one slice of every stacked input at its iteration index (i.e., `i`, or
+//! `length - 1 - i` when the scan is reversed) with `stablehlo.dynamic_slice`, inlines the body program over
+//! `[index, carries..., slices...]`, and writes each stacked output slice into its accumulator with
 //! `stablehlo.dynamic_update_slice`.
 //!
 //! Each loop trip runs `unroll` consecutive logical iterations, and the iterations that do not fill a whole trip follow
 //! the loop. They become straight-line body copies at static iteration indices for a static length, and a second loop
 //! with one body copy per trip for a dynamic length. A scan whose unroll factor covers its static length lowers to
-//! straight-line body copies only, and a scan with zero iterations lowers to its initial carries and empty accumulators.
-//! On every path, an entry guard first checks the input relationships that the actual input types leave unproven,
-//! including those with the runtime length of a scan of dynamic length. Every ordered effect class that the
+//! straight-line body copies only, and a scan with zero iterations lowers to its initial carries and empty
+//! accumulators. On every path, an entry guard first checks the input relationships that the actual input types leave
+//! unproven, including those with the runtime length of a scan of dynamic length. Every ordered effect class that the
 //! body uses is threaded through the loop state as one trailing token, the outputs are normalized to the refined output
 //! types of the scan, and outputs whose types place them over explicit mesh axes are constrained to that placement.
 //! Reference state is discharged before lowering.
 
+use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, ComparisonDirection, DataType, Dimension, EagerContext, EffectClasses, FlatProgram, Operation,
+    ArrayType, ComparisonDirection, DataType, Dimension, EagerContext, EffectClasses, FlatProgram, Memory, Operation,
     ProgramError, SCAN_OPERATION_NAME, ScanOperation, Shape, TypedProgram,
 };
 use ryft_mlir::dialects::stable_hlo;
@@ -31,20 +32,18 @@ use ryft_mlir::{
 
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::lowering::rules::LoweringRules;
-use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
+use crate::lowering::types::{lower_storage_padding, lower_to_dynamic_shape};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::control_flow::{
-    append_loop_effect_tokens, lower_explicit_sharding_constraints, lower_refined_region_input,
-    lower_refined_region_outputs, lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
-    threaded_effect_token_values, validate_unthreaded_effect_tokens,
+    append_loop_effect_tokens, lower_explicit_sharding_constraints, lower_refined_region_outputs, lower_region_guard,
+    lowered_effect_classes, set_threaded_effect_tokens, threaded_effect_token_values,
+    validate_unthreaded_effect_tokens,
 };
 use crate::{
-    ArrayError, Constant, DimensionExtension, Error, LowerableOperation, LoweringContext, LoweringError,
-    ProgramLoweringOperation, Type, lower_index_constant,
+    ArrayError, ArrayTypeLoweringExtension, Constant, DimensionExtension, Error, LowerableOperation, LoweringContext,
+    LoweringError, MemoryLoweringExtension, ProgramLoweringOperation, Type, TypeLoweringExtension,
+    lower_index_constant,
 };
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ScanOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -93,6 +92,7 @@ impl LowerableOperation for ScanOperation<Type> {
         // error, reported as the operation's own region contract and input count would report it.
         context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
         self.validate_region_count(context.regions().len())?;
+
         let (mlir_context, location) = (context.mlir_context(), context.location());
         let block = &mut context.block();
         let regions = context.replace_regions(Vec::new());
@@ -101,14 +101,14 @@ impl LowerableOperation for ScanOperation<Type> {
         let body_input_types = body.input_types();
         let body_output_types = body.output_types();
         let entry_types = self.entry_input_types(&body_input_types, input_types).map_err(ProgramError::from)?;
-        let expected = entry_types.len();
-        for actual in [input_values.len(), input_types.len()] {
-            if actual != expected {
-                return Err(ProgramError::InvalidInputCount { expected, actual }.into());
-            }
-        }
+
+        check_count!("input", input_values, entry_types.len(), ProgramError);
+        check_count!("input", input_types, entry_types.len(), ProgramError);
+
         let stack_end = body_input_types.len() - 1;
         let declared_output_types = self.declared_output_types(&body_output_types).map_err(ProgramError::from)?;
+
+        check_count!("output", output_types, declared_output_types.len(), ProgramError);
 
         // Each iteration reads and writes one slice per stack at a static shape. A body that was not specialized to the
         // scan's input types may still declare dynamic slice types, which are refined only at the instruction boundary
@@ -152,9 +152,10 @@ impl LowerableOperation for ScanOperation<Type> {
         if unroll > i64::MAX as usize {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: self.name().to_string(),
-                reason: format!("`{SCAN_OPERATION_NAME}` unroll factor {unroll} must be at most {}", i64::MAX),
+                reason: format!("`{}` unroll factor {} must be at most {}", SCAN_OPERATION_NAME, unroll, i64::MAX),
             }));
         }
+
         let array_types = |types: &[Type]| {
             types
                 .iter()
@@ -162,6 +163,7 @@ impl LowerableOperation for ScanOperation<Type> {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)
         };
+
         let stacked_output_types = &declared_output_types[carry_count..];
         let mut state_types = Vec::with_capacity(1 + stack_end + stacked_output_types.len());
         state_types.push(ArrayType::scalar(DataType::I64).into());
@@ -169,6 +171,7 @@ impl LowerableOperation for ScanOperation<Type> {
         state_types.extend_from_slice(stacked_output_types);
         let region_output_types =
             entry_types[..carry_count].iter().chain(stacked_output_types).cloned().collect::<Vec<_>>();
+
         let inputs = ScanLoopInputs {
             body,
             carry_count,
@@ -194,9 +197,10 @@ impl LowerableOperation for ScanOperation<Type> {
             .zip(input_types)
             .zip(&entry_types)
             .map(|((value, input_type), carry_type)| {
-                lower_refined_region_input(*value, input_type, carry_type, block, mlir_context, location)
+                lower_to_dynamic_shape(*value, input_type, carry_type, block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         // The body enters with the carries and with slices of the stacked inputs, whose identities the declared stacked
         // types carry unchanged next to the leading length axis, which the runtime length shares. Guarding the original
         // inputs therefore checks what eager entry validation checks.
@@ -214,8 +218,27 @@ impl LowerableOperation for ScanOperation<Type> {
         let results = if has_zero_iterations {
             // A scan with zero iterations returns its initial carries and empty stacked outputs. This also applies to
             // a dynamic length whose bounds admit only zero. Constructing a loop body would emit slice reads or writes
-            // of length one against empty physical stacks, which are invalid even in a dead body.
-            carries.extend(inputs.lower_accumulators(block)?);
+            // of length one against empty physical stacks, which are invalid even in a dead body. The carries come
+            // first among the extent sources, because they hold the runtime extents of the identities that the
+            // carries define, which no input type names.
+            let extent_sources = carries
+                .iter()
+                .copied()
+                .zip(&entry_types[..carry_count])
+                .chain(input_values.iter().copied().zip(input_types))
+                .collect::<Vec<_>>();
+            let accumulators = inputs.lower_accumulators(block)?;
+            for (accumulator, output_type) in accumulators.into_iter().zip(&output_types[carry_count..]) {
+                carries.push(lower_empty_stack_extents(
+                    accumulator,
+                    output_type,
+                    &extent_sources,
+                    block,
+                    mlir_context,
+                    location,
+                )?);
+            }
+
             carries
         } else if let Some(length) = static_length.filter(|length| unroll >= *length) {
             let stacked_output_accumulators = inputs.lower_accumulators(block)?;
@@ -224,11 +247,12 @@ impl LowerableOperation for ScanOperation<Type> {
         } else {
             let mut state_values = vec![lower_index_constant(0, block, location)?];
             state_values.extend(carries);
+
             // An exact runtime length (e.g., that of an eager dimension value) refines the stacked inputs of a scan of
             // dynamic length to static leading extents, while the loop state stacks them over the declared length, so
             // each one is converted to its declared stacked type like the carries.
             for index in carry_count..stack_end {
-                state_values.push(lower_refined_region_input(
+                state_values.push(lower_to_dynamic_shape(
                     input_values[index],
                     &input_types[index],
                     &entry_types[index],
@@ -245,6 +269,7 @@ impl LowerableOperation for ScanOperation<Type> {
             if static_length.is_none() && unroll > 1 {
                 state = inputs.lower_loop(context, state, 1, block)?;
             }
+
             let mut stacked_output_accumulators = state.split_off(1 + stack_end);
             let stacked_inputs = state.split_off(1 + carry_count);
             let mut carries = state.split_off(1);
@@ -324,9 +349,9 @@ struct ScanLoopInputs<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> {
 }
 
 impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b, 'c, 't, O> {
-    /// Lowers one zero accumulator per stacked output. Each accumulator is allocated at the physical bound of the scan
-    /// length and, for a dynamic length, given the runtime length as the runtime extent of its leading axis with
-    /// `stablehlo.set_dimension_size`.
+    /// Lowers one zero accumulator per stacked output. Each accumulator is allocated at the physical bound of the
+    /// scan length and, for a dynamic length, given the runtime length as the runtime extent of its leading axis
+    /// with `stablehlo.set_dimension_size`.
     fn lower_accumulators(&self, block: &mut BlockRef<'b, 'c, 't>) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let (context, location) = (self.mlir_context, self.location);
         let mut accumulators = Vec::with_capacity(self.stacked_output_types.len());
@@ -345,24 +370,55 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
                     })
                 })?,
             };
+
             physical_dimensions[0] = Dimension::Static(physical_length);
             let physical_type = stack_type.clone().with_shape(Shape::new(physical_dimensions));
-            let accumulator = physical_type.lower_i64_splat_in_declared_memory(0, block, location)?;
+            let accumulator = match physical_type.data_type() {
+                // XLA crashes while compiling any computed empty `FP6` array, and no lowering of an empty stack avoids
+                // that, so the empty stacked output of a scan with zero iterations is rejected instead.
+                data_type @ (DataType::F6E2M3FN | DataType::F6E3M2FN) if physical_length == 0 => {
+                    return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                        data_type,
+                        context: format!("the empty stacked output of a `{SCAN_OPERATION_NAME}` with zero iterations"),
+                    }));
+                }
+                data_type @ (DataType::F6E2M3FN | DataType::F6E3M2FN) => {
+                    // XLA aborts the process on any `FP6` constant, so the zero is the storage padding of the data
+                    // type, which is a zero that does not come from such a constant.
+                    let scalar = lower_storage_padding(data_type, block, context, location)?;
+                    let splat = block.append_operation(stable_hlo::broadcast(
+                        scalar,
+                        physical_type.lower(context, location)?,
+                        &[],
+                        location,
+                    )?)?;
+                    let splat = splat.result(0)?.as_ref();
+                    match physical_type.memory() {
+                        Memory::Device => splat,
+                        memory => memory.lower_transfer(&[splat], block, context, location)?[0],
+                    }
+                }
+                _ => physical_type.lower_i64_splat_in_declared_memory(0, block, location)?,
+            };
+
             let ScanLoopLength::Dynamic(runtime_length) = self.length else {
                 accumulators.push(accumulator);
                 continue;
             };
+
             let i32_scalar_type = context.tensor_type(context.signless_integer_type(32), &[], None, location)?;
             let converted = block.append_operation(stable_hlo::convert(runtime_length, i32_scalar_type, location)?)?;
             let refined = block.append_operation(stable_hlo::set_dimension_size(
                 accumulator,
-                converted.result(0).unwrap().as_ref(),
+                converted.result(0)?.as_ref(),
                 stack_type.lower(context, location)?,
                 0,
                 location,
             )?)?;
-            accumulators.push(refined.result(0).unwrap().as_ref());
+
+            accumulators.push(refined.result(0)?.as_ref());
         }
+
         Ok(accumulators)
     }
 
@@ -416,6 +472,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             .iter()
             .map(|r#type| r#type.lower(context, location).map(|tensor_type| tensor_type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
+
         append_loop_effect_tokens(
             self.threaded_effects,
             lowering_context.effect_tokens_mut(),
@@ -425,6 +482,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             context,
             location,
         )?;
+
         let block_arguments = state_types.iter().map(|r#type| (*r#type, location)).collect::<Vec<_>>();
         let length_value = |block: &mut BlockRef<'b, 'c, 't>| -> Result<ValueRef<'b, 'c, 't>, Error> {
             match self.length {
@@ -435,101 +493,104 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
 
         let mut condition_region = context.region();
         let condition_block = context.block(block_arguments.as_slice());
-        {
-            let mut condition_block_ref = condition_block.as_ref();
-            let counter = condition_block_ref.argument(0).unwrap().as_ref();
-            let length_value = length_value(&mut condition_block_ref)?;
-            // Subtract the last copy's offset from the length instead of adding it to the counter, because after the
-            // final full trip, `counter + unroll - 1` can overflow even though both the length and counter are valid
-            // `i64` extents. This subtraction remains representable when a dynamic length is smaller than the unroll
-            // factor, too.
-            let counter_limit = if unroll == 1 {
-                length_value
-            } else {
-                let offset = lower_index_constant(unroll - 1, &mut condition_block_ref, location)?;
-                let subtraction =
-                    condition_block_ref.append_operation(stable_hlo::subtract(length_value, offset, location)?)?;
-                subtraction.result(0).unwrap().as_ref()
-            };
-            let predicate = ComparisonDirection::LessThan.lower_comparison(
-                counter,
-                counter_limit,
-                &mut condition_block_ref,
-                location,
-            )?;
-            condition_block_ref.append_operation(stable_hlo::r#return(&[predicate], location)?)?;
-        }
+        let mut condition_block_ref = condition_block.as_ref();
+        let counter = condition_block_ref.argument(0)?.as_ref();
+        let length = length_value(&mut condition_block_ref)?;
+
+        // Subtract the last copy's offset from the length instead of adding it to the counter, because after the final
+        // full trip, `counter + unroll - 1` can overflow even though both the length and counter are valid `i64`
+        // extents. This subtraction remains representable when a dynamic length is smaller than the unroll factor, too.
+        let counter_limit = if unroll == 1 {
+            length
+        } else {
+            let offset = lower_index_constant(unroll - 1, &mut condition_block_ref, location)?;
+            let subtraction = condition_block_ref.append_operation(stable_hlo::subtract(length, offset, location)?)?;
+            subtraction.result(0)?.as_ref()
+        };
+
+        let predicate = ComparisonDirection::LessThan.lower_comparison(
+            counter,
+            counter_limit,
+            &mut condition_block_ref,
+            location,
+        )?;
+
+        condition_block_ref.append_operation(stable_hlo::r#return(&[predicate], location)?)?;
         condition_region.append_block(condition_block)?;
 
         let mut body_region = context.region();
         let body_block = context.block(block_arguments.as_slice());
-        {
-            let mut body_block_ref = body_block.as_ref();
-            let arguments =
-                (0..state_count).map(|index| body_block_ref.argument(index).unwrap().as_ref()).collect::<Vec<_>>();
-            let mut body_effect_tokens = EffectTokens::default();
-            set_threaded_effect_tokens(&mut body_effect_tokens, self.threaded_effects, |offset| {
-                body_block_ref.argument(state_count + offset).unwrap().as_ref()
-            });
-            let entry_effect_tokens = body_effect_tokens;
-            let mut body_context = lowering_context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
-            let counter = arguments[0];
-            let zero_index = lower_index_constant(0, &mut body_block_ref, location)?;
-            // When the visit order is reversed, logical iteration `i` reads iteration `length - 1 - i`. A reversed scan
-            // of length zero never runs its body, so the saturated limit constant is inert.
-            let reverse_limit = if self.reverse {
-                let length_value = length_value(&mut body_block_ref)?;
-                let one = lower_index_constant(1, &mut body_block_ref, location)?;
-                let limit = body_block_ref.append_operation(stable_hlo::subtract(length_value, one, location)?)?;
-                Some(limit.result(0).unwrap().as_ref())
+        let mut body_block_ref = body_block.as_ref();
+        let mut arguments = (0..block_arguments.len())
+            .map(|index| Ok(body_block_ref.argument(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let entry_tokens = arguments.split_off(state_count);
+        let mut body_effect_tokens = EffectTokens::default();
+
+        set_threaded_effect_tokens(&mut body_effect_tokens, self.threaded_effects, |offset| entry_tokens[offset]);
+
+        let entry_effect_tokens = body_effect_tokens;
+        let mut body_context = lowering_context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
+        let counter = arguments[0];
+        let zero_index = lower_index_constant(0, &mut body_block_ref, location)?;
+
+        // When the visit order is reversed, logical iteration `i` reads iteration `length - 1 - i`. A reversed scan
+        // of length zero never runs its body, so the saturated limit constant is inert.
+        let reverse_limit = if self.reverse {
+            let length_value = length_value(&mut body_block_ref)?;
+            let one = lower_index_constant(1, &mut body_block_ref, location)?;
+            let limit = body_block_ref.append_operation(stable_hlo::subtract(length_value, one, location)?)?;
+            Some(limit.result(0)?.as_ref())
+        } else {
+            None
+        };
+
+        // Each loop trip runs `unroll` consecutive logical iterations (i.e., `counter + copy` for each body copy).
+        let stacked_input_end = 1 + self.carry_count + self.stacked_input_slice_types.len();
+        let mut carries = arguments[1..1 + self.carry_count].to_vec();
+        let stacked_inputs = &arguments[1 + self.carry_count..stacked_input_end];
+        let mut stacked_output_accumulators = arguments[stacked_input_end..].to_vec();
+        for copy in 0..unroll {
+            let iteration = if copy == 0 {
+                counter
             } else {
-                None
+                let offset = lower_index_constant(copy, &mut body_block_ref, location)?;
+                let addition = body_block_ref.append_operation(stable_hlo::add(counter, offset, location)?)?;
+                addition.result(0)?.as_ref()
             };
 
-            // Each loop trip runs `unroll` consecutive logical iterations (i.e., `counter + copy` for each body copy).
-            let stacked_input_end = 1 + self.carry_count + self.stacked_input_slice_types.len();
-            let mut carries = arguments[1..1 + self.carry_count].to_vec();
-            let stacked_inputs = &arguments[1 + self.carry_count..stacked_input_end];
-            let mut stacked_output_accumulators = arguments[stacked_input_end..].to_vec();
-            for copy in 0..unroll {
-                let iteration = if copy == 0 {
-                    counter
-                } else {
-                    let offset = lower_index_constant(copy, &mut body_block_ref, location)?;
-                    let addition = body_block_ref.append_operation(stable_hlo::add(counter, offset, location)?)?;
-                    addition.result(0).unwrap().as_ref()
-                };
-                let index_value = match reverse_limit {
-                    Some(limit) => {
-                        let subtraction =
-                            body_block_ref.append_operation(stable_hlo::subtract(limit, iteration, location)?)?;
-                        subtraction.result(0).unwrap().as_ref()
-                    }
-                    None => iteration,
-                };
-                (carries, stacked_output_accumulators) = self.lower_iteration(
-                    &mut body_context,
-                    index_value,
-                    zero_index,
-                    carries,
-                    stacked_inputs,
-                    stacked_output_accumulators,
-                )?;
-            }
-            let body_effect_tokens = *body_context.effect_tokens();
-            validate_unthreaded_effect_tokens(entry_effect_tokens, body_effect_tokens, self.threaded_effects)?;
+            let index_value = match reverse_limit {
+                Some(limit) => {
+                    let subtraction =
+                        body_block_ref.append_operation(stable_hlo::subtract(limit, iteration, location)?)?;
+                    subtraction.result(0)?.as_ref()
+                }
+                None => iteration,
+            };
 
-            // Assemble the next state, which advances the counter by the unroll factor, threads the new carries, passes
-            // the input stacks through unchanged, and threads the updated accumulators and effect tokens.
-            let step = lower_index_constant(unroll, &mut body_block_ref, location)?;
-            let next_counter = body_block_ref.append_operation(stable_hlo::add(counter, step, location)?)?;
-            let mut next_state = vec![next_counter.result(0).unwrap().as_ref()];
-            next_state.extend(carries);
-            next_state.extend_from_slice(stacked_inputs);
-            next_state.extend(stacked_output_accumulators);
-            next_state.extend(threaded_effect_token_values(body_effect_tokens, self.threaded_effects));
-            body_block_ref.append_operation(stable_hlo::r#return(next_state.as_slice(), location)?)?;
+            (carries, stacked_output_accumulators) = self.lower_iteration(
+                &mut body_context,
+                index_value,
+                zero_index,
+                carries,
+                stacked_inputs,
+                stacked_output_accumulators,
+            )?;
         }
+
+        let body_effect_tokens = *body_context.effect_tokens();
+        validate_unthreaded_effect_tokens(entry_effect_tokens, body_effect_tokens, self.threaded_effects)?;
+
+        // Assemble the next state, which advances the counter by the unroll factor, threads the new carries, passes
+        // the input stacks through unchanged, and threads the updated accumulators and effect tokens.
+        let step = lower_index_constant(unroll, &mut body_block_ref, location)?;
+        let next_counter = body_block_ref.append_operation(stable_hlo::add(counter, step, location)?)?;
+        let mut next_state = vec![next_counter.result(0)?.as_ref()];
+        next_state.extend(carries);
+        next_state.extend_from_slice(stacked_inputs);
+        next_state.extend(stacked_output_accumulators);
+        next_state.extend(threaded_effect_token_values(body_effect_tokens, self.threaded_effects));
+        body_block_ref.append_operation(stable_hlo::r#return(next_state.as_slice(), location)?)?;
         body_region.append_block(body_block)?;
 
         let operation = block.append_operation(stable_hlo::r#while(
@@ -538,10 +599,17 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             body_region,
             location,
         )?)?;
+
+        let mut results = (0..block_arguments.len())
+            .map(|index| Ok(operation.result(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tokens = results.split_off(state_count);
+
         set_threaded_effect_tokens(lowering_context.effect_tokens_mut(), self.threaded_effects, |offset| {
-            operation.result(state_count + offset).unwrap().as_ref()
+            tokens[offset]
         });
-        Ok((0..state_count).map(|index| operation.result(index).unwrap().as_ref()).collect())
+
+        Ok(results)
     }
 
     /// Emits one scan iteration at iteration index `index_value` into the block of `lowering_context`. The iteration
@@ -577,19 +645,21 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
                 location,
             )?)?;
             let squeezed = block.append_operation(stable_hlo::reshape(
-                iteration.result(0).unwrap().as_ref(),
+                iteration.result(0)?.as_ref(),
                 slice_dimensions.as_slice(),
                 location,
             )?)?;
-            iteration_inputs.push(squeezed.result(0).unwrap().as_ref());
+            iteration_inputs.push(squeezed.result(0)?.as_ref());
         }
 
         let mut body_outputs = self.body.lower_inline(lowering_context, iteration_inputs.as_slice())?;
-        let stacked_outputs = body_outputs.split_off(self.carry_count);
+        let stacked_outputs = body_outputs
+            .split_off(self.carry_count)
+            .into_iter()
+            .zip(&self.stacked_output_slice_types)
+            .zip(stacked_output_accumulators);
         let mut new_accumulators = Vec::with_capacity(self.stacked_output_slice_types.len());
-        for ((stacked_output, stacked_output_slice_type), stacked_output_accumulator) in
-            stacked_outputs.into_iter().zip(&self.stacked_output_slice_types).zip(stacked_output_accumulators)
-        {
+        for ((stacked_output, stacked_output_slice_type), stacked_output_accumulator) in stacked_outputs {
             let slice_dimensions = stacked_output_slice_type
                 .static_dimensions()
                 .ok_or_else(|| ArrayError::DynamicShape { shape: stacked_output_slice_type.shape().clone() })?;
@@ -604,14 +674,74 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             start_values.extend(std::iter::repeat_n(zero_index, slice_dimensions.len()));
             let updated = block.append_operation(stable_hlo::dynamic_update_slice(
                 stacked_output_accumulator,
-                expanded.result(0).unwrap().as_ref(),
+                expanded.result(0)?.as_ref(),
                 start_values.as_slice(),
                 location,
             )?)?;
-            new_accumulators.push(updated.result(0).unwrap().as_ref());
+            new_accumulators.push(updated.result(0)?.as_ref());
         }
+
         Ok((body_outputs, new_accumulators))
     }
+}
+
+/// Gives each dynamic slice axis of the empty stacked `accumulator` of a scan with zero iterations the runtime extent
+/// of the first of the `sources` (i.e., values paired with their types) whose type has the same dimension, and returns
+/// the result. Such an axis remains dynamic when the body was not specialized to the input types of the scan, or when
+/// its identity is defined by an output (e.g., a dimension carry), which stays symbolic in every refined output type.
+/// The accumulator is allocated at its physical bound, so without this its extent would be the bound rather than the
+/// runtime extent that the output type relates it to. An axis whose dimension no source carries keeps the bound, and
+/// the leading length axis keeps the extent that [`ScanLoopInputs::lower_accumulators`] gave it.
+fn lower_empty_stack_extents<'b, 'c: 'b, 't: 'c>(
+    accumulator: ValueRef<'b, 'c, 't>,
+    output_type: &Type,
+    sources: &[(ValueRef<'b, 'c, 't>, &Type)],
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let Type::Array(output_type) = output_type else {
+        return Ok(accumulator);
+    };
+
+    let mut accumulator = accumulator;
+    for (axis, dimension) in output_type.shape().dimensions().iter().enumerate().skip(1) {
+        let Dimension::Dynamic(variable) = dimension else {
+            continue;
+        };
+
+        let source = sources.iter().find_map(|(value, source_type)| match source_type {
+            Type::Array(source_type) => source_type
+                .shape()
+                .dimensions()
+                .iter()
+                .position(|source_dimension| source_dimension == dimension)
+                .map(|source_axis| (*value, Some(source_axis))),
+            Type::Dimension(source_type) => (source_type.variable() == Some(variable)).then_some((*value, None)),
+            Type::Reference(_) => None,
+        });
+
+        let extent = match source {
+            Some((value, Some(source_axis))) => block
+                .append_operation(stable_hlo::get_dimension_size(value, source_axis, location)?)?
+                .result(0)?
+                .as_ref(),
+            Some((value, None)) => {
+                let i32_scalar_type =
+                    mlir_context.tensor_type(mlir_context.signless_integer_type(32), &[], None, location)?;
+                block.append_operation(stable_hlo::convert(value, i32_scalar_type, location)?)?.result(0)?.as_ref()
+            }
+            None => continue,
+        };
+
+        let accumulator_type = accumulator.r#type()?;
+        accumulator = block
+            .append_operation(stable_hlo::set_dimension_size(accumulator, extent, accumulator_type, axis, location)?)?
+            .result(0)?
+            .as_ref();
+    }
+
+    Ok(accumulator)
 }
 
 #[cfg(test)]
@@ -620,16 +750,17 @@ mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
-        Add, AddOperation, Array as CoreArray, ArrayReferenceTransform, ArrayReferenceTransformIndex, AssertOperation,
-        BatchAxis, BatchedProgram, CompositeTransposeOperation, ConditionOperation, ConstantOperation,
-        ConvertElementType, Device, DeviceMesh, DimensionBounds, DimensionSizeOperation, DimensionType, DimensionValue,
-        DimensionVariable, EffectClass, Error as CoreError, LogicalMesh, Memory, MeshAxis, MeshAxisType, Mul,
-        MulOperation, NegOperation, OneLikeOperation, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy,
-        ProgramBuilder, RandomAlgorithm, ReferenceNewOperation, ReferenceReadOperation, ReferenceType,
-        RngBitGeneratorOperation, ScanOptions, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension,
-        TracingContext, TransposedProgramCotangent, TypeError, TypedProgram, WhileOperation, ZeroOperation, batch,
-        scan,
+        Add, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform,
+        ArrayReferenceTransformIndex, AssertOperation, BatchAxis, BatchedProgram, CompositeTransposeOperation,
+        ConditionOperation, ConstantOperation, ConvertElementType, Device, DeviceMesh, DimensionBounds,
+        DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, EffectClass, Error as CoreError,
+        LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, Placeholder,
+        PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, RandomAlgorithm, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions, ShardMapBoundary,
+        ShardMapOperation, Sharding, ShardingDimension, TracingContext, TransposedProgramCotangent, TypeError,
+        WhileOperation, ZeroOperation, batch, scan,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
@@ -638,39 +769,36 @@ mod tests {
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
-    use crate::operations::Operation;
     use crate::operations::assertions::ensure_assertion_handler_registered;
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
-    use crate::operations::debugging::{ensure_print_handler_registered, with_captured_prints};
     use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
     use crate::tests::{
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, CompiledFunction, Constant, Error, FromPjrt, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, Value, compile, compile_statefully,
+        Array, CompiledFunction, FromPjrt, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions,
+        Session, Value, compile, compile_statefully, ensure_print_handler_registered, with_captured_prints,
     };
 
     use super::*;
 
     /// Returns a scan whose body negates each slice at an unsharded declaration of its type.
-    fn unsharded_negation_scan_program(stack_type: ArrayType) -> FlatProgram<Session> {
-        let (slice_type, iteration_count) = stack_type.without_dimension(0).unwrap();
+    fn unsharded_negation_scan_program(stack_type: ArrayType) -> Result<FlatProgram<Session>, Error> {
+        let (slice_type, iteration_count) = stack_type.without_dimension(0)?;
         let mut body = ProgramBuilder::<Constant, Operation>::new();
         body.add_input(ArrayType::scalar(DataType::I64).into());
-        let slice = body.add_input(slice_type.with_sharding(None).unwrap().into());
-        let negated = body.add_instruction(NegOperation::new(), Vec::new(), vec![slice], None).unwrap()[0];
-        let body: FlatProgram<Session> = body.build(vec![negated], vec![Placeholder; 2], vec![Placeholder]).unwrap();
+        let slice = body.add_input(slice_type.with_sharding(None)?.into());
+        let negated = body.add_instruction(NegOperation::new(), Vec::new(), vec![slice], None)?[0];
+        let body: FlatProgram<Session> = body.build(vec![negated], vec![Placeholder; 2], vec![Placeholder])?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body = builder.import_program(body);
         let stack = builder.add_input(stack_type.into());
-        let output = builder
-            .add_instruction(ScanOperation::<Type>::new(0, iteration_count), vec![body], vec![stack], None)
-            .unwrap()[0];
-        builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap()
+        let output =
+            builder.add_instruction(ScanOperation::<Type>::new(0, iteration_count), vec![body], vec![stack], None)?[0];
+        Ok(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?)
     }
 
     /// Transposes a linear scan with an unsharded output declaration and checks the input cotangent on both devices.
@@ -680,16 +808,17 @@ mod tests {
         program: &FlatProgram<Session>,
         seed_values: &[f32],
         expected_shards: [&[f32]; 2],
-    ) {
+    ) -> Result<(), Error> {
         let input_types = program.input_types();
         let output_types = program.output_types();
         let [Type::Array(input_type)] = input_types.as_ref() else { panic!("expected one array input") };
         let [Type::Array(output_type)] = output_types.as_ref() else { panic!("expected one array output") };
         assert_eq!(output_type.sharding(), None);
-        let transposed = program.transpose_with_respect_to(&[0], &[]).unwrap();
+        let transposed = program.transpose_with_respect_to(&[0], &[])?;
         assert_eq!(transposed.input_types(), output_types);
         assert_eq!(transposed.output_types(), input_types);
 
+        // The fixtures stack static arrays, and the absent shape of a dynamic type is an `Option` without an error.
         let seed = replicated_array(
             session,
             mesh,
@@ -697,86 +826,84 @@ mod tests {
             output_type.static_shape().unwrap().as_slice(),
             &values_to_bytes(seed_values),
         );
-        let lowered = session.lower_program(&transposed, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let cotangents = session.execute_program(&compiled, vec![seed]).unwrap();
+        let lowered = session.lower_program(&transposed, 0, &Options::new(mesh.clone()))?;
+        let compiled = session.compile_program(&lowered)?;
+        let cotangents = session.execute_program(&compiled, vec![seed])?;
         let [cotangent] = cotangents.as_slice() else { panic!("expected one cotangent") };
         assert_eq!(cotangent.mesh(), mesh);
-        assert_eq!(cotangent.sharding(), input_type.sharding().unwrap());
+        assert_eq!(Some(cotangent.sharding()), input_type.sharding());
         assert_eq!(cotangent.addressable_shards().count(), expected_shards.len());
         for (device, expected) in mesh.devices().iter().zip(expected_shards) {
+            // Every device of the mesh holds a shard, and a missing one is an `Option` without an error.
             let shard = cotangent.device_shard(device.id()).unwrap();
-            let values = values_from_bytes::<f32>(&shard.copy_to_host_bytes().unwrap());
+            let values = values_from_bytes::<f32>(&shard.copy_to_host_bytes()?);
             assert_eq!(values.as_slice(), expected, "CPU device {}", device.id());
         }
+        Ok(())
     }
 
     /// Returns the scan body `(i, c, x) -> (c + x)` over `f64` scalars, which prints each item `x` with the label
     /// `item` before adding it to the sum `c`.
-    fn printing_sum_body() -> FlatProgram<Session> {
+    fn printing_sum_body() -> Result<FlatProgram<Session>, Error> {
         let scalar_type = ArrayType::scalar(DataType::F64);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         builder.add_input(ArrayType::scalar(DataType::I64).into());
         let sum = builder.add_input(scalar_type.clone().into());
         let item = builder.add_input(scalar_type.into());
-        let item = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("item"), Vec::new(), vec![item], None)
-            .unwrap()[0];
-        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None).unwrap()[0];
-        builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap()
+        let item = builder.add_instruction(PrintOperation::<ArrayType>::new("item"), Vec::new(), vec![item], None)?[0];
+        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None)?[0];
+        Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])?)
     }
 
     /// Returns a scan of the static `length` and `unroll` factor over the `f32` body `(i, c, x) -> (c * x, c * x)`,
     /// which takes its initial carry and its stacked items as inputs.
-    fn product_scan_program(length: usize, unroll: usize) -> FlatProgram<Session> {
+    fn product_scan_program(length: usize, unroll: usize) -> Result<FlatProgram<Session>, Error> {
         let scalar_type = ArrayType::scalar(DataType::F32);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![product, product],
-                    vec![Placeholder; 3],
-                    vec![Placeholder; 2],
-                )
-                .unwrap()
+            let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![product, product],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let carry = builder.add_input(scalar_type.into());
         let items = builder.add_input(test_vector_type(length).into());
-        let scan = ScanOperation::new(1, length).with_unroll(unroll).unwrap();
+        let scan = ScanOperation::new(1, length).with_unroll(unroll)?;
         let outputs = builder
-            .add_instruction(Operation::Scan(scan), vec![body_region], vec![carry, items], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(scan), vec![body_region], vec![carry, items], None)?
             .to_vec();
-        builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap()
+        Ok(builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?)
     }
 
     /// Returns a scan of the given `length` over the `f64` body `(i, c, x) -> (2c + x, c)`, which appends each item `x`
     /// to its carry as a binary digit and stacks the carry that it received, so that both of its outputs depend on the
     /// order in which its iterations visit the items. The scan takes its initial carry and its stacked items as inputs,
     /// followed by its runtime length when its length is dynamic.
-    fn binary_digits_scan_program(length: Dimension, reverse: bool, unroll: usize) -> FlatProgram<Session> {
+    fn binary_digits_scan_program(
+        length: Dimension,
+        reverse: bool,
+        unroll: usize,
+    ) -> Result<FlatProgram<Session>, Error> {
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let doubled =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, carry], None).unwrap()[0];
-            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![doubled, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![next, carry], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, carry], None)?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![doubled, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![next, carry],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -787,21 +914,23 @@ mod tests {
             inputs.push(builder.add_input(DimensionType::from(length.clone()).into()));
         }
         let input_count = inputs.len();
-        let scan = ScanOperation::new(1, length).with_reverse(reverse).with_unroll(unroll).unwrap();
-        let outputs = builder.add_instruction(Operation::Scan(scan), vec![body_region], inputs, None).unwrap().to_vec();
-        builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; input_count], vec![Placeholder; 2])
-            .unwrap()
+        let scan = ScanOperation::new(1, length).with_reverse(reverse).with_unroll(unroll)?;
+        let outputs = builder.add_instruction(Operation::Scan(scan), vec![body_region], inputs, None)?.to_vec();
+        Ok(builder.build::<Vec<Constant>, Vec<Constant>>(
+            outputs,
+            vec![Placeholder; input_count],
+            vec![Placeholder; 2],
+        )?)
     }
 
     #[test]
-    fn test_scan_operation_lower() {
+    fn test_scan_operation_lower() -> Result<(), Error> {
         // A scan lowers to a `stablehlo.while` over
         // `[counter, carries..., stacked_input_values..., stacked_output_values...]`. Each iteration reads one slice of
         // the stacked inputs with `stablehlo.dynamic_slice`, inlines the body, and writes its stacked outputs into
         // preallocated zero accumulators with `stablehlo.dynamic_update_slice`.
         assert_eq!(
-            lowered_mixed_module(&product_scan_program(3, 1)),
+            lowered_mixed_module(&product_scan_program(3, 1)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<3xf32>) -> (tensor<f32>, tensor<3xf32>) {
@@ -832,10 +961,11 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_rejects_malformed_instructions() {
+    fn test_scan_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
@@ -844,9 +974,11 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![carry, carry], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![carry, carry],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
         };
 
         // The plain array family cannot carry a body region, so scans lower only from the array IR family.
@@ -887,19 +1019,20 @@ mod tests {
         ));
 
         // A dynamic length without an upper bound leaves no physical extent at which to allocate the stacked outputs.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, None).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, None)?);
         let input_types: Vec<Type> = vec![scalar_type.clone().into(), DimensionType::from(length.clone()).into()];
         let output_types: Vec<Type> = vec![
             scalar_type.clone().into(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length.clone())])).into(),
         ];
-        let block = context.block(
-            &input_types
-                .iter()
-                .map(|r#type| (r#type.lower(&context, location).unwrap(), location))
-                .collect::<Vec<_>>(),
-        );
-        let input_values = (0..2).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect::<Vec<_>>();
+        let block_arguments = input_types
+            .iter()
+            .map(|r#type| Ok((r#type.lower(&context, location)?, location)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let block = context.block(&block_arguments);
+        let input_values = (0..2)
+            .map(|index| Ok(block.as_ref().argument(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
         let mut lowering_context =
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(vec![body]);
         assert!(matches!(
@@ -910,12 +1043,14 @@ mod tests {
                 &output_types,
             ),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                if reason == "`scan` iteration count `length` needs a finite upper bound to allocate its stacked outputs",
+                if reason == "`scan` iteration count `length` needs a finite upper bound to allocate its stacked \
+                   outputs",
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_rejects_dynamic_slice_types() {
+    fn test_scan_operation_lower_rejects_dynamic_slice_types() -> Result<(), Error> {
         // A static stacked input refines a body that declares the bounded slice type `f64[rows]`, so the scan
         // instruction type-checks. Its iterations would read slices at a dynamic shape, which this lowering does not
         // adapt, so it is rejected with a precise error instead of an opaque tensor type failure. A scan of length zero
@@ -926,9 +1061,7 @@ mod tests {
                 let mut builder = ProgramBuilder::<Constant, Operation>::new();
                 builder.add_input(ArrayType::scalar(DataType::I64).into());
                 let slice = builder.add_input(slice_type.clone().into());
-                builder
-                    .build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])
-                    .unwrap()
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
             };
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let body = builder.import_region(body.entry_region_ref());
@@ -940,22 +1073,20 @@ mod tests {
                     vec![body],
                     vec![stack],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
             assert_eq!(program.output_types(), vec![Type::Array(stacked_type.clone())]);
             program.to_rendered_mlir("main", &ProgramLoweringOptions::new())
         };
         assert!(matches!(
             scan_program(2),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                if reason == "`scan` with the dynamic slice type `f64[rows]` for stacked input 0; lowering requires static \
-                   slice types, so specialize the body to the scan's input types",
+                if reason == "`scan` with the dynamic slice type `f64[rows]` for stacked input 0; lowering requires \
+                   static slice types, so specialize the body to the scan's input types",
         ));
-        let empty_module = scan_program(0).unwrap();
+        let empty_module = scan_program(0)?;
         assert_eq!(
             empty_module,
             indoc! {"
@@ -973,78 +1104,11 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_loop_inputs_lower_loop_rejects_unthreaded_token_advances() {
-        // The body prints its slice, which advances the ordered I/O token. A loop that threads ordered I/O carries the
-        // advanced token through its state, whereas a loop that threads no class could not return it, so lowering it
-        // would leave later I/O unordered with respect to the prints.
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        let stack_type = ArrayType::new_static(DataType::F64, [3]);
-        let body = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            builder.add_input(ArrayType::scalar(DataType::I64).into());
-            let slice = builder.add_input(scalar_type.clone().into());
-            let slice = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("slice"), Vec::new(), vec![slice], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
-        };
-        let state_types: Vec<Type> =
-            vec![ArrayType::scalar(DataType::I64).into(), stack_type.clone().into(), stack_type.clone().into()];
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block_arguments = state_types
-            .iter()
-            .map(|r#type| (r#type.lower(&context, location).unwrap(), location))
-            .collect::<Vec<_>>();
-        let block = context.block(&block_arguments);
-        let lower = |threaded_effects| {
-            let inputs = ScanLoopInputs {
-                body: &body,
-                carry_count: 0,
-                stacked_input_slice_types: vec![scalar_type.clone()],
-                stacked_output_slice_types: vec![scalar_type.clone()],
-                stacked_output_types: vec![stack_type.clone()],
-                state_types: state_types.clone(),
-                length: ScanLoopLength::Static(3),
-                reverse: false,
-                threaded_effects,
-                mlir_context: &context,
-                location,
-            };
-            let mut lowering_context: LoweringContext =
-                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
-            let state_values = (0..3).map(|index| block.as_ref().argument(index).unwrap().as_ref()).collect();
-            inputs.lower_loop(&mut lowering_context, state_values, 1, &mut block.as_ref())
-        };
-        assert_eq!(lower(EffectClasses::single(EffectClass::OrderedIo)).unwrap().len(), 3);
-        assert_eq!(
-            block
-                .as_ref()
-                .operations()
-                .unwrap()
-                .map(|operation| operation.unwrap().name().to_string())
-                .collect::<Vec<_>>(),
-            vec!["stablehlo.after_all", "stablehlo.while"]
-        );
-        let expected_message =
-            "control-flow region lowering advanced the `ordered_io` token, which the region does not thread";
-        assert!(matches!(
-            lower(EffectClasses::NONE),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::MalformedProgram(message))
-                    if *message == expected_message,
-            ),
-        ));
-    }
-
-    #[test]
-    fn test_scan_operation_lower_execution_guards_entry() {
+    fn test_scan_operation_lower_execution_guards_entry() -> Result<(), Error> {
         // The body `(a, b) -> (a, a + b)` declares both carries `f64[rows]`, and the scan receives a bounded dynamic
         // `f64[rows]` initial carry and a static `f64[3]` one, which refines its carry type. The carry outputs take the
         // static extent that the inputs establish for `rows`, so the bounded loop results are sliced back to `f64[3]`,
@@ -1058,12 +1122,13 @@ mod tests {
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let first = builder.add_input(carry_type.clone().into());
             let second = builder.add_input(carry_type.clone().into());
-            let sum = builder
-                .add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![first, sum], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let sum =
+                builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![first, sum],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let client = execution_client();
         for (length, unroll, expected) in
@@ -1075,16 +1140,14 @@ mod tests {
             let static_input = builder.add_input(static_type.clone().into());
             let outputs = builder
                 .add_instruction(
-                    Operation::Scan(ScanOperation::new(2, Dimension::Static(length)).with_unroll(unroll).unwrap()),
+                    Operation::Scan(ScanOperation::new(2, Dimension::Static(length)).with_unroll(unroll)?),
                     vec![region],
                     vec![dynamic_input, static_input],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
             assert_eq!(
                 program.output_types(),
                 vec![Type::Array(static_type.clone()), Type::Array(static_type.clone())],
@@ -1095,7 +1158,7 @@ mod tests {
                 MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3]),
             ];
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[3]).unwrap(),
+                execute_mixed_program(client, &program, &inputs, &[3])?,
                 vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Array(expected, vec![3])],
                 "length {length}, unroll factor {unroll}",
             );
@@ -1106,24 +1169,22 @@ mod tests {
                 "length {length}, unroll factor {unroll}: {error}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_guards_runtime_length() {
+    fn test_scan_operation_lower_execution_guards_runtime_length() -> Result<(), Error> {
         // The body declares its carry `f64[length]` with the identity of the scan length, so a static `f64[3]` initial
         // carry refines it only when the runtime length is 3. Neither input type proves that relationship, so an entry
         // guard checks it before the loop. The body `(i, c) -> (c + c)` doubles its carry once per iteration.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(6)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(6))?);
         let carry_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(carry_type.into());
-            let doubled =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, carry], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![doubled], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let doubled = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, carry], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![doubled], vec![Placeholder; 2], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -1135,12 +1196,10 @@ mod tests {
                 vec![body_region],
                 vec![carry, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -1155,7 +1214,7 @@ mod tests {
                 in (%2)"},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<3xf64>, %arg1: tensor<i64>) -> tensor<3xf64> {
@@ -1197,7 +1256,7 @@ mod tests {
         let client = execution_client();
         let carry = MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]);
         assert_eq!(
-            execute_mixed_program(client, &program, &[carry.clone(), MixedValue::Dimension(3)], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[carry.clone(), MixedValue::Dimension(3)], &[])?,
             vec![MixedValue::Array(vec![8.0, 16.0, 24.0], vec![3])],
         );
         let error = execute_mixed_program(client, &program, &[carry, MixedValue::Dimension(2)], &[])
@@ -1205,26 +1264,29 @@ mod tests {
             .to_string();
         // The runtime appends its own context to the assertion message.
         assert!(error.contains("input dimension `length` must have one extent at the entry of `scan`"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_guards_stacks_beside_a_symbolic_runtime_length() {
+    fn test_scan_operation_lower_execution_guards_stacks_beside_a_symbolic_runtime_length() -> Result<(), Error> {
         // The scan stacks a static `f64[3]` input over its nominal runtime length `dimension<length>`, so its declared
         // stacked type `f64[length]` relates the stack's leading extent to the runtime length. Neither input type
         // proves that relationship, so an entry guard checks that the runtime length is 3 before the loop, and the
         // stacked output keeps the static extent `f64[3]`. The body `(i, c, x) -> (c + x, c)` computes a running sum
         // and stacks the carry that each iteration receives.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(6)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(6))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum, carry], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![sum, carry],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -1237,12 +1299,10 @@ mod tests {
                 vec![body_region],
                 vec![carry, stack, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -1259,7 +1319,7 @@ mod tests {
         // One `compare EQ` and `@ryft.assert` guard the runtime length before the loop, whose state holds the stack
         // padded to the bound of `length`. The stacked output is sliced back to `f64[3]`.
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<3xf64>, %arg2: tensor<i64>) -> (tensor<f64>, \
@@ -1319,22 +1379,23 @@ mod tests {
             ]
         };
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs(3), &[]).unwrap(),
+            execute_mixed_program(client, &program, &inputs(3), &[])?,
             vec![MixedValue::Array(vec![7.0], vec![]), MixedValue::Array(vec![0.0, 1.0, 3.0], vec![3])],
         );
         let error = execute_mixed_program(client, &program, &inputs(2), &[]).unwrap_err().to_string();
         // The runtime appends its own context to the assertion message.
         assert!(error.contains("input dimension `length` must have one extent at the entry of `scan`"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_prunes_without_dropping_runtime_length_checks() {
+    fn test_scan_operation_lower_execution_prunes_without_dropping_runtime_length_checks() -> Result<(), Error> {
         // The body `(i, r, s) -> (r, s + s)` declares its carry `r` as `f64[length]` with the identity of the scan
         // length and receives a static `f64[3]` for it, so the scan checks the runtime length against 3 at its entry.
         // Only the doubled sum `s` is used, and `r` is an unused pass-through carry, but pruning keeps it because it is
         // the only witness of that relationship. The pruned module still guards its entry, accepts a runtime length of
         // 3, and rejects one of 2.
-        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -1342,10 +1403,12 @@ mod tests {
             let related = builder
                 .add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())])).into());
             let sum = builder.add_input(scalar_type.clone().into());
-            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, sum], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![related, sum], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, sum], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![related, sum],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -1358,13 +1421,11 @@ mod tests {
                 vec![body_region],
                 vec![related, sum, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
-        let pruned = program.with_outputs(&[1]).unwrap().into_pruned().unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
+        let pruned = program.with_outputs(&[1])?.into_pruned()?;
         assert_eq!(
             pruned.to_string(),
             indoc! {"
@@ -1379,7 +1440,7 @@ mod tests {
                 in (%4)"},
         );
         assert_eq!(
-            lowered_mixed_module(&pruned),
+            lowered_mixed_module(&pruned)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<3xf64>, %arg1: tensor<f64>, %arg2: tensor<i64>) -> tensor<f64> {
@@ -1428,20 +1489,21 @@ mod tests {
             ]
         };
         assert_eq!(
-            execute_mixed_program(client, &pruned, &inputs(3), &[]).unwrap(),
+            execute_mixed_program(client, &pruned, &inputs(3), &[])?,
             vec![MixedValue::Array(vec![8.0], vec![])],
         );
         let error = execute_mixed_program(client, &pruned, &inputs(2), &[]).unwrap_err().to_string();
         // The runtime appends its own context to the assertion message.
         assert!(error.contains("input dimension `length` must have one extent at the entry of `scan`"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_zero_length() {
+    fn test_scan_operation_lower_zero_length() -> Result<(), Error> {
         // A scan of length zero runs no iteration, regardless of its unroll factor. It returns its initial carry and an
         // empty stacked output without emitting a `stablehlo.while` or any body copy.
         assert_eq!(
-            lowered_mixed_module(&product_scan_program(0, 2)),
+            lowered_mixed_module(&product_scan_program(0, 2)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<0xf32>) -> (tensor<f32>, tensor<0xf32>) {
@@ -1455,20 +1517,18 @@ mod tests {
 
         // A dynamic length whose bounds admit only zero has an output stack with a physical leading bound of zero, so
         // an emitted loop body would contain an invalid update of length one even though it could never execute.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(1)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(1))?);
         let length_type = DimensionType::from(length.clone());
         let scalar_type = ArrayType::scalar(DataType::F32);
         let stacked_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length.clone())]));
         let mut body_builder = ProgramBuilder::<Constant, Operation>::new();
         body_builder.add_input(ArrayType::scalar(DataType::I64).into());
         let carry = body_builder.add_input(scalar_type.clone().into());
-        let body = body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![carry, carry],
-                vec![Placeholder, Placeholder],
-                vec![Placeholder, Placeholder],
-            )
-            .unwrap();
+        let body = body_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![carry, carry],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder, Placeholder],
+        )?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -1476,28 +1536,23 @@ mod tests {
         let runtime_length = builder.add_input(length_type.into());
         let outputs = builder
             .add_instruction(
-                Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length)).with_unroll(3).unwrap()),
+                Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length)).with_unroll(3)?),
                 vec![body_region],
                 vec![carry, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                outputs,
-                vec![Placeholder, Placeholder],
-                vec![Placeholder, Placeholder],
-            )
-            .unwrap();
-        let stablehlo = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
-                    .with_output_types(&(scalar_type, stacked_type)),
-            )
-            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            outputs,
+            vec![Placeholder, Placeholder],
+            vec![Placeholder, Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
+                .with_output_types(&(scalar_type, stacked_type)),
+        )?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -1516,14 +1571,15 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_bounded_zero_reads_guarded_stack_and_runtime_length() {
+    fn test_scan_operation_lower_bounded_zero_reads_guarded_stack_and_runtime_length() -> Result<(), Error> {
         // The body declares the same width for the carry and the first stack's slice. The actual carry fixes that
         // width at two, so the entry guard must read the stack's dynamic inner extent even when the body never runs.
         // The second stack supplies the stacked output only inside the omitted body.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(1)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(1))?);
         let width = dynamic_dimension("width", Some(4));
         let slice_type = ArrayType::new(DataType::F64, Shape::new(vec![width.clone()]));
         let mut body = ProgramBuilder::<Constant, Operation>::new();
@@ -1531,8 +1587,7 @@ mod tests {
         let carry = body.add_input(slice_type.clone().into());
         body.add_input(slice_type.into());
         let item = body.add_input(ArrayType::scalar(DataType::F64).into());
-        let body: FlatProgram<Session> =
-            body.build(vec![carry, item], vec![Placeholder; 4], vec![Placeholder; 2]).unwrap();
+        let body: FlatProgram<Session> = body.build(vec![carry, item], vec![Placeholder; 4], vec![Placeholder; 2])?;
 
         let carry_type = ArrayType::new_static(DataType::F64, [2]);
         let guarded_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0), width]));
@@ -1549,27 +1604,25 @@ mod tests {
                 vec![region],
                 vec![carry, guarded, unused, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder; 4], vec![Placeholder; 2]).unwrap();
+        let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder; 4], vec![Placeholder; 2])?;
 
         assert_eq!(
             program.entry_region_ref().used_inputs(&mut RegionReadAnalysis::new(None, LoweringRules::builtin())),
             [true, true, false, true],
         );
+
         // Treat the three arrays as lifted captures. Only the second stack loses its executable slot, and the
         // guard's hidden width scalar follows the runtime length.
-        let module = program
-            .to_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_capture_types(vec![carry_type, guarded_type, unused_type])
-                    .with_input_types(&ArrayType::scalar(DataType::I64))
-                    .without_boundary_shardings(),
-            )
-            .unwrap();
+        let module = program.to_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_capture_types(vec![carry_type, guarded_type, unused_type])
+                .with_input_types(&ArrayType::scalar(DataType::I64))
+                .without_boundary_shardings(),
+        )?;
         let mapping = module.boundary_mapping();
         assert_eq!(mapping.input_mapping(), &[Some(0), Some(1), None, Some(2)]);
         assert_eq!(mapping.input_dimensions().len(), 1);
@@ -1578,29 +1631,28 @@ mod tests {
         assert_eq!(mapping.input_dimensions()[0].executable_input_index(), 3);
 
         let client = execution_client();
-        ensure_assertion_handler_registered(client).unwrap();
+        ensure_assertion_handler_registered(client)?;
         let mut options = test_compilation_options(client, None);
-        if client.platform_name().unwrap().eq_ignore_ascii_case("cuda") {
+        if client.platform_name()?.eq_ignore_ascii_case("cuda") {
             // Let the scan's entry guard report the mismatch before CUDA's dynamic shape checks.
             options.environment_option_overrides.insert(
                 "xla_gpu_shape_checks".to_string(),
                 OptionOverride { value: Some(OptionValue::IntField(ShapeChecks::Ignore as i64)) },
             );
         }
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: module.into_stable_hlo().into_bytes() }, &options)
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
-        let input = |bytes: &[u8], data_type, dimensions: &[u64]| {
-            let buffer = client.buffer(bytes, data_type, dimensions, None, device.clone(), None).unwrap();
-            ExecutionInput { buffer: Arc::new(buffer), donatable: false }
+        let executable =
+            client.compile(&PjrtProgram::Mlir { bytecode: module.into_stable_hlo().into_bytes() }, &options)?;
+        let device = executable.addressable_devices()?.remove(0);
+        let input = |bytes: &[u8], data_type, dimensions: &[u64]| -> Result<_, ryft_pjrt::Error> {
+            let buffer = client.buffer(bytes, data_type, dimensions, None, device.clone(), None)?;
+            Ok(ExecutionInput { buffer: Arc::new(buffer), donatable: false })
         };
         let run = |width: i32| -> Result<_, ryft_pjrt::Error> {
             let inputs = [
-                input(&values_to_bytes(&[7.0_f64, 9.0]), BufferType::F64, &[2]),
-                input(&[], BufferType::F64, &[0, 3]),
-                input(&0_i64.to_ne_bytes(), BufferType::I64, &[]),
-                input(&width.to_ne_bytes(), BufferType::I32, &[]),
+                input(&values_to_bytes(&[7.0f64, 9.0]), BufferType::F64, &[2])?,
+                input(&[], BufferType::F64, &[0, 3])?,
+                input(&0i64.to_ne_bytes(), BufferType::I64, &[])?,
+                input(&width.to_ne_bytes(), BufferType::I32, &[])?,
             ];
             let outputs = executable
                 .execute(vec![inputs.as_slice().into()], Vec::new(), 0, None, Some(file!()), None, None, &[])?
@@ -1611,18 +1663,19 @@ mod tests {
             let carry = carry.copy_to_host(None)?.r#await()?;
             Ok((values_from_bytes::<f64>(&carry), stack.unpadded_dimensions()?.to_vec()))
         };
-        assert_eq!(run(2).unwrap(), (vec![7.0, 9.0], vec![0]));
+        assert_eq!(run(2)?, (vec![7.0, 9.0], vec![0]));
         let error = run(1).unwrap_err().to_string();
         // The runtime appends backend-specific context to the assertion message.
         assert!(error.contains("input dimension `width` must have one extent at the entry of `scan`"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_unroll() {
+    fn test_scan_operation_lower_unroll() -> Result<(), Error> {
         // A scan whose unroll factor covers its length lowers to straight-line body copies, without a
         // `stablehlo.while`.
         assert_eq!(
-            lowered_mixed_module(&product_scan_program(3, 3)),
+            lowered_mixed_module(&product_scan_program(3, 3)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<3xf32>) -> (tensor<f32>, tensor<3xf32>) {
@@ -1661,7 +1714,7 @@ mod tests {
         // A scan with `unroll = 2` over `length = 4` runs two body copies per loop trip, and its counter advances by
         // the unroll factor.
         assert_eq!(
-            lowered_mixed_module(&product_scan_program(4, 2)),
+            lowered_mixed_module(&product_scan_program(4, 2)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<4xf32>) -> (tensor<f32>, tensor<4xf32>) {
@@ -1707,7 +1760,7 @@ mod tests {
         // Over `length = 5`, the two loop trips are followed by one straight-line body copy for the remaining
         // iteration.
         assert_eq!(
-            lowered_mixed_module(&product_scan_program(5, 2)),
+            lowered_mixed_module(&product_scan_program(5, 2)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<5xf32>) -> (tensor<f32>, tensor<5xf32>) {
@@ -1757,15 +1810,16 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_unrolled_static_length() {
+    fn test_scan_operation_lower_execution_unrolled_static_length() -> Result<(), Error> {
         // A static scan of length 5 unrolled by 2 runs two loop trips of two body copies each and then one
         // straight-line body copy, which reads and writes the stacks at the static index of its iteration, which is
         // index 4 for a forward scan and index 0 for a reversed scan.
         assert_eq!(
-            lowered_mixed_module(&binary_digits_scan_program(Dimension::Static(5), true, 2)),
+            lowered_mixed_module(&binary_digits_scan_program(Dimension::Static(5), true, 2)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<5xf64>) -> (tensor<f64>, tensor<5xf64>) {
@@ -1828,11 +1882,10 @@ mod tests {
             assert_eq!(
                 execute_mixed_program(
                     client,
-                    &binary_digits_scan_program(Dimension::Static(5), false, unroll),
+                    &binary_digits_scan_program(Dimension::Static(5), false, unroll)?,
                     &[MixedValue::Array(vec![0.0], vec![]), items.clone()],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![
                     MixedValue::Array(vec![57.0], vec![]),
                     MixedValue::Array(vec![0.0, 1.0, 4.0, 11.0, 26.0], vec![5]),
@@ -1842,11 +1895,10 @@ mod tests {
             assert_eq!(
                 execute_mixed_program(
                     client,
-                    &binary_digits_scan_program(Dimension::Static(5), true, unroll),
+                    &binary_digits_scan_program(Dimension::Static(5), true, unroll)?,
                     &[MixedValue::Array(vec![0.0], vec![]), items.clone()],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![
                     MixedValue::Array(vec![129.0], vec![]),
                     MixedValue::Array(vec![64.0, 31.0, 14.0, 5.0, 0.0], vec![5]),
@@ -1854,10 +1906,11 @@ mod tests {
                 "reversed, unroll factor {unroll}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_unroll_counter_does_not_overflow() {
+    fn test_scan_operation_lower_unroll_counter_does_not_overflow() -> Result<(), Error> {
         // A length of `i64::MAX` with an unroll factor of three leaves one remaining iteration. At the final loop
         // condition, adding two to its counter, which is `i64::MAX - 1`, would wrap and incorrectly continue the loop.
         // The body has only a scalar carry, so lowering this boundary case requires no enormous array allocations.
@@ -1865,22 +1918,19 @@ mod tests {
         let mut body_builder = ProgramBuilder::<Constant, Operation>::new();
         let index = body_builder.add_input(scalar_type.clone().into());
         body_builder.add_input(scalar_type.clone().into());
-        let body = body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![index], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let scan = ScanOperation::new(1, i64::MAX as usize).with_unroll(3).unwrap();
+        let body = body_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![index],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let scan = ScanOperation::new(1, i64::MAX as usize).with_unroll(3)?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let initial = builder.add_input(scalar_type.clone().into());
-        let outputs = builder
-            .add_instruction(Operation::Scan(scan), vec![body_region], vec![initial], None)
-            .unwrap()
-            .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let outputs = builder.add_instruction(Operation::Scan(scan), vec![body_region], vec![initial], None)?.to_vec();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -1909,11 +1959,12 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_dynamic_length() {
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(9)).unwrap());
+    fn test_scan_operation_lower_dynamic_length() -> Result<(), Error> {
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(9))?);
         let length_type = DimensionType::from(length.clone());
         let scalar_type = ArrayType::scalar(DataType::F32);
         let stacked_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length.clone())]));
@@ -1922,13 +1973,11 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![carry, carry],
-                    vec![Placeholder, Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![carry, carry],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder, Placeholder],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -1940,24 +1989,19 @@ mod tests {
                 vec![body_region],
                 vec![carry, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                outputs,
-                vec![Placeholder, Placeholder],
-                vec![Placeholder, Placeholder],
-            )
-            .unwrap();
-        let stablehlo = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
-                    .with_output_types(&(scalar_type, stacked_type)),
-            )
-            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            outputs,
+            vec![Placeholder, Placeholder],
+            vec![Placeholder, Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
+                .with_output_types(&(scalar_type, stacked_type)),
+        )?;
 
         assert_eq!(
             stablehlo,
@@ -1993,16 +2037,17 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_dynamic_length_with_an_empty_reference_carry() {
+    fn test_scan_operation_lower_dynamic_length_with_an_empty_reference_carry() -> Result<(), Error> {
         // The body adds the element of an empty reference carry at its index to its sum carry, which is valid only when
         // no iteration runs. A runtime length whose bounds admit iterations keeps the body, whose discharged access
         // would slice the empty axis, so the reference discharge that compilation performs before lowering rejects the
         // scan with that typed error, and lowering never emits a `stablehlo.dynamic_slice` of the empty axis that MLIR
         // verification would reject.
-        let length = DimensionVariable::new("length", DimensionBounds::non_negative(Some(8)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::non_negative(Some(8))?);
         let scalar_type = ArrayType::scalar(DataType::F32);
         let empty_type = ArrayType::new_static(DataType::F32, [0]);
         let body = {
@@ -2014,29 +2059,28 @@ mod tests {
                 axis: 0,
                 index: ArrayReferenceTransformIndex::Dynamic,
             }]);
-            let element = builder.add_instruction(read, Vec::new(), vec![root, index], None).unwrap()[0];
-            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, element], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum, root], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let element = builder.add_instruction(read, Vec::new(), vec![root, index], None)?[0];
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, element], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![sum, root],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let sum = builder.add_input(scalar_type.clone().into());
         let elements = builder.add_input(empty_type.clone().into());
         let runtime_length = builder.add_input(DimensionType::from(length.clone()).into());
-        let root = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![elements], None).unwrap()[0];
-        let sum = builder
-            .add_instruction(
-                Operation::Scan(ScanOperation::new(2, Dimension::Dynamic(length.clone()))),
-                vec![body_region],
-                vec![sum, root, runtime_length],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let root = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![elements], None)?[0];
+        let sum = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(2, Dimension::Dynamic(length.clone()))),
+            vec![body_region],
+            vec![sum, root, runtime_length],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -2054,10 +2098,10 @@ mod tests {
         );
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         // Staging succeeds, so the error comes from the discharge that precedes lowering.
         let mut staged = false;
-        let error = compile_statefully::<_, (Type, Type, Type), Type>(
+        let Err(error) = compile_statefully::<_, (Type, Type, Type), Type>(
             |(sum, elements, runtime_length)| {
                 let context = sum.context().clone();
                 let sum = program.interpret_in_context(&context, vec![sum, elements, runtime_length])?.remove(0);
@@ -2067,9 +2111,9 @@ mod tests {
             (scalar_type.into(), empty_type.into(), DimensionType::from(length).into()),
             &session,
             Options::new(mesh),
-        )
-        .err()
-        .unwrap();
+        ) else {
+            panic!("expected the discharge that precedes lowering to reject the scan");
+        };
         assert!(staged);
         assert!(matches!(
             error,
@@ -2079,20 +2123,21 @@ mod tests {
                     if *message == "`dynamic_slice` size 1 is out of bounds for axis 0 with size 0",
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_dynamic_length() {
+    fn test_scan_operation_lower_execution_dynamic_length() -> Result<(), Error> {
         // Every lowered form of a scan of dynamic length (i.e., a loop with one body copy per trip, or an unrolled loop
         // followed by a second loop with one body copy per trip) runs exactly the runtime number of iterations, from
         // none up to the largest number that the bound admits. A reversed scan visits the items backwards while it
         // writes each stacked output at its own iteration index.
-        let length = Dimension::Dynamic(DimensionVariable::new("length", DimensionBounds::new(0, Some(6)).unwrap()));
+        let length = Dimension::Dynamic(DimensionVariable::new("length", DimensionBounds::new(0, Some(6))?));
 
         // A reversed scan unrolled by 2 runs iterations `length - 1 - counter` and `length - 2 - counter` per trip of
         // its first loop, and the remaining iteration, if any, in its second loop.
         assert_eq!(
-            lowered_mixed_module(&binary_digits_scan_program(length.clone(), true, 2)),
+            lowered_mixed_module(&binary_digits_scan_program(length.clone(), true, 2)?)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<5xf64>, %arg2: tensor<i64>, %arg3: tensor<i32>) -> \
@@ -2187,7 +2232,7 @@ mod tests {
         ];
         for (reverse, cases) in [(false, forward), (true, reversed)] {
             for unroll in [1, 2, 3, 5] {
-                let program = binary_digits_scan_program(length.clone(), reverse, unroll);
+                let program = binary_digits_scan_program(length.clone(), reverse, unroll)?;
                 for (runtime_length, carry, stacked_output_values) in cases.clone() {
                     let inputs = [
                         MixedValue::Array(vec![0.0], vec![]),
@@ -2195,7 +2240,7 @@ mod tests {
                         MixedValue::Dimension(runtime_length),
                     ];
                     assert_eq!(
-                        execute_mixed_program(client, &program, &inputs, &[runtime_length as i32]).unwrap(),
+                        execute_mixed_program(client, &program, &inputs, &[runtime_length as i32])?,
                         vec![
                             MixedValue::Array(vec![carry], vec![]),
                             MixedValue::Array(stacked_output_values, vec![runtime_length as u64]),
@@ -2206,62 +2251,58 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_refines_stacks_of_exact_runtime_length() {
+    fn test_scan_operation_lower_execution_refines_stacks_of_exact_runtime_length() -> Result<(), Error> {
         // An exact runtime length refines the declared dynamic length, so a static `f64[4]` stacked input is valid,
         // while the loop state stacks it over the declared bounded length. A running sum computes
         // `(10, [1, 3, 6, 10])`.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(9)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(9))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let slice = builder.add_input(scalar_type.clone().into());
-            let sum = builder
-                .add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![carry, slice], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let sum =
+                builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![carry, slice], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body = builder.import_region(body.entry_region_ref());
         let carry = builder.add_input(scalar_type.into());
         let stack = builder.add_input(ArrayType::new_static(DataType::F64, [4]).into());
-        let runtime_length = builder
-            .add_constant(Constant::Dimension(DimensionValue::new(DimensionType::from(length.clone()), 4).unwrap()));
+        let runtime_length =
+            builder.add_constant(Constant::Dimension(DimensionValue::new(DimensionType::from(length.clone()), 4)?));
         let outputs = builder
             .add_instruction(
                 Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length))),
                 vec![body],
                 vec![carry, stack, runtime_length],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         assert_eq!(
             execute_mixed_program(
                 execution_client(),
                 &program,
                 &[MixedValue::Array(vec![0.0], vec![]), MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4])],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![10.0], vec![]), MixedValue::Array(vec![1.0, 3.0, 6.0, 10.0], vec![4])],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_forwards_dimension_carries() {
+    fn test_scan_operation_lower_execution_forwards_dimension_carries() -> Result<(), Error> {
         // The scan carries a first-class dimension next to a vector whose extent it is, and forwards both, so the
         // vector keeps its runtime extent at every extent that its bound admits.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
         let extent_type = DimensionType::from(extent.clone());
         let dynamic_vector_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
 
@@ -2270,41 +2311,37 @@ mod tests {
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let extent = builder.add_input(extent_type.into());
             let value = builder.add_input(dynamic_vector_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![extent, value],
-                    vec![Placeholder, Placeholder, Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![extent, value],
+                vec![Placeholder, Placeholder, Placeholder],
+                vec![Placeholder, Placeholder],
+            )?
         };
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let values = builder.add_input(dynamic_vector_type.clone().into());
-        let extent = builder
-            .add_instruction(
-                DimensionSizeOperation::new(&dynamic_vector_type, 0).unwrap(),
-                Vec::new(),
-                vec![values],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(2, 3)), vec![body_region], vec![extent, values], None)
-            .unwrap()[1];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&vec![dynamic_vector_type.clone()])
-                    .with_output_types(&vec![dynamic_vector_type]),
-            )
-            .unwrap();
+        let extent = builder.add_instruction(
+            DimensionSizeOperation::new(&dynamic_vector_type, 0)?,
+            Vec::new(),
+            vec![values],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(2, 3)),
+            vec![body_region],
+            vec![extent, values],
+            None,
+        )?[1];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&vec![dynamic_vector_type.clone()])
+                .with_output_types(&vec![dynamic_vector_type]),
+        )?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -2340,8 +2377,7 @@ mod tests {
         let values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         for extent in [1, 8] {
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Array(values.clone(), vec![8])], &[extent])
-                    .unwrap(),
+                execute_mixed_program(client, &program, &[MixedValue::Array(values.clone(), vec![8])], &[extent])?,
                 vec![
                     MixedValue::Array(values[..extent as usize].to_vec(), vec![extent as u64]),
                     MixedValue::Dimension(extent as i64),
@@ -2349,13 +2385,14 @@ mod tests {
                 "extent {extent}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_mapped_rng() {
+    fn test_scan_operation_lower_execution_mapped_rng() -> Result<(), Error> {
         // A random bit generator applied to each item of a batch of generator states is a scan over the states whose
         // length is the runtime batch size. Each item of the batch is generated independently of the others.
-        let batch = DimensionVariable::new("batch", DimensionBounds::new(1, Some(9)).unwrap());
+        let batch = DimensionVariable::new("batch", DimensionBounds::new(1, Some(9))?);
         let batch_type = DimensionType::from(batch.clone());
         let state_type = ArrayType::new(DataType::U64, Shape::new(vec![Dimension::Static(2)]));
         let stacked_state_type =
@@ -2374,16 +2411,13 @@ mod tests {
                     Vec::new(),
                     vec![state],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    outputs,
-                    vec![Placeholder, Placeholder],
-                    vec![Placeholder, Placeholder],
-                )
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                outputs,
+                vec![Placeholder, Placeholder],
+                vec![Placeholder, Placeholder],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -2395,24 +2429,19 @@ mod tests {
                 vec![body_region],
                 vec![states, runtime_batch],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                outputs,
-                vec![Placeholder, Placeholder],
-                vec![Placeholder, Placeholder],
-            )
-            .unwrap();
-        let stablehlo = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_types(&(stacked_state_type.clone(), ArrayType::scalar(DataType::I64)))
-                    .with_output_types(&(stacked_state_type, stacked_bits_type)),
-            )
-            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            outputs,
+            vec![Placeholder, Placeholder],
+            vec![Placeholder, Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&(stacked_state_type.clone(), ArrayType::scalar(DataType::I64)))
+                .with_output_types(&(stacked_state_type, stacked_bits_type)),
+        )?;
 
         assert_eq!(
             stablehlo,
@@ -2477,23 +2506,24 @@ mod tests {
         );
 
         let client = execution_client();
-        let executable = client
-            .compile(&PjrtProgram::Mlir { bytecode: stablehlo.into_bytes() }, &test_compilation_options(client, None))
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: stablehlo.into_bytes() },
+            &test_compilation_options(client, None),
+        )?;
+        let device = executable.addressable_devices()?.remove(0);
         // Runs the scan over the first `batch` generator states, each a pair of `u64` words, of `states`, and returns
         // the generated states and bits after checking their logical dimensions and runtime extents.
-        let run = |states: &[u64], batch: usize| {
+        let run = |states: &[u64], batch: usize| -> Result<_, Error> {
             let mut storage = states[..2 * batch].to_vec();
             storage.resize(16, 0);
-            let input = |bytes: Vec<u8>, buffer_type: BufferType, dimensions: &[u64]| {
-                let buffer = client.buffer(bytes.as_slice(), buffer_type, dimensions, None, device.clone(), None);
-                ExecutionInput { buffer: Arc::new(buffer.unwrap()), donatable: false }
+            let input = |bytes: Vec<u8>, buffer_type: BufferType, dimensions: &[u64]| -> Result<_, Error> {
+                let buffer = client.buffer(bytes.as_slice(), buffer_type, dimensions, None, device.clone(), None)?;
+                Ok(ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             };
             let inputs = [
-                input(values_to_bytes(&storage), BufferType::U64, &[8, 2]),
-                input(values_to_bytes(&[batch as i64]), BufferType::I64, &[]),
-                input(values_to_bytes(&[batch as i32]), BufferType::I32, &[]),
+                input(values_to_bytes(&storage), BufferType::U64, &[8, 2])?,
+                input(values_to_bytes(&[batch as i64]), BufferType::I64, &[])?,
+                input(values_to_bytes(&[batch as i32]), BufferType::I32, &[])?,
             ];
             let outputs = executable
                 .execute(
@@ -2505,43 +2535,46 @@ mod tests {
                     None,
                     None,
                     &[],
-                )
-                .unwrap()
-                .block_until_ready()
-                .unwrap()
+                )?
+                .block_until_ready()?
                 .remove(0)
                 .outputs;
             // A populated dynamic output is copied back as its compact logical elements.
-            let logical = |index: usize| {
+            let logical = |index: usize| -> Result<_, Error> {
                 let output = &outputs[index];
-                let bytes = output.copy_to_host(Some(Layout::dense_major_to_minor(2))).unwrap().r#await().unwrap();
-                (bytes, output.unpadded_dimensions().unwrap().to_vec())
+                let bytes = output.copy_to_host(Some(Layout::dense_major_to_minor(2)))?.r#await()?;
+                Ok((bytes, output.unpadded_dimensions()?.to_vec()))
             };
-            let (state_bytes, state_dimensions) = logical(0);
-            let (bits_bytes, bits_dimensions) = logical(1);
-            let extents = [2, 3].map(|index| {
-                let bytes = outputs[index].copy_to_host(None).unwrap().r#await().unwrap();
-                values_from_bytes::<i64>(bytes.as_slice())[0]
-            });
+            let (state_bytes, state_dimensions) = logical(0)?;
+            let (bits_bytes, bits_dimensions) = logical(1)?;
+            let mut extents = Vec::with_capacity(2);
+            for output in &outputs[2..4] {
+                let bytes = output.copy_to_host(None)?.r#await()?;
+                extents.push(values_from_bytes::<i64>(bytes.as_slice())[0]);
+            }
             assert_eq!(state_dimensions, vec![batch as u64, 2]);
             assert_eq!(bits_dimensions, vec![batch as u64, 2]);
-            assert_eq!(extents, [batch as i64; 2]);
-            (values_from_bytes::<u64>(&state_bytes[..16 * batch]), values_from_bytes::<u32>(&bits_bytes[..8 * batch]))
+            assert_eq!(extents, vec![batch as i64; 2]);
+            Ok((
+                values_from_bytes::<u64>(&state_bytes[..16 * batch]),
+                values_from_bytes::<u32>(&bits_bytes[..8 * batch]),
+            ))
         };
         let states = (0..16).map(|value| 1000 + value).collect::<Vec<u64>>();
-        let (batched_states, batched_bits) = run(&states, 8);
+        let (batched_states, batched_bits) = run(&states, 8)?;
         assert_ne!(batched_states, states);
         for item in 0..8 {
             assert_eq!(
-                run(&states[2 * item..], 1),
+                run(&states[2 * item..], 1)?,
                 (batched_states[2 * item..2 * item + 2].to_vec(), batched_bits[2 * item..2 * item + 2].to_vec()),
                 "item {item}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_threads_effect_class_union() {
+    fn test_scan_operation_lower_threads_effect_class_union() -> Result<(), Error> {
         // The scan body uses both ordered classes, because the scalar check contributes an assertion and the print
         // contributes ordered I/O. The loop state carries two independent trailing tokens in canonical class order.
         let scalar_type = ArrayType::scalar(DataType::I64);
@@ -2549,28 +2582,21 @@ mod tests {
         body_builder.add_input(ArrayType::scalar(DataType::I64).into());
         let carry = body_builder.add_input(scalar_type.clone().into());
         let value = body_builder.add_input(scalar_type.clone().into());
-        let predicate = body_builder
-            .add_instruction(compare(ComparisonDirection::Equal), Vec::new(), vec![carry, value], None)
-            .unwrap()[0];
-        body_builder
-            .add_instruction(
-                AssertOperation::<Type>::new("scan value must equal carry")
-                    .with_labels(vec!["value".to_owned(), "carry".to_owned()]),
-                Vec::new(),
-                vec![predicate, value, carry],
-                None,
-            )
-            .unwrap();
-        body_builder
-            .add_instruction(PrintOperation::<ArrayType>::new("iteration"), Vec::new(), vec![value], None)
-            .unwrap();
-        let body = body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![carry],
-                vec![Placeholder, Placeholder, Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
+        let predicate =
+            body_builder.add_instruction(compare(ComparisonDirection::Equal), Vec::new(), vec![carry, value], None)?[0];
+        body_builder.add_instruction(
+            AssertOperation::<Type>::new("scan value must equal carry")
+                .with_labels(vec!["value".to_owned(), "carry".to_owned()]),
+            Vec::new(),
+            vec![predicate, value, carry],
+            None,
+        )?;
+        body_builder.add_instruction(PrintOperation::<ArrayType>::new("iteration"), Vec::new(), vec![value], None)?;
+        let body = body_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![carry],
+            vec![Placeholder, Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
         let scan = ScanOperation::new(1, 3);
 
         let stacked_type = ArrayType::new(DataType::I64, Shape::new(vec![Dimension::Static(3)]));
@@ -2578,13 +2604,14 @@ mod tests {
         let body_region = builder.import_region(body.entry_region_ref());
         let initial = builder.add_input(scalar_type.clone().into());
         let stacked = builder.add_input(stacked_type.clone().into());
-        let output = builder
-            .add_instruction(Operation::Scan(scan), vec![body_region], vec![initial, stacked], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output =
+            builder.add_instruction(Operation::Scan(scan), vec![body_region], vec![initial, stacked], None)?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -2623,10 +2650,11 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_threads_print_tokens() {
+    fn test_scan_operation_lower_execution_threads_print_tokens() -> Result<(), Error> {
         // A print inside a scan body makes the lowered `stablehlo.while` carry the effect token as one extra trailing
         // state element. The entry token is created before the loop, both regions receive it as an extra block
         // argument, the body threads it through the print custom call, and the loop's trailing result continues the
@@ -2634,17 +2662,19 @@ mod tests {
         // in iteration order.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let body_region = builder.import_region(printing_sum_body().entry_region_ref());
+        let body_region = builder.import_region(printing_sum_body()?.entry_region_ref());
         let sum = builder.add_input(scalar_type.into());
         let items = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
-        let sum = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![sum, items], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let sum = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(1, 3)),
+            vec![body_region],
+            vec![sum, items],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<3xf64>) -> tensor<f64> {
@@ -2676,7 +2706,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let (outputs, lines) = with_captured_prints(|| {
             execute_mixed_program(
                 client,
@@ -2685,35 +2715,85 @@ mod tests {
                 &[],
             )
         });
-        assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![7.0], vec![])],);
+        assert_eq!(outputs?, vec![MixedValue::Array(vec![7.0], vec![])]);
         assert_eq!(lines, vec!["item: 1.0", "item: 2.0", "item: 3.0"]);
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_checks_body_assertions() {
+    fn test_scan_operation_lower_execution_prints_once_on_two_devices() -> Result<(), Error> {
+        // The body prints each `f32[4]` row of an `f32[3, 4]` stack whose rows are sharded over two devices before it
+        // negates the row. Lowering moves the print into a computation that runs it on the first device only, so each
+        // iteration prints its global row once, in iteration order.
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
+        let logical_mesh = mesh.logical_mesh().clone();
+        let row_type = ArrayType::new_static(DataType::F32, [4])
+            .with_sharding(Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?)?;
+        let stack_sharding =
+            Sharding::new(logical_mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])])?;
+        let stack_type = ArrayType::new_static(DataType::F32, [3, 4]).with_sharding(stack_sharding.clone())?;
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let row = builder.add_input(row_type.into());
+            let row = builder.add_instruction(PrintOperation::<ArrayType>::new("row"), Vec::new(), vec![row], None)?[0];
+            let row = builder.add_instruction(NegOperation::new(), Vec::new(), vec![row], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![row], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let body_region = builder.import_region(body.entry_region_ref());
+        let rows = builder.add_input(stack_type.clone().into());
+        let rows =
+            builder.add_instruction(Operation::Scan(ScanOperation::new(0, 3)), vec![body_region], vec![rows], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![rows], vec![Placeholder], vec![Placeholder])?;
+        let types = vec![stack_type.clone()];
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(stack_sharding.clone())])
+                .with_exact_output_shardings(vec![Some(stack_sharding)]),
+        )?;
+        ensure_print_handler_registered(client)?;
+        let values = (0..12).map(|value| value as f32).collect::<Vec<_>>();
+        let (outputs, lines) =
+            with_captured_prints(|| execute_on_two_devices(client, &mesh, &module, &[(&stack_type, None, &values)]));
+        assert_eq!(
+            outputs?,
+            vec![vec![vec![-0.0, -1.0, -4.0, -5.0, -8.0, -9.0]], vec![vec![-2.0, -3.0, -6.0, -7.0, -10.0, -11.0]]],
+        );
+        assert_eq!(
+            lines,
+            vec!["row: [0.0, 1.0, 2.0, 3.0]", "row: [4.0, 5.0, 6.0, 7.0]", "row: [8.0, 9.0, 10.0, 11.0]"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_checks_body_assertions() -> Result<(), Error> {
         // The body asserts that each item is positive before it adds the item to the sum. The assertion runs once per
         // iteration, so it fails at the first non-positive item within the runtime length and never checks the items
         // beyond it, including every item of a scan whose runtime length is zero.
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(5)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(5))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let sum = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let is_positive = positive(&mut builder, item);
-            builder
-                .add_instruction(
-                    AssertOperation::<Type>::new("item must be positive").with_labels(vec!["item".to_owned()]),
-                    Vec::new(),
-                    vec![is_positive, item],
-                    None,
-                )
-                .unwrap();
-            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])
-                .unwrap()
+            let is_positive = positive(&mut builder, item)?;
+            builder.add_instruction(
+                AssertOperation::<Type>::new("item must be positive").with_labels(vec!["item".to_owned()]),
+                Vec::new(),
+                vec![is_positive, item],
+                None,
+            )?;
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
@@ -2721,17 +2801,14 @@ mod tests {
         let items = builder
             .add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())])).into());
         let runtime_length = builder.add_input(DimensionType::from(length.clone()).into());
-        let sum = builder
-            .add_instruction(
-                Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length))),
-                vec![body_region],
-                vec![sum, items, runtime_length],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let sum = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(1, Dimension::Dynamic(length))),
+            vec![body_region],
+            vec![sum, items, runtime_length],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -2749,7 +2826,7 @@ mod tests {
                 in (%3)"},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<4xf64>, %arg2: tensor<i64>, %arg3: tensor<i32>) -> \
@@ -2799,15 +2876,16 @@ mod tests {
                 &[runtime_length as i32],
             )
         };
-        assert_eq!(run(vec![-1.0, 2.0, 3.0, 4.0], 0).unwrap(), vec![MixedValue::Array(vec![0.0], vec![])],);
-        assert_eq!(run(vec![1.0, 2.0, -3.0, 4.0], 2).unwrap(), vec![MixedValue::Array(vec![3.0], vec![])],);
+        assert_eq!(run(vec![-1.0, 2.0, 3.0, 4.0], 0)?, vec![MixedValue::Array(vec![0.0], vec![])]);
+        assert_eq!(run(vec![1.0, 2.0, -3.0, 4.0], 2)?, vec![MixedValue::Array(vec![3.0], vec![])]);
         // The runtime appends its own context to the assertion message.
         let error = run(vec![1.0, 2.0, -3.0, 4.0], 3).unwrap_err().to_string();
         assert!(error.contains("assertion failed: item must be positive; item=-3"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_keeps_the_memory_placement_of_stacked_inputs() {
+    fn test_scan_operation_lower_keeps_the_memory_placement_of_stacked_inputs() -> Result<(), Error> {
         // The entry of a scan over host-pinned slices declares its stacked inputs in host-pinned memory too, exactly as
         // core `scan` validation does, so the entry check accepts host-pinned stacks whatever the trip count is, and
         // the accumulator of the stacked output is placed in host-pinned memory.
@@ -2817,9 +2895,7 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let slice = builder.add_input(slice_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
         };
         for (length, expected) in [
             (
@@ -2884,32 +2960,29 @@ mod tests {
                     vec![region],
                     vec![stack],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
+            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
             assert_eq!(module, expected, "length {length}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_admits_stacks_placed_over_auto_mesh_axes() {
+    fn test_scan_operation_lower_admits_stacks_placed_over_auto_mesh_axes() -> Result<(), Error> {
         // A stack whose scan axis is placed over an `Auto` mesh axis has a replicated type, because types record no
         // placement over auto mesh axes, and so its slices match a replicated body declaration whatever the trip count
         // is. The placement over the auto mesh axis is only an argument sharding of the lowered module.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
-        let stacked_sharding = vec![Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap()];
-        let slice_type = ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh.clone(), 0)).unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto)?])?;
+        let stacked_sharding = vec![Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?];
+        let slice_type = ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh.clone(), 0))?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let slice = builder.add_input(slice_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
         };
         for (length, expected) in [
             (
@@ -2959,9 +3032,8 @@ mod tests {
                 "},
             ),
         ] {
-            let stacked_type = ArrayType::new_static(DataType::F64, [length])
-                .with_sharding(Sharding::replicated(mesh.clone(), 1))
-                .unwrap();
+            let stacked_type =
+                ArrayType::new_static(DataType::F64, [length]).with_sharding(Sharding::replicated(mesh.clone(), 1))?;
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let region = builder.import_region(body.entry_region_ref());
             let stack = builder.add_input(stacked_type.clone().into());
@@ -2971,62 +3043,53 @@ mod tests {
                     vec![region],
                     vec![stack],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-                .unwrap();
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
             let output_type = program.output_types().into_owned().remove(0);
-            let output_type = <&ArrayType>::try_from(&output_type).unwrap().clone();
+            let output_type = <&ArrayType>::try_from(&output_type)?.clone();
             let stacked_types = [stacked_type.clone()];
-            let module = program
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new()
-                        .without_pruning()
-                        .with_input_types(&stacked_types)
-                        .with_output_types(&[output_type])
-                        .without_boundary_shardings()
-                        .with_exact_input_shardings(stacked_sharding.iter().cloned().map(Some).collect()),
-                )
-                .unwrap();
+            let module = program.to_rendered_mlir(
+                "main",
+                &ProgramLoweringOptions::new()
+                    .without_pruning()
+                    .with_input_types(&stacked_types)
+                    .with_output_types(&[output_type])
+                    .without_boundary_shardings()
+                    .with_exact_input_shardings(stacked_sharding.iter().cloned().map(Some).collect()),
+            )?;
             assert_eq!(module, expected, "length {length}");
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_constrains_explicit_output_shardings() {
+    fn test_scan_operation_lower_constrains_explicit_output_shardings() -> Result<(), Error> {
         // The body negates each `f32[8]` row of an `f32[4, 8]` stack whose second axis is sharded over the explicit
         // mesh axis `x`. The accumulator keeps the sharding of its slices, and the output of the scan is constrained to
         // the placement that its type states.
-        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit);
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
         let logical_mesh = mesh.logical_mesh().clone();
         let slice_type = ArrayType::new_static(DataType::F32, [8])
-            .with_sharding(Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
+            .with_sharding(Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?)?;
         let stack_sharding =
-            Sharding::new(logical_mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])])
-                .unwrap();
-        let stack_type = ArrayType::new_static(DataType::F32, [4, 8]).with_sharding(stack_sharding.clone()).unwrap();
+            Sharding::new(logical_mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])])?;
+        let stack_type = ArrayType::new_static(DataType::F32, [4, 8]).with_sharding(stack_sharding.clone())?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let row = builder.add_input(slice_type.into());
-            let row = builder.add_instruction(NegOperation::new(), Vec::new(), vec![row], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![row], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let row = builder.add_instruction(NegOperation::new(), Vec::new(), vec![row], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![row], vec![Placeholder; 2], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let rows = builder.add_input(stack_type.clone().into());
-        let rows = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(0, 4)), vec![body_region], vec![rows], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![rows], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let rows =
+            builder.add_instruction(Operation::Scan(ScanOperation::new(0, 4)), vec![body_region], vec![rows], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![rows], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3043,18 +3106,16 @@ mod tests {
         );
         let types = vec![stack_type.clone()];
         let shardings = vec![stack_sharding];
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&types)
-                    .with_output_types(&types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
-                    .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -3101,67 +3162,62 @@ mod tests {
             })
             .collect::<Vec<Vec<Vec<f32>>>>();
         let values = (0..32).map(|value| value as f32).collect::<Vec<_>>();
-        assert_eq!(execute_on_two_devices(client, &mesh, &module, &[(&stack_type, None, &values)]), expected);
+        assert_eq!(execute_on_two_devices(client, &mesh, &module, &[(&stack_type, None, &values)])?, expected);
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_constrains_outputs_of_mixed_explicit_and_auto_meshes() {
+    fn test_scan_operation_lower_constrains_outputs_of_mixed_explicit_and_auto_meshes() -> Result<(), Error> {
         // The mesh has the explicit axis `x` of size 1 and the `Auto` axis `y` of size 2. The body passes a replicated
         // carry through and negates each `f32[8]` row of an `f32[4, 8]` stack whose second axis is placed over `y` by
         // the argument and result shardings of the module, so neither output places anything over the explicit axis
         // and their types record no placement over the auto axis. Their mesh has an explicit axis, though, so both
         // outputs are still constrained to the placements that their types state, with the dimensions of the rank-2
         // output left open over the auto axis.
-        let (client, _) = two_device_mesh(MeshAxisType::Auto);
+        let (client, _) = two_device_mesh(MeshAxisType::Auto)?;
         let logical_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
+            MeshAxis::new("x", 1, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
         let mesh = DeviceMesh::new(
             logical_mesh.clone(),
             client
-                .addressable_devices()
-                .unwrap()
+                .addressable_devices()?
                 .iter()
-                .map(|device| Device::from_pjrt(device).unwrap())
-                .collect(),
-        )
-        .unwrap();
+                .map(|device| Ok(Device::from_pjrt(device)?))
+                .collect::<Result<Vec<_>, Error>>()?,
+        )?;
         let carry_sharding = Sharding::replicated(logical_mesh.clone(), 0);
-        let carry_type = ArrayType::scalar(DataType::F32).with_sharding(carry_sharding.clone()).unwrap();
-        let slice_type = ArrayType::new_static(DataType::F32, [8])
-            .with_sharding(Sharding::replicated(logical_mesh.clone(), 1))
-            .unwrap();
+        let carry_type = ArrayType::scalar(DataType::F32).with_sharding(carry_sharding.clone())?;
+        let slice_type =
+            ArrayType::new_static(DataType::F32, [8]).with_sharding(Sharding::replicated(logical_mesh.clone(), 1))?;
         let stack_sharding = Sharding::new(
             logical_mesh.clone(),
             vec![ShardingDimension::replicated(), ShardingDimension::sharded(["y"])],
-        )
-        .unwrap();
-        let stack_type = ArrayType::new_static(DataType::F32, [4, 8])
-            .with_sharding(Sharding::replicated(logical_mesh, 2))
-            .unwrap();
+        )?;
+        let stack_type =
+            ArrayType::new_static(DataType::F32, [4, 8]).with_sharding(Sharding::replicated(logical_mesh, 2))?;
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(carry_type.clone().into());
             let row = builder.add_input(slice_type.into());
-            let row = builder.add_instruction(NegOperation::new(), Vec::new(), vec![row], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![carry, row], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let row = builder.add_instruction(NegOperation::new(), Vec::new(), vec![row], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![carry, row],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let carry = builder.add_input(carry_type.clone().into());
         let rows = builder.add_input(stack_type.clone().into());
         let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 4)), vec![body_region], vec![carry, rows], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(ScanOperation::new(1, 4)), vec![body_region], vec![carry, rows], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             formatdoc!(
@@ -3182,18 +3238,16 @@ mod tests {
         );
         let types = vec![carry_type.clone(), stack_type.clone()];
         let shardings = vec![carry_sharding, stack_sharding];
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&types)
-                    .with_output_types(&types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
-                    .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -3251,43 +3305,39 @@ mod tests {
                 &mesh,
                 &module,
                 &[(&carry_type, None, &[5.0]), (&stack_type, Some(&shardings[1]), &values)],
-            ),
+            )?,
             expected,
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_in_shard_map() {
+    fn test_scan_operation_lower_execution_in_shard_map() -> Result<(), Error> {
         // Each of the two devices of a manual `shard_map` sums its own column of the `f32[2, 2]` items, which are
         // sharded along their second axis, into a sum that starts at its own entry of the `f32[2]` initial sums. The
         // body `(i, c, x) -> (c + x, c + x)` also stacks the running sums, so each device allocates and fills a local
         // `f32[2, 1]` accumulator inside the manual computation.
-        let (client, mesh) = two_device_mesh(MeshAxisType::Manual);
+        let (client, mesh) = two_device_mesh(MeshAxisType::Manual)?;
         let logical_mesh = mesh.logical_mesh().clone();
         let manual_axes = vec!["x".to_string()];
-        let sum_sharding = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sum_sharding = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
         let items_sharding = Sharding::new(
             logical_mesh.clone(),
             vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])],
-        )
-        .unwrap();
-        let sum_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sum_sharding.clone()).unwrap();
-        let items_type = ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(items_sharding.clone()).unwrap();
-        let local_sum_type = ArrayType::new_static(DataType::F32, [1])
-            .with_sharding(sum_sharding.local_sharding(&manual_axes).unwrap())
-            .unwrap();
-        let local_items_type = ArrayType::new_static(DataType::F32, [2, 1])
-            .with_sharding(items_sharding.local_sharding(&manual_axes).unwrap())
-            .unwrap();
+        )?;
+        let sum_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sum_sharding.clone())?;
+        let items_type = ArrayType::new_static(DataType::F32, [2, 2]).with_sharding(items_sharding.clone())?;
+        let local_sum_type =
+            ArrayType::new_static(DataType::F32, [1]).with_sharding(sum_sharding.local_sharding(&manual_axes)?)?;
+        let local_items_type =
+            ArrayType::new_static(DataType::F32, [2, 1]).with_sharding(items_sharding.local_sharding(&manual_axes)?)?;
         let scan_body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let sum = builder.add_input(local_sum_type.clone().into());
             let item = builder.add_input(local_sum_type.clone().into());
-            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])?
         };
         let shard_map_body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -3300,20 +3350,18 @@ mod tests {
                     vec![scan_body_region],
                     vec![sum, items],
                     None,
-                )
-                .unwrap()
+                )?
                 .to_vec();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?
         };
         let shardings = vec![sum_sharding, items_sharding];
         let operation = ShardMapOperation::from_program(
             &shard_map_body,
             vec![sum_type.clone().into(), items_type.clone().into()],
-            ShardMapBoundary::new(logical_mesh, shardings.clone(), shardings.clone(), manual_axes).unwrap(),
+            ShardMapBoundary::new(logical_mesh, shardings.clone(), shardings.clone(), manual_axes)
+                .map_err(ProgramError::from)?,
         )
-        .unwrap();
+        .map_err(ProgramError::from)?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let shard_map_body_region = builder.import_program(shard_map_body);
         let sum = builder.add_input(sum_type.clone().into());
@@ -3324,12 +3372,10 @@ mod tests {
                 vec![shard_map_body_region],
                 vec![sum, items],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             formatdoc!(
@@ -3365,18 +3411,16 @@ mod tests {
             ),
         );
         let types = vec![sum_type.clone(), items_type.clone()];
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&types)
-                    .with_output_types(&types)
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
-                    .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
+        )?;
         assert_eq!(
             module,
             indoc! {"
@@ -3425,13 +3469,14 @@ mod tests {
                 &mesh,
                 &module,
                 &[(&sum_type, None, &[100.0, 200.0]), (&items_type, None, &[1.0, 10.0, 2.0, 20.0])],
-            ),
+            )?,
             vec![vec![vec![103.0], vec![101.0, 103.0]], vec![vec![230.0], vec![210.0, 230.0]]],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_nested_in_condition() {
+    fn test_scan_operation_lower_execution_nested_in_condition() -> Result<(), Error> {
         // The `true` branch sums the items with a scan whose body prints each item, and the `false` branch returns the
         // initial sum. The condition must thread the ordered I/O token through the scan, so that the prints appear in
         // item order and only when the `true` branch runs.
@@ -3439,23 +3484,22 @@ mod tests {
         let items_type = ArrayType::new_static(DataType::F64, [3]);
         let true_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let body_region = builder.import_region(printing_sum_body().entry_region_ref());
+            let body_region = builder.import_region(printing_sum_body()?.entry_region_ref());
             let sum = builder.add_input(scalar_type.clone().into());
             let items = builder.add_input(items_type.clone().into());
-            let sum = builder
-                .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![sum, items], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let sum = builder.add_instruction(
+                Operation::Scan(ScanOperation::new(1, 3)),
+                vec![body_region],
+                vec![sum, items],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])?
         };
         let false_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let sum = builder.add_input(scalar_type.clone().into());
             builder.add_input(items_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
@@ -3463,18 +3507,15 @@ mod tests {
         let selector = builder.add_input(scalar_type.clone().into());
         let sum = builder.add_input(scalar_type.into());
         let items = builder.add_input(items_type.into());
-        let predicate = positive(&mut builder, selector);
-        let sum = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, sum, items],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
+        let predicate = positive(&mut builder, selector)?;
+        let sum = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, sum, items],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 3], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3502,7 +3543,7 @@ mod tests {
                 in (%5)"},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>, %arg2: tensor<3xf64>) -> tensor<f64> {
@@ -3541,7 +3582,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let run = |selector: f64| {
             with_captured_prints(|| {
                 execute_mixed_program(
@@ -3557,15 +3598,16 @@ mod tests {
             })
         };
         let (outputs, lines) = run(1.0);
-        assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![16.0], vec![])],);
+        assert_eq!(outputs?, vec![MixedValue::Array(vec![16.0], vec![])]);
         assert_eq!(lines, vec!["item: 1.0", "item: 2.0", "item: 3.0"]);
         let (outputs, lines) = run(-1.0);
-        assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![10.0], vec![])],);
+        assert_eq!(outputs?, vec![MixedValue::Array(vec![10.0], vec![])]);
         assert_eq!(lines, Vec::<String>::new());
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_nested_in_while() {
+    fn test_scan_operation_lower_execution_nested_in_while() -> Result<(), Error> {
         // Each iteration of the loop sums the items into its running sum with a scan whose body prints each item. The
         // loop must thread the ordered I/O token through the scan, so that the prints appear in item order once per
         // loop iteration.
@@ -3575,48 +3617,45 @@ mod tests {
         let loop_condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-            let predicate = builder
-                .add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![inputs[0], inputs[1]], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 4], vec![Placeholder])
-                .unwrap()
+            let predicate = builder.add_instruction(
+                compare(ComparisonDirection::LessThan),
+                Vec::new(),
+                vec![inputs[0], inputs[1]],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 4], vec![Placeholder])?
         };
         let loop_body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let scan_body_region = builder.import_region(printing_sum_body().entry_region_ref());
+            let scan_body_region = builder.import_region(printing_sum_body()?.entry_region_ref());
             let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
             let (index, limit, sum, items) = (inputs[0], inputs[1], inputs[2], inputs[3]);
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)
-                .unwrap()[0];
-            let index = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None).unwrap()[0];
-            let sum = builder
-                .add_instruction(
-                    Operation::Scan(ScanOperation::new(1, 2)),
-                    vec![scan_body_region],
-                    vec![sum, items],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![index, limit, sum, items],
-                    vec![Placeholder; 4],
-                    vec![Placeholder; 4],
-                )
-                .unwrap()
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)?[0];
+            let index = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None)?[0];
+            let sum = builder.add_instruction(
+                Operation::Scan(ScanOperation::new(1, 2)),
+                vec![scan_body_region],
+                vec![sum, items],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![index, limit, sum, items],
+                vec![Placeholder; 4],
+                vec![Placeholder; 4],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(loop_condition.entry_region_ref());
         let body_region = builder.import_region(loop_body.entry_region_ref());
         let inputs = state_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
-        let sum = builder
-            .add_instruction(Operation::While(WhileOperation::new()), vec![condition_region, body_region], inputs, None)
-            .unwrap()[2];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 4], vec![Placeholder])
-            .unwrap();
+        let sum = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            inputs,
+            None,
+        )?[2];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 4], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3645,7 +3684,7 @@ mod tests {
                 in (%6)"},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>, %arg2: tensor<f64>, %arg3: tensor<2xf64>) -> \
@@ -3689,7 +3728,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let (outputs, lines) = with_captured_prints(|| {
             execute_mixed_program(
                 client,
@@ -3703,12 +3742,13 @@ mod tests {
                 &[],
             )
         });
-        assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![6.0], vec![])],);
+        assert_eq!(outputs?, vec![MixedValue::Array(vec![6.0], vec![])]);
         assert_eq!(lines, vec!["item: 1.0", "item: 2.0", "item: 1.0", "item: 2.0"]);
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_batched() {
+    fn test_scan_operation_lower_execution_batched() -> Result<(), Error> {
         // The body `(i, c, x) -> (c + x, c)` sums the items and stacks the running sums that it received.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let body = {
@@ -3716,22 +3756,22 @@ mod tests {
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let sum = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![next, sum], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![next, sum],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let sum = builder.add_input(scalar_type.into());
         let items = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
         let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![sum, items], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![sum, items], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         let client = execution_client();
         let batch_type = DimensionType::from(Dimension::Static(2));
 
@@ -3743,8 +3783,7 @@ mod tests {
                 ShardingDimension::replicated(),
                 &[BatchAxis::replicated(), BatchAxis::new(0)],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts();
         assert_eq!(output_axes, vec![BatchAxis::new(0), BatchAxis::new(1)]);
         assert_eq!(
@@ -3772,8 +3811,7 @@ mod tests {
                     MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]),
                 ],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![
                 MixedValue::Dimension(2),
                 MixedValue::Array(vec![16.0, 25.0], vec![2]),
@@ -3789,8 +3827,7 @@ mod tests {
                 ShardingDimension::replicated(),
                 &[BatchAxis::new(0), BatchAxis::replicated()],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts();
         assert_eq!(output_axes, vec![BatchAxis::new(0), BatchAxis::new(1)]);
         assert_eq!(
@@ -3817,38 +3854,71 @@ mod tests {
                     MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                 ],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![
                 MixedValue::Dimension(2),
                 MixedValue::Array(vec![16.0, 26.0], vec![2]),
                 MixedValue::Array(vec![10.0, 20.0, 11.0, 21.0, 13.0, 23.0], vec![3, 2]),
             ],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_differentiated() {
+    fn test_scan_operation_lower_execution_batched_under_eager_parent() -> Result<(), Error> {
+        // Batching over eager array IR values threads the batch extent through the loop carry, so the batched scan that
+        // eager dispatch compiles returns that first-class dimension, which eager dispatch rebuilds on the host.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let value = |dimensions: &[usize], values: &[f32]| {
+            Value::Array(replicated_array(&session, &mesh, DataType::F32, dimensions, &values_to_bytes(values)))
+        };
+        let read = |value: Value| {
+            let array = program_array(&value);
+            (array.shape().dimensions().to_vec(), read_first_shard::<f32>(client, array))
+        };
+        let (carry, prefixes) = batch(
+            |(carry, items)| {
+                scan(
+                    |_, sum, item| {
+                        let sum = sum.add(&item)?;
+                        Ok((sum.clone(), sum))
+                    },
+                    carry,
+                    items,
+                    ScanOptions::new(),
+                )
+            },
+            (value(&[2], &[0.0, 10.0]), value(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
+            (BatchAxis::new(0), BatchAxis::new(0)),
+            (BatchAxis::new(0), BatchAxis::new(0)),
+            None,
+        )?;
+        assert_eq!(read(carry), (vec![2], vec![6.0, 25.0]));
+        assert_eq!(read(prefixes), (vec![2, 3], vec![1.0, 3.0, 6.0, 14.0, 19.0, 25.0]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_differentiated() -> Result<(), Error> {
         // The body `(i, c, x) -> (c * x + 1)` makes the final carry of a forward scan from `c` over `[x0, x1, x2]`
         // equal to `((c * x0 + 1) * x1 + 1) * x2 + 1`, whose gradient with respect to the items needs the carry that
         // each iteration received as a residual stack. A reversed scan visits the items backwards. The primal and the
         // pullback of each scan run in one program.
         let scalar_type = ArrayType::scalar(DataType::F64);
-        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(5)).unwrap());
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(5))?);
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0];
-            let one =
-                builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![item], None).unwrap()[0];
-            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![product, one], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder; 3], vec![Placeholder])
-                .unwrap()
+            let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![item], None)?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![product, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder; 3], vec![Placeholder])?
         };
-        let value_and_gradient = |scan: ScanOperation<Type>, items_type: ArrayType| {
+        let value_and_gradient = |scan: ScanOperation<Type>, items_type: ArrayType| -> Result<_, Error> {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let body_region = builder.import_region(body.entry_region_ref());
             let carry = builder.add_input(scalar_type.clone().into());
@@ -3858,12 +3928,14 @@ mod tests {
                 inputs.push(builder.add_input(DimensionType::from(length.clone()).into()));
             }
             let input_count = inputs.len();
-            let output = builder.add_instruction(Operation::Scan(scan), vec![body_region], inputs, None).unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; input_count], vec![Placeholder])
-                .unwrap();
-            let linearization = program.linearize_with_respect_to(&[1]).unwrap();
-            let pullback = linearization.pullback().unwrap().into_program();
+            let output = builder.add_instruction(Operation::Scan(scan), vec![body_region], inputs, None)?[0];
+            let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder; input_count],
+                vec![Placeholder],
+            )?;
+            let linearization = program.linearize_with_respect_to(&[1])?;
+            let pullback = linearization.pullback()?.into_program();
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let inputs = program
                 .input_types()
@@ -3872,17 +3944,15 @@ mod tests {
                 .map(|r#type| builder.add_input(r#type))
                 .collect::<Vec<_>>();
             let cotangent = builder.add_input(scalar_type.clone().into());
-            let primal_outputs = builder.splice_program(linearization.primal(), &inputs).unwrap();
+            let primal_outputs = builder.splice_program(linearization.primal(), &inputs)?;
             let mut pullback_inputs = vec![cotangent];
             pullback_inputs.extend_from_slice(&primal_outputs[1..]);
-            let gradient = builder.splice_program(&pullback, &pullback_inputs).unwrap();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(
-                    vec![primal_outputs[0], gradient[0]],
-                    vec![Placeholder; input_count + 1],
-                    vec![Placeholder; 2],
-                )
-                .unwrap()
+            let gradient = builder.splice_program(&pullback, &pullback_inputs)?;
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![primal_outputs[0], gradient[0]],
+                vec![Placeholder; input_count + 1],
+                vec![Placeholder; 2],
+            )?)
         };
         let client = execution_client();
         let static_items_type = ArrayType::new_static(DataType::F64, [3]);
@@ -3894,7 +3964,7 @@ mod tests {
 
         // A forward scan computes `c1 = 3`, `c2 = 10`, and `c3 = 41`, with gradient
         // `[c0 x1 x2, c1 x2, c2] = [12, 12, 10]`.
-        let program = value_and_gradient(ScanOperation::new(1, 3), static_items_type.clone());
+        let program = value_and_gradient(ScanOperation::new(1, 3), static_items_type.clone())?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3920,13 +3990,13 @@ mod tests {
                 in (%3, %7)"},
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &static_inputs, &[]).unwrap(),
+            execute_mixed_program(client, &program, &static_inputs, &[])?,
             vec![MixedValue::Array(vec![41.0], vec![]), MixedValue::Array(vec![12.0, 12.0, 10.0], vec![3])],
         );
 
         // A reversed scan computes `c1 = 5`, `c2 = 16`, and `c3 = 33`, with gradient
         // `[c2, c1 x0, c0 x1 x0] = [16, 10, 6]`.
-        let program = value_and_gradient(ScanOperation::new(1, 3).with_reverse(true), static_items_type);
+        let program = value_and_gradient(ScanOperation::new(1, 3).with_reverse(true), static_items_type)?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3952,14 +4022,14 @@ mod tests {
                 in (%3, %7)"},
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &static_inputs, &[]).unwrap(),
+            execute_mixed_program(client, &program, &static_inputs, &[])?,
             vec![MixedValue::Array(vec![33.0], vec![]), MixedValue::Array(vec![16.0, 10.0, 6.0], vec![3])],
         );
 
         // A dynamic length runs the same iterations at runtime length 3 and leaves the carry and an empty gradient at
         // runtime length 0.
         let dynamic_items_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
-        let program = value_and_gradient(ScanOperation::new(1, Dimension::Dynamic(length)), dynamic_items_type);
+        let program = value_and_gradient(ScanOperation::new(1, Dimension::Dynamic(length)), dynamic_items_type)?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -3998,7 +4068,7 @@ mod tests {
             )
         };
         assert_eq!(
-            run(3).unwrap(),
+            run(3)?,
             vec![
                 MixedValue::Array(vec![41.0], vec![]),
                 MixedValue::Array(vec![12.0, 12.0, 10.0], vec![3]),
@@ -4006,65 +4076,55 @@ mod tests {
             ],
         );
         assert_eq!(
-            run(0).unwrap(),
+            run(0)?,
             vec![MixedValue::Array(vec![1.0], vec![]), MixedValue::Array(vec![], vec![0]), MixedValue::Dimension(0),],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_transposed_without_cotangent_outputs_runs_backward_effects() {
+    fn test_scan_operation_lower_execution_transposed_without_cotangent_outputs_runs_backward_effects()
+    -> Result<(), Error> {
         // The body maps each item through a reverse mode carrier whose backward rule prints its seed and returns a
         // zero, so the transposed scan has no cotangent outputs and only its printing effect is observable.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let backward = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let seed = builder.add_input(scalar_type.clone().into());
-            builder
-                .add_instruction(PrintOperation::<ArrayType>::new("backward"), Vec::new(), vec![seed], None)
-                .unwrap();
-            let zero = builder
-                .add_instruction(ZeroOperation::new(scalar_type.clone()), Vec::new(), Vec::new(), None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![zero], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            builder.add_instruction(PrintOperation::<ArrayType>::new("backward"), Vec::new(), vec![seed], None)?;
+            let zero =
+                builder.add_instruction(ZeroOperation::new(scalar_type.clone()), Vec::new(), Vec::new(), None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![zero], vec![Placeholder], vec![Placeholder])?
         };
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let backward = builder.import_region(backward.entry_region_ref());
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let item = builder.add_input(scalar_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    CompositeTransposeOperation::<Constant, Operation>::from_backward_region(
-                        0,
-                        vec![scalar_type.clone().into()],
-                        vec![scalar_type.clone().into()],
-                    ),
-                    vec![backward],
-                    vec![item],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let output = builder.add_instruction(
+                CompositeTransposeOperation::<Constant, Operation>::from_backward_region(
+                    0,
+                    vec![scalar_type.clone().into()],
+                    vec![scalar_type.clone().into()],
+                ),
+                vec![backward],
+                vec![item],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let items = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
         let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(0, 3)), vec![body_region], vec![items], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(ScanOperation::new(0, 3)), vec![body_region], vec![items], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
 
         // With live seeds, the reversed scan prints each seed in reverse visit order and returns no cotangent stack.
-        let transposed = program.entry_region_ref().transpose(&[0], &[], &[]).unwrap();
+        let transposed = program.entry_region_ref().transpose(&[0], &[], &[])?;
         assert_eq!(transposed.cotangents(), &[TransposedProgramCotangent::Zero]);
         let pullback = transposed.into_program();
         assert_eq!(
@@ -4083,12 +4143,12 @@ mod tests {
         let (outputs, lines) = with_captured_prints(|| {
             execute_mixed_program(client, &pullback, &[MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])], &[])
         });
-        assert_eq!(outputs.unwrap(), Vec::new(),);
+        assert_eq!(outputs?, Vec::new());
         assert_eq!(lines, vec!["backward: 3.0", "backward: 2.0", "backward: 1.0"]);
 
         // With structural zero seeds, the stacked output is dead, so its seeds stay symbolic and the reversed scan has
         // no seed input, but the backward rule's effect still runs once per reversed iteration on a materialized zero.
-        let transposed = program.with_outputs(&[]).unwrap().entry_region_ref().transpose(&[0], &[], &[]).unwrap();
+        let transposed = program.with_outputs(&[])?.entry_region_ref().transpose(&[0], &[], &[])?;
         assert_eq!(transposed.cotangents(), &[TransposedProgramCotangent::Zero]);
         let pullback = transposed.into_program();
         assert_eq!(
@@ -4106,67 +4166,64 @@ mod tests {
                 in ()"},
         );
         let (outputs, lines) = with_captured_prints(|| execute_mixed_program(client, &pullback, &[], &[]));
-        assert_eq!(outputs.unwrap(), Vec::new(),);
+        assert_eq!(outputs?, Vec::new());
         assert_eq!(lines, vec!["backward: 0.0", "backward: 0.0", "backward: 0.0"]);
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_transposed_replicated_carry_on_cpu() {
-        let (client, mesh) = two_device_mesh(MeshAxisType::Auto);
-        let session = Session::builder().client(client).build().unwrap();
+    fn test_scan_operation_lower_transposed_replicated_carry_on_cpu() -> Result<(), Error> {
+        let (client, mesh) = two_device_mesh(MeshAxisType::Auto)?;
+        let session = Session::builder().client(client).build()?;
         let scalar_type = ArrayType::scalar(DataType::F32);
         let replicated_type =
-            scalar_type.clone().with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0)).unwrap();
+            scalar_type.clone().with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))?;
 
         // The outer carry is replicated. The body accepts an unsharded carry and returns it scaled by a replicated
         // constant, so the forward scan joins its carry output at the unsharded body input declaration.
         let mut body = ProgramBuilder::<Constant, Operation>::new();
         body.add_input(ArrayType::scalar(DataType::I64).into());
         let carry = body.add_input(scalar_type.into());
-        let factor = CoreArray::from_elements(replicated_type.clone(), &[2f32]).unwrap();
-        let factor = body.add_instruction(ConstantOperation::new(factor), Vec::new(), Vec::new(), None).unwrap()[0];
-        let output = body
-            .add_instruction(MulOperation::<ArrayType>::new(), Vec::new(), vec![carry, factor], None)
-            .unwrap()[0];
-        let body: FlatProgram<Session> = body.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap();
+        let factor = CoreArray::from_elements(replicated_type.clone(), &[2f32])?;
+        let factor = body.add_instruction(ConstantOperation::new(factor), Vec::new(), Vec::new(), None)?[0];
+        let output = body.add_instruction(MulOperation::<ArrayType>::new(), Vec::new(), vec![carry, factor], None)?[0];
+        let body: FlatProgram<Session> = body.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let replicated_type = Type::from(replicated_type);
         assert_eq!(body.output_types().as_ref(), std::slice::from_ref(&replicated_type));
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body = builder.import_program(body);
         let carry = builder.add_input(replicated_type.clone());
-        let outputs = builder
-            .add_instruction(ScanOperation::<Type>::new(1, 2), vec![body], vec![carry], None)
-            .unwrap()
-            .to_vec();
-        let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder], vec![Placeholder]).unwrap();
-        assert_transposed_scan_cotangent(&session, &mesh, &program, &[1.0], [&[4.0], &[4.0]]);
+        let outputs =
+            builder.add_instruction(ScanOperation::<Type>::new(1, 2), vec![body], vec![carry], None)?.to_vec();
+        let program: FlatProgram<Session> = builder.build(outputs, vec![Placeholder], vec![Placeholder])?;
+        assert_transposed_scan_cotangent(&session, &mesh, &program, &[1.0], [&[4.0], &[4.0]])?;
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_transposed_replicated_stack_on_cpu() {
-        let (client, mesh) = two_device_mesh(MeshAxisType::Auto);
-        let session = Session::builder().client(client).build().unwrap();
+    fn test_scan_operation_lower_transposed_replicated_stack_on_cpu() -> Result<(), Error> {
+        let (client, mesh) = two_device_mesh(MeshAxisType::Auto)?;
+        let session = Session::builder().client(client).build()?;
         let stack_type = ArrayType::new_static(DataType::F32, [4])
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
-        let program = unsharded_negation_scan_program(stack_type);
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
+        let program = unsharded_negation_scan_program(stack_type)?;
         let expected = [-1.0, -2.0, -3.0, -4.0];
-        assert_transposed_scan_cotangent(&session, &mesh, &program, &[1.0, 2.0, 3.0, 4.0], [&expected, &expected]);
+        assert_transposed_scan_cotangent(&session, &mesh, &program, &[1.0, 2.0, 3.0, 4.0], [&expected, &expected])?;
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_transposed_sharded_stack_on_cpu() {
-        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit);
-        let session = Session::builder().client(client).build().unwrap();
+    fn test_scan_operation_lower_transposed_sharded_stack_on_cpu() -> Result<(), Error> {
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
+        let session = Session::builder().client(client).build()?;
         // The scan axis is replicated and each slice is split along its only axis.
         let sharding = Sharding::new(
             mesh.logical_mesh().clone(),
             vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])],
-        )
-        .unwrap();
-        let stack_type = ArrayType::new_static(DataType::F32, [4, 4]).with_sharding(sharding).unwrap();
-        let program = unsharded_negation_scan_program(stack_type);
+        )?;
+        let stack_type = ArrayType::new_static(DataType::F32, [4, 4]).with_sharding(sharding)?;
+        let program = unsharded_negation_scan_program(stack_type)?;
         let seed = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0];
         assert_transposed_scan_cotangent(
             &session,
@@ -4177,11 +4234,12 @@ mod tests {
                 &[-1.0, -2.0, -5.0, -6.0, -9.0, -10.0, -13.0, -14.0],
                 &[-3.0, -4.0, -7.0, -8.0, -11.0, -12.0, -15.0, -16.0],
             ],
-        );
+        )?;
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_frontend_execution() {
+    fn test_scan_operation_lower_frontend_execution() -> Result<(), Error> {
         // Tuple carries and output slices retain their parameter order through frontend tracing and XLA lowering.
         // Reversed scans stack suffix sums/products at the original input positions, including the unrolled tail.
         let scalar_type = Type::Array(ArrayType::scalar(DataType::F64));
@@ -4204,8 +4262,7 @@ mod tests {
                     )
                 },
                 ((scalar_type.clone(), scalar_type.clone()), inputs_type.clone()),
-            )
-            .unwrap();
+            )?;
             let program = program.into_flat_program();
             assert_eq!(
                 program.to_string(),
@@ -4232,8 +4289,7 @@ mod tests {
                         MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                     ],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![
                     MixedValue::Array(vec![6.0], vec![]),
                     MixedValue::Array(vec![6.0], vec![]),
@@ -4242,13 +4298,14 @@ mod tests {
                 ],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_frontend_execution_dynamic_count() {
+    fn test_scan_operation_lower_frontend_execution_dynamic_count() -> Result<(), Error> {
         // The count value supplies the frontend's execution domain when there is no carry or stacked input. Its
         // runtime extent controls the output allocation's logical shape, including the empty output.
-        let count_type = DimensionType::new("iterations", DimensionBounds::non_negative(Some(5)).unwrap());
+        let count_type = DimensionType::new("iterations", DimensionBounds::non_negative(Some(5))?);
         let (_, program) = TracingContext::<Constant, Operation>::trace(
             |count| {
                 let ((), outputs) = scan(
@@ -4260,8 +4317,7 @@ mod tests {
                 Ok(outputs)
             },
             Type::Dimension(count_type),
-        )
-        .unwrap();
+        )?;
         let program = program.into_flat_program();
         assert_eq!(
             program.to_string(),
@@ -4278,31 +4334,31 @@ mod tests {
         );
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[])?,
             vec![MixedValue::Array(vec![0.0, 1.0, 2.0], vec![3]), MixedValue::Dimension(3)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(0)], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(0)], &[])?,
             vec![MixedValue::Array(vec![], vec![0]), MixedValue::Dimension(0)],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_frontend_execution_through_compile() {
+    fn test_scan_operation_lower_frontend_execution_through_compile() -> Result<(), Error> {
         // The public compilation facade, which only accepts arrays, projects its tracers into `ArrayType`, so the
         // frontend's nested body and its region must lift back into the backend's array IR operation family before
         // lowering.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let scalar_type = ArrayType::scalar(DataType::F64)
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))
-            .unwrap();
+        let session = Session::builder().client(client).build()?;
+        let scalar_type =
+            ArrayType::scalar(DataType::F64).with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))?;
         let inputs_type = ArrayType::new_static(DataType::F64, [3])
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
         let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
             |(carry, inputs)| {
+                // The traced closure of `compile` is infallible, so it cannot propagate the error of `scan`.
                 scan(
                     |_, carry, item| {
                         let next = carry.add(&item)?;
@@ -4317,8 +4373,7 @@ mod tests {
             (scalar_type.clone(), inputs_type.clone()),
             &session,
             Options::new(mesh.clone()),
-        )
-        .unwrap();
+        )?;
         let scalar = "f64[][sharding={mesh<['x'=1:auto]>, []}]";
         let stack = "f64[3][sharding={mesh<['x'=1:auto]>, [{}]}]";
         assert_eq!(
@@ -4334,48 +4389,520 @@ mod tests {
                 ]
                 in (%2, %3)"},
         );
-        let carry =
-            Array::from_host_buffer(&session, scalar_type, mesh.clone(), None, values_to_bytes(&[0f64])).unwrap();
-        let inputs =
-            Array::from_host_buffer(&session, inputs_type, mesh, None, values_to_bytes(&[1f64, 2.0, 3.0])).unwrap();
-        let (sum, prefixes) = compiled.executable().execute(&session, (carry, inputs)).unwrap();
+        let carry = Array::from_host_buffer(&session, scalar_type, mesh.clone(), None, values_to_bytes(&[0f64]))?;
+        let inputs = Array::from_host_buffer(&session, inputs_type, mesh, None, values_to_bytes(&[1f64, 2.0, 3.0]))?;
+        let (sum, prefixes) = compiled.executable().execute(&session, (carry, inputs))?;
         assert_eq!(read_first_shard::<f64>(client, &sum), vec![6.0]);
         assert_eq!(read_first_shard::<f64>(client, &prefixes), vec![1.0, 3.0, 6.0]);
+        Ok(())
     }
 
     #[test]
-    fn test_scan_operation_lower_execution_batched_under_eager_parent() {
-        // Batching over eager array IR values threads the batch extent through the loop carry, so the batched scan that
-        // eager dispatch compiles returns that first-class dimension, which eager dispatch rebuilds on the host.
+    fn test_scan_loop_inputs_lower_accumulators() -> Result<(), Error> {
+        // A static length allocates each accumulator as a zero splat in the memory of its declared type, except that an
+        // `FP6` zero converts an `f32` zero behind a barrier, because XLA aborts the process on any `FP6` constant. A
+        // dynamic length allocates at the bound and gives the leading axis the runtime length. The operations are
+        // rendered outside any function, so their inputs print as unknown SSA values.
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?
+        };
+        let length = DimensionVariable::new("length", DimensionBounds::new(0, Some(5))?);
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block = context.block(&[(ArrayType::scalar(DataType::I64).lower(&context, location)?, location)]);
+        let runtime_length = block.argument(0)?.as_ref();
+        let static_types = vec![
+            ArrayType::new_static(DataType::F32, [3]),
+            ArrayType::new_static(DataType::F6E2M3FN, [3]).with_memory(Memory::Host { pinned: true }),
+        ];
+        let dynamic_types = vec![ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length)]))];
+        for (stacked_output_types, length) in
+            [(static_types, ScanLoopLength::Static(3)), (dynamic_types, ScanLoopLength::Dynamic(runtime_length))]
+        {
+            let inputs = ScanLoopInputs {
+                body: &body,
+                carry_count: 0,
+                stacked_input_slice_types: Vec::new(),
+                stacked_output_slice_types: Vec::new(),
+                stacked_output_types,
+                state_types: Vec::new(),
+                length,
+                reverse: false,
+                threaded_effects: EffectClasses::NONE,
+                mlir_context: &context,
+                location,
+            };
+            inputs.lower_accumulators(&mut block.as_ref())?;
+        }
+        assert_eq!(
+            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
+            vec![
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.broadcast_in_dim <<UNKNOWN SSA VALUE>>, dims = [] : (tensor<f32>) -> tensor<3xf32>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<f32>",
+                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<f6E2M3FN>",
+                "%0 = stablehlo.broadcast_in_dim <<UNKNOWN SSA VALUE>>, dims = [] : (tensor<f6E2M3FN>) -> \
+                 tensor<3xf6E2M3FN>",
+                "%0 = stablehlo.custom_call @annotate_device_placement(<<UNKNOWN SSA VALUE>>) {backend_config = \"\", \
+                 has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = \"pinned_host\"}} : \
+                 (tensor<3xf6E2M3FN>) -> tensor<3xf6E2M3FN>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.broadcast_in_dim <<UNKNOWN SSA VALUE>>, dims = [] : (tensor<f32>) -> tensor<4xf32>",
+                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<i64>) -> tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<4>>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_loop_inputs_lower_accumulators_execution_fp6() -> Result<(), Error> {
+        // Each `FP6` format stacks every slice that the body writes, for a static and for a dynamic length. The body
+        // converts its slice or its index to `FP6`, and the program converts the stacked output back to `f64`.
         let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let value = |dimensions: &[usize], values: &[f32]| {
-            Value::Array(replicated_array(&session, &mesh, DataType::F32, dimensions, &values_to_bytes(values)))
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            let (_, program) = TracingContext::<Constant, Operation>::trace(
+                |items| {
+                    let ((), outputs) = scan(
+                        |_, (), item| Ok(((), item.convert_element_type(data_type)?)),
+                        (),
+                        items,
+                        ScanOptions::new(),
+                    )?;
+                    outputs.convert_element_type(DataType::F64)
+                },
+                Type::Array(ArrayType::new_static(DataType::F64, [3])),
+            )?;
+            assert_eq!(
+                execute_mixed_program(
+                    client,
+                    &program.into_flat_program(),
+                    &[MixedValue::Array(vec![1.0, 2.0, 0.5], vec![3])],
+                    &[],
+                )?,
+                vec![MixedValue::Array(vec![1.0, 2.0, 0.5], vec![3])],
+                "{data_type}",
+            );
+
+            let count_type = DimensionType::new("iterations", DimensionBounds::non_negative(Some(5))?);
+            let (_, program) = TracingContext::<Constant, Operation>::trace(
+                |count| {
+                    let ((), outputs) = scan(
+                        |index, (), ()| {
+                            Ok(((), index.convert_element_type(DataType::F64)?.convert_element_type(data_type)?))
+                        },
+                        (),
+                        (),
+                        ScanOptions::new().with_iteration_count(count),
+                    )?;
+                    outputs.convert_element_type(DataType::F64)
+                },
+                Type::Dimension(count_type),
+            )?;
+            assert_eq!(
+                execute_mixed_program(client, &program.into_flat_program(), &[MixedValue::Dimension(3)], &[])?,
+                vec![MixedValue::Array(vec![0.0, 1.0, 2.0], vec![3]), MixedValue::Dimension(3)],
+                "{data_type}",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_loop_inputs_lower_accumulators_rejects_empty_fp6() -> Result<(), Error> {
+        // XLA crashes while compiling any computed empty `FP6` array, so the empty stacked output of a scan with zero
+        // iterations is rejected with a typed error instead of a module that would crash the process.
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            let (_, program) = TracingContext::<Constant, Operation>::trace(
+                |items| {
+                    let ((), outputs) = scan(
+                        |_, (), item| Ok(((), item.convert_element_type(data_type)?)),
+                        (),
+                        items,
+                        ScanOptions::new(),
+                    )?;
+                    Ok(outputs)
+                },
+                Type::Array(ArrayType::new_static(DataType::F64, [0, 3])),
+            )?;
+            let expected_context = "the empty stacked output of a `scan` with zero iterations";
+            assert!(matches!(
+                program.into_flat_program().to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+                Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
+                    if actual == data_type && context == expected_context,
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_loop_inputs_lower_static_iterations() -> Result<(), Error> {
+        // Iterations 1 and 2 of a reversed scan of length 3 read and write the stacks at the static indices 1 and 0, in
+        // that order. The body stacks each slice unchanged. The operations are rendered outside any function, so their
+        // inputs print as unknown SSA values.
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let stack_type = ArrayType::new_static(DataType::F32, [3]);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let slice = builder.add_input(scalar_type.clone().into());
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
         };
-        let read = |value: Value| {
-            let array = program_array(&value);
-            (array.shape().dimensions().to_vec(), read_first_shard::<f32>(client, array))
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let stack_tensor_type = stack_type.lower(&context, location)?;
+        let block = context.block(&[(stack_tensor_type, location), (stack_tensor_type, location)]);
+        let (stack, accumulator) = (block.argument(0)?.as_ref(), block.argument(1)?.as_ref());
+        let inputs = ScanLoopInputs {
+            body: &body,
+            carry_count: 0,
+            stacked_input_slice_types: vec![scalar_type.clone()],
+            stacked_output_slice_types: vec![scalar_type],
+            stacked_output_types: vec![stack_type.clone()],
+            state_types: Vec::new(),
+            length: ScanLoopLength::Static(3),
+            reverse: true,
+            threaded_effects: EffectClasses::NONE,
+            mlir_context: &context,
+            location,
         };
-        let (carry, prefixes) = batch(
-            |(carry, items)| {
-                scan(
-                    |_, sum, item| {
-                        let sum = sum.add(&item)?;
-                        Ok((sum.clone(), sum))
-                    },
-                    carry,
-                    items,
-                    ScanOptions::new(),
-                )
-            },
-            (value(&[2], &[0.0, 10.0]), value(&[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])),
-            (BatchAxis::new(0), BatchAxis::new(0)),
-            (BatchAxis::new(0), BatchAxis::new(0)),
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let outputs =
+            inputs.lower_static_iterations(&mut lowering_context, 1, 3, Vec::new(), &[stack], vec![accumulator])?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(outputs, vec![operations[operations.len() - 1].result(0)?.as_ref()]);
+        assert_eq!(
+            operations.iter().map(|operation| operation.to_string()).collect::<Vec<_>>(),
+            vec![
+                "%c = stablehlo.constant dense<0> : tensor<i64>",
+                "%c = stablehlo.constant dense<1> : tensor<i64>",
+                "%0 = stablehlo.dynamic_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, sizes = [1] : \
+                 (tensor<3xf32>, tensor<i64>) -> tensor<1xf32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<1xf32>) -> tensor<f32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<1xf32>",
+                "%0 = stablehlo.dynamic_update_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, \
+                 <<UNKNOWN SSA VALUE>> : (tensor<3xf32>, tensor<1xf32>, tensor<i64>) -> tensor<3xf32>",
+                "%c = stablehlo.constant dense<0> : tensor<i64>",
+                "%0 = stablehlo.dynamic_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, sizes = [1] : \
+                 (tensor<3xf32>, tensor<i64>) -> tensor<1xf32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<1xf32>) -> tensor<f32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<1xf32>",
+                "%0 = stablehlo.dynamic_update_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, \
+                 <<UNKNOWN SSA VALUE>> : (tensor<3xf32>, tensor<1xf32>, tensor<i64>) -> tensor<3xf32>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_loop_inputs_lower_loop() -> Result<(), Error> {
+        // The body prints its slice, which advances the ordered I/O token. A loop that threads ordered I/O creates its
+        // entry token, carries the advanced token through its state, and returns the state without it, whereas a loop
+        // that threads no class could not return the token, so it is rejected instead of leaving later I/O unordered
+        // with respect to the prints.
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let stack_type = ArrayType::new_static(DataType::F64, [3]);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let slice = builder.add_input(scalar_type.clone().into());
+            let slice =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("slice"), Vec::new(), vec![slice], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let state_types: Vec<Type> =
+            vec![ArrayType::scalar(DataType::I64).into(), stack_type.clone().into(), stack_type.clone().into()];
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block_arguments = state_types
+            .iter()
+            .map(|r#type| Ok((r#type.lower(&context, location)?, location)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let block = context.block(&block_arguments);
+        let lower = |threaded_effects| {
+            let inputs = ScanLoopInputs {
+                body: &body,
+                carry_count: 0,
+                stacked_input_slice_types: vec![scalar_type.clone()],
+                stacked_output_slice_types: vec![scalar_type.clone()],
+                stacked_output_types: vec![stack_type.clone()],
+                state_types: state_types.clone(),
+                length: ScanLoopLength::Static(3),
+                reverse: false,
+                threaded_effects,
+                mlir_context: &context,
+                location,
+            };
+            let mut lowering_context: LoweringContext =
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+            let state_values = (0..3)
+                .map(|index| Ok(block.as_ref().argument(index)?.as_ref()))
+                .collect::<Result<Vec<_>, Error>>()?;
+            inputs.lower_loop(&mut lowering_context, state_values, 1, &mut block.as_ref())
+        };
+        assert_eq!(lower(EffectClasses::single(EffectClass::OrderedIo))?.len(), 3);
+        assert_eq!(
+            block
+                .as_ref()
+                .operations()?
+                .map(|operation| Ok(operation?.name().to_string()))
+                .collect::<Result<Vec<_>, Error>>()?,
+            vec!["stablehlo.after_all", "stablehlo.while"]
+        );
+        let expected_message =
+            "control-flow region lowering advanced the `ordered_io` token, which the region does not thread";
+        assert!(matches!(
+            lower(EffectClasses::NONE),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::MalformedProgram(message))
+                    if *message == expected_message,
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_loop_inputs_lower_iteration() -> Result<(), Error> {
+        // One iteration of the body `(i, c, x) -> (c * x, c * x)` reads its slice at the iteration index, drops the
+        // unit iteration axis, and writes its stacked output into the accumulator at the same index. It returns the new
+        // carry and the updated accumulator. The operations are rendered outside any function, so their inputs print as
+        // unknown SSA values.
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let stack_type = ArrayType::new_static(DataType::F32, [3]);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let item = builder.add_input(scalar_type.clone().into());
+            let product = builder.add_instruction(MulOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![product, product],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
+        };
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let index_type = ArrayType::scalar(DataType::I64).lower(&context, location)?;
+        let stack_tensor_type = stack_type.lower(&context, location)?;
+        let block = context.block(&[
+            (index_type, location),
+            (index_type, location),
+            (scalar_type.lower(&context, location)?, location),
+            (stack_tensor_type, location),
+            (stack_tensor_type, location),
+        ]);
+        let arguments = (0..5).map(|index| Ok(block.argument(index)?.as_ref())).collect::<Result<Vec<_>, Error>>()?;
+        let inputs = ScanLoopInputs {
+            body: &body,
+            carry_count: 1,
+            stacked_input_slice_types: vec![scalar_type.clone()],
+            stacked_output_slice_types: vec![scalar_type],
+            stacked_output_types: vec![stack_type],
+            state_types: Vec::new(),
+            length: ScanLoopLength::Static(3),
+            reverse: false,
+            threaded_effects: EffectClasses::NONE,
+            mlir_context: &context,
+            location,
+        };
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let (carries, accumulators) = inputs.lower_iteration(
+            &mut lowering_context,
+            arguments[0],
+            arguments[1],
+            vec![arguments[2]],
+            &[arguments[3]],
+            vec![arguments[4]],
+        )?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(carries, vec![operations[2].result(0)?.as_ref()]);
+        assert_eq!(accumulators, vec![operations[4].result(0)?.as_ref()]);
+        assert_eq!(
+            operations.iter().map(|operation| operation.to_string()).collect::<Vec<_>>(),
+            vec![
+                "%0 = stablehlo.dynamic_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, sizes = [1] : \
+                 (tensor<3xf32>, tensor<i64>) -> tensor<1xf32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<1xf32>) -> tensor<f32>",
+                "%0 = stablehlo.multiply <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>> : tensor<f32>",
+                "%0 = stablehlo.reshape <<UNKNOWN SSA VALUE>> : (tensor<f32>) -> tensor<1xf32>",
+                "%0 = stablehlo.dynamic_update_slice <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, \
+                 <<UNKNOWN SSA VALUE>> : (tensor<3xf32>, tensor<1xf32>, tensor<i64>) -> tensor<3xf32>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_empty_stack_extents() -> Result<(), Error> {
+        // A scan of length zero whose body was not specialized to its input types stacks a slice of the dynamic extent
+        // `rows`, which only the stacked input carries at runtime. The empty stacked output takes that runtime extent
+        // instead of the physical bound of `rows`.
+        let rows = dynamic_dimension("rows", Some(5));
+        let slice_type = ArrayType::new(DataType::F64, Shape::new(vec![rows.clone()]));
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let slice = builder.add_input(slice_type.into());
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![slice], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let region = builder.import_region(body.entry_region_ref());
+        let stack =
+            builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0), rows])).into());
+        let outputs = builder
+            .add_instruction(
+                Operation::Scan(ScanOperation::new(0, Dimension::Static(0))),
+                vec![region],
+                vec![stack],
+                None,
+            )?
+            .to_vec();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
+        // The accumulator takes the runtime extent of `rows` from the stacked input, which the output boundary reads.
+        assert_eq!(
+            lowered_mixed_module(&program)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<0x4xf64>, %arg1: tensor<i32>) -> (tensor<0x?xf64, \
+                #stablehlo.bounds<?, 4>>, tensor<i64>) {
+                    %0 = stablehlo.set_dimension_size %arg0, %arg1, dim = 1 : (tensor<0x4xf64>, tensor<i32>) -> \
+                tensor<0x?xf64, #stablehlo.bounds<?, 4>>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<0x?xf64, \
+                #stablehlo.bounds<?, 4>>
+                    %2 = stablehlo.get_dimension_size %0, dim = 1 : (tensor<0x?xf64, #stablehlo.bounds<?, 4>>) -> \
+                tensor<i32>
+                    %3 = stablehlo.set_dimension_size %1, %2, dim = 1 : (tensor<0x?xf64, #stablehlo.bounds<?, 4>>, \
+                tensor<i32>) -> tensor<0x?xf64, #stablehlo.bounds<?, 4>>
+                    %4 = stablehlo.get_dimension_size %3, dim = 1 : (tensor<0x?xf64, #stablehlo.bounds<?, 4>>) -> \
+                tensor<i32>
+                    %5 = stablehlo.convert %4 : (tensor<i32>) -> tensor<i64>
+                    return %3, %5 : tensor<0x?xf64, #stablehlo.bounds<?, 4>>, tensor<i64>
+                  }
+                }
+            "},
+        );
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Array(Vec::new(), vec![0, 4])], &[3])?,
+            vec![MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(3)],
+        );
+
+        // A carried first-class dimension supplies the runtime extent of the slices of `extent` that the scan stacks.
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
+        let extent_type = DimensionType::from(extent.clone());
+        let vector_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent)]));
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let extent = builder.add_input(extent_type.clone().into());
+            let vector = builder.add_input(vector_type.clone().into());
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![extent, vector, vector],
+                vec![Placeholder; 3],
+                vec![Placeholder; 3],
+            )?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let region = builder.import_region(body.entry_region_ref());
+        let vector = builder.add_input(vector_type.clone().into());
+        let extent =
+            builder.add_instruction(DimensionSizeOperation::new(&vector_type, 0)?, Vec::new(), vec![vector], None)?[0];
+        let stack = builder.add_instruction(
+            Operation::Scan(ScanOperation::new(2, Dimension::Static(0))),
+            vec![region],
+            vec![extent, vector],
             None,
-        )
-        .unwrap();
-        assert_eq!(read(carry), (vec![2], vec![6.0, 25.0]));
-        assert_eq!(read(prefixes), (vec![2, 3], vec![1.0, 3.0, 6.0, 14.0, 19.0, 25.0]));
+        )?[2];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![stack], vec![Placeholder], vec![Placeholder])?;
+        assert_eq!(
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Array(vec![0.0; 8], vec![8])], &[3])?,
+            vec![MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(3)],
+        );
+
+        // The carries define `extent` when they enter as the constant `dimension<3>` and a static `f64[3]`, so the
+        // refined output types keep `extent` symbolic and no input type names it. The converted carries supply its
+        // runtime extent, as the reference does.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let region = builder.import_region(body.entry_region_ref());
+        let vector = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
+        let extent = builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+        let outputs = builder
+            .add_instruction(
+                Operation::Scan(ScanOperation::new(2, Dimension::Static(0))),
+                vec![region],
+                vec![extent, vector],
+                None,
+            )?
+            .to_vec();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![outputs[0], outputs[2]],
+            vec![Placeholder],
+            vec![Placeholder; 2],
+        )?;
+        assert_eq!(
+            program.output_types().as_ref(),
+            [
+                Type::Dimension(extent_type.clone()),
+                ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0), vector_type.dimension(0)])).into(),
+            ],
+        );
+        assert_eq!(
+            execute_mixed_program(
+                execution_client(),
+                &program,
+                &[MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])],
+                &[]
+            )?,
+            vec![MixedValue::Dimension(3), MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(3)],
+        );
+        let reference_body = {
+            let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let extent = builder.add_input(extent_type.into());
+            let vector = builder.add_input(vector_type.into());
+            builder.build::<Vec<ArrayIrValue<CoreArray>>, Vec<ArrayIrValue<CoreArray>>>(
+                vec![extent, vector, vector],
+                vec![Placeholder; 3],
+                vec![Placeholder; 3],
+            )?
+        };
+        let mut builder = ProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
+        let region = builder.import_region(reference_body.entry_region_ref());
+        let vector = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
+        let extent = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(3)?));
+        let outputs = builder
+            .add_instruction(
+                ScanOperation::<Type>::new(2, Dimension::Static(0)),
+                vec![region],
+                vec![extent, vector],
+                None,
+            )?
+            .to_vec();
+        let reference = builder.build::<Vec<ArrayIrValue<CoreArray>>, Vec<ArrayIrValue<CoreArray>>>(
+            vec![outputs[0], outputs[2]],
+            vec![Placeholder],
+            vec![Placeholder; 2],
+        )?;
+        let vector = CoreArray::from_elements(ArrayType::new_static(DataType::F64, [3]), &[1f64, 2.0, 3.0])?;
+        assert_eq!(
+            reference.interpret(vec![ArrayIrValue::Array(vector)])?,
+            vec![
+                ArrayIrValue::Dimension(DimensionValue::constant(3)?),
+                ArrayIrValue::Array(CoreArray::from_elements::<f64>(
+                    ArrayType::new_static(DataType::F64, [0, 3]),
+                    &[]
+                )?),
+            ],
+        );
+        Ok(())
     }
 }
