@@ -33,15 +33,13 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
         check_count!("input", input_types, 1, ProgramError);
 
         let input_type = &input_types[0];
-        let mut input_data_type = input_type.data_type();
-        let output_data_type = output_types[0].data_type();
-        let output_type = output_types[0].lower(context.mlir_context(), context.location())?;
-        let mut input = input_values[0];
+        let output_type = &output_types[0];
+        let input = input_values[0];
         if self.bitcast() {
-            let output_type = &output_types[0];
             let block = &mut context.block();
             let mlir_context = context.mlir_context();
             let location = context.location();
+            let output_tensor_type = output_type.lower(mlir_context, location)?;
             let input_one_bit = matches!(input_type.data_type(), DataType::I1 | DataType::U1);
             let output_one_bit = matches!(output_type.data_type(), DataType::I1 | DataType::U1);
             if input_type.data_type() == output_type.data_type() || input_one_bit && output_one_bit {
@@ -51,11 +49,8 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             // Equal-width bitcasts preserve every dimension and can operate directly on unbounded dynamic tensors.
             // Type inference adds or removes one trailing axis for every width-changing bitcast.
             if input_type.rank() == output_type.rank() {
-                let result = block.append_operation(stable_hlo::bitcast_convert(
-                    input,
-                    output_type.lower(mlir_context, location)?,
-                    location,
-                )?)?;
+                let result =
+                    block.append_operation(stable_hlo::bitcast_convert(input, output_tensor_type, location)?)?;
                 return Ok(vec![result.result(0)?.as_ref()]);
             }
 
@@ -416,192 +411,14 @@ impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
             )?]);
         }
 
-        // Native conversions from `FP4` and `FP6` to integers saturate against the integer limits converted to the
-        // source format, where a limit beyond the format's range becomes its largest value. The largest encodings then
-        // equal that limit and convert to the integer limit (e.g., 6.0 to 127). Native conversions to formats without
-        // negative zero also turn `FP6` negative zero into their NaN encoding. Every `FP4` and `FP6` value is exact
-        // in `F32`, whose conversions to these destinations follow their rules.
-        if matches!(input_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN)
-            && (output_data_type.is_integer()
-                || matches!(output_data_type, DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ))
-        {
-            let float_type = input_type.clone().with_data_type(DataType::F32);
-            let float_tensor_type = float_type.lower(context.mlir_context(), context.location())?;
-            let float =
-                context
-                    .block()
-                    .append_operation(stable_hlo::convert(input, float_tensor_type, context.location())?)?;
-            input = float.result(0)?.as_ref();
-            input_data_type = DataType::F32;
-        }
-
-        if input_data_type == DataType::BF16 && matches!(output_data_type, DataType::F64 | DataType::C128) {
-            input =
-                lower_bf16_to_f64(input, input_type, &mut context.block(), context.mlir_context(), context.location())?;
-            if output_data_type == DataType::F64 {
-                return Ok(vec![input]);
-            }
-            input_data_type = DataType::F64;
-        }
-
-        // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests
-        // the entire value for nonzero, including purely imaginary values and NaNs in either component.
-        if input_data_type.is_complex() && output_data_type == DataType::Boolean {
-            let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
-            let imaginary = context.block().append_operation(stable_hlo::imag(input, context.location())?)?;
-            let real = context.block().append_operation(stable_hlo::convert(
-                real.result(0)?.as_ref(),
-                output_type,
-                context.location(),
-            )?)?;
-            let imaginary = context.block().append_operation(stable_hlo::convert(
-                imaginary.result(0)?.as_ref(),
-                output_type,
-                context.location(),
-            )?)?;
-            let result = context.block().append_operation(stable_hlo::or(
-                real.result(0)?.as_ref(),
-                imaginary.result(0)?.as_ref(),
-                context.location(),
-            )?)?;
-            return Ok(vec![result.result(0)?.as_ref()]);
-        }
-
-        // Floating destinations use the real component, retaining its precision for the rounding adjustment below.
-        if input_data_type.is_complex() && output_data_type.is_floating_point() {
-            let real = context.block().append_operation(stable_hlo::real(input, context.location())?)?;
-            input = real.result(0)?.as_ref();
-            input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
-        }
-
-        // The shared `i1` carrier has predicate semantics in StableHLO. Recover the signed numeric value before
-        // widening an `I1`, while preserving its bit directly when converting between one-bit carriers.
-        if matches!(input_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
-            && matches!(output_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
-        {
-            return Ok(vec![input]);
-        }
-
-        if input_data_type == DataType::I1 {
-            input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
-        }
-
-        if matches!(
-            output_data_type,
-            DataType::I1 | DataType::I2 | DataType::I4 | DataType::U1 | DataType::U2 | DataType::U4
-        ) {
-            // Integer narrowing retains low bits. Real inputs instead saturate to the logical integer range, and using
-            // a byte carrier first also gives NaNs the integer conversion's zero value. The final mask preserves
-            // one-bit signed encodings rather than invoking predicate truthiness.
-            let carrier_data_type = if matches!(output_data_type, DataType::I1 | DataType::I2 | DataType::I4) {
-                DataType::I8
-            } else {
-                DataType::U8
-            };
-
-            let carrier_type = ArrayType::new(carrier_data_type, input_type.shape().clone());
-            let carrier_tensor_type = carrier_type.lower(context.mlir_context(), context.location())?;
-            let converted = context.block().append_operation(stable_hlo::convert(
-                input,
-                carrier_tensor_type,
-                context.location(),
-            )?)?;
-            let mut converted = converted.result(0)?.as_ref();
-
-            // Splats follow the runtime extents of the converted value, because a static broadcast cannot produce
-            // an array with more than one bounded dynamic axis.
-            let scalar_type = ArrayType::scalar(carrier_data_type);
-            let exemplar = converted;
-
-            let splat = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
-                let scalar = scalar_type.lower_i64_splat(value, &mut context.block(), context.location())?;
-                broadcast_scalar_like(scalar, exemplar, &carrier_type, &mut context.block(), context.location())
-            };
-
-            if input_data_type.is_floating_point() || input_data_type.is_complex() {
-                let (minimum, maximum) = match output_data_type {
-                    DataType::I1 => (-1, 0),
-                    DataType::I2 => (-2, 1),
-                    DataType::I4 => (-8, 7),
-                    DataType::U1 => (0, 1),
-                    DataType::U2 => (0, 3),
-                    _ => (0, 15),
-                };
-                let minimum = splat(minimum)?;
-                let maximum = splat(maximum)?;
-                let clamped = context.block().append_operation(stable_hlo::clamp(
-                    minimum,
-                    converted,
-                    maximum,
-                    context.location(),
-                )?)?;
-                converted = clamped.result(0)?.as_ref();
-            }
-
-            let mask = splat(match output_data_type {
-                DataType::I1 | DataType::U1 => 1,
-                DataType::I2 | DataType::U2 => 3,
-                _ => 15,
-            })?;
-
-            let masked = context.block().append_operation(stable_hlo::and(converted, mask, context.location())?)?;
-            input = masked.result(0)?.as_ref();
-        }
-
-        if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
-            && matches!(output_data_type, DataType::BF16 | DataType::F8E8M0FNU))
-            || (input_data_type == DataType::F64
-                && output_data_type.is_floating_point()
-                && !matches!(output_data_type, DataType::F32 | DataType::F64))
-        {
-            input = lower_conversion_round_to_odd(
-                input,
-                &input_type.clone().with_data_type(input_data_type),
-                &mut context.block(),
-                context.mlir_context(),
-                context.location(),
-            )?;
-        }
-
-        if matches!(output_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
-            // These formats have no NaN or infinity encodings. Normalize exceptional values and clamp finite
-            // overflow before native conversion, whose handling otherwise differs across CPU and GPU backends.
-            let float_type = input_type.clone().with_data_type(DataType::F32);
-            let float_tensor_type = float_type.lower(context.mlir_context(), context.location())?;
-            let converted =
-                context
-                    .block()
-                    .append_operation(stable_hlo::convert(input, float_tensor_type, context.location())?)?;
-            input = converted.result(0)?.as_ref();
-            let maximum = match output_data_type {
-                DataType::F4E2M1FN => 6.0,
-                DataType::F6E2M3FN => 7.5,
-                _ => 28.0,
-            };
-            let scalar_type = ArrayType::scalar(DataType::F32);
-            let minimum = scalar_type.lower_f64_splat(-maximum, &mut context.block(), context.location())?;
-            let maximum = scalar_type.lower_f64_splat(maximum, &mut context.block(), context.location())?;
-            let is_nan = context.block().append_operation(stable_hlo::compare(
-                input,
-                input,
-                stable_hlo::ComparisonDirection::NotEqual,
-                stable_hlo::ComparisonType::Float,
-                context.location(),
-            )?)?;
-            let clamped =
-                context.block().append_operation(stable_hlo::clamp(minimum, input, maximum, context.location())?)?;
-            let maximum = broadcast_scalar_like(maximum, input, &float_type, &mut context.block(), context.location())?;
-            let normalized = context.block().append_operation(stable_hlo::select(
-                is_nan.result(0)?.as_ref(),
-                maximum,
-                clamped.result(0)?.as_ref(),
-                context.location(),
-            )?)?;
-            input = normalized.result(0)?.as_ref();
-        }
-
-        let result = context.block().append_operation(stable_hlo::convert(input, output_type, context.location())?)?;
-        Ok(vec![result.result(0)?.as_ref()])
+        Ok(vec![lower_convert_element_type(
+            input,
+            input_type,
+            output_type,
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
+        )?])
     }
 }
 
@@ -647,6 +464,240 @@ impl LowerableOperation for CastOperation<Type> {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         lower_cast(self, context, input_values, input_types, output_types)
     }
+}
+
+/// Converts a lowered array to a different element type while preserving its logical shape. The input and output types
+/// must describe the same shape at the conversion boundary. Uses exact BF16 widening and a round-to-odd intermediate
+/// where the backend conversion could lose subnormal values or round twice.
+pub(crate) fn lower_convert_element_type<'b, 'c: 'b, 't: 'c>(
+    mut input: ValueRef<'b, 'c, 't>,
+    input_type: &ArrayType,
+    output_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let mut input_data_type = input_type.data_type();
+    let output_data_type = output_type.data_type();
+    let output_tensor_type = output_type.lower(mlir_context, location)?;
+
+    // Native conversions from `FP4` and `FP6` to integers saturate against the integer limits converted to the source
+    // format, where a limit beyond the format's range becomes its largest value. The largest encodings then equal that
+    // limit and convert to the integer limit (e.g., 6.0 to 127). Native conversions to formats without negative zero
+    // also turn `FP6` negative zero into their NaN encoding. Every `FP4` and `FP6` value is exact in `F32`, whose
+    // conversions to these destinations follow their rules.
+    if matches!(input_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN)
+        && (output_data_type.is_integer()
+            || matches!(output_data_type, DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ))
+    {
+        let float_type = input_type.clone().with_data_type(DataType::F32);
+        let float_tensor_type = float_type.lower(mlir_context, location)?;
+        let float = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
+        input = float.result(0)?.as_ref();
+        input_data_type = DataType::F32;
+    }
+
+    if input_data_type == DataType::BF16 && matches!(output_data_type, DataType::F64 | DataType::C128) {
+        input = lower_bf16_to_f64(input, input_type, block, mlir_context, location)?;
+        if output_data_type == DataType::F64 {
+            return Ok(input);
+        }
+        input_data_type = DataType::F64;
+    }
+
+    // StableHLO's complex-to-predicate conversion discards the imaginary part. Ryft Boolean conversion tests the entire
+    // value for nonzero, including purely imaginary values and NaNs in either component.
+    if input_data_type.is_complex() && output_data_type == DataType::Boolean {
+        let real = block.append_operation(stable_hlo::real(input, location)?)?;
+        let imaginary = block.append_operation(stable_hlo::imag(input, location)?)?;
+        let real =
+            block.append_operation(stable_hlo::convert(real.result(0)?.as_ref(), output_tensor_type, location)?)?;
+        let imaginary = block.append_operation(stable_hlo::convert(
+            imaginary.result(0)?.as_ref(),
+            output_tensor_type,
+            location,
+        )?)?;
+        let result = block.append_operation(stable_hlo::or(
+            real.result(0)?.as_ref(),
+            imaginary.result(0)?.as_ref(),
+            location,
+        )?)?;
+        return Ok(result.result(0)?.as_ref());
+    }
+
+    // Floating destinations use the real component, retaining its precision for the rounding adjustment below.
+    if input_data_type.is_complex() && output_data_type.is_floating_point() {
+        let real = block.append_operation(stable_hlo::real(input, location)?)?;
+        input = real.result(0)?.as_ref();
+        input_data_type = if input_data_type == DataType::C128 { DataType::F64 } else { DataType::F32 };
+    }
+
+    // The shared `i1` carrier has predicate semantics in StableHLO. Recover the signed numeric value before widening
+    // an `I1`, while preserving its bit directly when converting between one-bit carriers.
+    if matches!(input_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
+        && matches!(output_data_type, DataType::Boolean | DataType::I1 | DataType::U1)
+    {
+        return Ok(input);
+    }
+
+    if input_data_type == DataType::I1 {
+        input = input.widen_i1_to_i8(block, location)?;
+    }
+
+    if matches!(
+        output_data_type,
+        DataType::I1 | DataType::I2 | DataType::I4 | DataType::U1 | DataType::U2 | DataType::U4
+    ) {
+        // Integer narrowing retains low bits. Real inputs instead saturate to the logical integer range, and using
+        // a byte carrier first also gives NaNs the integer conversion's zero value. The final mask preserves one-bit
+        // signed encodings rather than invoking predicate truthiness.
+        let carrier_data_type = if matches!(output_data_type, DataType::I1 | DataType::I2 | DataType::I4) {
+            DataType::I8
+        } else {
+            DataType::U8
+        };
+
+        let carrier_type = ArrayType::new(carrier_data_type, input_type.shape().clone());
+        let carrier_tensor_type = carrier_type.lower(mlir_context, location)?;
+        let converted = block.append_operation(stable_hlo::convert(input, carrier_tensor_type, location)?)?;
+        let mut converted = converted.result(0)?.as_ref();
+
+        // Splats follow the runtime extents of the converted value, because a static broadcast cannot produce an array
+        // with more than one bounded dynamic axis.
+        let scalar_type = ArrayType::scalar(carrier_data_type);
+        let exemplar = converted;
+
+        let splat = |value, block: &mut BlockRef<'b, 'c, 't>| -> Result<ValueRef<'b, 'c, 't>, Error> {
+            let scalar = scalar_type.lower_i64_splat(value, block, location)?;
+            broadcast_scalar_like(scalar, exemplar, &carrier_type, block, location)
+        };
+
+        if input_data_type.is_floating_point() || input_data_type.is_complex() {
+            let (minimum, maximum) = match output_data_type {
+                DataType::I1 => (-1, 0),
+                DataType::I2 => (-2, 1),
+                DataType::I4 => (-8, 7),
+                DataType::U1 => (0, 1),
+                DataType::U2 => (0, 3),
+                _ => (0, 15),
+            };
+            let minimum = splat(minimum, block)?;
+            let maximum = splat(maximum, block)?;
+            let clamped = block.append_operation(stable_hlo::clamp(minimum, converted, maximum, location)?)?;
+            converted = clamped.result(0)?.as_ref();
+        }
+
+        let mask = splat(
+            match output_data_type {
+                DataType::I1 | DataType::U1 => 1,
+                DataType::I2 | DataType::U2 => 3,
+                _ => 15,
+            },
+            block,
+        )?;
+
+        let masked = block.append_operation(stable_hlo::and(converted, mask, location)?)?;
+        input = masked.result(0)?.as_ref();
+    }
+
+    if (matches!(input_data_type, DataType::I32 | DataType::U32 | DataType::I64 | DataType::U64)
+        && matches!(output_data_type, DataType::BF16 | DataType::F8E8M0FNU))
+        || (input_data_type == DataType::F64
+            && output_data_type.is_floating_point()
+            && !matches!(output_data_type, DataType::F32 | DataType::F64))
+    {
+        input = lower_conversion_round_to_odd(
+            input,
+            &input_type.clone().with_data_type(input_data_type),
+            block,
+            mlir_context,
+            location,
+        )?;
+    }
+
+    if matches!(output_data_type, DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
+        // These formats have no NaN or infinity encodings. Normalize exceptional values and clamp finite overflow
+        // before native conversion, whose handling otherwise differs across CPU and GPU backends.
+        let float_type = input_type.clone().with_data_type(DataType::F32);
+        let float_tensor_type = float_type.lower(mlir_context, location)?;
+        let converted = block.append_operation(stable_hlo::convert(input, float_tensor_type, location)?)?;
+        input = converted.result(0)?.as_ref();
+        let maximum = match output_data_type {
+            DataType::F4E2M1FN => 6.0,
+            DataType::F6E2M3FN => 7.5,
+            _ => 28.0,
+        };
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let minimum = scalar_type.lower_f64_splat(-maximum, block, location)?;
+        let maximum = scalar_type.lower_f64_splat(maximum, block, location)?;
+        let is_nan = block.append_operation(stable_hlo::compare(
+            input,
+            input,
+            stable_hlo::ComparisonDirection::NotEqual,
+            stable_hlo::ComparisonType::Float,
+            location,
+        )?)?;
+        let clamped = block.append_operation(stable_hlo::clamp(minimum, input, maximum, location)?)?;
+        let maximum = broadcast_scalar_like(maximum, input, &float_type, block, location)?;
+        let normalized = block.append_operation(stable_hlo::select(
+            is_nan.result(0)?.as_ref(),
+            maximum,
+            clamped.result(0)?.as_ref(),
+            location,
+        )?)?;
+        input = normalized.result(0)?.as_ref();
+    }
+
+    let result = block.append_operation(stable_hlo::convert(input, output_tensor_type, location)?)?;
+    Ok(result.result(0)?.as_ref())
+}
+
+/// Widens BF16 to F64 exactly, including subnormals that a native conversion through F32 can flush to zero.
+pub(crate) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
+    input: ValueRef<'b, 'c, 't>,
+    input_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let bits_type = input_type.clone().with_data_type(DataType::U16);
+    let bits_tensor = bits_type.lower(mlir_context, location)?;
+    let output_type = input_type.clone().with_data_type(DataType::F64);
+    let output_tensor = output_type.lower(mlir_context, location)?;
+    let native = block.append_operation(stable_hlo::convert(input, output_tensor, location)?)?.result(0)?.as_ref();
+
+    // A BF16 subnormal has magnitude equal to its seven fraction bits times 2^-133. Read the bits as integers
+    // before any floating-point arithmetic, and reapply the sign to preserve negative subnormals and negative zero.
+    let bits = block
+        .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let absolute = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
+    let magnitude = block
+        .append_operation(stable_hlo::bitcast_convert(absolute, bits_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let smallest_normal = ArrayType::scalar(DataType::U16).lower_i64_splat(128, block, location)?;
+    let smallest_normal = broadcast_scalar_like(smallest_normal, magnitude, &bits_type, block, location)?;
+    let subnormal = ComparisonDirection::LessThan.lower_comparison(magnitude, smallest_normal, block, location)?;
+    let negative = ComparisonDirection::NotEqual.lower_comparison(bits, magnitude, block, location)?;
+    let fraction = block
+        .append_operation(stable_hlo::convert(magnitude, output_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let unit = ArrayType::scalar(DataType::F64).lower_f64_splat(2f64.powi(-133), block, location)?;
+    let unit = broadcast_scalar_like(unit, fraction, &output_type, block, location)?;
+    let scaled = block.append_operation(stable_hlo::multiply(fraction, unit, location)?)?.result(0)?.as_ref();
+    let negated = block.append_operation(stable_hlo::negate(scaled, location)?)?.result(0)?.as_ref();
+    let signed = block
+        .append_operation(stable_hlo::select(negative, negated, scaled, location)?)?
+        .result(0)?
+        .as_ref();
+
+    Ok(block
+        .append_operation(stable_hlo::select(subnormal, signed, native, location)?)?
+        .result(0)?
+        .as_ref())
 }
 
 /// Lowers a [`CastOperation`] for native and array IR type families. Witness producers are explicit dependencies
@@ -733,95 +784,37 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOp
         )?;
     }
 
-    if let Some(sharding) = output_type.sharding()
-        && cast_changes_explicit_placement(input_type, output_type)
-    {
-        result = lowering_context.lower_sharding_constraint(
-            sharding,
-            result,
-            OpenDimensions::All,
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )?;
+    // An output without a sharding leaves its placement untracked. An explicit placement change emits the full
+    // output sharding, as `reshard` does. Cast type inference preserves placement over auto and manual axes.
+    if let Some(output_sharding) = output_type.sharding() {
+        let has_explicit_axis =
+            |sharding: &Sharding| sharding.mesh().axes().iter().any(|axis| axis.r#type() == MeshAxisType::Explicit);
+        let changes_explicit_placement = match input_type.sharding() {
+            None => has_explicit_axis(output_sharding),
+            Some(input_sharding) if input_sharding.mesh() != output_sharding.mesh() => {
+                has_explicit_axis(input_sharding) || has_explicit_axis(output_sharding)
+            }
+            Some(input_sharding) => input_sharding.conflicts_on_explicit_axes_with(output_sharding),
+        };
+
+        if changes_explicit_placement {
+            result = lowering_context.lower_sharding_constraint(
+                output_sharding,
+                result,
+                OpenDimensions::All,
+                &mut lowering_context.block(),
+                lowering_context.location(),
+            )?;
+        }
     }
 
     Ok(vec![result])
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns whether a cast from `input_type` to `output_type` changes the placement that the type system tracks over
-/// explicit mesh axes and therefore emits a sharding constraint carrying its complete output sharding, like
-/// [`ReshardOperation`](ryft_core::ReshardOperation). Carrying an existing sharding forward requests no redistribution,
-/// and an output without a sharding is untracked rather than replicated. Type inference guarantees that the placement
-/// over auto and manual axes is unchanged, as documented on [`CastOperation`](ryft_core::CastOperation), so the emitted
-/// constraint never contradicts the type the program was checked against.
-fn cast_changes_explicit_placement(input_type: &ArrayType, output_type: &ArrayType) -> bool {
-    let Some(output_sharding) = output_type.sharding() else {
-        return false;
-    };
-    let has_explicit_axis =
-        |sharding: &Sharding| sharding.mesh().axes().iter().any(|axis| axis.r#type() == MeshAxisType::Explicit);
-    match input_type.sharding() {
-        None => has_explicit_axis(output_sharding),
-        Some(input_sharding) if input_sharding.mesh() != output_sharding.mesh() => {
-            has_explicit_axis(input_sharding) || has_explicit_axis(output_sharding)
-        }
-        Some(input_sharding) => input_sharding.conflicts_on_explicit_axes_with(output_sharding),
-    }
-}
-
-/// Widens BF16 to F64 exactly, including subnormals that a native conversion through F32 can flush to zero.
-pub(in crate::operations) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
-    input: ValueRef<'b, 'c, 't>,
-    input_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let bits_type = input_type.clone().with_data_type(DataType::U16);
-    let bits_tensor = bits_type.lower(mlir_context, location)?;
-    let output_type = input_type.clone().with_data_type(DataType::F64);
-    let output_tensor = output_type.lower(mlir_context, location)?;
-    let native = block.append_operation(stable_hlo::convert(input, output_tensor, location)?)?.result(0)?.as_ref();
-
-    // A BF16 subnormal has magnitude equal to its seven fraction bits times 2^-133. Read the bits as integers
-    // before any floating-point arithmetic, and reapply the sign to preserve negative subnormals and negative zero.
-    let bits = block
-        .append_operation(stable_hlo::bitcast_convert(input, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let absolute = block.append_operation(stable_hlo::abs(input, location)?)?.result(0)?.as_ref();
-    let magnitude = block
-        .append_operation(stable_hlo::bitcast_convert(absolute, bits_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let smallest_normal = ArrayType::scalar(DataType::U16).lower_i64_splat(128, block, location)?;
-    let smallest_normal = broadcast_scalar_like(smallest_normal, magnitude, &bits_type, block, location)?;
-    let subnormal = ComparisonDirection::LessThan.lower_comparison(magnitude, smallest_normal, block, location)?;
-    let negative = ComparisonDirection::NotEqual.lower_comparison(bits, magnitude, block, location)?;
-    let fraction = block
-        .append_operation(stable_hlo::convert(magnitude, output_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let unit = ArrayType::scalar(DataType::F64).lower_f64_splat(2f64.powi(-133), block, location)?;
-    let unit = broadcast_scalar_like(unit, fraction, &output_type, block, location)?;
-    let scaled = block.append_operation(stable_hlo::multiply(fraction, unit, location)?)?.result(0)?.as_ref();
-    let negated = block.append_operation(stable_hlo::negate(scaled, location)?)?.result(0)?.as_ref();
-    let signed = block
-        .append_operation(stable_hlo::select(negative, negated, scaled, location)?)?
-        .result(0)?
-        .as_ref();
-    Ok(block
-        .append_operation(stable_hlo::select(subnormal, signed, native, location)?)?
-        .result(0)?
-        .as_ref())
-}
-
-/// Preserves rounding information in an intermediate `f32` before conversion to a lower precision float.
-/// An inexact intermediate is truncated toward zero and its low significand bit is set, preventing a second
-/// nearest-even rounding from mistaking a value adjacent to a destination midpoint for the midpoint itself.
-pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
+/// Preserves rounding information in an intermediate `f32` before conversion to a lower precision float. An inexact
+/// intermediate is truncated toward zero and its low significand bit is set, preventing a second nearest-even rounding
+/// from mistaking a value adjacent to a destination midpoint for the midpoint itself.
+fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     input: ValueRef<'b, 'c, 't>,
     input_type: &ArrayType,
     block: &mut BlockRef<'b, 'c, 't>,
@@ -831,8 +824,9 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     let float_type = input_type.clone().with_data_type(DataType::F32).lower(mlir_context, location)?;
     let float = block.append_operation(stable_hlo::convert(input, float_type, location)?)?;
     let float = float.result(0)?.as_ref();
-    // The intermediate rounding is observable here. Prevent excess precision optimizations from cancelling
-    // the narrowing and widening pair and incorrectly proving that the original conversion was exact.
+
+    // The intermediate rounding is observable here. Prevent excess precision optimizations from cancelling the
+    // narrowing and widening pair and incorrectly proving that the original conversion was exact.
     let float = block.append_operation(stable_hlo::optimization_barrier(&[float], location)?)?;
     let float = float.result(0)?.as_ref();
     let recovered =
@@ -845,6 +839,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
     } else {
         stable_hlo::ComparisonType::Unsigned
     };
+
     let inexact = block.append_operation(stable_hlo::compare(
         input,
         recovered,
@@ -853,6 +848,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         location,
     )?)?;
     let inexact = inexact.result(0)?.as_ref();
+
     let increased = block.append_operation(stable_hlo::compare(
         recovered,
         input,
@@ -861,6 +857,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         location,
     )?)?;
     let mut increased = increased.result(0)?.as_ref();
+
     if input_type.data_type().is_signed() || input_type.data_type().is_floating_point() {
         let zero = if input_type.data_type().is_signed() {
             // An integer XOR with itself yields zeros with the same runtime extents.
@@ -869,6 +866,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             let zero = ArrayType::scalar(input_type.data_type()).lower_i64_splat(0, block, location)?;
             broadcast_scalar_like(zero, input, input_type, block, location)?
         };
+
         let negative = block.append_operation(stable_hlo::compare(
             input,
             zero,
@@ -876,6 +874,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             comparison_type,
             location,
         )?)?;
+
         let decreased = block.append_operation(stable_hlo::compare(
             recovered,
             input,
@@ -883,42 +882,50 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
             comparison_type,
             location,
         )?)?;
+
         let direction = block.append_operation(stable_hlo::select(
             negative.result(0)?.as_ref(),
             decreased.result(0)?.as_ref(),
             increased,
             location,
         )?)?;
+
         increased = direction.result(0)?.as_ref();
     }
+
     let bits_type = input_type.clone().with_data_type(DataType::U32).lower(mlir_context, location)?;
     let bits = block
         .append_operation(stable_hlo::bitcast_convert(float, bits_type, location)?)?
         .result(0)?
         .as_ref();
-    // Round toward zero by one F32 bit wherever the intermediate rounded away from zero, then set the low bit of
+
+    // Round toward zero by one `F32` bit wherever the intermediate rounded away from zero, then set the low bit of
     // every inexact intermediate. Converting the predicates gives zero or one in the original runtime shape.
     let decrement = block.append_operation(stable_hlo::convert(increased, bits_type, location)?)?.result(0)?.as_ref();
     let sticky = block.append_operation(stable_hlo::convert(inexact, bits_type, location)?)?.result(0)?.as_ref();
     let truncated = block.append_operation(stable_hlo::subtract(bits, decrement, location)?)?.result(0)?.as_ref();
     let mut rounded = block.append_operation(stable_hlo::or(truncated, sticky, location)?)?.result(0)?.as_ref();
+
     if input_type.data_type() == DataType::F64 {
-        // CPU floating-point modes may flush subnormal f32 results during the initial narrowing. Construct these
-        // encodings directly from f64 bits instead. Shift the exact significand to f32 subnormal precision and
-        // jam every discarded nonzero bit into its low bit, without any floating-point arithmetic.
+        // CPU floating-point modes may flush subnormal `f32` results during the initial narrowing. Construct these
+        // encodings directly from `f64` bits instead. Shift the exact significand to `f32` subnormal precision and jam
+        // every discarded nonzero bit into its low bit, without any floating-point arithmetic.
         let wide_type = input_type.clone().with_data_type(DataType::U64);
         let wide_tensor_type = wide_type.lower(mlir_context, location)?;
         let source_bits = block.append_operation(stable_hlo::bitcast_convert(input, wide_tensor_type, location)?)?;
         let source_bits = source_bits.result(0)?.as_ref();
         let scalar_type = ArrayType::scalar(DataType::U64);
+
         let mut splat = |value| -> Result<ValueRef<'b, 'c, 't>, Error> {
             let scalar = scalar_type.lower_i64_splat(value, block, location)?;
             broadcast_scalar_like(scalar, source_bits, &wide_type, block, location)
         };
+
         let magnitude_mask = splat(i64::MAX)?;
         let exponent_shift = splat(52)?;
-        // The smallest normal f32 has f64 biased exponent 1023 - 126 = 897. Its subnormal unit is 2^-149,
-        // so an f64 significand at biased exponent `e` needs a right shift of 1023 + 52 - 149 - e = 926 - e.
+
+        // The smallest normal `f32` has `f64` biased exponent `1023 - 126 = 897`. Its subnormal unit is 2^-149,
+        // so an `f64` significand at biased exponent `e` needs a right shift of `1023 + 52 - 149 - e = 926 - e`.
         let smallest_normal_exponent = splat(897)?;
         let shift_offset = splat(926)?;
         let mantissa_mask = splat((1i64 << 52) - 1)?;
@@ -927,6 +934,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         let wide_zero = splat(0)?;
         let sign_shift = splat(32)?;
         let sign_mask = splat(1i64 << 31)?;
+
         let magnitude = block.append_operation(stable_hlo::and(source_bits, magnitude_mask, location)?)?;
         let magnitude = magnitude.result(0)?.as_ref();
         let exponent = block.append_operation(stable_hlo::shift_right_logical(magnitude, exponent_shift, location)?)?;
@@ -957,8 +965,9 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         let sticky = sticky.result(0)?.as_ref();
         let subnormal = block.append_operation(stable_hlo::or(truncated, sticky, location)?)?;
         let subnormal = subnormal.result(0)?.as_ref();
-        // A shift beyond 63 bits gives zero and an all-ones discarded mask, so every nonzero tiny f64 jams to
-        // the smallest f32 subnormal. Clear that sticky bit only for an exact signed zero.
+
+        // A shift beyond 63 bits gives zero and an all-ones discarded mask, so every nonzero tiny `f64` jams to the
+        // smallest `f32` subnormal. Clear that sticky bit only for an exact signed zero.
         let is_zero = block.append_operation(stable_hlo::compare(
             magnitude,
             wide_zero,
@@ -993,6 +1002,7 @@ pub(in crate::operations) fn lower_conversion_round_to_odd<'b, 'c: 'b, 't: 'c>(
         let corrected = corrected.result(0)?.as_ref();
         rounded = corrected;
     }
+
     // Saturating cast-back cannot detect the inexact representation of the largest positive integer. Its rounded
     // power of two is nevertheless already the correct result for both destination formats, far from a midpoint.
     let result = block.append_operation(stable_hlo::bitcast_convert(rounded, float_type, location)?)?;
@@ -1162,6 +1172,7 @@ mod tests {
         let client = execution_client();
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
+
         // One-bit targets split a byte into eight elements ordered from the least significant bit.
         let input = replicated_array(&session, &mesh, DataType::U8, &[], &[0xab]);
         for data_type in [DataType::I1, DataType::U1] {
@@ -1369,6 +1380,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let encodings = (0u8..64).collect::<Vec<_>>();
+
         // Every FP6 encoding is finite. Exact F32 bytes distinguish both zeros and cover the boundary between
         // subnormal and normal values and the largest exponent, which must not be mistaken for an infinity or NaN.
         for (data_type, magnitudes) in [
@@ -1882,6 +1894,7 @@ mod tests {
             std::slice::from_ref(&exact),
         )?;
         assert_eq!(unchanged, vec![unrelated]);
+
         // Inspect actual operand edges, because the narrowing must consume the barrier, not merely follow it in the
         // block.
         let mut pending = vec![guarded];
@@ -1891,14 +1904,17 @@ mod tests {
                 let operation = result.operation()?;
                 if operation.name().as_str() == Ok("stablehlo.optimization_barrier") {
                     assert_eq!(operation.operand(0)?.value()?, source);
+
                     // The checked cast above has already been asserted to set the assertion token.
                     assert_eq!(
                         operation.operand(1)?.value()?,
                         lowering_context.effect_tokens().ordered_assertion().unwrap(),
                     );
+
                     found = true;
                     break;
                 }
+
                 // Operand indices below the operand count are valid, and the closure cannot propagate errors.
                 pending.extend(
                     (0..operation.operand_count()).map(|index| operation.operand(index).unwrap().value().unwrap()),
@@ -1906,6 +1922,7 @@ mod tests {
             }
         }
         assert!(found, "{block}");
+
         // A later print of the converted value consumes the barrier-dependent result. An unrelated print keeps
         // its independent I/O token chain, as tested in the assertion module.
         let printed = PrintOperation::<ArrayType>::new("cast result").lower(
@@ -1915,6 +1932,7 @@ mod tests {
             std::slice::from_ref(&exact),
         )?;
         assert_eq!(printed, vec![guarded]);
+
         // The print above sets the ordered I/O token to the result of its custom call.
         let print = lowering_context
             .effect_tokens()
@@ -2034,6 +2052,7 @@ mod tests {
                 .map_err(Error::from)
         };
         let client = execution_client();
+
         // Exercise repeated calls, selected and unselected branches, zero-trip loops, a rolled scan and a fully
         // unrolled scan. The checked cast's unused output must never make its precondition disappear.
         for wrapper in 0..5 {
@@ -2344,6 +2363,7 @@ mod tests {
     fn test_cast_operation_lower_guarded() -> Result<(), Error> {
         let bounds = DimensionBounds::non_negative(Some(5))?;
         let [a, b, p] = ["a", "b", "p"].map(|name| DimensionType::new(name, bounds));
+
         // A declared physical layout disappears when batching inserts an axis. The guard and cast must validate
         // the source declaration before lifting instead of requiring that layout on reconstructed per-item types.
         let array = ArrayType::new(DataType::F64, Shape::new(vec![a.simplified_dimension(), b.simplified_dimension()]))
@@ -2358,6 +2378,7 @@ mod tests {
             vec![input],
             None,
         )?[0];
+
         // Exercise the homogeneous array rule inside the array IR program, including empty dense shapes.
         let output = builder.add_instruction(
             CastOperation::checked(array.clone(), vec![array])?,
@@ -3928,12 +3949,7 @@ mod tests {
                 "},
             ),
         ];
-        assert!(!cast_changes_explicit_placement(&input_type, &input_type));
         for (output_type, expected) in cases {
-            assert_eq!(
-                cast_changes_explicit_placement(&input_type, &output_type),
-                output_type.sharding() != input_type.sharding(),
-            );
             for constructor in [CastOperation::checked, CastOperation::unchecked] {
                 let mut builder = ProgramBuilder::new();
                 let input = builder.add_input(input_type.clone());
@@ -4030,6 +4046,75 @@ mod tests {
         let layout = layout.to_pjrt()?;
         let expected = shards.iter().map(|shard| (shard.clone(), layout.clone())).collect::<Vec<_>>();
         assert_eq!(outputs, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cast_operation_lower_explicit_placement_constraints() -> Result<(), Error> {
+        let explicit_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
+        let resized_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 4, MeshAxisType::Explicit)?,
+            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+        ])?;
+        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Auto)?])?;
+        let extended_auto_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
+            MeshAxis::new("b", 2, MeshAxisType::Auto)?,
+        ])?;
+        let unsharded = ArrayType::new_static(DataType::F64, [4, 4]);
+        // These shardings are valid by construction, and unwrapping keeps the many assertions concise.
+        let placed = |mesh: &LogicalMesh, first: ShardingDimension| {
+            unsharded
+                .clone()
+                .with_sharding(Sharding::new(mesh.clone(), vec![first, ShardingDimension::replicated()]).unwrap())
+                .unwrap()
+        };
+        let sharded = |axes: &[&str]| ShardingDimension::sharded(axes.iter().copied());
+        let replicated = ShardingDimension::replicated;
+
+        let lower = |input_type: &ArrayType, output_type: &ArrayType| -> Result<Vec<String>, Error> {
+            let context = MlirContext::new();
+            let location = context.unknown_location();
+            let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+            let input = block.argument(0)?.as_ref();
+            let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
+                LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
+            CastOperation::unchecked(output_type.clone(), vec![input_type.clone()])?.lower(
+                &mut lowering_context,
+                &[input],
+                std::slice::from_ref(input_type),
+                std::slice::from_ref(output_type),
+            )?;
+            block.operations()?.map(|operation| Ok(operation?.name().to_string())).collect()
+        };
+        let no_constraint: [&str; 0] = [];
+        let constraint = ["sdy.sharding_constraint"];
+
+        // An output without a sharding stays untracked, whatever the input placement.
+        assert_eq!(lower(&unsharded, &unsharded)?, no_constraint);
+        assert_eq!(lower(&placed(&explicit_mesh, sharded(&["x"])), &unsharded)?, no_constraint);
+
+        // An unsharded input acquires a tracked placement only when the output mesh has explicit axes.
+        assert_eq!(lower(&unsharded, &placed(&explicit_mesh, replicated()))?, constraint);
+        assert_eq!(lower(&unsharded, &placed(&auto_mesh, replicated()))?, no_constraint);
+
+        // Carrying a mesh forward requests redistribution only when placement over explicit axes changes.
+        let x_sharding = placed(&explicit_mesh, sharded(&["x"]));
+        assert_eq!(lower(&x_sharding, &x_sharding)?, no_constraint);
+        assert_eq!(lower(&x_sharding, &placed(&explicit_mesh, sharded(&["y"])))?, constraint);
+        assert_eq!(lower(&placed(&explicit_mesh, replicated()), &x_sharding)?, constraint);
+
+        // A mesh change requests redistribution when either mesh has explicit axes.
+        let explicit = placed(&explicit_mesh, replicated());
+        let auto = placed(&auto_mesh, replicated());
+        assert_eq!(lower(&explicit, &placed(&resized_mesh, replicated()))?, constraint);
+        assert_eq!(lower(&explicit, &auto)?, constraint);
+        assert_eq!(lower(&auto, &placed(&extended_auto_mesh, replicated()))?, no_constraint);
         Ok(())
     }
 
@@ -4434,73 +4519,6 @@ mod tests {
                 None => assert_eq!(result?, vec![source]),
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_cast_changes_explicit_placement() -> Result<(), Error> {
-        let explicit_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Explicit)?,
-            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
-            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
-        ])?;
-        let resized_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 4, MeshAxisType::Explicit)?,
-            MeshAxis::new("y", 2, MeshAxisType::Explicit)?,
-            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
-        ])?;
-        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Auto)?])?;
-        let extended_auto_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("a", 2, MeshAxisType::Auto)?,
-            MeshAxis::new("b", 2, MeshAxisType::Auto)?,
-        ])?;
-        let unsharded = ArrayType::new_static(DataType::F64, [4, 4]);
-        // These shardings are valid by construction, and unwrapping keeps the many assertions concise.
-        let placed = |mesh: &LogicalMesh, first: ShardingDimension| {
-            unsharded
-                .clone()
-                .with_sharding(Sharding::new(mesh.clone(), vec![first, ShardingDimension::replicated()]).unwrap())
-                .unwrap()
-        };
-        let sharded = |axes: &[&str]| ShardingDimension::sharded(axes.iter().copied());
-        let replicated = ShardingDimension::replicated;
-
-        // An output without a sharding stays untracked, whatever the input placement.
-        assert!(!cast_changes_explicit_placement(&unsharded, &unsharded));
-        assert!(!cast_changes_explicit_placement(&placed(&explicit_mesh, sharded(&["x"])), &unsharded));
-
-        // An unsharded input acquires a tracked placement only when the output mesh has explicit axes. Types record no
-        // placement over auto mesh axes, so the placements below are replicated over them.
-        assert!(cast_changes_explicit_placement(&unsharded, &placed(&explicit_mesh, replicated())));
-        assert!(!cast_changes_explicit_placement(&unsharded, &placed(&auto_mesh, replicated())));
-
-        // Carrying a mesh forward requests a redistribution only when the placement over explicit axes conflicts.
-        assert!(!cast_changes_explicit_placement(
-            &placed(&explicit_mesh, sharded(&["x"])),
-            &placed(&explicit_mesh, sharded(&["x"])),
-        ));
-        assert!(cast_changes_explicit_placement(
-            &placed(&explicit_mesh, sharded(&["x"])),
-            &placed(&explicit_mesh, sharded(&["y"])),
-        ));
-        assert!(cast_changes_explicit_placement(
-            &placed(&explicit_mesh, replicated()),
-            &placed(&explicit_mesh, sharded(&["x"])),
-        ));
-
-        // A mesh change requests one whenever either mesh has explicit axes, but never between auto-only meshes.
-        assert!(cast_changes_explicit_placement(
-            &placed(&explicit_mesh, replicated()),
-            &placed(&resized_mesh, replicated()),
-        ));
-        assert!(cast_changes_explicit_placement(
-            &placed(&explicit_mesh, replicated()),
-            &placed(&auto_mesh, replicated()),
-        ));
-        assert!(!cast_changes_explicit_placement(
-            &placed(&auto_mesh, replicated()),
-            &placed(&extended_auto_mesh, replicated()),
-        ));
         Ok(())
     }
 
