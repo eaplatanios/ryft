@@ -80,11 +80,21 @@ pub(super) fn lower_axis_index<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         .into());
     }
 
-    let Some(axis_region) = lowering_context.manual_axis_region(axis_name) else {
-        return Err(unbound_axis_error(axis_name));
+    let axis_binding = lowering_context.manual_axis_region(axis_name).and_then(|region| {
+        let mesh = region.mesh();
+        mesh.axis_index(axis_name).map(|axis_index| (mesh, axis_index))
+    });
+    let Some((mesh, axis_index)) = axis_binding else {
+        return Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "`{AXIS_INDEX_OPERATION_NAME}` for axis `{axis_name}` cannot lower inside this \
+                 `{SHARD_MAP_OPERATION_NAME}` manual region because the region does not bind that axis as a manual \
+                 mesh axis",
+            ),
+        }
+        .into());
     };
 
-    let mesh = axis_region.mesh();
     if operation.mesh().is_some_and(|declared| !declared.has_same_manual_axes(mesh)) {
         return Err(ProgramError::MalformedProgram(format!(
             "`{AXIS_INDEX_OPERATION_NAME}` mesh does not match its active manual binding",
@@ -100,10 +110,10 @@ pub(super) fn lower_axis_index<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         .collect::<Vec<_>>();
 
     if free_axes.is_empty() {
-        return lower_device_coordinate(mesh, axis_name, block, mlir_context, location);
+        return lower_device_coordinate(mesh, axis_index, block, mlir_context, location);
     }
 
-    if mesh.axis_size(axis_name).ok_or_else(|| unbound_axis_error(axis_name))? == 1 {
+    if mesh.axes()[axis_index].size() == 1 {
         return lower_u64_scalar_constant(0, block, location);
     }
 
@@ -112,7 +122,7 @@ pub(super) fn lower_axis_index<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         mlir_context.shardy_tensor_sharding(mesh_reference, &[], &[], &[], shardy::ReductionOperation::Sum)?;
     let mut body_region = mlir_context.region();
     let mut body = body_region.append_block(mlir_context.block_with_no_arguments())?;
-    let coordinate = lower_device_coordinate(mesh, axis_name, &mut body, mlir_context, location)?;
+    let coordinate = lower_device_coordinate(mesh, axis_index, &mut body, mlir_context, location)?;
     body.append_operation(shardy::r#return(&[coordinate], location)?)?;
     let no_inputs: [ValueRef<'b, 'c, 't>; 0] = [];
     let manual_computation = block.append_operation(shardy::manual_computation(
@@ -128,23 +138,20 @@ pub(super) fn lower_axis_index<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     Ok(manual_computation.result(0)?.as_ref())
 }
 
-/// Lowers the coordinate of the executing device along the axis `axis_name` of `mesh` in a region that binds every axis
-/// of `mesh`, as a scalar `u64`. The coordinate is `(partition_id / stride) % size`, where `stride` is the product of
-/// the sizes of the mesh axes after the named axis and `size` is the size of the named axis. `partition_id` yields the
+/// Lowers the coordinate of the executing device along the axis at `axis_index` of `mesh` in a region that binds every
+/// axis of `mesh`, as a scalar `u64`. The coordinate is `(partition_id / stride) % size`, where `stride` is the product
+/// of the sizes of the mesh axes after this axis and `size` is the size of this axis. `partition_id` yields the
 /// linear index of the executing device, which is converted to `u64`, and the coordinate arithmetic is emitted as
 /// scalar StableHLO `divide` and `remainder` operations. The division is skipped for a unit stride, and the remainder
 /// is skipped for an axis that spans every device.
 fn lower_device_coordinate<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>>(
     mesh: &LogicalMesh,
-    axis_name: &str,
+    axis_index: usize,
     block: &mut B,
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (Some(axis_index), Some(axis_size)) = (mesh.axis_index(axis_name), mesh.axis_size(axis_name)) else {
-        return Err(unbound_axis_error(axis_name));
-    };
-
+    let axis_size = mesh.axes()[axis_index].size();
     let stride: usize = mesh.axes()[axis_index + 1..].iter().map(|axis| axis.size()).product();
     let scalar_u64_type = ArrayType::scalar(DataType::U64).lower(mlir_context, location)?;
     let partition_id = block.append_operation(stable_hlo::partition_id(location)?)?;
@@ -171,23 +178,11 @@ fn lower_device_coordinate<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>>(
     Ok(coordinate.result(0)?.as_ref())
 }
 
-/// Returns the error of an [`AxisIndexOperation`] over the axis `axis_name`, which no enclosing manual region binds as
-/// a manual mesh axis.
-fn unbound_axis_error(axis_name: &str) -> Error {
-    ProgramError::UnsupportedOperation {
-        message: format!(
-            "`{AXIS_INDEX_OPERATION_NAME}` for axis `{axis_name}` cannot lower inside this \
-             `{SHARD_MAP_OPERATION_NAME}` manual region because the region does not bind that axis as a manual mesh \
-             axis",
-        ),
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, AxisIndex, Broadcast, Context, ConvertElementType, Device, DeviceMesh, DomainTracingContext,
         Error as CoreError, FillLike, LogicalMesh, MeshAxis, MeshAxisType, Mul, Operation as CoreOperation,

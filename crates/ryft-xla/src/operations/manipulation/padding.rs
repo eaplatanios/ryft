@@ -722,23 +722,25 @@ mod tests {
 
                         if actual_size != size {
                             // The assertion recomputes the output extent from the actual input extent in wide
-                            // arithmetic and rejects it when it differs from the requested extent or leaves the native
-                            // `i32` range.
+                            // arithmetic and rejects it when it is negative, leaves the native `i32` range, or differs
+                            // from the requested extent.
                             let actual_size = i128::from(actual_size);
                             let required_extent = i128::from(low)
                                 + i128::from(high)
                                 + actual_size
                                 + (actual_size - 1).max(0) * interior as i128;
-                            let expected_error = if (0..=i128::from(i32::MAX)).contains(&required_extent) {
+                            let expected_error = if required_extent < 0 {
+                                format!("`pad` output size is negative ({required_extent}) on axis 0")
+                            } else if required_extent > i128::from(i32::MAX) {
                                 format!(
-                                    "`pad` result extent on axis 0 must equal {} but got {}",
-                                    required_extent,
-                                    expected.len(),
+                                    "`pad` result extent {required_extent} is outside the native dimension range on \
+                                     axis 0",
                                 )
                             } else {
                                 format!(
-                                    "`pad` result extent {required_extent} is outside the native dimension range on \
-                                     axis 0"
+                                    "`pad` output axis 0 has extent {}, but its explicit extent input is {}",
+                                    required_extent,
+                                    expected.len(),
                                 )
                             };
                             assert_eq!(execution.map(|_| ()).map_err(|error| error.to_string()), Err(expected_error));

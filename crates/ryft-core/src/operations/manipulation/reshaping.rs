@@ -589,7 +589,8 @@ impl Reshape for ArrayType {
                 };
                 if input_elements != output_elements {
                     return Err(TypeError::invalid(format!(
-                        "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                        "`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_elements} to \
+                         {output_elements}",
                     ))
                     .into());
                 }
@@ -1759,7 +1760,9 @@ fn infer_dynamic_reshape_output_type(
     if let (Some(input_elements), Some(output_elements)) = (input_elements, output_elements)
         && input_elements != output_elements
     {
-        return Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements")));
+        return Err(TypeError::invalid(format!(
+            "`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_elements} to {output_elements}",
+        )));
     }
     infer_reshape_output_type(input, output_shape, requested_sharding)
 }
@@ -1999,7 +2002,7 @@ mod tests {
         assert_eq!(
             ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![4.into()]))
                 .infer_output_types(std::slice::from_ref(&input_type), &[]),
-            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"))),
+            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"))),
         );
 
         // An operation created for a dynamic input shape also accepts every input shape that refines it, and each
@@ -2231,7 +2234,7 @@ mod tests {
         assert_eq!(
             interpret(split_shape, vec![rows, 5.into()], &input),
             Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                "`{RESHAPE_OPERATION_NAME}` changes the number of elements from 12 to 15",
             )))),
         );
     }
@@ -3895,7 +3898,7 @@ mod tests {
         assert!(matches!(
             matrix.reshape(Shape::new(vec![Dimension::Static(4)])),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"),
         ));
 
         // Reshaping preserves logical order independently of the input's physical placement.
@@ -4062,7 +4065,7 @@ mod tests {
                         two.clone(),
                         two.clone(),
                     ],
-                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 4"),
                 },
                 {
                     input_types = [
@@ -4070,7 +4073,7 @@ mod tests {
                         two.clone(),
                         two.clone(),
                     ],
-                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                    error = format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 1 to 4"),
                 },
             ],
         );
@@ -4583,7 +4586,7 @@ mod tests {
         assert!(matches!(
             program.interpret(vec![values, ArrayIrValue::Dimension(DimensionValue::constant(5).unwrap())]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 12 to 10"),
         ));
     }
 
@@ -5774,7 +5777,7 @@ mod tests {
             TracingContext::<Array, ArrayOperation<Array>>::trace(|array| array.dynamic_reshape(&[4, 2]), input_type)
                 .map(|(_, program)| program.to_string()),
             Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{RESHAPE_OPERATION_NAME}` changes the number of elements",
+                "`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 8",
             )))),
         );
     }
@@ -5790,7 +5793,7 @@ mod tests {
         assert!(matches!(
             input.dynamic_reshape_to_sizes(&[5]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"),
         ));
 
         // The shape is validated before any dimension constant is staged, so an invalid element count leaves no dead
@@ -5800,7 +5803,7 @@ mod tests {
         assert!(matches!(
             input.dynamic_reshape_to_sizes(&[5]),
             Err(ProgramError::Type(TypeError::Invalid { message }))
-                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"),
+                if message == format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"),
         ));
         assert!(trace.builder().borrow().instructions().is_empty());
     }
@@ -6296,7 +6299,7 @@ mod tests {
         // Statically provable mismatches are rejected; dynamic relationships remain explicit graph facts.
         assert_eq!(
             infer_dynamic_reshape_output_type(&input, Shape::new(vec![5.into()]), None),
-            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements"))),
+            Err(TypeError::invalid(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from 6 to 5"))),
         );
         assert_eq!(
             infer_dynamic_reshape_output_type(&input, Shape::new(vec![Dimension::Dynamic(rows.clone())]), None),

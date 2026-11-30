@@ -3260,8 +3260,7 @@ impl<A: DimensionSize<Extent = usize> + Slice + DynamicSlice + Value<Type = Arra
 
                 let input_size = input.dimension_size(axis)?;
                 let start = match policy {
-                    DynamicSliceBounds::Clamp if span <= input_size => start.clamp(0, (input_size - span) as i128),
-                    DynamicSliceBounds::Clamp => start.max(0),
+                    DynamicSliceBounds::Clamp => start.clamp(0, input_size.saturating_sub(span) as i128),
                     DynamicSliceBounds::Checked => start,
                 };
                 let start = usize::try_from(start).map_err(|_| ProgramError::InvalidArgument {
@@ -9141,8 +9140,8 @@ mod tests {
         let start = ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap());
         let size = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
 
-        // `Clamp` moves a start whose window extends past the input back so that the window fits, whereas `Checked.
-        // rejects it. Both reject a window wider than the input.
+        // `Clamp` moves a start whose window extends past the input back so that the window fits, whereas `Checked`
+        // rejects it.
         assert_eq!(
             input.dynamic_slice_with_bounds(
                 std::slice::from_ref(&start),
@@ -9157,13 +9156,18 @@ mod tests {
             Err(ProgramError::InvalidArgument { message })
                 if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
         ));
+
+        // No start lets a window wider than the input fit, so `Clamp` moves every start to zero and reports the limit
+        // of that window, whatever the requested start is.
         let zero = ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap());
         let wide = ArrayIrValue::Dimension(DimensionValue::constant(5).unwrap());
-        assert!(matches!(
-            input.dynamic_slice_with_bounds(&[zero], &[wide], &[1], DynamicSliceBounds::Clamp),
-            Err(ProgramError::InvalidArgument { message })
-                if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
-        ));
+        for start in [zero, start] {
+            assert!(matches!(
+                input.dynamic_slice_with_bounds(&[start], std::slice::from_ref(&wide), &[1], DynamicSliceBounds::Clamp),
+                Err(ProgramError::InvalidArgument { message })
+                    if message == format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit 5 exceeds input axis 0 extent 4"),
+            ));
+        }
 
         // Tracing records the policy on the staged operation, which then clamps at run time.
         let start_type = DimensionType::new("start", DimensionBounds::new(0, Some(4)).unwrap());
