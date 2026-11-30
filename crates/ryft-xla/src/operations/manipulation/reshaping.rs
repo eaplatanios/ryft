@@ -299,10 +299,9 @@ mod tests {
         BatchingContext, ConstantOperation, Context, DataType, DimensionBounds, DimensionFromScalarOperation,
         DimensionMulOperation, DimensionOperation, DimensionSizeOperation, DimensionType, DimensionValue,
         DimensionVariable, DynamicReshape, EffectClasses, EmptyRegionDriver, Error as CoreError, FlatProgram,
-        Linearization, LogicalMesh, MeshAxis, MeshAxisType, Operation as CoreOperation, Placeholder,
-        ProgramBatchingOutputAxesPolicy, ProgramBuilder as CoreProgramBuilder, Reshape, Shape, ShardMapOptions,
-        Sharding, ShardingDimension, StagingContext, TracingContext, TransposeOperation, Typed, TypedProgram,
-        ValueProjection,
+        LogicalMesh, MeshAxis, MeshAxisType, Operation as CoreOperation, Placeholder, ProgramBatchingOutputAxesPolicy,
+        ProgramBuilder as CoreProgramBuilder, Reshape, Shape, ShardMapOptions, Sharding, ShardingDimension,
+        StagingContext, TracingContext, TransposeOperation, Typed, TypedProgram,
     };
     use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
@@ -314,11 +313,9 @@ mod tests {
     };
     use crate::operations::Operation;
     use crate::operations::assertions::ensure_assertion_handler_registered;
-    use crate::sessions::tests::{domain_mesh, read_first_shard};
+    use crate::operations::manipulation::tests::execute_primal_and_pullback;
     use crate::tests::{execution_client, test_compilation_options, values_to_bytes};
-    use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-    };
+    use crate::{ArrayConstant, ArrayTracer, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
 
     use super::*;
 
@@ -341,85 +338,6 @@ mod tests {
         let extent = builder.add_input(DimensionType::from(rows).into());
         let output = builder.add_instruction(DynamicReshapeOperation::new(), Vec::new(), vec![input, extent], None)?[0];
         Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?)
-    }
-
-    /// Specializes `program` at an `f64[size, 4]` input, compiles the primal of `linearization` followed by `pullback`
-    /// at an all-ones output cotangent of `output_shape`, and returns the primal output and the gradient with respect
-    /// to that input after checking their shapes. The input holds `0, 1, 2, ...` and the remaining inputs are
-    /// `indices` with a trailing unit axis, the scalars one and zero, and all-ones updates of `updates_shape`.
-    fn execute_primal_and_pullback(
-        program: &FlatProgram<Session>,
-        linearization: &Linearization<Constant, Operation>,
-        pullback: &FlatProgram<Session>,
-        size: usize,
-        indices: &[i32],
-        updates_shape: [usize; 2],
-        output_shape: &[usize],
-    ) -> Result<(Vec<f64>, Vec<f64>), Error> {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
-        let output_type = ArrayType::new_static(DataType::F64, output_shape.to_vec());
-        let input_types = vec![
-            ArrayType::new_static(DataType::F64, [size, 4]),
-            ArrayType::new_static(DataType::I32, [indices.len(), 1]),
-            ArrayType::scalar(DataType::I32),
-            ArrayType::scalar(DataType::I32),
-            ArrayType::new_static(DataType::F64, updates_shape),
-            output_type.clone(),
-        ];
-        let specialized =
-            program.clone().specialize(&input_types[..5].iter().cloned().map(Type::from).collect::<Vec<_>>())?;
-        assert_eq!(specialized.output_types(), vec![Type::from(output_type)], "n={size}");
-
-        // The compiled closure cannot return errors, so it unwraps them.
-        let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
-            |inputs| {
-                let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
-                let cotangent = inputs.pop().unwrap();
-                let context = inputs[0].context().clone();
-                let mut outputs = linearization
-                    .primal()
-                    .interpret_in_context(&context, inputs)
-                    .unwrap_or_else(|error| panic!("n={size} primal: {error}\n{}", linearization.primal()));
-                let mut pullback_inputs = vec![cotangent];
-                pullback_inputs.extend(outputs.split_off(1));
-                outputs.extend(
-                    pullback
-                        .interpret_in_context(&context, pullback_inputs)
-                        .unwrap_or_else(|error| panic!("n={size} pullback: {error}\n{pullback}")),
-                );
-                outputs
-                    .into_iter()
-                    .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
-                    .collect()
-            },
-            input_types.clone(),
-            &session,
-            Options::new(mesh.clone()),
-        )?;
-        let bytes = [
-            values_to_bytes(&(0..size * 4).map(|value| value as f64).collect::<Vec<_>>()),
-            values_to_bytes(indices),
-            values_to_bytes(&[1i32]),
-            values_to_bytes(&[0i32]),
-            values_to_bytes(&vec![1f64; updates_shape.iter().product()]),
-            values_to_bytes(&vec![1f64; output_shape.iter().product()]),
-        ];
-        let inputs = input_types
-            .into_iter()
-            .zip(bytes)
-            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
-            .collect::<Result<Vec<_>, _>>()?;
-        let outputs = compiled.executable().execute(&session, inputs)?;
-        assert_eq!(outputs.len(), 2, "n={size}");
-        for output in &outputs {
-            assert_eq!(output.data_type(), DataType::F64);
-            assert_eq!(output.mesh(), &mesh);
-        }
-        assert_eq!(outputs[0].shape().as_slice(), output_shape, "n={size}");
-        assert_eq!(outputs[1].shape().as_slice(), &[size, 4], "n={size}");
-        Ok((read_first_shard::<f64>(client, &outputs[0]), read_first_shard::<f64>(client, &outputs[1])))
     }
 
     #[test]
@@ -567,6 +485,7 @@ mod tests {
                 }
             "#},
         );
+
         // Execute below the allocation bound and with an empty runtime extent. The logical shape follows the input.
         let client = execution_client();
         let storage = vec![1.0, 2.0, 3.0, 4.0];
@@ -650,6 +569,7 @@ mod tests {
                 }
             "#},
         );
+
         // Execute below the allocation bound and with an empty runtime extent. The logical shape follows the input.
         let client = execution_client();
         let storage = (1..=24).map(f64::from).collect::<Vec<_>>();
@@ -915,6 +835,7 @@ mod tests {
                 }
             "#},
         );
+
         // Both input axes receive the shared runtime extent, and both dynamic output axes report it back.
         let client = execution_client();
         let storage = (1..=16).map(f64::from).collect::<Vec<_>>();
@@ -1269,6 +1190,7 @@ mod tests {
             } else {
                 vec![(4, 4), (2, 2), (0, 0), (4, 3), (4, 0)]
             };
+
             // Hidden i32 boundary extents describe the input's logical size separately from its four-element storage.
             for (input_size, output_size) in cases {
                 let values = [i64::MAX, i64::MIN, 9_007_199_254_740_993, -9_007_199_254_740_993];
@@ -1334,6 +1256,7 @@ mod tests {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -1349,6 +1272,7 @@ mod tests {
             Vec::new(),
             None,
         )?[0];
+
         // Dimension constants have exact types, so the bounded dynamic extent is a program input.
         let columns = builder.add_input(dimension_type.into());
         let output =
