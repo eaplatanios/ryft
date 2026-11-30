@@ -13,12 +13,11 @@ use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{lower_dependency_barrier, lower_type_relationship_checks};
 use crate::operations::broadcast_scalar_like;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
-use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
 use crate::operations::extrema::FloatExtremumForm;
 use crate::operations::reductions::ReductionKindLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, LoweringError,
-    PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension,
+    PhysicalStoragePadding, ProgramLoweringOperation, Type, TypeLoweringExtension, ValueRefExtension,
 };
 
 impl LowerableOperation for ConvertElementTypeOperation<ArrayType> {
@@ -634,7 +633,7 @@ impl LowerableOperation for CastOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_to_mlir(context, input_values, input_types, output_types)
+        lower_cast(self, context, input_values, input_types, output_types)
     }
 }
 
@@ -646,254 +645,110 @@ impl LowerableOperation for CastOperation<Type> {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_to_mlir(context, input_values, input_types, output_types)
+        lower_cast(self, context, input_values, input_types, output_types)
     }
+}
+
+/// Lowers a [`CastOperation`] for native and array IR type families. Witness producers are explicit dependencies
+/// even for unchecked casts. A [checked](CastOperation::is_checked) cast is also ordered after preceding assertions,
+/// because its dependency barrier consumes the current assertion token, without advancing it, whether or not the cast
+/// emits a check of its own. A checked cast emits no check when the actual input types prove its relationship.
+/// An unchecked cast never consumes the assertion token.
+fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOperation>(
+    operation: &CastOperation<T>,
+    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[T],
+    output_types: &[T],
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    check_count!("output", output_types, 1, ProgramError);
+    if input_values.is_empty() || input_types.is_empty() {
+        return Err(
+            ProgramError::InvalidInputCount { expected: 1, actual: input_values.len().min(input_types.len()) }.into()
+        );
+    }
+
+    // A checked cast is ordered after preceding assertions even when the actual types prove its relationship and no
+    // check is emitted, so the dependency barrier follows the mode rather than the emitted check. Binding normalizes
+    // proven casts to unchecked ones, so this only affects casts staged directly through a program builder.
+    if operation.is_checked()
+        && T::infer_cast_output_type(operation, input_types).map_err(ProgramError::from)?.1.is_none()
+    {
+        // Check the source and output declarations against the same first input to preserve its nominal bindings.
+        let declared_types = std::iter::once(operation.output_type())
+            .chain(operation.input_types())
+            .cloned()
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        let values = std::iter::once(input_values[0]).chain(input_values.iter().copied()).collect::<Vec<_>>();
+        let actual_types = std::iter::once(input_types[0].clone())
+            .chain(input_types.iter().cloned())
+            .map(Into::into)
+            .collect::<Vec<_>>();
+        let (mut block, context, location) =
+            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        lower_type_relationship_checks(
+            CAST_OPERATION_NAME,
+            &format!("in `{CAST_OPERATION_NAME}`"),
+            &declared_types,
+            &values,
+            &actual_types,
+            lowering_context.effect_tokens_mut(),
+            &mut block,
+            context,
+            location,
+        )?;
+    }
+
+    let values = lower_dependency_barrier(
+        input_values,
+        if operation.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None },
+        &mut lowering_context.block(),
+        lowering_context.location(),
+    )?;
+
+    let value = values[0];
+    let input_type = &input_types[0].clone().into();
+    let output_type = &output_types[0].clone().into();
+    let value = input_type.lower_cast(
+        value,
+        output_type,
+        &mut lowering_context.block(),
+        lowering_context.mlir_context(),
+        lowering_context.location(),
+    )?;
+
+    let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
+        return Ok(vec![value]);
+    };
+
+    let mut result = value;
+    if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
+        // An input that already declares the requested layout was constrained by its producer.
+        result = output_type.lower_layout_conversion(
+            value,
+            &mut lowering_context.block(),
+            lowering_context.mlir_context(),
+            lowering_context.location(),
+        )?;
+    }
+
+    if let Some(sharding) = output_type.sharding()
+        && cast_changes_explicit_placement(input_type, output_type)
+    {
+        result = lowering_context.lower_sharding_constraint(
+            sharding,
+            result,
+            OpenDimensions::All,
+            &mut lowering_context.block(),
+            lowering_context.location(),
+        )?;
+    }
+
+    Ok(vec![result])
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-/// Lowering of casts between array IR [`Type`]s to StableHLO.
-pub(crate) trait TypeCastLoweringExtension {
-    /// Converts the shape of the lowered `value` of this type to that of the compatible `output_type`, following the
-    /// compatibility rules of [`CastOperation`] and [`GuardOperation`](ryft_core::GuardOperation). First-class
-    /// dimensions lower to `i64` scalars whatever their type. The value is converted through the type whose axes are
-    /// static wherever either type is static. Narrowing a bounded dynamic axis to a static extent slices the physical
-    /// buffer via [`lower_refined_region_outputs`]. Then, widening a static axis to a bounded dynamic one, or moving a
-    /// dynamic axis to another identity with another physical bound, pads or slices it and restores its runtime size
-    /// via [`lower_refined_region_input`]. Neither conversion checks runtime extents. Checked casts and guards validate
-    /// the relationship first, and unchecked casts from transforms carry a proof of the relationship and dependencies
-    /// on the values that justify it. Both conversions operate on the static physical buffer of the whole value, so a
-    /// conversion of any axis is rejected when either type has an unbounded dynamic axis, whereas a value whose tensor
-    /// type does not change is returned unchanged even when it has unbounded axes.
-    fn lower_cast_shape<'b, 'c: 'b, 't: 'c>(
-        &self,
-        value: ValueRef<'b, 'c, 't>,
-        output_type: &Type,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
-}
-
-impl TypeCastLoweringExtension for Type {
-    fn lower_cast_shape<'b, 'c: 'b, 't: 'c>(
-        &self,
-        value: ValueRef<'b, 'c, 't>,
-        output_type: &Type,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        // Converting any axis materializes the static physical buffer of the whole value, which needs a finite physical
-        // bound for every dynamic axis of both types, including axes that this conversion leaves unchanged.
-        if let (Type::Array(input), Type::Array(output)) = (self, output_type) {
-            let dimension_pairs =
-                input.shape().dimensions().iter().zip(output.shape().dimensions()).collect::<Vec<_>>();
-            let changed_axis = dimension_pairs.iter().position(|pair| match pair {
-                (Dimension::Static(_), Dimension::Static(_)) => false,
-                (Dimension::Dynamic(input), Dimension::Dynamic(output)) => {
-                    input.bounds().upper() != output.bounds().upper()
-                }
-                _ => true,
-            });
-            let unbounded_dimension = |axis: usize| {
-                let (input, output) = dimension_pairs[axis];
-                [input, output].into_iter().find(|dimension| dimension.bounds().upper().is_none())
-            };
-            if let Some(changed_axis) = changed_axis {
-                if let Some(dimension) = unbounded_dimension(changed_axis) {
-                    return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                        operation: CAST_OPERATION_NAME.to_string(),
-                        reason: format!(
-                            "shape conversion along axis {changed_axis} requires a finite physical bound, but that \
-                             axis has unbounded dimension `{dimension}`",
-                        ),
-                    }));
-                }
-                if let Some((axis, dimension)) = (0..dimension_pairs.len())
-                    .find_map(|axis| unbounded_dimension(axis).map(|dimension| (axis, dimension)))
-                {
-                    return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                        operation: CAST_OPERATION_NAME.to_string(),
-                        reason: format!(
-                            "shape conversion along axis {changed_axis} requires finite physical bounds for every \
-                             axis, but axis {axis} has unbounded dimension `{dimension}`",
-                        ),
-                    }));
-                }
-            }
-        }
-        let intermediate_type = match (self, output_type) {
-            (Type::Array(input), Type::Array(output)) if input.rank() == output.rank() => {
-                let dimensions = input
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .zip(output.shape().dimensions())
-                    .map(|(input, output)| match (input, output) {
-                        (Dimension::Dynamic(_), Dimension::Static(_)) => output.clone(),
-                        _ => input.clone(),
-                    })
-                    .collect();
-                Type::Array(input.clone().with_shape(Shape::new(dimensions)))
-            }
-            _ => self.clone(),
-        };
-        let value = lower_refined_region_outputs(
-            vec![value],
-            std::slice::from_ref(self),
-            std::slice::from_ref(&intermediate_type),
-            block,
-            mlir_context,
-            location,
-        )?
-        .remove(0);
-        lower_refined_region_input(value, &intermediate_type, output_type, block, mlir_context, location)
-    }
-}
-
-/// Lowering of conversions to the layout of an [`ArrayType`].
-pub(crate) trait ArrayTypeLayoutConversionLoweringExtension {
-    /// Converts the lowered `value`, whose type has the shape of this type but another layout, to the physical layout
-    /// of this type, which must name one. The `LayoutConstraint` custom call that enforces the layout takes a static
-    /// physical buffer, so the logical sizes of any bounded dynamic axes are kept on the converted value while that
-    /// buffer is exposed and are restored after its allocation is constrained. No padding becomes logical data.
-    fn lower_layout_conversion<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        value: ValueRef<'b, 'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
-}
-
-impl ArrayTypeLayoutConversionLoweringExtension for ArrayType {
-    fn lower_layout_conversion<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        value: ValueRef<'b, 'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let physical_type = self.physical_bound_type()?;
-        let physical = self.lower_physical_storage(
-            value,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
-        )?;
-        let result = physical_type.lower_layout_constraint(
-            physical,
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )?;
-        let sources = (0..self.rank()).map(|axis| (value, axis)).collect::<Vec<_>>();
-        self.restore_dynamic_dimensions(
-            result,
-            &sources,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
-        )
-    }
-}
-
-/// Lowering of a [`CastOperation`] in any of its type universes.
-trait CastOperationLoweringExtension<T> {
-    /// Lowers the same complete [`CastOperation`] contract for native and array IR type families. Witness producers are
-    /// explicit dependencies even for unchecked casts. A [checked](CastOperation::is_checked) cast is also ordered
-    /// after preceding assertions, because its dependency barrier consumes the current assertion token, without
-    /// advancing it, whether or not the cast emits a check of its own. A checked cast emits no check when the actual
-    /// input types prove its relationship. An unchecked cast never consumes the assertion token.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[T],
-        output_types: &[T],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
-
-impl<T: CastType + Into<Type>> CastOperationLoweringExtension<T> for CastOperation<T> {
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[T],
-        output_types: &[T],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        check_count!("output", output_types, 1, ProgramError);
-        if input_values.is_empty() || input_types.is_empty() {
-            return Err(ProgramError::InvalidInputCount {
-                expected: 1,
-                actual: input_values.len().min(input_types.len()),
-            }
-            .into());
-        }
-        // A checked cast is ordered after preceding assertions even when the actual types prove its relationship and no
-        // check is emitted, so the dependency barrier follows the mode rather than the emitted check. Binding
-        // normalizes proven casts to unchecked ones, so this only affects casts staged directly through a program
-        // builder.
-        if self.is_checked() && T::infer_cast_output_type(self, input_types).map_err(ProgramError::from)?.1.is_none() {
-            // Check the source and output declarations against the same first input to preserve its nominal bindings.
-            let declared_types = std::iter::once(self.output_type())
-                .chain(self.input_types())
-                .cloned()
-                .map(Into::into)
-                .collect::<Vec<_>>();
-            let values = std::iter::once(input_values[0]).chain(input_values.iter().copied()).collect::<Vec<_>>();
-            let actual_types = std::iter::once(input_types[0].clone())
-                .chain(input_types.iter().cloned())
-                .map(Into::into)
-                .collect::<Vec<_>>();
-            let (mut block, context, location) =
-                (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
-            lower_type_relationship_checks(
-                CAST_OPERATION_NAME,
-                &format!("in `{CAST_OPERATION_NAME}`"),
-                &declared_types,
-                &values,
-                &actual_types,
-                lowering_context.effect_tokens_mut(),
-                &mut block,
-                context,
-                location,
-            )?;
-        }
-        let values = lower_dependency_barrier(
-            input_values,
-            if self.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None },
-            &mut lowering_context.block(),
-            lowering_context.location(),
-        )?;
-        let value = values[0];
-        let input_type = &input_types[0].clone().into();
-        let output_type = &output_types[0].clone().into();
-        let value = input_type.lower_cast_shape(
-            value,
-            output_type,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
-        )?;
-        let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
-            return Ok(vec![value]);
-        };
-        let mut result = value;
-        if output_type.layout().is_some() && output_type.layout() != input_type.layout() {
-            // An input that already declares the requested layout was constrained by its producer.
-            result = output_type.lower_layout_conversion(lowering_context, value)?;
-        }
-        if let Some(sharding) = output_type.sharding()
-            && cast_changes_explicit_placement(input_type, output_type)
-        {
-            result = lowering_context.lower_sharding_constraint(
-                sharding,
-                result,
-                OpenDimensions::All,
-                &mut lowering_context.block(),
-                lowering_context.location(),
-            )?;
-        }
-        Ok(vec![result])
-    }
-}
 
 /// Returns whether a cast from `input_type` to `output_type` changes the placement that the type system tracks over
 /// explicit mesh axes and therefore emits a sharding constraint carrying its complete output sharding, like
@@ -1151,6 +1006,7 @@ mod tests {
     use half::{bf16, f16};
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, AddOperation, Array as CoreArray, AssertOperation, BatchAxis, BatchedProgram, CallOperation, Cast,
         ConditionOperation, ConvertElementType, CustomCallOperation, Device, DeviceMesh, DimensionBounds,
@@ -4578,77 +4434,6 @@ mod tests {
                 None => assert_eq!(result?, vec![source]),
             }
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_type_lower_cast_shape() -> Result<(), Error> {
-        // Widening a static axis to a bounded dynamic one pads the physical buffer to the bound and restores the
-        // runtime extent, whereas narrowing that axis back slices the physical buffer to the static extent. The
-        // operations are rendered outside any function, so their detached inputs print as unknown SSA values.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
-        let exact = ArrayType::new_static(DataType::F32, [2]);
-        let symbolic = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let block = context.block(&[(exact.lower(&context, location)?, location)]);
-        let input = block.argument(0)?.as_ref();
-        let (exact, symbolic) = (Type::from(exact), Type::from(symbolic));
-        let widened = exact.lower_cast_shape(input, &symbolic, &mut block.as_ref(), &context, location.as_ref())?;
-        let narrowed = symbolic.lower_cast_shape(widened, &exact, &mut block.as_ref(), &context, location.as_ref())?;
-        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(widened, operations[3].result(0)?.as_ref());
-        assert_eq!(narrowed, operations[6].result(0)?.as_ref());
-        assert_eq!(
-            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "%c = stablehlo.constant dense<2> : tensor<i32>",
-                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
-                "%0 = stablehlo.pad <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, low = [0], high = [2], \
-                 interior = [0] : (tensor<2xf32>, tensor<f32>) -> tensor<4xf32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<4>>",
-                "%c = stablehlo.constant dense<4> : tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?xf32, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<4xf32>",
-                "%0 = stablehlo.slice <<UNKNOWN SSA VALUE>> [0:2] : (tensor<4xf32>) -> tensor<2xf32>",
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_array_type_lower_layout_conversion() -> Result<(), Error> {
-        // The layout constraint takes the static physical buffer, so the runtime extent of the bounded dynamic axis is
-        // read from the input and restored on the constrained buffer. The operations are rendered outside any
-        // function, so their detached inputs print as unknown SSA values.
-        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5)), 3.into()]));
-        let output_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
-        let input = block.argument(0)?.as_ref();
-        let mut lowering_context: LoweringContext<'_, '_, '_, Operation> =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref());
-        let output = output_type.lower_layout_conversion(&mut lowering_context, input)?;
-        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
-        // The conversion appends at least its layout constraint to the block.
-        assert_eq!(output, operations.last().unwrap().result(0)?.as_ref());
-        assert_eq!(
-            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec![
-                "%c = stablehlo.constant dense<4> : tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>, tensor<i32>) -> tensor<4x3xf64>",
-                "%0 = stablehlo.custom_call @LayoutConstraint(<<UNKNOWN SSA VALUE>>) {operand_layouts = \
-                 [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : \
-                 (tensor<4x3xf64>) -> tensor<4x3xf64>",
-                "%0 = stablehlo.get_dimension_size <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>) -> tensor<i32>",
-                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
-                 (tensor<4x3xf64>, tensor<i32>) -> tensor<?x3xf64, #stablehlo.bounds<4, ?>>",
-            ],
-        );
         Ok(())
     }
 
