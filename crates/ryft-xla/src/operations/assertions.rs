@@ -1526,7 +1526,8 @@ fn validate_pad(axis: usize, input: i64, output: i64, low: i64, high: i64, inter
     }
     if expected != i128::from(output) {
         return Err(format!(
-            "`{PAD_OPERATION_NAME}` output axis {axis} has extent {expected}, but its explicit extent input is {output}",
+            "`{PAD_OPERATION_NAME}` output axis {axis} has extent {expected}, but its explicit extent input is \
+             {output}",
         ));
     }
     Ok(())
@@ -1656,14 +1657,15 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, AndOperation, Array as CoreArray, ArrayIrBatch, ArrayOperation, ArrayReferenceDischarge, Assert,
-        BatchAxis, BatchableOperation, BatchingContext, CompareOperation, Context, ConvertElementType,
-        ConvertElementTypeOperation, DimensionBounds, DimensionDivOperation, DimensionError,
+        AddOperation, AndOperation, Array as CoreArray, ArrayIrBatch, ArrayIrValue, ArrayOperation,
+        ArrayReferenceDischarge, Assert, BatchAxis, BatchableOperation, BatchingContext, CompareOperation, Context,
+        ConvertElementType, ConvertElementTypeOperation, DimensionBounds, DimensionDivOperation, DimensionError,
         DimensionFromScalarOperation, DimensionMaxOperation, DimensionOperation, DimensionPow, DimensionRemOperation,
-        DimensionToScalarOperation, DimensionValue, Div, DynamicBroadcastOperation, EmptyRegionDriver, IotaOperation,
-        Mul, Operation as CoreOperation, PartialValue, Placeholder, PrintOperation, ProgramBuilder, ProgramError,
-        ReferenceReadOperation, ReferenceType, Rem, Reshape, Shape, StagingContext, Sub, TracingContext, Typed,
-        TypedProgram, batch,
+        DimensionToScalarOperation, DimensionValue, Div, DynamicBroadcastOperation, DynamicPad, DynamicReshape,
+        DynamicSliceBounds, DynamicSliceWithDimensions, EmptyRegionDriver, IotaOperation, Mul,
+        Operation as CoreOperation, PartialValue, Placeholder, PrintOperation, ProgramBuilder, ProgramError,
+        RESHAPE_OPERATION_NAME, ReferenceReadOperation, ReferenceType, Rem, Reshape, Shape, StagingContext, Sub,
+        TracingContext, TypeError, Typed, TypedProgram, batch,
     };
     use ryft_mlir::dialects::func;
     use ryft_mlir::{DetachedBlock, Location, Region};
@@ -1712,6 +1714,15 @@ mod tests {
         // SAFETY: `descriptor` is a valid, non-null descriptor that outlives the returned view, and the callers of
         // `ffi_buffer` keep the element bytes and dimensions that it points to alive while they use the view.
         unsafe { FfiBuffer::from_c_api(descriptor) }
+    }
+
+    /// Returns the message of an eager `ryft-core` failure that reports an invalid argument or an invalid type, which
+    /// are the errors that the eager shape checks mirrored by the assertion validators return.
+    fn eager_message(error: ProgramError) -> String {
+        match error {
+            ProgramError::InvalidArgument { message } | ProgramError::Type(TypeError::Invalid { message }) => message,
+            error => panic!("unexpected eager error: {error:?}"),
+        }
     }
 
     /// Appends a `return` of no values to `block`, whose arguments have `argument_types`, and renders the block as the
@@ -4284,6 +4295,22 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_reshape_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the element counts of a dynamic reshape, so it must report a mismatch exactly as the
+        // eager dynamic reshape of the same extents does. The negative extent and `i64` overflow diagnostics have no
+        // eager counterpart, because eager extents are `usize` values, so only `test_validate_reshape` pins them.
+        let input = ArrayIrValue::Array(CoreArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0])?);
+        for output in [&[3usize][..], &[0, 2][..]] {
+            let output_extents = output.iter().map(|extent| *extent as i64).collect::<Vec<_>>();
+            assert_eq!(
+                validate_reshape(RESHAPE_OPERATION_NAME, &[2, 2], &output_extents),
+                Err(eager_message(input.dynamic_reshape_to_sizes(output).unwrap_err())),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_validate_pad() {
         assert_eq!(validate_pad(0, 3, 6, -1, 2, 1), Ok(()));
         assert_eq!(validate_pad(0, 0, 3, 1, 2, usize::MAX), Ok(()));
@@ -4292,10 +4319,7 @@ mod tests {
             validate_pad(0, 3, 5, -1, 2, 1),
             Err("`pad` output axis 0 has extent 6, but its explicit extent input is 5".to_string()),
         );
-        assert_eq!(
-            validate_pad(1, 0, 0, -1, 0, 0),
-            Err("`pad` output size is negative (-1) on axis 1".to_string()),
-        );
+        assert_eq!(validate_pad(1, 0, 0, -1, 0, 0), Err("`pad` output size is negative (-1) on axis 1".to_string()));
         assert_eq!(
             validate_pad(0, i64::from(i32::MAX), 0, 1, 0, 0),
             Err("`pad` result extent 2147483648 is outside the native dimension range on axis 0".to_string()),
@@ -4305,6 +4329,28 @@ mod tests {
             validate_pad(0, 2, 0, i64::MIN, i64::MAX, 0),
             Err("`pad` output axis 0 has extent 1, but its explicit extent input is 0".to_string()),
         );
+    }
+
+    #[test]
+    fn test_validate_pad_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the explicit extents of a dynamic pad, so it must report a mismatch and a negative
+        // output size exactly as the eager dynamic pad of the same extents and padding does. The native `i32` range and
+        // the `i64` arithmetic overflow are limits of the backend with no eager counterpart, so only
+        // `test_validate_pad` pins them.
+        let padding = ArrayIrValue::Array(CoreArray::scalar(0.0f32)?);
+        for (input, output, low, high, interior) in
+            [(3usize, 5usize, -1i64, 2i64, 1usize), (2, 3, 1, 1, 0), (0, 2, 1, 2, 3), (2, 0, -3, 0, 0)]
+        {
+            let eager_input = ArrayIrValue::Array(CoreArray::vector(vec![1.0f32; input])?);
+            let eager_output = ArrayIrValue::Dimension(DimensionValue::constant(output)?);
+            assert_eq!(
+                validate_pad(0, input as i64, output as i64, low, high, interior),
+                Err(eager_message(
+                    eager_input.dynamic_pad(&padding, &[eager_output], &[low], &[high], &[interior]).unwrap_err(),
+                )),
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -4347,6 +4393,43 @@ mod tests {
             validate_dynamic_slice_with_dimensions(1, 1, 8, -1, 2),
             Err("`dynamic_slice` start -1 is out of bounds for input axis 1 extent 8".to_string()),
         );
+    }
+
+    #[test]
+    fn test_validate_dynamic_slice_with_dimensions_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the window of a dynamic slice, so it must report an invalid window exactly as the
+        // eager dynamic slice does. The stride, span, and limit range diagnostics are limits of the `i64` carriers with
+        // no eager counterpart, so only `test_validate_dynamic_slice_with_dimensions` pins them.
+        let input = ArrayIrValue::Array(CoreArray::vector(vec![10i32, 20, 30, 40])?);
+        let dimension =
+            |extent: usize| Ok::<_, ProgramError>(ArrayIrValue::Dimension(DimensionValue::constant(extent)?));
+        let eager = |start: ArrayIrValue<CoreArray>, size: usize, stride: usize, bounds: DynamicSliceBounds| {
+            Ok::<_, ProgramError>(eager_message(
+                input.dynamic_slice_with_bounds(&[start], &[dimension(size)?], &[stride], bounds).unwrap_err(),
+            ))
+        };
+
+        // A window that ends past the extent and a negative array start fail under the checked policy.
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, 1, 4, 3, 2),
+            Err(eager(dimension(3)?, 2, 1, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, 2, 4, 1, 3),
+            Err(eager(dimension(1)?, 3, 2, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, 1, 4, -1, 2),
+            Err(eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?),
+        );
+
+        // A clamped span that exceeds the extent fails for every start. The lowering clamps the start to zero before
+        // the callback sees it, as the eager path clamps the start 2 to zero.
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, 1, 4, 0, 6),
+            Err(eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?),
+        );
+        Ok(())
     }
 
     #[test]

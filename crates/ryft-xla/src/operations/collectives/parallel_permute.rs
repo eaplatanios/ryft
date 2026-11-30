@@ -34,7 +34,7 @@ impl LowerableOperation for ParallelPermuteOperation {
 
         // Expand axis-local source and target pairs to global device IDs in each replica group. The validation above
         // bounds every pair by the axis size, which equals the size of every replica group.
-        let (replica_groups, _) = context.replica_groups(self.axes(), self.axis_size(), None)?;
+        let (replica_groups, _) = context.replica_groups(self.axes(), Some(self.axis_size()), None)?;
         let mut source_target_pairs = Vec::with_capacity(replica_groups.len() * self.source_target_pairs().len());
         for group in &replica_groups {
             for (source, target) in self.source_target_pairs() {

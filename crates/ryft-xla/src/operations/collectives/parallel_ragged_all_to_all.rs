@@ -290,8 +290,11 @@ fn lower_unbatched_ragged_all_to_all<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOpera
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-    let (replica_groups, effective_axis_size) =
-        lowering_context.replica_groups(operation.axis_name(), operation.axis_size(), operation.axis_index_groups())?;
+    let (replica_groups, effective_axis_size) = lowering_context.replica_groups(
+        operation.axis_name(),
+        Some(operation.axis_size()),
+        operation.axis_index_groups(),
+    )?;
     if !operation.accumulates_updates() {
         return Ok(vec![emit_parallel_ragged_all_to_all_custom_call(
             lowering_context,

@@ -1,14 +1,14 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, DomainTracingContext, EmptyRegionDriver, InterpretableOperation, NamedAxis, Operation,
-    PARALLEL_BROADCAST_OPERATION_NAME, ParallelBroadcastOperation, ParallelBroadcastSource, ProgramError, Value,
-    ValueProjection,
+    PARALLEL_BROADCAST_OPERATION_NAME, ParallelBroadcastOperation, ParallelBroadcastSource, ProgramError,
+    SHARD_MAP_OPERATION_NAME, Value, ValueProjection,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::collectives::{CollectiveLoweringExtension, unbound_manual_axis_error};
+use crate::operations::collectives::CollectiveLoweringExtension;
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Session, Tracer, Type};
 
 impl LowerableOperation for ParallelBroadcastOperation {
@@ -51,10 +51,16 @@ impl LowerableOperation for ParallelBroadcastOperation {
                     .bound_manual_axes()
                     .iter()
                     .map(|name| {
-                        let boundary =
-                            context.manual_axis_region(name).ok_or_else(|| unbound_manual_axis_error(name))?;
+                        let binding = context
+                            .manual_axis_region(name)
+                            .and_then(|boundary| boundary.mesh().axis_index(name).map(|axis| (boundary, axis)));
+                        let (boundary, axis) = binding.ok_or_else(|| ProgramError::UnsupportedOperation {
+                            message: format!(
+                                "collective over axis `{name}` cannot lower inside this `{SHARD_MAP_OPERATION_NAME}` \
+                                 manual region because the region does not bind that axis as a manual mesh axis",
+                            ),
+                        })?;
                         let mesh = boundary.mesh().clone();
-                        let axis = mesh.axis_index(name).ok_or_else(|| unbound_manual_axis_error(name))?;
                         Ok((
                             name.clone(),
                             NamedAxis::Mesh {
@@ -106,7 +112,7 @@ impl LowerableOperation for ParallelBroadcastOperation {
             .into());
         }
 
-        let (replica_groups, _) = context.replica_groups(self.axes(), self.axis_size(), None)?;
+        let (replica_groups, _) = context.replica_groups(self.axes(), Some(self.axis_size()), None)?;
 
         // `collective_broadcast` takes the first member of each group as its source. Put the source first and keep
         // the other members in axis order, as JAX's GPU lowering does.

@@ -49,11 +49,11 @@ impl LowerableOperation for AxisIndexOperation {
 }
 
 /// Lowers one [`AxisIndexOperation`] inside a `sdy.manual_computation` region to the executing device's coordinate
-/// along the named device mesh axis, as a scalar `u64`. Devices are linearized row-major over the mesh axes, which is
-/// the same linearization that [`LoweringContext::mesh_axis_replica_groups`] uses for the replica groups of collectives
-/// such as [`ParallelReduceOperation`](ryft_core::ParallelReduceOperation). The coordinate along the named axis is
-/// therefore `(partition_id / stride) % size` (refer to [`lower_device_coordinate`]). A declared mesh must have the
-/// topology of the binding region's mesh and make the same axes manual (i.e., satisfy
+/// along the named device mesh axis, as a scalar `u64`. Devices are linearized row-major over the mesh axes, which
+/// is the same linearization that [`replica_groups`](super::CollectiveLoweringExtension::replica_groups) uses for
+/// collectives such as [`ParallelReduceOperation`](ryft_core::ParallelReduceOperation). The coordinate along the named
+/// axis is therefore `(partition_id / stride) % size` (refer to [`lower_device_coordinate`]). A declared mesh must have
+/// the topology of the binding region's mesh and make the same axes manual (i.e., satisfy
 /// [`LogicalMesh::has_same_manual_axes`]), so that `auto_axes` and `explicit_axes` may retype the region's free axes,
 /// and the coordinate arithmetic uses the region's mesh.
 ///

@@ -114,7 +114,7 @@ fn lower_parallel_all_gather<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     let (replica_groups, _) = lowering_context.replica_groups(
         operation.axes(),
-        operation.axis_size(),
+        Some(operation.axis_size()),
         operation.options().axis_index_groups(),
     )?;
 

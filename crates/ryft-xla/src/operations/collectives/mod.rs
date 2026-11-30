@@ -65,26 +65,21 @@ pub(crate) trait CollectiveLoweringExtension {
         infer_output_types: impl FnOnce(Option<&LogicalMesh>) -> Result<Vec<T>, TypeError>,
     ) -> Result<(), Error>;
 
-    /// Resolves the replica groups of the named mesh axes `axis_name` inside the enclosing `shard_map` manual regions,
-    /// returning the groups together with the combined axis size. Devices are linearized row-major over the mesh axes,
-    /// so the devices whose coordinates differ only along the named axes form one replica group. The group bases
-    /// enumerate the coordinate combinations of the other axes, and the group members are ordered by their positions
-    /// along the combined axis, which linearizes the named axes in the given order with the first name major (refer to
-    /// [`CollectiveAxes`]). Returns an error outside manual regions, for axes that no enclosing region binds as manual
-    /// mesh axes, and for axes whose binding regions have meshes with different topologies. The groups depend only on
-    /// the names and sizes of the mesh axes in order, so regions whose meshes differ only in axis types (e.g., a nested
-    /// region inside `auto_axes` or `explicit_axes`, which retype a free axis) bind axes of one collective.
-    fn mesh_axis_replica_groups<A: Into<CollectiveAxes>>(
-        &self,
-        axis_name: A,
-    ) -> Result<(Vec<Vec<usize>>, usize), Error>;
-
-    /// Resolves the physical replica groups for one collective, expanding each logical subgroup within every fixed
-    /// coordinate of the enclosing mesh's other axes.
+    /// Resolves the physical replica groups of the named axes inside enclosing `shard_map` manual regions and returns
+    /// the groups together with the number of participants per group. Device IDs are row-major in mesh axis order.
+    /// Each fixed coordinate of the other axes contributes one full group. The positions within that group linearize
+    /// the named axes in the given order, with the first name major (refer to [`CollectiveAxes`]). When supplied,
+    /// `axis_index_groups` selects ordered subgroups by their positions within each full group. If
+    /// `recorded_axis_size` is `None`, the enclosing mesh supplies the full size.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty or unbound axis names, incompatible binding mesh topologies, a recorded axis size
+    /// that differs from the full combined mesh axis size, or a subgroup member outside that size.
     fn replica_groups<A: Into<CollectiveAxes>>(
         &self,
         axis_name: A,
-        axis_size: usize,
+        recorded_axis_size: Option<usize>,
         axis_index_groups: Option<&[Vec<usize>]>,
     ) -> Result<(Vec<Vec<usize>>, usize), Error>;
 }
@@ -102,13 +97,16 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
         // named axis to be bound on one mesh.
         let axis_name = axis_name.into();
 
-        self.replica_groups(&axis_name, axis_size, None)?;
+        self.replica_groups(&axis_name, Some(axis_size), None)?;
 
         let first_axis_name = &axis_name.names()[0];
-        let mesh = self
-            .manual_axis_region(first_axis_name)
-            .ok_or_else(|| unbound_manual_axis_error(first_axis_name))?
-            .mesh();
+        let axis_region = self.manual_axis_region(first_axis_name).ok_or_else(|| ProgramError::UnsupportedOperation {
+            message: format!(
+                "collective over axis `{first_axis_name}` cannot lower inside this `{SHARD_MAP_OPERATION_NAME}` manual \
+                 region because the region does not bind that axis as a manual mesh axis",
+            ),
+        })?;
+        let mesh = axis_region.mesh();
 
         match payload_mesh {
             Some(payload_mesh) if payload_mesh.has_same_manual_axes(mesh) => Ok(payload_mesh),
@@ -132,9 +130,14 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
         let axis_name = axis_name.into();
         let mesh = self.checked_collective_mesh(operation_name, &axis_name, axis_size, payload_mesh)?;
         let checks_manual_variation = |axis_name: &String| {
-            self.manual_axis_region(axis_name)
-                .map(|region| region.checks_manual_variation())
-                .ok_or_else(|| unbound_manual_axis_error(axis_name))
+            self.manual_axis_region(axis_name).map(|region| region.checks_manual_variation()).ok_or_else(|| {
+                ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "collective over axis `{axis_name}` cannot lower inside this `{SHARD_MAP_OPERATION_NAME}` \
+                         manual region because the region does not bind that axis as a manual mesh axis",
+                    ),
+                }
+            })
         };
         let checked = checks_manual_variation(&axis_name.names()[0])?;
 
@@ -169,88 +172,15 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
         Ok(())
     }
 
-    fn mesh_axis_replica_groups<A: Into<CollectiveAxes>>(
-        &self,
-        axis_name: A,
-    ) -> Result<(Vec<Vec<usize>>, usize), Error> {
-        let axis_names = axis_name.into();
-        if axis_names.names().is_empty() {
-            return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
-        }
-
-        if self.manual_shard_map_boundary().is_none() {
-            return Err(ProgramError::UnsupportedOperation {
-                message: format!(
-                    "collective over axis `{axis_names}` can only be lowered inside a `{SHARD_MAP_OPERATION_NAME}` \
-                     manual region",
-                ),
-            }
-            .into());
-        }
-
-        let mut mesh = None;
-        for axis_name in axis_names.names() {
-            let Some(axis_region) = self.manual_axis_region(axis_name) else {
-                return Err(unbound_manual_axis_error(axis_name));
-            };
-
-            match mesh {
-                None => mesh = Some(axis_region.mesh()),
-                Some(mesh) if mesh.has_same_topology(axis_region.mesh()) => {}
-                Some(_) => {
-                    return Err(ProgramError::MalformedProgram(format!(
-                        "collective over axes `{axis_names}` spans manual regions whose meshes have different \
-                         topologies",
-                    ))
-                    .into());
-                }
-            }
-        }
-
-        let Some(mesh) = mesh else {
-            return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
-        };
-
-        let axis_sizes: Vec<usize> = mesh.axes().iter().map(|axis| axis.size()).collect();
-        let strides = (0..axis_sizes.len()).map(|axis| axis_sizes[axis + 1..].iter().product()).collect::<Vec<usize>>();
-        let named_axes = axis_names
-            .names()
-            .iter()
-            .map(|name| mesh.axis_index(name).ok_or_else(|| unbound_manual_axis_error(name)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let axis_size: usize = named_axes.iter().map(|axis| axis_sizes[*axis]).product();
-        let device_count: usize = axis_sizes.iter().product();
-        let mut replica_groups: Vec<Vec<usize>> = Vec::with_capacity(device_count / axis_size);
-        for device in 0..device_count {
-            // A device is a group base exactly when its coordinates along the named axes are zero.
-            if named_axes.iter().all(|axis| (device / strides[*axis]) % axis_sizes[*axis] == 0) {
-                replica_groups.push(
-                    (0..axis_size)
-                        .map(|mut position| {
-                            let mut member = device;
-                            for axis in named_axes.iter().rev() {
-                                member += (position % axis_sizes[*axis]) * strides[*axis];
-                                position /= axis_sizes[*axis];
-                            }
-                            member
-                        })
-                        .collect(),
-                );
-            }
-        }
-
-        Ok((replica_groups, axis_size))
-    }
-
     fn replica_groups<A: Into<CollectiveAxes>>(
         &self,
         axis_name: A,
-        axis_size: usize,
+        recorded_axis_size: Option<usize>,
         axis_index_groups: Option<&[Vec<usize>]>,
     ) -> Result<(Vec<Vec<usize>>, usize), Error> {
         let axis_name = axis_name.into();
-        let (mesh_groups, mesh_axis_size) = self.mesh_axis_replica_groups(&axis_name)?;
-        if axis_size != mesh_axis_size {
+        let (mesh_groups, mesh_axis_size) = mesh_axis_replica_groups(self, &axis_name)?;
+        if let Some(axis_size) = recorded_axis_size.filter(|&axis_size| axis_size != mesh_axis_size) {
             return Err(ProgramError::MalformedProgram(format!(
                 "collective over axis `{axis_name}` records size {axis_size}, but the enclosing mesh axis has size \
                  {mesh_axis_size}",
@@ -286,16 +216,85 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
     }
 }
 
-/// Returns the error of a collective over the axis `axis_name`, which no enclosing manual region binds as a manual mesh
-/// axis.
-fn unbound_manual_axis_error(axis_name: &str) -> Error {
-    ProgramError::UnsupportedOperation {
-        message: format!(
-            "collective over axis `{axis_name}` cannot lower inside this `{SHARD_MAP_OPERATION_NAME}` manual region \
-             because the region does not bind that axis as a manual mesh axis",
-        ),
+/// Enumerates the full mesh-axis groups that grouped and ungrouped collectives use. Binding meshes may
+/// differ in axis types and must agree on topology.
+fn mesh_axis_replica_groups<O: CoreOperation<Type = Type>>(
+    lowering_context: &LoweringContext<'_, '_, '_, O>,
+    axis_names: &CollectiveAxes,
+) -> Result<(Vec<Vec<usize>>, usize), Error> {
+    if axis_names.names().is_empty() {
+        return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
     }
-    .into()
+
+    if lowering_context.manual_shard_map_boundary().is_none() {
+        return Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "collective over axis `{axis_names}` can only be lowered inside a `{SHARD_MAP_OPERATION_NAME}` \
+                 manual region",
+            ),
+        }
+        .into());
+    }
+
+    let mut mesh = None;
+    let mut named_axes = Vec::with_capacity(axis_names.names().len());
+    for axis_name in axis_names.names() {
+        let axis_binding = lowering_context.manual_axis_region(axis_name).and_then(|region| {
+            let mesh = region.mesh();
+            mesh.axis_index(axis_name).map(|axis_index| (mesh, axis_index))
+        });
+        let Some((axis_mesh, axis_index)) = axis_binding else {
+            return Err(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "collective over axis `{axis_name}` cannot lower inside this `{SHARD_MAP_OPERATION_NAME}` \
+                     manual region because the region does not bind that axis as a manual mesh axis",
+                ),
+            }
+            .into());
+        };
+
+        match mesh {
+            None => mesh = Some(axis_mesh),
+            Some(mesh) if mesh.has_same_topology(axis_mesh) => {}
+            Some(_) => {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "collective over axes `{axis_names}` spans manual regions whose meshes have different \
+                     topologies",
+                ))
+                .into());
+            }
+        }
+        named_axes.push(axis_index);
+    }
+
+    let Some(mesh) = mesh else {
+        return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
+    };
+
+    let axis_sizes: Vec<usize> = mesh.axes().iter().map(|axis| axis.size()).collect();
+    let strides = (0..axis_sizes.len()).map(|axis| axis_sizes[axis + 1..].iter().product()).collect::<Vec<usize>>();
+    let axis_size: usize = named_axes.iter().map(|axis| axis_sizes[*axis]).product();
+    let device_count: usize = axis_sizes.iter().product();
+    let mut replica_groups: Vec<Vec<usize>> = Vec::with_capacity(device_count / axis_size);
+    for device in 0..device_count {
+        // A device is a group base exactly when its coordinates along the named axes are zero.
+        if named_axes.iter().all(|axis| (device / strides[*axis]) % axis_sizes[*axis] == 0) {
+            replica_groups.push(
+                (0..axis_size)
+                    .map(|mut position| {
+                        let mut member = device;
+                        for axis in named_axes.iter().rev() {
+                            member += (position % axis_sizes[*axis]) * strides[*axis];
+                            position /= axis_sizes[*axis];
+                        }
+                        member
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    Ok((replica_groups, axis_size))
 }
 
 /// Reshapes `value`, a native collective result with one more static axis of extent one than `output_array_type`, into
@@ -330,12 +329,14 @@ fn refine_collective_result_dimensions<'b, 'c: 'b, 't: 'c>(
     if output_type.rank() != extents.len() {
         return Err(ProgramError::InvalidInputCount { expected: output_type.rank(), actual: extents.len() }.into());
     }
+
     let i32_scalar_type = mlir_context.tensor_type(mlir_context.signless_integer_type(32), &[], None, location)?;
     let output_tensor_type = output_type.lower(mlir_context, location)?;
     for (axis, &extent) in extents.iter().enumerate() {
         if !matches!(output_type.shape().dimensions()[axis], Dimension::Dynamic(_)) {
             continue;
         }
+
         let extent = block.append_operation(stable_hlo::convert(extent, i32_scalar_type, location)?)?;
         let extent = extent.result(0)?.as_ref();
         let refined = block.append_operation(stable_hlo::set_dimension_size(
@@ -347,12 +348,14 @@ fn refine_collective_result_dimensions<'b, 'c: 'b, 't: 'c>(
         )?)?;
         result = refined.result(0)?.as_ref();
     }
+
     Ok(vec![result])
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array as CoreArray, ArrayOperation, CollectiveOptions, DataType, Device, DeviceMesh, DomainTracingContext,
         Error as CoreError, MeshAxis, MeshAxisType, ParallelAllGather, ParallelAllGatherOutputVariance,
@@ -657,7 +660,43 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_context_mesh_axis_replica_groups() -> Result<(), Error> {
+    fn test_lowering_context_replica_groups() -> Result<(), Error> {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 4, MeshAxisType::Manual)?,
+        ])?;
+        let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).map_err(ProgramError::from)?;
+        let context = MlirContext::new();
+        let block = context.block_with_no_arguments();
+        let lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary]);
+        assert_eq!(lowering_context.replica_groups("y", Some(4), None)?, (vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], 4));
+
+        // Logical participant groups expand within every fixed coordinate of the other axes, in order.
+        assert_eq!(
+            lowering_context.replica_groups("y", Some(4), Some(&[vec![0, 2], vec![3, 1]]))?,
+            (vec![vec![0, 2], vec![3, 1], vec![4, 6], vec![7, 5]], 2),
+        );
+        assert!(matches!(
+            lowering_context.replica_groups("y", Some(2), None),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::MalformedProgram(message))
+                    if message == "collective over axis `y` records size 2, but the enclosing mesh axis has size 4",
+            ),
+        ));
+        assert!(matches!(
+            lowering_context.replica_groups("y", Some(4), Some(&[vec![0, 4]])),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::MalformedProgram(message))
+                    if message == "collective over axis `y` has group member 4 outside axis size 4",
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowering_context_replica_groups_without_recorded_size() -> Result<(), Error> {
         // Devices are linearized row-major, so device `3 * x + y` has coordinates `(x, y)`.
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Manual)?,
@@ -667,17 +706,17 @@ mod tests {
         let context = MlirContext::new();
         let block = context.block_with_no_arguments();
         let lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary]);
-        assert_eq!(lowering_context.mesh_axis_replica_groups("x")?, (vec![vec![0, 3], vec![1, 4], vec![2, 5]], 2));
-        assert_eq!(lowering_context.mesh_axis_replica_groups("y")?, (vec![vec![0, 1, 2], vec![3, 4, 5]], 3));
+        assert_eq!(lowering_context.replica_groups("x", None, None)?, (vec![vec![0, 3], vec![1, 4], vec![2, 5]], 2));
+        assert_eq!(lowering_context.replica_groups("y", None, None)?, (vec![vec![0, 1, 2], vec![3, 4, 5]], 3));
 
         // The first name of a combined axis is major.
-        assert_eq!(lowering_context.mesh_axis_replica_groups(["x", "y"])?, (vec![vec![0, 1, 2, 3, 4, 5]], 6));
-        assert_eq!(lowering_context.mesh_axis_replica_groups(["y", "x"])?, (vec![vec![0, 3, 1, 4, 2, 5]], 6));
+        assert_eq!(lowering_context.replica_groups(["x", "y"], None, None)?, (vec![vec![0, 1, 2, 3, 4, 5]], 6));
+        assert_eq!(lowering_context.replica_groups(["y", "x"], None, None)?, (vec![vec![0, 3, 1, 4, 2, 5]], 6));
         Ok(())
     }
 
     #[test]
-    fn test_lowering_context_mesh_axis_replica_groups_rejects_unresolvable_axes() -> Result<(), Error> {
+    fn test_lowering_context_replica_groups_rejects_unresolvable_axes() -> Result<(), Error> {
         let outer_mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Manual)?,
             MeshAxis::new("y", 2, MeshAxisType::Auto)?,
@@ -694,7 +733,7 @@ mod tests {
         let block = context.block_with_no_arguments();
         let lowering_context = manual_lowering_context(&context, block.as_ref(), [outer, inner]);
         assert!(matches!(
-            lowering_context.mesh_axis_replica_groups(Vec::<String>::new()),
+            lowering_context.replica_groups(Vec::<String>::new(), None, None),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::MalformedProgram(message))
@@ -702,7 +741,7 @@ mod tests {
             ),
         ));
         assert!(matches!(
-            lowering_context.mesh_axis_replica_groups(["x", "y"]),
+            lowering_context.replica_groups(["x", "y"], None, None),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::MalformedProgram(message))
@@ -711,7 +750,7 @@ mod tests {
             ),
         ));
         assert!(matches!(
-            lowering_context.mesh_axis_replica_groups("z"),
+            lowering_context.replica_groups("z", None, None),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -721,7 +760,7 @@ mod tests {
             ),
         ));
         assert!(matches!(
-            manual_lowering_context(&context, block.as_ref(), []).mesh_axis_replica_groups("x"),
+            manual_lowering_context(&context, block.as_ref(), []).replica_groups("x", None, None),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -732,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lowering_context_mesh_axis_replica_groups_execute_over_multiple_axes() -> Result<(), Error> {
+    fn test_lowering_context_replica_groups_execute_over_multiple_axes() -> Result<(), Error> {
         // Over several manual axes, the participants are positioned along the combined axis, which linearizes the axes
         // in the given order with the first axis major. Every device holds its tile of `0..n`, sharded along
         // `("x", "y")` on a 2x2 mesh, so the expected values are those of JAX's collectives with tuple axis names
@@ -777,42 +816,6 @@ mod tests {
         let pairs = vec![(0, 1), (1, 2), (2, 3), (3, 0)];
         assert_eq!(run(4, &|x| x.parallel_permute(["x", "y"], pairs.clone()))?, vec![3.0, 0.0, 1.0, 2.0]);
         assert_eq!(run(4, &|x| x.parallel_permute(["y", "x"], pairs.clone()))?, vec![3.0, 2.0, 0.0, 1.0]);
-        Ok(())
-    }
-
-    #[test]
-    fn test_lowering_context_replica_groups() -> Result<(), Error> {
-        let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
-            MeshAxis::new("y", 4, MeshAxisType::Manual)?,
-        ])?;
-        let boundary = ShardMapBoundary::new(mesh, Vec::new(), Vec::new(), Vec::new()).map_err(ProgramError::from)?;
-        let context = MlirContext::new();
-        let block = context.block_with_no_arguments();
-        let lowering_context = manual_lowering_context(&context, block.as_ref(), [boundary]);
-        assert_eq!(lowering_context.replica_groups("y", 4, None)?, (vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]], 4));
-
-        // Logical participant groups expand within every fixed coordinate of the other axes, in order.
-        assert_eq!(
-            lowering_context.replica_groups("y", 4, Some(&[vec![0, 2], vec![3, 1]]))?,
-            (vec![vec![0, 2], vec![3, 1], vec![4, 6], vec![7, 5]], 2),
-        );
-        assert!(matches!(
-            lowering_context.replica_groups("y", 2, None),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::MalformedProgram(message))
-                    if message == "collective over axis `y` records size 2, but the enclosing mesh axis has size 4",
-            ),
-        ));
-        assert!(matches!(
-            lowering_context.replica_groups("y", 4, Some(&[vec![0, 4]])),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::MalformedProgram(message))
-                    if message == "collective over axis `y` has group member 4 outside axis size 4",
-            ),
-        ));
         Ok(())
     }
 

@@ -65,20 +65,18 @@ impl LowerableOperation for ParallelReduceOperation {
 
         // Expand explicit groups in member order at each fixed coordinate of the other axes. Without groups, the active
         // manual mesh supplies row-major global device IDs for the whole axis.
-        let (replica_groups, effective_axis_size) = match self.axis_index_groups() {
-            Some(axis_index_groups) => context.replica_groups(
+        let axis_index_groups = self.axis_index_groups();
+        let recorded_axis_size = self.axis_size();
+        if axis_index_groups.is_some() && recorded_axis_size.is_none() {
+            return Err(ProgramError::MalformedProgram(format!(
+                "grouped `{}` over axis `{}` does not record the full axis size",
+                self.name(),
                 self.axis_name(),
-                self.axis_size().ok_or_else(|| {
-                    ProgramError::MalformedProgram(format!(
-                        "grouped `{}` over axis `{}` does not record the full axis size",
-                        self.name(),
-                        self.axis_name(),
-                    ))
-                })?,
-                Some(axis_index_groups),
-            )?,
-            None => context.mesh_axis_replica_groups(self.axis_name())?,
-        };
+            ))
+            .into());
+        }
+        let (replica_groups, effective_axis_size) =
+            context.replica_groups(self.axis_name(), recorded_axis_size, axis_index_groups)?;
         let replica_groups: Vec<&[usize]> = replica_groups.iter().map(Vec::as_slice).collect();
 
         // The reference accumulates and divides a mean of a floating point type narrower than `f32` in `f32` and rounds
