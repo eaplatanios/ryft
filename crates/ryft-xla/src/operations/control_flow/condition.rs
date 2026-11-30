@@ -1,26 +1,15 @@
-//! Lowering of [`ConditionOperation`] to [StableHLO `if`](https://openxla.org/stablehlo/spec#if).
-//!
-//! A condition lowers only from the [`Type`] operation family, which stores its two branch regions. The
-//! homogeneous [`ArrayType`] payload carries no regions and is rejected. The predicate selects between two
-//! `stablehlo.if` regions that take no arguments and capture the lowered branch inputs implicitly. Each branch input is
-//! converted from its actual type to the shared declared type of its branch input, and an entry guard checks the input
-//! relationships that the actual input types leave unproven before either branch runs. Every ordered effect class that
-//! either branch uses is threaded through both branches as one trailing token output, so both branches return the same
-//! output types, and both branches normalize their outputs to the refined output types of the condition. Outputs whose
-//! types place them over explicit mesh axes are constrained to that placement.
-
+use ryft_core::macros::check_count;
 use ryft_core::{ArrayType, ConditionOperation, Operation, ProgramError, TypedProgram};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::effects::EffectClassesExtension;
+use crate::lowering::types::lower_to_dynamic_shape;
 use crate::operations::control_flow::{
-    ControlFlowRegionLoweringExtension, lower_explicit_sharding_constraints, lower_refined_region_input,
-    lower_region_guard, lowered_effect_classes, set_threaded_effect_tokens,
+    lower_control_flow_region, lower_explicit_sharding_constraints, lower_region_guard, lowered_effect_classes,
+    set_threaded_effect_tokens,
 };
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
-
-// TODO(eaplatanios): Review this module.
 
 impl LowerableOperation for ConditionOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -60,14 +49,16 @@ impl LowerableOperation for ConditionOperation<Type> {
         //      branch tokens are captured, so that the effects of either branch are ordered after the check.
         //   3. Each branch is lowered with the entry tokens of the threaded effect classes and normalizes its outputs
         //      to the condition's refined `output_types`, so both branches return identical output types.
-        //   4. The trailing token results of the `stablehlo.if` become the current tokens of the enclosing scope, and
-        //      each result whose type places it over an explicit mesh axis is constrained to that placement.
+        //   4. The trailing token results of the `stablehlo.if` become the current tokens of the enclosing scope,
+        //      and each result whose type places it over an explicit mesh axis is constrained to that placement.
         //
         // The program that attaches the condition validated its region and input counts, so a mismatch here is an
         // internal error, reported as the operation's own region contract and input count would report it.
         context.validate_pending_reductions_across_regions(self.name(), input_types, output_types)?;
         self.validate_region_count(context.regions().len())?;
+
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+
         // The tokens of the enclosing scope are advanced on a copy, which is written back once the conditional is
         // emitted, so that the branches can read the context while the tokens change.
         let regions = context.replace_regions(Vec::new());
@@ -75,12 +66,10 @@ impl LowerableOperation for ConditionOperation<Type> {
         let effect_tokens = &mut scope_effect_tokens;
         let (true_branch, false_branch) = (&regions[0], &regions[1]);
         let branch_input_types = true_branch.input_types();
-        let expected = branch_input_types.len() + 1;
-        for actual in [input_values.len(), input_types.len()] {
-            if actual != expected {
-                return Err(ProgramError::InvalidInputCount { expected, actual }.into());
-            }
-        }
+
+        check_count!("input", input_values, branch_input_types.len() + 1, ProgramError);
+        check_count!("input", input_types, branch_input_types.len() + 1, ProgramError);
+
         // Branch inputs only need to refine the branch input types, so each one is converted to the lowered type of its
         // branch input first.
         let branch_inputs = input_values[1..]
@@ -88,9 +77,10 @@ impl LowerableOperation for ConditionOperation<Type> {
             .zip(&input_types[1..])
             .zip(branch_input_types.iter())
             .map(|((value, input_type), branch_input_type)| {
-                lower_refined_region_input(*value, input_type, branch_input_type, &mut block, mlir_context, location)
+                lower_to_dynamic_shape(*value, input_type, branch_input_type, &mut block, mlir_context, location)
             })
             .collect::<Result<Vec<_>, _>>()?;
+
         // Both branches declare the same inputs, so guarding their shared entry before the conditional checks exactly
         // what eager entry validation checks for the selected branch. The guard runs before the branch tokens are
         // captured.
@@ -104,6 +94,7 @@ impl LowerableOperation for ConditionOperation<Type> {
             mlir_context,
             location,
         )?;
+
         // Each ordered class used by either branch is captured and returned independently. Both branches carry the
         // union so their result signatures agree, returning an entry token unchanged when that branch is pure for the
         // class.
@@ -113,10 +104,12 @@ impl LowerableOperation for ConditionOperation<Type> {
             let token = effect_tokens.get_or_create(effect, &mut block, location)?;
             entry_effect_tokens.set(effect, token);
         }
+
         // The declared branch outputs may differ (e.g., `f64[extent]` and `f64[3]`) while agreeing after input
         // refinement, so each branch normalizes its outputs to the condition's output types.
         let [true_branch_region, false_branch_region] = [true_branch, false_branch].map(|branch| {
-            branch.lower_control_flow_region(
+            lower_control_flow_region(
+                branch,
                 &*context,
                 &branch_inputs,
                 output_types,
@@ -124,18 +117,25 @@ impl LowerableOperation for ConditionOperation<Type> {
                 threaded_effects,
             )
         });
+
         let operation = block.append_operation(stable_hlo::r#if(
             input_values[0],
             true_branch_region?,
             false_branch_region?,
             location,
         )?)?;
+
         let output_count = output_types.len();
-        set_threaded_effect_tokens(effect_tokens, threaded_effects, |offset| {
-            operation.result(output_count + offset).unwrap().as_ref()
-        });
+        let outputs = (0..output_count)
+            .map(|index| Ok(operation.result(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let tokens = (output_count..operation.result_count())
+            .map(|index| Ok(operation.result(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        set_threaded_effect_tokens(effect_tokens, threaded_effects, |offset| tokens[offset]);
         *context.effect_tokens_mut() = scope_effect_tokens;
-        let outputs = (0..output_count).map(|index| operation.result(index).unwrap().as_ref()).collect();
+
         lower_explicit_sharding_constraints(context, outputs, output_types, &mut block, location)
     }
 }
@@ -146,14 +146,15 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, AddOperation, ArrayOperation, AssertOperation, BatchAxis, BatchedProgram, CompareOperation,
         ComparisonDirection, CompositeTransposeOperation, Condition, DataType, Dimension, DimensionBounds,
         DimensionSizeOperation, DimensionType, DimensionVariable, DynamicBroadcastOperation, Error as CoreError,
         GuardOperation, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, OneOperation, Placeholder,
         PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, ReduceOperation, ReductionKind, ScanOperation,
-        Shape, Sharding, ShardingDimension, SubOperation, TransposedProgramCotangent, WhileOperation, ZeroOperation,
-        batch,
+        Shape, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, SubOperation,
+        TransposedProgramCotangent, WhileOperation, ZeroOperation, batch,
     };
     use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
@@ -174,31 +175,31 @@ mod tests {
 
     use super::*;
 
-    /// Compiles the StableHLO `module`, whose function returns no outputs, executes it once on `client` with one
-    /// scalar input per entry of `inputs`, given as its native-endian bytes and buffer type, and returns the lines that
-    /// its prints emit.
+    /// Compiles the StableHLO `module`, whose function returns no outputs, executes it once on `client` with one scalar
+    /// input per entry of `inputs`, given as its native-endian bytes and buffer type, and returns the lines that its
+    /// prints emit.
     fn execute_module_without_outputs(
         client: &'static ryft_pjrt::Client<'static>,
         module: &str,
         inputs: &[(&[u8], BufferType)],
-    ) -> Vec<String> {
-        ensure_print_handler_registered(client).unwrap();
-        let executable = client
-            .compile(
-                &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
-                &test_compilation_options(client, None),
-            )
-            .unwrap();
-        let device = executable.addressable_devices().unwrap().remove(0);
+    ) -> Result<Vec<String>, Error> {
+        ensure_print_handler_registered(client)?;
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
+            &test_compilation_options(client, None),
+        )?;
+        let device = executable.addressable_devices()?.remove(0);
         let inputs = inputs
             .iter()
-            .map(|(bytes, buffer_type)| ExecutionInput {
-                buffer: Arc::new(client.buffer(*bytes, *buffer_type, [], None, device.clone(), None).unwrap()),
-                donatable: false,
+            .map(|(bytes, buffer_type)| {
+                Ok(ExecutionInput {
+                    buffer: Arc::new(client.buffer(*bytes, *buffer_type, [], None, device.clone(), None)?),
+                    donatable: false,
+                })
             })
-            .collect::<Vec<_>>();
-        let (outputs, lines) = with_captured_prints(|| {
-            executable
+            .collect::<Result<Vec<_>, Error>>()?;
+        let (outputs, lines) = with_captured_prints(|| -> Result<_, Error> {
+            Ok(executable
                 .execute(
                     vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                     Vec::new(),
@@ -208,18 +209,17 @@ mod tests {
                     None,
                     None,
                     &[],
-                )
-                .unwrap()
-                .block_until_ready()
-                .unwrap()
+                )?
+                .block_until_ready()?)
         });
+        let outputs = outputs?;
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].outputs.len(), 0);
-        lines
+        Ok(lines)
     }
 
     #[test]
-    fn test_condition_operation_lower() {
+    fn test_condition_operation_lower() -> Result<(), Error> {
         let predicate_type = ArrayType::scalar(DataType::Boolean);
         let input_type = ArrayType::scalar(DataType::F32);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -227,19 +227,18 @@ mod tests {
         let false_region = builder.import_program(unproject_plain_program(identity_branch(input_type.clone())));
         let predicate = builder.add_input(predicate_type.clone().into());
         let input = builder.add_input(input_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -256,15 +255,64 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_threads_the_io_dependency_of_a_guard_out_of_its_branches() {
+    fn test_condition_operation_lower_rejects_malformed_instructions() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block = context.block_with_no_arguments();
+        let branch = unproject_plain_program(identity_branch(ArrayType::scalar(DataType::F32)));
+
+        // The plain array family cannot carry branch regions, so conditions lower only from the array IR family.
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![branch.clone(); 2]);
+        let expected_message = concat!(
+            "higher-order operation `condition` must be stored directly ",
+            "in the enclosing backend operation family",
+        );
+        assert!(matches!(
+            ConditionOperation::<ArrayType>::new().lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::UnsupportedOperation { message })
+                    if *message == expected_message,
+            ),
+        ));
+
+        // An array IR condition needs exactly one region per branch.
+        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
+            .with_regions(vec![branch.clone()]);
+        assert!(matches!(
+            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::MalformedProgram(message))
+                    if *message == "operation `condition` declares 2 region slots but 1 regions were attached",
+            ),
+        ));
+
+        // It also needs the predicate followed by one input per branch input.
+        let mut lowering_context =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(vec![branch; 2]);
+        assert!(matches!(
+            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_threads_the_io_dependency_of_a_guard_out_of_its_branches() -> Result<(), Error> {
         // Each branch's only effect is an entry guard, which joins its assertion token into the ordered I/O chain so
         // that later I/O follows the check. The conditional must thread that chain out of its branches, so the print
         // after it consumes an I/O token that the conditional returns.
-        let declared_dimension = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
-        let input_dimension = DimensionType::new("m", DimensionBounds::positive(Some(8)).unwrap());
+        let declared_dimension = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
+        let input_dimension = DimensionType::new("m", DimensionBounds::positive(Some(8))?);
         let array_type = ArrayType::new_static(DataType::F64, [2]);
         let branch = || {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -274,45 +322,40 @@ mod tests {
                 declared_dimension.clone().into(),
                 ArrayType::new(DataType::F64, Shape::new(vec![declared_dimension.simplified_dimension()])).into(),
             ];
-            builder
-                .add_instruction(GuardOperation::new("branch", declared), Vec::new(), vec![dimension, array], None)
-                .unwrap();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![array], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.add_instruction(
+                GuardOperation::new("branch", declared),
+                Vec::new(),
+                vec![dimension, array],
+                None,
+            )?;
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![array], vec![Placeholder; 2], vec![Placeholder])
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch().entry_region_ref());
-        let false_region = builder.import_region(branch().entry_region_ref());
+        let true_region = builder.import_region(branch()?.entry_region_ref());
+        let false_region = builder.import_region(branch()?.entry_region_ref());
         let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
         let dimension = builder.add_input(input_dimension.clone().into());
         let array = builder.add_input(array_type.clone().into());
-        let selected = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, dimension, array],
-                None,
-            )
-            .unwrap()[0];
-        let printed = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![selected], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_types(&[
-                        ArrayType::scalar(DataType::Boolean),
-                        ArrayType::scalar(DataType::I64),
-                        array_type.clone(),
-                    ])
-                    .with_output_types(&[array_type]),
-            )
-            .unwrap();
+        let selected = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, dimension, array],
+            None,
+        )?[0];
+        let printed =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![selected], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&[
+                    ArrayType::scalar(DataType::Boolean),
+                    ArrayType::scalar(DataType::I64),
+                    array_type.clone(),
+                ])
+                .with_output_types(&[array_type]),
+        )?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -341,16 +384,18 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_threads_the_io_dependency_of_guards_that_lowering_synthesizes() {
+    fn test_condition_operation_lower_threads_the_io_dependency_of_guards_that_lowering_synthesizes()
+    -> Result<(), Error> {
         // The outer branches are pure in the source program, but each contains an inner conditional whose mixed entry
         // (i.e., a symbolic `dimension<m>` and an exact `f64[2]` entering `[dimension<n>, f64[n]]`) gains an entry
         // guard during lowering. The outer conditional must thread that guard's I/O dependency out of its branches too,
         // so the print after it consumes an I/O token that the outer conditional returns.
-        let declared_dimension = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
-        let input_dimension = DimensionType::new("m", DimensionBounds::positive(Some(8)).unwrap());
+        let declared_dimension = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
+        let input_dimension = DimensionType::new("m", DimensionBounds::positive(Some(8))?);
         let array_type = ArrayType::new_static(DataType::F64, [2]);
         let inner_branch = || {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
@@ -358,62 +403,50 @@ mod tests {
             let array = builder.add_input(
                 ArrayType::new(DataType::F64, Shape::new(vec![declared_dimension.simplified_dimension()])).into(),
             );
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![array], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![array], vec![Placeholder; 2], vec![Placeholder])
         };
         let outer_branch = || {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let true_region = builder.import_region(inner_branch().entry_region_ref());
-            let false_region = builder.import_region(inner_branch().entry_region_ref());
+            let true_region = builder.import_region(inner_branch()?.entry_region_ref());
+            let false_region = builder.import_region(inner_branch()?.entry_region_ref());
             let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
             let dimension = builder.add_input(input_dimension.clone().into());
             let array = builder.add_input(array_type.clone().into());
-            let selected = builder
-                .add_instruction(
-                    Operation::Condition(ConditionOperation::new()),
-                    vec![true_region, false_region],
-                    vec![predicate, dimension, array],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![selected], vec![Placeholder; 3], vec![Placeholder])
-                .unwrap()
+            let selected = builder.add_instruction(
+                Operation::Condition(ConditionOperation::new()),
+                vec![true_region, false_region],
+                vec![predicate, dimension, array],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![selected], vec![Placeholder; 3], vec![Placeholder])
         };
-        assert!(outer_branch().effects().classes().is_empty());
+        assert!(outer_branch()?.effects().classes().is_empty());
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(outer_branch().entry_region_ref());
-        let false_region = builder.import_region(outer_branch().entry_region_ref());
+        let true_region = builder.import_region(outer_branch()?.entry_region_ref());
+        let false_region = builder.import_region(outer_branch()?.entry_region_ref());
         let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
         let dimension = builder.add_input(input_dimension.clone().into());
         let array = builder.add_input(array_type.clone().into());
-        let selected = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, predicate, dimension, array],
-                None,
-            )
-            .unwrap()[0];
-        let printed = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![selected], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])
-            .unwrap();
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .with_input_types(&[
-                        ArrayType::scalar(DataType::Boolean),
-                        ArrayType::scalar(DataType::I64),
-                        array_type.clone(),
-                    ])
-                    .with_output_types(&[array_type]),
-            )
-            .unwrap();
+        let selected = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, predicate, dimension, array],
+            None,
+        )?[0];
+        let printed =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![selected], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&[
+                    ArrayType::scalar(DataType::Boolean),
+                    ArrayType::scalar(DataType::I64),
+                    array_type.clone(),
+                ])
+                .with_output_types(&[array_type]),
+        )?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -470,10 +503,11 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_keeps_constant_predicates() {
+    fn test_condition_operation_lower_keeps_constant_predicates() -> Result<(), Error> {
         // A condition whose predicate input is fed by a staged constant still lowers to `stablehlo.if`. Folding the
         // constant predicate away is the backend's job (i.e., StableHLO canonicalization and XLA's conditional
         // simplification), not ryft's.
@@ -483,20 +517,16 @@ mod tests {
         let true_region = builder.import_program(unproject_plain_program(neg_branch(input_type.clone())));
         let false_region = builder.import_program(unproject_plain_program(identity_branch(input_type.clone())));
         let input = builder.add_input(input_type.clone().into());
-        let predicate =
-            builder.add_instruction(OneOperation::new(predicate_type), Vec::new(), vec![], None).unwrap()[0];
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let predicate = builder.add_instruction(OneOperation::new(predicate_type), Vec::new(), vec![], None)?[0];
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -515,11 +545,14 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_forwards_dimension_extents() {
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+    fn test_condition_operation_lower_forwards_dimension_extents() -> Result<(), Error> {
+        // Both branches take the runtime extent of a bounded dynamic vector as a first-class dimension input and
+        // broadcast a scalar to it, so the extent reaches each branch as an implicitly captured `i64` value.
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
         let extent_type = DimensionType::from(extent.clone());
         let dynamic_vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
         let scalar_type = ArrayType::scalar(DataType::F32);
@@ -530,53 +563,47 @@ mod tests {
             let branch_extent = builder.add_input(extent_type.clone().into());
             let scalar = builder.add_input(scalar_type.clone().into());
             let scalar = if negate {
-                builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None).unwrap()[0]
+                builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None)?[0]
             } else {
                 scalar
             };
-            let output = builder
-                .add_instruction(
-                    DynamicBroadcastOperation::new(Vec::new()),
-                    Vec::new(),
-                    vec![scalar, branch_extent],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap()
+            let output = builder.add_instruction(
+                DynamicBroadcastOperation::new(Vec::new()),
+                Vec::new(),
+                vec![scalar, branch_extent],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder],
+            )
         };
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(false).entry_region_ref());
-        let false_region = builder.import_region(branch(true).entry_region_ref());
+        let true_region = builder.import_region(branch(false)?.entry_region_ref());
+        let false_region = builder.import_region(branch(true)?.entry_region_ref());
         let vector = builder.add_input(dynamic_vector_type.clone().into());
         let predicate = builder.add_input(predicate_type.clone().into());
         let scalar = builder.add_input(scalar_type.clone().into());
-        let extent = builder
-            .add_instruction(
-                DimensionSizeOperation::new(&dynamic_vector_type, 0).unwrap(),
-                Vec::new(),
-                vec![vector],
-                None,
-            )
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, extent, scalar],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![output],
-                vec![Placeholder, Placeholder, Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let extent = builder.add_instruction(
+            DimensionSizeOperation::new(&dynamic_vector_type, 0)?,
+            Vec::new(),
+            vec![vector],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, extent, scalar],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -605,10 +632,11 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_returns_branch_effect_tokens() {
+    fn test_condition_operation_lower_returns_branch_effect_tokens() -> Result<(), Error> {
         // A print inside one condition branch makes the lowered `stablehlo.if` return the branch's final effect
         // token as one extra trailing result. Both branches capture the entry token implicitly, the effectful branch
         // returns its print custom call's token, and the pure branch returns the entry token unchanged.
@@ -616,31 +644,33 @@ mod tests {
         let input_type = ArrayType::scalar(DataType::F64);
         let mut true_builder = ProgramBuilder::<Constant, Operation>::new();
         let true_input = true_builder.add_input(input_type.clone().into());
-        let printed = true_builder
-            .add_instruction(PrintOperation::<ArrayType>::new("taken"), Vec::new(), vec![true_input], None)
-            .unwrap()[0];
-        let negated = true_builder.add_instruction(NegOperation::new(), Vec::new(), vec![printed], None).unwrap()[0];
-        let true_branch = true_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![negated], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let printed = true_builder.add_instruction(
+            PrintOperation::<ArrayType>::new("taken"),
+            Vec::new(),
+            vec![true_input],
+            None,
+        )?[0];
+        let negated = true_builder.add_instruction(NegOperation::new(), Vec::new(), vec![printed], None)?[0];
+        let true_branch =
+            true_builder.build::<Vec<Constant>, Vec<Constant>>(vec![negated], vec![Placeholder], vec![Placeholder])?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
         let false_region = builder.import_program(unproject_plain_program(identity_branch(input_type.clone())));
         let predicate = builder.add_input(predicate_type.clone().into());
         let input = builder.add_input(input_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -660,65 +690,57 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_threads_the_union_of_branch_effect_classes() {
+    fn test_condition_operation_lower_threads_the_union_of_branch_effect_classes() -> Result<(), Error> {
         // Each branch uses a different ordered class. StableHLO requires identical branch result signatures, so both
         // branches return the union's two tokens while forwarding the untouched entry token for the unused class.
         let scalar_type = ArrayType::scalar(DataType::I64);
         let true_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone().into());
-            let predicate = builder
-                .add_instruction(
-                    Operation::Array(ArrayOperation::Compare(CompareOperation::<ArrayType>::new(
-                        ComparisonDirection::Equal,
-                    ))),
-                    Vec::new(),
-                    vec![input, input],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .add_instruction(
-                    AssertOperation::<Type>::new("scalar must equal itself").with_labels(vec!["scalar".to_owned()]),
-                    Vec::new(),
-                    vec![predicate, input],
-                    None,
-                )
-                .unwrap();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let predicate = builder.add_instruction(
+                Operation::Array(ArrayOperation::Compare(CompareOperation::<ArrayType>::new(
+                    ComparisonDirection::Equal,
+                ))),
+                Vec::new(),
+                vec![input, input],
+                None,
+            )?[0];
+            builder.add_instruction(
+                AssertOperation::<Type>::new("scalar must equal itself").with_labels(vec!["scalar".to_owned()]),
+                Vec::new(),
+                vec![predicate, input],
+                None,
+            )?;
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?
         };
         let false_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone().into());
-            let output = builder
-                .add_instruction(PrintOperation::<ArrayType>::new("false"), Vec::new(), vec![input], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let output =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("false"), Vec::new(), vec![input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
         let false_region = builder.import_region(false_branch.entry_region_ref());
         let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
         let input = builder.add_input(scalar_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -740,59 +762,50 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_transposed_without_cotangent_outputs_runs_backward_effects() {
+    fn test_condition_operation_lower_execution_transposed_without_cotangent_outputs_runs_backward_effects()
+    -> Result<(), Error> {
         let scalar_type = ArrayType::scalar(DataType::F64);
         let predicate_type = ArrayType::scalar(DataType::Boolean);
         let branch = |label| {
             let mut backward = ProgramBuilder::<Constant, Operation>::new();
             let seed = backward.add_input(scalar_type.clone().into());
-            backward
-                .add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![seed], None)
-                .unwrap();
-            let zero =
-                backward.add_instruction(ZeroOperation::new(scalar_type.clone()), Vec::new(), vec![], None).unwrap()[0];
-            let backward = backward
-                .build::<Vec<Constant>, Vec<Constant>>(vec![zero], vec![Placeholder], vec![Placeholder])
-                .unwrap();
+            backward.add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![seed], None)?;
+            let zero = backward.add_instruction(ZeroOperation::new(scalar_type.clone()), Vec::new(), vec![], None)?[0];
+            let backward =
+                backward.build::<Vec<Constant>, Vec<Constant>>(vec![zero], vec![Placeholder], vec![Placeholder])?;
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let backward = builder.import_region(backward.entry_region_ref());
             let input = builder.add_input(scalar_type.clone().into());
-            let output = builder
-                .add_instruction(
-                    CompositeTransposeOperation::<Constant, Operation>::from_backward_region(
-                        0,
-                        vec![scalar_type.clone().into()],
-                        vec![scalar_type.clone().into()],
-                    ),
-                    vec![backward],
-                    vec![input],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let output = builder.add_instruction(
+                CompositeTransposeOperation::<Constant, Operation>::from_backward_region(
+                    0,
+                    vec![scalar_type.clone().into()],
+                    vec![scalar_type.clone().into()],
+                ),
+                vec![backward],
+                vec![input],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_branch = builder.import_region(branch("true backward").entry_region_ref());
-        let false_branch = builder.import_region(branch("false backward").entry_region_ref());
+        let true_branch = builder.import_region(branch("true backward")?.entry_region_ref());
+        let false_branch = builder.import_region(branch("false backward")?.entry_region_ref());
         let predicate = builder.add_input(predicate_type.clone().into());
         let input = builder.add_input(scalar_type.clone().into());
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_branch, false_branch],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let transposed = program.entry_region_ref().transpose(&[1], &[], &[]).unwrap();
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_branch, false_branch],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let transposed = program.entry_region_ref().transpose(&[1], &[], &[])?;
         assert_eq!(transposed.cotangents(), &[TransposedProgramCotangent::Zero]);
         let program = transposed.into_program();
         assert_eq!(
@@ -815,7 +828,7 @@ mod tests {
                 ]
                 in ()"#},
         );
-        let module = program.as_ref().to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = program.as_ref().to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -841,44 +854,39 @@ mod tests {
                     client,
                     &module,
                     &[(&7f64.to_ne_bytes(), BufferType::F64), (&[u8::from(predicate)], BufferType::Predicate)],
-                ),
+                )?,
                 vec![expected],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_without_outputs_executes_selected_effects_in_order_on_cpu() {
+    fn test_condition_operation_lower_execution_without_outputs_keeps_selected_effects_in_order() -> Result<(), Error> {
         // An empty data flow boundary must retain the selected branch's effects and sequence later effects after it.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let branch = |label| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone().into());
-            builder
-                .add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![input], None)
-                .unwrap();
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap()
+            builder.add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![input], None)?;
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![])
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_branch = builder.import_region(branch("true").entry_region_ref());
-        let false_branch = builder.import_region(branch("false").entry_region_ref());
+        let true_branch = builder.import_region(branch("true")?.entry_region_ref());
+        let false_branch = builder.import_region(branch("false")?.entry_region_ref());
         let predicate_type = ArrayType::scalar(DataType::Boolean);
         let predicate = builder.add_input(predicate_type.clone().into());
         let input = builder.add_input(scalar_type.clone().into());
-        let outputs = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_branch, false_branch],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap();
+        let outputs = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_branch, false_branch],
+            vec![predicate, input],
+            None,
+        )?;
         assert_eq!(outputs.len(), 0);
-        builder
-            .add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![input], None)
-            .unwrap();
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder; 2], vec![]).unwrap();
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        builder.add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![input], None)?;
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder; 2], vec![])?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -905,14 +913,16 @@ mod tests {
                     client,
                     &module,
                     &[(&[u8::from(predicate)], BufferType::Predicate), (&7f64.to_ne_bytes(), BufferType::F64)],
-                ),
+                )?,
                 vec![expected, "after: 7.0"],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_converts_a_refined_static_branch_input_to_its_bounded_branch_input_type() {
+    fn test_condition_operation_lower_converts_a_refined_static_branch_input_to_its_bounded_branch_input_type()
+    -> Result<(), Error> {
         // A branch input only needs to refine its branch input type, so a static `f64[3]` input feeds a branch input
         // with the bounded dynamic type `f64[rows]`. The output takes the static extent that the inputs establish for
         // `rows`, so the bounded branch output is sliced back to `f64[3]`. The taken branch computes `a + b`.
@@ -923,33 +933,26 @@ mod tests {
             let first = builder.add_input(branch_input_type.clone().into());
             let second = builder.add_input(branch_input_type.clone().into());
             let output = if add {
-                builder
-                    .add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)
-                    .unwrap()[0]
+                builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), vec![first, second], None)?[0]
             } else {
                 first
             };
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_branch = builder.import_region(branch(true).entry_region_ref());
-        let false_branch = builder.import_region(branch(false).entry_region_ref());
+        let true_branch = builder.import_region(branch(true)?.entry_region_ref());
+        let false_branch = builder.import_region(branch(false)?.entry_region_ref());
         let predicate = builder.add_constant(Constant::Boolean(true));
         let dynamic_input = builder.add_input(branch_input_type.clone().into());
         let static_input = builder.add_input(static_type.into());
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_branch, false_branch],
-                vec![predicate, dynamic_input, static_input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_branch, false_branch],
+            vec![predicate, dynamic_input, static_input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(program.output_types(), vec![Type::Array(ArrayType::new_static(DataType::F64, [3]))]);
         assert_eq!(
             execute_mixed_program(
@@ -960,34 +963,30 @@ mod tests {
                     MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3]),
                 ],
                 &[3],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Array(vec![11.0, 22.0, 33.0], vec![3])],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_normalizes_retained_branch_signatures_before_lowering_on_cpu() {
-        let extent_type = DimensionType::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+    fn test_condition_operation_lower_execution_normalizes_retained_branch_signatures() -> Result<(), Error> {
+        let extent_type = DimensionType::new("extent", DimensionBounds::positive(Some(8))?);
         let dynamic_type = ArrayType::new(DataType::F64, Shape::new(vec![extent_type.dimension().clone()]));
         let static_type = ArrayType::new_static(DataType::F64, [3]);
         let client = execution_client();
-        ensure_assertion_handler_registered(client).unwrap();
+        ensure_assertion_handler_registered(client)?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         builder.add_input(extent_type.clone().into());
         let input = builder.add_input(dynamic_type.clone().into());
-        let true_branch = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let true_branch =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder; 2], vec![Placeholder])?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         builder.add_input(extent_type.clone().into());
         builder.add_input(dynamic_type.into());
-        let output = builder
-            .add_instruction(ZeroOperation::new(static_type.clone()), Vec::new(), Vec::new(), None)
-            .unwrap()[0];
-        let false_branch = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(ZeroOperation::new(static_type.clone()), Vec::new(), Vec::new(), None)?[0];
+        let false_branch =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         for predicate_value in [false, true] {
             // The broad first-class dimension and static array share an extent relationship that structural
             // specialization cannot replace. Direct construction retains both declared branch programs, whose declared
@@ -1000,12 +999,10 @@ mod tests {
             let predicate = builder.add_constant(Constant::Boolean(predicate_value));
             let extent = builder.add_input(extent_type.clone().into());
             let input = builder.add_input(static_type.clone().into());
-            let output = builder
-                .add_instruction(ConditionOperation::new(), regions, vec![predicate, extent, input], None)
-                .unwrap()[0];
-            let program = builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap();
+            let output =
+                builder.add_instruction(ConditionOperation::new(), regions, vec![predicate, extent, input], None)?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
             assert_eq!(program.output_types(), vec![Type::Array(static_type.clone())]);
             let expected = if predicate_value { vec![1.0, 2.0, 3.0] } else { vec![0.0; 3] };
             assert_eq!(
@@ -1014,8 +1011,7 @@ mod tests {
                     &program,
                     &[MixedValue::Dimension(3), MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![MixedValue::Array(expected, vec![3])],
             );
 
@@ -1035,61 +1031,15 @@ mod tests {
                 "{error}",
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_rejects_malformed_instructions() {
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let block = context.block_with_no_arguments();
-        let branch = unproject_plain_program(identity_branch(ArrayType::scalar(DataType::F32)));
-
-        // The plain array family cannot carry branch regions, so conditions lower only from the array IR family.
-        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
-            .with_regions(vec![branch.clone(); 2]);
-        let expected_message = concat!(
-            "higher-order operation `condition` must be stored directly ",
-            "in the enclosing backend operation family",
-        );
-        assert!(matches!(
-            ConditionOperation::<ArrayType>::new().lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::UnsupportedOperation { message })
-                    if *message == expected_message,
-            ),
-        ));
-
-        // An array IR condition needs exactly one region per branch.
-        let mut lowering_context = LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location)
-            .with_regions(vec![branch.clone()]);
-        assert!(matches!(
-            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::MalformedProgram(message))
-                    if *message == "operation `condition` declares 2 region slots but 1 regions were attached",
-            ),
-        ));
-
-        // It also needs the predicate followed by one input per branch input.
-        let mut lowering_context =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location).with_regions(vec![branch; 2]);
-        assert!(matches!(
-            ConditionOperation::<Type>::new().lower(&mut lowering_context, &[], &[], &[]),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),
-            ),
-        ));
-    }
-
-    #[test]
-    fn test_condition_operation_lower_execution_bounded_dynamic_and_zero_space_outputs() {
+    fn test_condition_operation_lower_execution_bounded_dynamic_and_zero_space_outputs() -> Result<(), Error> {
         // Both branches return a bounded dynamic `f64[extent]` and an empty `f64[0]`. The dynamic output keeps its
         // runtime extent at every extent that its bound admits, including zero and the largest one, and the empty
         // output stays empty whichever branch runs.
-        let extent_type = DimensionType::new("extent", DimensionBounds::non_negative(Some(9)).unwrap());
+        let extent_type = DimensionType::new("extent", DimensionBounds::non_negative(Some(9))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let empty_type = ArrayType::new_static(DataType::F64, [0]);
         let branch = |negate: bool| {
@@ -1097,43 +1047,44 @@ mod tests {
             let extent = builder.add_input(extent_type.clone().into());
             let scalar = builder.add_input(scalar_type.clone().into());
             let (scalar, empty) = if negate {
-                let scalar = builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None).unwrap()[0];
-                let empty = builder
-                    .add_instruction(ZeroOperation::new(empty_type.clone()), Vec::new(), Vec::new(), None)
-                    .unwrap()[0];
+                let scalar = builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None)?[0];
+                let empty =
+                    builder.add_instruction(ZeroOperation::new(empty_type.clone()), Vec::new(), Vec::new(), None)?[0];
                 (scalar, empty)
             } else {
-                let empty = builder
-                    .add_instruction(OneOperation::new(empty_type.clone()), Vec::new(), Vec::new(), None)
-                    .unwrap()[0];
+                let empty =
+                    builder.add_instruction(OneOperation::new(empty_type.clone()), Vec::new(), Vec::new(), None)?[0];
                 (scalar, empty)
             };
-            let vector = builder
-                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, extent], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![vector, empty], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let vector = builder.add_instruction(
+                DynamicBroadcastOperation::new(Vec::new()),
+                Vec::new(),
+                vec![scalar, extent],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![vector, empty],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(false).entry_region_ref());
-        let false_region = builder.import_region(branch(true).entry_region_ref());
+        let true_region = builder.import_region(branch(false)?.entry_region_ref());
+        let false_region = builder.import_region(branch(true)?.entry_region_ref());
         let selector = builder.add_input(scalar_type.clone().into());
         let extent = builder.add_input(extent_type.into());
         let scalar = builder.add_input(scalar_type.into());
-        let predicate = positive(&mut builder, selector);
+        let predicate = positive(&mut builder, selector)?;
         let outputs = builder
             .add_instruction(
                 Operation::Condition(ConditionOperation::new()),
                 vec![true_region, false_region],
                 vec![predicate, extent, scalar],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -1158,7 +1109,7 @@ mod tests {
                 in (%5, %6)"#},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<i64>, %arg2: tensor<f64>) -> (tensor<?xf64, #stablehlo.bounds<8>>, tensor<0xf64>, tensor<i64>) {
@@ -1200,8 +1151,7 @@ mod tests {
                             MixedValue::Array(vec![7.0], vec![]),
                         ],
                         &[],
-                    )
-                    .unwrap(),
+                    )?,
                     vec![
                         MixedValue::Array(vec![value; extent as usize], vec![extent as u64]),
                         MixedValue::Array(Vec::new(), vec![0]),
@@ -1210,49 +1160,53 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_returns_equal_bounded_dynamic_outputs() {
+    fn test_condition_operation_lower_execution_returns_equal_bounded_dynamic_outputs() -> Result<(), Error> {
         // Each branch returns one bounded dynamic value twice, and the program returns both condition outputs. Each
         // output must keep its own runtime extent at the executable boundary.
-        let extent_type = DimensionType::new("extent", DimensionBounds::non_negative(Some(9)).unwrap());
+        let extent_type = DimensionType::new("extent", DimensionBounds::non_negative(Some(9))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let branch = |negate: bool| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let extent = builder.add_input(extent_type.clone().into());
             let scalar = builder.add_input(scalar_type.clone().into());
             let scalar = if negate {
-                builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None).unwrap()[0]
+                builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None)?[0]
             } else {
                 scalar
             };
-            let vector = builder
-                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, extent], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![vector, vector], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let vector = builder.add_instruction(
+                DynamicBroadcastOperation::new(Vec::new()),
+                Vec::new(),
+                vec![scalar, extent],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![vector, vector],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(false).entry_region_ref());
-        let false_region = builder.import_region(branch(true).entry_region_ref());
+        let true_region = builder.import_region(branch(false)?.entry_region_ref());
+        let false_region = builder.import_region(branch(true)?.entry_region_ref());
         let selector = builder.add_input(scalar_type.clone().into());
         let extent = builder.add_input(extent_type.into());
         let scalar = builder.add_input(scalar_type.into());
-        let predicate = positive(&mut builder, selector);
+        let predicate = positive(&mut builder, selector)?;
         let outputs = builder
             .add_instruction(
                 Operation::Condition(ConditionOperation::new()),
                 vec![true_region, false_region],
                 vec![predicate, extent, scalar],
                 None,
-            )
-            .unwrap()
+            )?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -1275,7 +1229,7 @@ mod tests {
                 in (%5, %6)"#},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<i64>, %arg2: tensor<f64>) -> (tensor<?xf64, #stablehlo.bounds<8>>, tensor<?xf64, #stablehlo.bounds<8>>, tensor<i64>, tensor<i64>) {
@@ -1315,8 +1269,7 @@ mod tests {
                         MixedValue::Array(vec![7.0], vec![]),
                     ],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![
                     MixedValue::Array(vec![value; extent as usize], vec![extent as u64]),
                     MixedValue::Array(vec![value; extent as usize], vec![extent as u64]),
@@ -1325,52 +1278,44 @@ mod tests {
                 ],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_skips_assertions_of_the_untaken_branch() {
+    fn test_condition_operation_lower_execution_skips_assertions_of_the_untaken_branch() -> Result<(), Error> {
         // The `false` branch asserts that the selector is positive, which fails exactly when that branch is selected.
         // The assertion must not run when the `true` branch is selected.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let true_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let selector = builder.add_input(scalar_type.clone().into());
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![selector], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![selector], vec![Placeholder], vec![Placeholder])?
         };
         let false_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let selector = builder.add_input(scalar_type.clone().into());
-            let predicate = positive(&mut builder, selector);
-            builder
-                .add_instruction(
-                    AssertOperation::<Type>::new("selector must be positive").with_labels(vec!["selector".to_owned()]),
-                    Vec::new(),
-                    vec![predicate, selector],
-                    None,
-                )
-                .unwrap();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![selector], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let predicate = positive(&mut builder, selector)?;
+            builder.add_instruction(
+                AssertOperation::<Type>::new("selector must be positive").with_labels(vec!["selector".to_owned()]),
+                Vec::new(),
+                vec![predicate, selector],
+                None,
+            )?;
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![selector], vec![Placeholder], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
         let false_region = builder.import_region(false_branch.entry_region_ref());
         let selector = builder.add_input(scalar_type.into());
-        let predicate = positive(&mut builder, selector);
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, selector],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let predicate = positive(&mut builder, selector)?;
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, selector],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -1393,7 +1338,7 @@ mod tests {
                 in (%3)"#},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
@@ -1416,7 +1361,7 @@ mod tests {
         );
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[]).unwrap(),
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[])?,
             vec![MixedValue::Array(vec![2.0], vec![])],
         );
         let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![-2.0], vec![])], &[])
@@ -1424,75 +1369,68 @@ mod tests {
             .to_string();
         // The runtime appends its own context to the assertion message.
         assert!(error.contains("assertion failed: selector must be positive; selector=-2"), "{error}");
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_nested_in_while() {
+    fn test_condition_operation_lower_execution_nested_in_while() -> Result<(), Error> {
         // A loop body selects one of two printing branches per iteration. The loop must thread the ordered I/O token
         // through the condition, so that the prints appear once per iteration and in iteration order.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let print_branch = |label| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let index = builder.add_input(scalar_type.clone().into());
-            let index = builder
-                .add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![index], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![index], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let index =
+                builder.add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![index], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![index], vec![Placeholder], vec![Placeholder])
         };
         let loop_condition = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let index = builder.add_input(scalar_type.clone().into());
             let limit = builder.add_input(scalar_type.clone().into());
-            let predicate = builder
-                .add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![index, limit], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            let predicate = builder.add_instruction(
+                compare(ComparisonDirection::LessThan),
+                Vec::new(),
+                vec![index, limit],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])?
         };
         let loop_body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let first_region = builder.import_region(print_branch("first").entry_region_ref());
-            let later_region = builder.import_region(print_branch("later").entry_region_ref());
+            let first_region = builder.import_region(print_branch("first")?.entry_region_ref());
+            let later_region = builder.import_region(print_branch("later")?.entry_region_ref());
             let index = builder.add_input(scalar_type.clone().into());
             let limit = builder.add_input(scalar_type.clone().into());
-            let one = builder
-                .add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)
-                .unwrap()[0];
-            let is_first = builder
-                .add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![index, one], None)
-                .unwrap()[0];
-            let index = builder
-                .add_instruction(
-                    Operation::Condition(ConditionOperation::new()),
-                    vec![first_region, later_region],
-                    vec![is_first, index],
-                    None,
-                )
-                .unwrap()[0];
-            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![next, limit], vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let one = builder.add_instruction(OneLikeOperation::<ArrayType>::new(), Vec::new(), vec![index], None)?[0];
+            let is_first =
+                builder.add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![index, one], None)?[0];
+            let index = builder.add_instruction(
+                Operation::Condition(ConditionOperation::new()),
+                vec![first_region, later_region],
+                vec![is_first, index],
+                None,
+            )?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![index, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![next, limit],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let condition_region = builder.import_region(loop_condition.entry_region_ref());
         let body_region = builder.import_region(loop_body.entry_region_ref());
         let index = builder.add_input(scalar_type.clone().into());
         let limit = builder.add_input(scalar_type.into());
-        let output = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new()),
-                vec![condition_region, body_region],
-                vec![index, limit],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(
+            Operation::While(WhileOperation::new()),
+            vec![condition_region, body_region],
+            vec![index, limit],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -1526,7 +1464,7 @@ mod tests {
                 in (%2)"#},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>) -> tensor<f64> {
@@ -1554,7 +1492,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let (outputs, lines) = with_captured_prints(|| {
             execute_mixed_program(
                 client,
@@ -1563,12 +1501,13 @@ mod tests {
                 &[],
             )
         });
-        assert_eq!(outputs.unwrap(), vec![MixedValue::Array(vec![3.0], vec![])],);
+        assert_eq!(outputs?, vec![MixedValue::Array(vec![3.0], vec![])]);
         assert_eq!(lines, vec!["first: 0.0", "later: 1.0", "later: 2.0"]);
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_nested_in_scan() {
+    fn test_condition_operation_lower_execution_nested_in_scan() -> Result<(), Error> {
         // A scan body adds positive items to its carry and subtracts the others, printing each item from the selected
         // branch. The scan must thread the ordered I/O token through the condition, so that the prints appear in item
         // order.
@@ -1577,49 +1516,44 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let item = builder
-                .add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![item], None)
-                .unwrap()[0];
+            let item =
+                builder.add_instruction(PrintOperation::<ArrayType>::new(label), Vec::new(), vec![item], None)?[0];
             let carry = if add {
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0]
+                builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None)?[0]
             } else {
-                builder.add_instruction(SubOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0]
+                builder.add_instruction(SubOperation::new(), Vec::new(), vec![carry, item], None)?[0]
             };
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![carry], vec![Placeholder; 2], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![carry], vec![Placeholder; 2], vec![Placeholder])
         };
         let body = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let true_region = builder.import_region(branch("positive", true).entry_region_ref());
-            let false_region = builder.import_region(branch("nonpositive", false).entry_region_ref());
+            let true_region = builder.import_region(branch("positive", true)?.entry_region_ref());
+            let false_region = builder.import_region(branch("nonpositive", false)?.entry_region_ref());
             builder.add_input(ArrayType::scalar(DataType::I64).into());
             let carry = builder.add_input(scalar_type.clone().into());
             let item = builder.add_input(scalar_type.clone().into());
-            let predicate = positive(&mut builder, item);
-            let carry = builder
-                .add_instruction(
-                    Operation::Condition(ConditionOperation::new()),
-                    vec![true_region, false_region],
-                    vec![predicate, carry, item],
-                    None,
-                )
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![carry, carry], vec![Placeholder; 3], vec![Placeholder; 2])
-                .unwrap()
+            let predicate = positive(&mut builder, item)?;
+            let carry = builder.add_instruction(
+                Operation::Condition(ConditionOperation::new()),
+                vec![true_region, false_region],
+                vec![predicate, carry, item],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![carry, carry],
+                vec![Placeholder; 3],
+                vec![Placeholder; 2],
+            )?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let body_region = builder.import_region(body.entry_region_ref());
         let initial = builder.add_input(scalar_type.into());
         let items = builder.add_input(ArrayType::new_static(DataType::F64, [3]).into());
         let outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![initial, items], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(ScanOperation::new(1, 3)), vec![body_region], vec![initial, items], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -1649,7 +1583,7 @@ mod tests {
                 in (%2, %3)"#},
         );
         assert_eq!(
-            lowered_mixed_module(&program),
+            lowered_mixed_module(&program)?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<3xf64>) -> (tensor<f64>, tensor<3xf64>) {
@@ -1688,7 +1622,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_registered(client)?;
         let (outputs, lines) = with_captured_prints(|| {
             execute_mixed_program(
                 client,
@@ -1698,45 +1632,41 @@ mod tests {
             )
         });
         assert_eq!(
-            outputs.unwrap(),
+            outputs?,
             vec![MixedValue::Array(vec![6.0], vec![]), MixedValue::Array(vec![1.0, 3.0, 6.0], vec![3])],
         );
         assert_eq!(lines, vec!["positive: 1.0", "nonpositive: -2.0", "positive: 3.0"]);
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_batched() {
+    fn test_condition_operation_lower_execution_batched() -> Result<(), Error> {
         // The condition negates its input when the selector is positive and doubles it otherwise.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let branch = |negate: bool| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone().into());
             let output = if negate {
-                builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0]
+                builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None)?[0]
             } else {
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0]
+                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0]
             };
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(true).entry_region_ref());
-        let false_region = builder.import_region(branch(false).entry_region_ref());
+        let true_region = builder.import_region(branch(true)?.entry_region_ref());
+        let false_region = builder.import_region(branch(false)?.entry_region_ref());
         let selector = builder.add_input(scalar_type.clone().into());
         let input = builder.add_input(scalar_type.into());
-        let predicate = positive(&mut builder, selector);
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let predicate = positive(&mut builder, selector)?;
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let client = execution_client();
         let batch_type = DimensionType::from(Dimension::Static(3));
 
@@ -1747,8 +1677,7 @@ mod tests {
                 ShardingDimension::replicated(),
                 &[BatchAxis::replicated(), BatchAxis::new(0)],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts();
         assert_eq!(output_axes, vec![BatchAxis::new(0)]);
         assert_eq!(
@@ -1782,8 +1711,7 @@ mod tests {
                         MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                     ],
                     &[],
-                )
-                .unwrap(),
+                )?,
                 vec![MixedValue::Dimension(3), MixedValue::Array(expected, vec![3])],
             );
         }
@@ -1796,8 +1724,7 @@ mod tests {
                 ShardingDimension::replicated(),
                 &[BatchAxis::new(0), BatchAxis::new(0)],
                 ProgramBatchingOutputAxesPolicy::Natural,
-            )
-            .unwrap()
+            )?
             .into_parts();
         assert_eq!(output_axes, vec![BatchAxis::new(0)]);
         assert_eq!(
@@ -1824,20 +1751,20 @@ mod tests {
                     MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                 ],
                 &[],
-            )
-            .unwrap(),
+            )?,
             vec![MixedValue::Dimension(3), MixedValue::Array(vec![-1.0, 4.0, -3.0], vec![3])],
         );
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_batched_under_eager_parent() {
+    fn test_condition_operation_lower_execution_batched_under_eager_parent() -> Result<(), Error> {
         // Batching over eager array IR values binds the batched condition through eager dispatch, which compiles it as
         // a standalone program whose outputs must all be arrays. Neither predicate kind may therefore return the batch
         // extent that array IR batching threads through the batched branches.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).build()?;
         let value = |data_type: DataType, dimensions: &[usize], bytes: &[u8]| {
             Value::Array(replicated_array(&session, &mesh, data_type, dimensions, bytes))
         };
@@ -1856,8 +1783,7 @@ mod tests {
             (BatchAxis::new(0), BatchAxis::new(0)),
             BatchAxis::new(0),
             None,
-        )
-        .unwrap();
+        )?;
         assert_eq!(read(outputs), (vec![3], vec![2.0, 4.0, 6.0]));
 
         // A replicated predicate selects the same branch for every batch item.
@@ -1868,62 +1794,64 @@ mod tests {
             (BatchAxis::replicated(), BatchAxis::new(0)),
             BatchAxis::new(0),
             None,
-        )
-        .unwrap();
+        )?;
         assert_eq!(read(outputs), (vec![3], vec![1.0, 4.0, 9.0]));
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_execution_differentiated() {
+    fn test_condition_operation_lower_execution_differentiated() -> Result<(), Error> {
         // The `true` branch broadcasts the sum of `x` back to the extent of `x`, so its tangent needs that extent as a
         // residual `dimension<n>`, while the `false` branch squares `x`, so its tangent needs `x` as a residual. Each
         // branch fills the residual slots of its peer with placeholders. The `false` branch captures the extent from
         // its known input `x`, and the `true` branch builds a zero of the extent of `x`.
-        let extent_type = DimensionType::new("n", DimensionBounds::non_negative(Some(5)).unwrap());
+        let extent_type = DimensionType::new("n", DimensionBounds::non_negative(Some(5))?);
         let scalar_type = ArrayType::scalar(DataType::F64);
         let vector_type = ArrayType::new(DataType::F64, Shape::new(vec![extent_type.dimension().clone()]));
         let true_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(vector_type.clone().into());
-            let sum = builder
-                .add_instruction(ReduceOperation::new(vec![0], ReductionKind::Sum), Vec::new(), vec![input], None)
-                .unwrap()[0];
-            let extent = builder
-                .add_instruction(DimensionSizeOperation::new(&vector_type, 0).unwrap(), Vec::new(), vec![input], None)
-                .unwrap()[0];
-            let output = builder
-                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![sum, extent], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let sum = builder.add_instruction(
+                ReduceOperation::new(vec![0], ReductionKind::Sum),
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let extent = builder.add_instruction(
+                DimensionSizeOperation::new(&vector_type, 0)?,
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let output = builder.add_instruction(
+                DynamicBroadcastOperation::new(Vec::new()),
+                Vec::new(),
+                vec![sum, extent],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
         };
         let false_branch = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(vector_type.clone().into());
-            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
         };
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_region(true_branch.entry_region_ref());
         let false_region = builder.import_region(false_branch.entry_region_ref());
         let selector = builder.add_input(scalar_type.clone().into());
         let input = builder.add_input(vector_type.clone().into());
-        let predicate = positive(&mut builder, selector);
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let linearization = program.linearize_with_respect_to(&[1]).unwrap();
+        let predicate = positive(&mut builder, selector)?;
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let linearization = program.linearize_with_respect_to(&[1])?;
         assert_eq!(
             linearization.primal().to_string(),
             indoc! {r#"
@@ -1951,7 +1879,7 @@ mod tests {
                     ]
                 in (%4, %3, %5, %6, %7)"#},
         );
-        let pullback = linearization.pullback().unwrap().into_program();
+        let pullback = linearization.pullback()?.into_program();
         assert_eq!(
             pullback.to_string(),
             indoc! {r#"
@@ -1990,17 +1918,15 @@ mod tests {
         let selector = builder.add_input(scalar_type.into());
         let input = builder.add_input(vector_type.clone().into());
         let cotangent = builder.add_input(vector_type.into());
-        let primal_outputs = builder.splice_program(linearization.primal(), &[selector, input]).unwrap();
+        let primal_outputs = builder.splice_program(linearization.primal(), &[selector, input])?;
         let mut pullback_inputs = vec![cotangent];
         pullback_inputs.extend_from_slice(&primal_outputs[1..]);
-        let gradient = builder.splice_program(&pullback, &pullback_inputs).unwrap();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![primal_outputs[0], gradient[0]],
-                vec![Placeholder; 3],
-                vec![Placeholder; 2],
-            )
-            .unwrap();
+        let gradient = builder.splice_program(&pullback, &pullback_inputs)?;
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![primal_outputs[0], gradient[0]],
+            vec![Placeholder; 3],
+            vec![Placeholder; 2],
+        )?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -2068,8 +1994,7 @@ mod tests {
                         MixedValue::Array(vec![1.0, 1.0, 1.0, 0.0], vec![4]),
                     ],
                     &[3, 3],
-                )
-                .unwrap(),
+                )?,
                 vec![
                     MixedValue::Array(expected_value, vec![3]),
                     MixedValue::Array(expected_gradient, vec![3]),
@@ -2078,35 +2003,32 @@ mod tests {
                 ],
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn test_condition_operation_lower_constrains_explicit_output_shardings() {
+    fn test_condition_operation_lower_constrains_explicit_output_shardings() -> Result<(), Error> {
         // The `true` branch negates a vector sharded over the explicit mesh axis `x`, and the `false` branch forwards
         // it. The result of the `stablehlo.if` is constrained to the placement that its type states.
-        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit);
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
         let selector_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let vector_sharding =
-            Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let selector_type = ArrayType::scalar(DataType::F32).with_sharding(selector_sharding.clone()).unwrap();
-        let vector_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(vector_sharding.clone()).unwrap();
+        let vector_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let selector_type = ArrayType::scalar(DataType::F32).with_sharding(selector_sharding.clone())?;
+        let vector_type = ArrayType::new_static(DataType::F32, [8]).with_sharding(vector_sharding.clone())?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let true_region = builder.import_program(unproject_plain_program(neg_branch(vector_type.clone())));
         let false_region = builder.import_program(unproject_plain_program(identity_branch(vector_type.clone())));
         let selector = builder.add_input(selector_type.clone().into());
         let input = builder.add_input(vector_type.clone().into());
-        let predicate = positive(&mut builder, selector);
-        let output = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let predicate = positive(&mut builder, selector)?;
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
             program.to_string(),
             indoc! {r#"
@@ -2126,18 +2048,16 @@ mod tests {
                     ]
                 in (%4)"#},
         );
-        let module = program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&vec![selector_type.clone(), vector_type.clone()])
-                    .with_output_types(&vec![vector_type.clone()])
-                    .without_boundary_shardings()
-                    .with_exact_input_shardings(vec![Some(selector_sharding), Some(vector_sharding.clone())])
-                    .with_exact_output_shardings(vec![Some(vector_sharding)]),
-            )
-            .unwrap();
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&vec![selector_type.clone(), vector_type.clone()])
+                .with_output_types(&vec![vector_type.clone()])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(selector_sharding), Some(vector_sharding.clone())])
+                .with_exact_output_shardings(vec![Some(vector_sharding)]),
+        )?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -2170,10 +2090,212 @@ mod tests {
                     &mesh,
                     &module,
                     &[(&selector_type, None, &[selector]), (&vector_type, None, &values)],
-                ),
+                )?,
                 expected,
                 "selector {selector}",
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_execution_prints_once_on_two_devices() -> Result<(), Error> {
+        // The `true` branch prints a vector sharded over two devices before negating it. Lowering moves the print into
+        // a computation that runs it on the first device only, so the selected branch prints its global value once and
+        // the untaken branch prints nothing.
+        let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
+        let selector_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let vector_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let selector_type = ArrayType::scalar(DataType::F32).with_sharding(selector_sharding.clone())?;
+        let vector_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(vector_sharding.clone())?;
+        let true_branch = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone().into());
+            let printed =
+                builder.add_instruction(PrintOperation::<ArrayType>::new("taken"), Vec::new(), vec![input], None)?[0];
+            let negated = builder.add_instruction(NegOperation::new(), Vec::new(), vec![printed], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![negated], vec![Placeholder], vec![Placeholder])?
+        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let true_region = builder.import_region(true_branch.entry_region_ref());
+        let false_region = builder.import_program(unproject_plain_program(identity_branch(vector_type.clone())));
+        let selector = builder.add_input(selector_type.clone().into());
+        let input = builder.add_input(vector_type.clone().into());
+        let predicate = positive(&mut builder, selector)?;
+        let output = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&vec![selector_type.clone(), vector_type.clone()])
+                .with_output_types(&vec![vector_type.clone()])
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(selector_sharding), Some(vector_sharding.clone())])
+                .with_exact_output_shardings(vec![Some(vector_sharding)]),
+        )?;
+        ensure_print_handler_registered(client)?;
+        let values = [1.0, 2.0, 3.0, 4.0];
+        for (selector, expected_outputs, expected_lines) in [
+            (1.0, vec![vec![vec![-1.0, -2.0]], vec![vec![-3.0, -4.0]]], vec!["taken: [1.0, 2.0, 3.0, 4.0]"]),
+            (-1.0, vec![vec![vec![1.0, 2.0]], vec![vec![3.0, 4.0]]], Vec::new()),
+        ] {
+            let (outputs, lines) = with_captured_prints(|| {
+                execute_on_two_devices(
+                    client,
+                    &mesh,
+                    &module,
+                    &[(&selector_type, None, &[selector]), (&vector_type, None, &values)],
+                )
+            });
+            assert_eq!(outputs?, expected_outputs, "selector {selector}");
+            assert_eq!(lines, expected_lines, "selector {selector}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_execution_in_shard_map() -> Result<(), Error> {
+        // Each of the two devices of a manual `shard_map` negates its own entry of an `f32[2]` vector when that entry
+        // is positive and doubles it otherwise. The predicate varies over `x`, so the two devices take different
+        // branches of the same `stablehlo.if` inside the manual computation.
+        let (client, mesh) = two_device_mesh(MeshAxisType::Manual)?;
+        let logical_mesh = mesh.logical_mesh().clone();
+        let manual_axes = vec!["x".to_string()];
+        let sharding = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let vector_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding.clone())?;
+        let local_type =
+            ArrayType::new_static(DataType::F32, [1]).with_sharding(sharding.local_sharding(&manual_axes)?)?;
+        let branch = |negate: bool| {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(local_type.clone().into());
+            let output = if negate {
+                builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None)?[0]
+            } else {
+                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0]
+            };
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+        };
+        let shard_map_body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let true_region = builder.import_region(branch(true)?.entry_region_ref());
+            let false_region = builder.import_region(branch(false)?.entry_region_ref());
+            let input = builder.add_input(local_type.clone().into());
+            let sum = builder.add_instruction(
+                ReduceOperation::new(vec![0], ReductionKind::Sum),
+                Vec::new(),
+                vec![input],
+                None,
+            )?[0];
+            let predicate = positive(&mut builder, sum)?;
+            let output = builder.add_instruction(
+                Operation::Condition(ConditionOperation::new()),
+                vec![true_region, false_region],
+                vec![predicate, input],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?
+        };
+        let shardings = vec![sharding];
+        let operation = ShardMapOperation::from_program(
+            &shard_map_body,
+            vec![vector_type.clone().into()],
+            ShardMapBoundary::new(logical_mesh, shardings.clone(), shardings.clone(), manual_axes)
+                .map_err(ProgramError::from)?,
+        )
+        .map_err(ProgramError::from)?;
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let shard_map_body_region = builder.import_program(shard_map_body);
+        let input = builder.add_input(vector_type.clone().into());
+        let output = builder.add_instruction(
+            Operation::ShardMap(Box::new(operation)),
+            vec![shard_map_body_region],
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        assert_eq!(
+            program.to_string(),
+            indoc! {r#"
+                lambda %0:f32[2][sharding={mesh<['x'=2:manual]>, [{'x'}]}] .
+                let %1:f32[2][sharding={mesh<['x'=2:manual]>, [{'x'}]}] = shard_map [
+                    mesh=['x'=2:manual],
+                    input_shardings=[{mesh<['x'=2:manual]>, [{'x'}]}],
+                    output_shardings=[{mesh<['x'=2:manual]>, [{'x'}]}],
+                    manual_axes=['x'],
+                    global_input_types=[f32[2][sharding={mesh<['x'=2:manual]>, [{'x'}]}]],
+                    global_output_types=[f32[2][sharding={mesh<['x'=2:manual]>, [{'x'}]}]],
+                ] %0 [
+                    body={
+                        lambda %0:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
+                        let %1:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = reduce [kind=sum, axes=[0]] %0
+                            %2:f32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = zero_like %1
+                            %3:bool[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = compare [direction=GreaterThan] %1 %2
+                            %4:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = condition %3 %0 [
+                                true={
+                                    lambda %0:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
+                                    let %1:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = neg %0
+                                    in (%1)
+                                },
+                                false={
+                                    lambda %0:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
+                                    let %1:f32[1][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = add %0 %0
+                                    in (%1)
+                                },
+                            ]
+                        in (%4)
+                    },
+                ]
+                in (%1)"#},
+        );
+        let types = vec![vector_type.clone()];
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&types)
+                .with_output_types(&types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(shardings.iter().cloned().map(Some).collect())
+                .with_exact_output_shardings(shardings.iter().cloned().map(Some).collect()),
+        )?;
+        assert_eq!(
+            module,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2]>
+                  func.func @main(%arg0: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) -> (tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}) {
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{"x"}]>] out_shardings=[<@mesh, [{"x"}]>] manual_axes={"x"} (%arg1: tensor<1xf32>) {
+                      %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                      %1 = stablehlo.reduce(%arg1 init: %cst) applies stablehlo.add across dimensions = [0] : (tensor<1xf32>, tensor<f32>) -> tensor<f32>
+                      %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                      %2 = sdy.sharding_constraint %cst_0 <@mesh, []> : tensor<f32>
+                      %3 = stablehlo.compare GT, %1, %2, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                      %4 = "stablehlo.if"(%3) ({
+                        %5 = stablehlo.negate %arg1 : tensor<1xf32>
+                        stablehlo.return %5 : tensor<1xf32>
+                      }, {
+                        %5 = stablehlo.add %arg1, %arg1 : tensor<1xf32>
+                        stablehlo.return %5 : tensor<1xf32>
+                      }) : (tensor<i1>) -> tensor<1xf32>
+                      sdy.return %4 : tensor<1xf32>
+                    } : (tensor<2xf32>) -> tensor<2xf32>
+                    return %0 : tensor<2xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            execute_on_two_devices(client, &mesh, &module, &[(&vector_type, None, &[3.0, -2.0])])?,
+            vec![vec![vec![-3.0]], vec![vec![-4.0]]],
+        );
+        Ok(())
     }
 }
