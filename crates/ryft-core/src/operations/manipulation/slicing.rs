@@ -6819,6 +6819,36 @@ mod tests {
     }
 
     #[test]
+    fn test_dynamic_slice_batching_with_mapped_narrow_signed_indices() -> Result<(), ProgramError> {
+        // A wrapped start is the sum of a negative start and the extent of its axis, which the data type of the starts
+        // cannot always hold (e.g., no one-bit integer holds an extent, and `i8` holds none above 127). Every batched
+        // window must still be the one that the unbatched kernel selects for its item.
+        let source = Array::vector((0..300).map(f64::from).collect::<Vec<_>>())?;
+        for (data_type, starts) in [
+            (DataType::I1, vec![0i64, -1]),
+            (DataType::I4, vec![-1, -8, 7, 2]),
+            (DataType::I8, vec![-1, -128, 127, 5]),
+            (DataType::I16, vec![-1, -300, 299, -301]),
+        ] {
+            let mut expected = Vec::new();
+            for start in &starts {
+                let start = Array::scalar(*start)?.convert_element_type(data_type)?;
+                expected.extend(source.dynamic_slice(&[start], &[2])?.to_f64s());
+            }
+            let batched = batch(
+                |(input, start)| input.dynamic_slice(&[start], &[2]),
+                (source.clone(), Array::vector(starts.clone())?.convert_element_type(data_type)?),
+                (BatchAxis::replicated(), BatchAxis::new(0)),
+                BatchAxis::new(0),
+                None,
+            )?;
+            assert_eq!(batched.r#type().shape().dimensions(), &[Dimension::Static(starts.len()), Dimension::Static(2)]);
+            assert_eq!(batched.to_f64s(), expected, "{data_type}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_dynamic_slice_batching_sharding() {
         // The gather keeps mapped placement and host memory for a shared source and for a paired mapped source.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();

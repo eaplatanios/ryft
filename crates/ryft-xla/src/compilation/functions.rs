@@ -2268,6 +2268,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, AddOperation, Array as CoreArray, ArrayReference, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         ArraySliceAxis, ArrayType, Atan2, AttachedRegions, AxisIndex, BatchAxis, BatchAxisSpecification, Broadcast,
@@ -2276,18 +2277,18 @@ mod tests {
         DataType, Device, DifferentiableType, Differentiate, DifferentiationError, Dimension, DimensionBounds,
         DimensionSize, DimensionSizeOperation, DimensionVariable, DomainTracer, Dot, DotDimensionNumbers, DotsSavable,
         EagerInterpretationDriver, ErasedOperation, Error as CoreError, EverythingSavable, ForwardModeDifferentiate,
-        Hessian, ImportingContext, InterpretableOperation, Jacobian, Layout, LogicalMesh, MaybeZero, Memory, MeshAxis,
-        MeshAxisType, Mul, Neg, NothingSavable, Parameter, PartialEvaluationOutput, PartitionedProgram, Place,
-        Placeholder, Placement, Program, ProgramBuilder, ProgramError, ProjectedContext, Reduce, ReductionKind,
-        ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew,
-        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceType, ReshapeOperation,
-        ResidualCandidate, ResidualDecision, ResidualInputSource, ResidualPolicy, ResidualPolicyError,
-        ResidualPolicyReference, ResidualRejection, ResidualStorage, SaveAndOffloadOnlyTheseNames, ScanOperation,
-        ScanOptions, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, Slice, Softmax,
-        StagedFunction as CoreStagedFunction, StopGradient, Tag, TagOperation, TiledLayout, Trace, Tracer,
+        GatherOptions, Hessian, ImportingContext, Indexing, InterpretableOperation, Jacobian, Layout, LogicalMesh,
+        MaybeZero, Memory, MeshAxis, MeshAxisType, Mul, Neg, NothingSavable, Parameter, PartialEvaluationOutput,
+        PartitionedProgram, Place, Placeholder, Placement, Program, ProgramBuilder, ProgramError, ProjectedContext,
+        Reduce, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze,
+        ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation,
+        ReferenceType, ReshapeOperation, ResidualCandidate, ResidualDecision, ResidualInputSource, ResidualPolicy,
+        ResidualPolicyError, ResidualPolicyReference, ResidualRejection, ResidualStorage, SaveAndOffloadOnlyTheseNames,
+        ScanOperation, ScanOptions, ScatterOptions, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, Slice,
+        Softmax, StagedFunction as CoreStagedFunction, StopGradient, Tag, TagOperation, TiledLayout, Trace, Tracer,
         TracingContext, TranspositionContext, Typed, TypedProgram, UnreducedKind, Value as CoreValue, ValueProjection,
-        WhileOptions, batch, batch_in_parent, composite, differentiate_at, differentiate_in_parent_at, rematerialize,
-        scan, shard_map, softmax_cross_entropy_with_target_logits, r#while,
+        WhileOptions, batch, batch_in_parent, composite, differentiate_at, differentiate_in_parent_at, index,
+        rematerialize, scan, shard_map, softmax_cross_entropy_with_target_logits, r#while,
     };
     use ryft_macros::Parameterized;
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
@@ -10078,6 +10079,149 @@ mod tests {
         for (got, &input) in observed.iter().zip(values.iter()) {
             assert!((got - input.sin()).abs() < 1e-5, "got {got}, expected ~{}", input.sin());
         }
+    }
+
+    #[test]
+    fn test_compile_indexing() -> Result<(), Error> {
+        // Compiled basic and broadcast advanced reads and repeated indexed updates.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let input_types = vec![
+            ArrayType::new_static(DataType::F64, [3, 4]),
+            ArrayType::new_static(DataType::I64, [2, 1]),
+            ArrayType::new_static(DataType::I64, [3]),
+            ArrayType::new_static(DataType::F64, [2, 3]),
+        ];
+
+        // The traced closure of `compile` is infallible, so it unwraps.
+        let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |inputs| {
+                let selection = index![&inputs[1], &inputs[2]];
+                vec![
+                    inputs[0].at(&index![.. by -1, 1..4 by 2]).get(&GatherOptions::new()).unwrap(),
+                    inputs[0].at(&selection).get(&GatherOptions::new()).unwrap(),
+                    inputs[0].at(&selection).add(&inputs[3], &ScatterOptions::new()).unwrap(),
+                    inputs[0].at(&index![.. by i128::MIN, ...]).get(&GatherOptions::new()).unwrap(),
+                ]
+            },
+            input_types.clone(),
+            &session,
+            Options::new(mesh.clone()),
+        )?;
+        let bytes = [
+            values_to_bytes(&[0f64, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]),
+            values_to_bytes(&[2i64, 0]),
+            values_to_bytes(&[1i64, 1, 3]),
+            values_to_bytes(&[1f64; 6]),
+        ];
+        let inputs = input_types
+            .into_iter()
+            .zip(bytes)
+            .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let outputs = compiled.executable().execute(&session, inputs)?;
+        assert_eq!(outputs[0].shape().as_slice(), &[3, 2]);
+        assert_eq!(read_first_shard::<f64>(client, &outputs[0]), vec![9., 11., 5., 7., 1., 3.]);
+        assert_eq!(outputs[1].shape().as_slice(), &[2, 3]);
+        assert_eq!(read_first_shard::<f64>(client, &outputs[1]), vec![9., 9., 11., 1., 1., 3.]);
+
+        // A huge negative stride selects only the last row and must not wrap when lowered to signed attributes.
+        assert_eq!(outputs[3].shape().as_slice(), &[1, 4]);
+        assert_eq!(read_first_shard::<f64>(client, &outputs[3]), vec![8., 9., 10., 11.]);
+
+        // Duplicate advanced coordinates contribute twice, and the original input remains a value, not a mutable view.
+        assert_eq!(
+            read_first_shard::<f64>(client, &outputs[2]),
+            vec![0., 3., 2., 4., 4., 5., 6., 7., 8., 11., 10., 12.],
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compile_indexing_symbolic_extent() -> Result<(), Error> {
+        // One symbolic indexing graph replays at distinct concrete extents.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
+
+        // The traced closure of `stage` is infallible, so it unwraps.
+        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |inputs| {
+                // Runtime dimension operations live in the mixed IR family. Explicitly retain that family while
+                // indexing symbolic extents, and project the array outputs back to the public JIT signature.
+                let inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
+                let selection = index![&inputs[1]];
+                vec![
+                    inputs[0].at(&selection).get(&GatherOptions::new()).unwrap().into_projected().unwrap(),
+                    inputs[0].at(&selection).add(&inputs[2], &ScatterOptions::new()).unwrap().into_projected().unwrap(),
+                ]
+            },
+            vec![
+                ArrayType::new(DataType::F64, Shape::new(vec![extent])),
+                ArrayType::new_static(DataType::I64, [3]),
+                ArrayType::new_static(DataType::F64, [3]),
+            ],
+            Options::new(mesh.clone()),
+        )?
+        .into_inner();
+        let program = staged.source_program().program().clone();
+        let linearization = program.linearize_with_respect_to(&[2])?;
+        let pullback = linearization.pullback()?.into_program();
+
+        // Reuse one symbolic source graph at distinct concrete extents, including negative index normalization.
+        let execute = |values: &[f64]| -> Result<Vec<Vec<f64>>, Error> {
+            let input_types = vec![
+                ArrayType::new_static(DataType::F64, [values.len()]),
+                ArrayType::new_static(DataType::I64, [3]),
+                ArrayType::new_static(DataType::F64, [3]),
+                ArrayType::new_static(DataType::F64, [3]),
+                ArrayType::new_static(DataType::F64, [values.len()]),
+            ];
+
+            // The traced closure of `compile` is infallible, so it unwraps.
+            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+                |inputs| {
+                    let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
+                    let mut cotangents = inputs.split_off(3);
+                    let context = inputs[0].context().clone();
+                    let mut outputs = linearization.primal().interpret_in_context(&context, inputs).unwrap();
+                    cotangents.extend(outputs.split_off(2));
+                    outputs.extend(pullback.interpret_in_context(&context, cotangents).unwrap());
+                    outputs
+                        .into_iter()
+                        .map(|output| ValueProjection::<ArrayType>::into_projected(output).unwrap())
+                        .collect()
+                },
+                input_types.clone(),
+                &session,
+                Options::new(mesh.clone()),
+            )?;
+            let bytes = [
+                values_to_bytes(values),
+                values_to_bytes(&[1i64, 1, -1]),
+                values_to_bytes(&[10f64, 20., 30.]),
+                values_to_bytes(&[0f64; 3]),
+                values_to_bytes(values),
+            ];
+            let inputs = input_types
+                .into_iter()
+                .zip(bytes)
+                .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            let outputs = compiled.executable().execute(&session, inputs)?;
+            Ok(outputs.iter().map(|output| read_first_shard::<f64>(client, output)).collect())
+        };
+
+        assert_eq!(execute(&[1., 2., 3., 4.])?, vec![vec![2., 2., 4.], vec![1., 32., 3., 34.], vec![2., 2., 4.]]);
+        assert_eq!(
+            execute(&[1., 2., 3., 4., 5.])?,
+            vec![vec![2., 2., 5.], vec![1., 32., 3., 4., 35.], vec![2., 2., 5.]],
+        );
+
+        Ok(())
     }
 
     #[test]
