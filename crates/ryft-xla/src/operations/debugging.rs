@@ -80,7 +80,7 @@ pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error>
         return Ok(client.register_ffi_handler(
             PRINT_CUSTOM_CALL_TARGET,
             platform_name,
-            FfiHandler::from(print_handler as XLA_FFI_Handler),
+            FfiHandler::from(handle_print_for_host as XLA_FFI_Handler),
             FfiHandlerTraits::NONE,
         )?);
     }
@@ -89,7 +89,7 @@ pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error>
         return Ok(client.register_ffi_handler(
             PRINT_CUSTOM_CALL_TARGET,
             platform_name,
-            FfiHandler::from(cuda_print_handler as XLA_FFI_Handler),
+            FfiHandler::from(handle_print_for_cuda as XLA_FFI_Handler),
             FfiHandlerTraits::NONE,
         )?);
     }
@@ -278,35 +278,35 @@ enum PrintBufferMemory {
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in host memory. Refer to the
 /// documentation of [`PRINT_CUSTOM_CALL_TARGET`] for the calling convention that this handler decodes.
-unsafe extern "C" fn print_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+unsafe extern "C" fn handle_print_for_host(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation.
-    unsafe { print_handler_for_memory(call_frame, |_| Ok(PrintBufferMemory::Host)) }
+    unsafe { handle_print_for_memory(call_frame, |_| Ok(PrintBufferMemory::Host)) }
 }
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in CUDA device memory.
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-unsafe extern "C" fn cuda_print_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
     unsafe {
-        print_handler_for_memory(call_frame, |call_frame| Ok(PrintBufferMemory::Cuda(call_frame.context()?.stream()?)))
+        handle_print_for_memory(call_frame, |call_frame| Ok(PrintBufferMemory::Cuda(call_frame.context()?.stream()?)))
     }
 }
 
-/// Decodes one XLA FFI invocation and prints it using the memory location returned by `memory`. Failures are
-/// returned to XLA as FFI errors, and the effect callback guard is held for the whole invocation.
+/// Decodes one XLA FFI invocation and prints it using the memory location returned by `memory`. Failures are returned
+/// to XLA as FFI errors, and the effect callback guard is held for the whole invocation.
 ///
 /// # Safety
 ///
 /// `call_frame` must be the call frame that XLA passed to the invoking handler, and it must remain valid until this
 /// function returns. Its buffers must reside in the memory location that `memory` reports.
-unsafe fn print_handler_for_memory(
+unsafe fn handle_print_for_memory(
     call_frame: *mut XLA_FFI_CallFrame,
     memory: impl FnOnce(&FfiCallFrame<'_>) -> Result<PrintBufferMemory, FfiError>,
 ) -> *mut XLA_FFI_Error {
-    let _callback_guard = EffectCallbackGuard::enter();
     // SAFETY: The XLA runtime passes a call frame that is valid for the duration of this invocation, and all
     // further unsafe access to it is localized in the safe `FfiCallFrame` wrapper and `handle_print_call_frame`.
+    let _callback_guard = EffectCallbackGuard::enter();
     unsafe {
         match FfiCallFrame::from_c_api(call_frame) {
             Err(_) => std::ptr::null_mut(),
@@ -335,13 +335,16 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
             break;
         }
     }
+
     let Some(value) = value else {
         return Err(FfiError::invalid_argument(format!(
             "expected the `{PRINT_CUSTOM_CALL_TARGET}` custom call to have one non-token input buffer",
         )));
     };
-    let array = read_print_buffer(&value, memory)?;
+
+    let array = buffer_to_array(&value, memory)?;
     let byte_count = array.storage_bytes().len();
+
     let array = match (logical_type, value.element_type()) {
         (None, _) => Ok(array),
         (Some(DataType::Zero), FfiBufferType::Predicate) => {
@@ -355,15 +358,17 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
         }
     }
     .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
-    emit_print_line(format!("{label}: {array}"));
+
+    print_line(format!("{label}: {array}"));
+
     copy_value_to_outputs(call_frame, &value, memory, byte_count)
 }
 
-/// Writes one line to the process-global print sink, which is standard error by default, or the active
-/// [`with_captured_prints`] capture buffer if one is installed. Lock poisoning is ignored using
-/// [`PoisonError::into_inner`] because the sink state is a plain buffer that remains valid even if a capturing test
-/// panicked while holding the lock.
-fn emit_print_line(line: String) {
+/// Writes one line to the process-global print sink, which is standard error by default, or the
+/// active [`with_captured_prints`] capture buffer if one is installed. Lock poisoning is ignored using
+/// [`PoisonError::into_inner`] because the sink state is a plain buffer that remains valid even if a
+/// capturing test panicked while holding the lock.
+fn print_line(line: String) {
     let mut captured = CAPTURED_PRINT_LINES.lock().unwrap_or_else(PoisonError::into_inner);
     match captured.as_mut() {
         Some(lines) => lines.push(line),
@@ -380,11 +385,13 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
         if !matches!(name, PRINT_LABEL_ATTRIBUTE | PRINT_LOGICAL_TYPE_ATTRIBUTE) {
             continue;
         }
+
         let FfiAttribute::String { string } = attribute else {
             return Err(FfiError::invalid_argument(format!(
                 "expected the `{name}` attribute of the `{PRINT_CUSTOM_CALL_TARGET}` custom call to be a string",
             )));
         };
+
         if name == PRINT_LABEL_ATTRIBUTE {
             label = Some(string);
         } else {
@@ -401,17 +408,21 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
             });
         }
     }
+
     let label = label.ok_or_else(|| {
         FfiError::invalid_argument(format!(
-            "missing required `{PRINT_LABEL_ATTRIBUTE}` string attribute in the `{PRINT_CUSTOM_CALL_TARGET}` custom \
-             call",
+            "missing required `{PRINT_LABEL_ATTRIBUTE}` string attribute in the `{PRINT_CUSTOM_CALL_TARGET}` \
+             custom call",
         ))
     })?;
+
     Ok((label, logical_type))
 }
 
+// TODO(eaplatanios): Is doing this conversion too inefficient involving allocating a copy? Should/could we be handling
+//  this without the additional allocation/copy?
 /// Materializes a checked host array from a dense row-major print buffer.
-fn read_print_buffer(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<Array, FfiError> {
+fn buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<Array, FfiError> {
     let data_type = DataType::from_pjrt(BufferType::from_proto(buffer.element_type().proto()))
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
     if data_type.is_token() || !data_type.bit_width().is_multiple_of(8) {
@@ -419,6 +430,7 @@ fn read_print_buffer(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Resul
             "the `{PRINT_CUSTOM_CALL_TARGET}` custom call requires a byte-aligned value buffer, got `{data_type}`",
         )));
     }
+
     let dimensions = buffer
         .dimensions()
         .iter()
@@ -428,29 +440,29 @@ fn read_print_buffer(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Resul
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     let array_type = ArrayType::new_static(data_type, dimensions);
     let byte_count = ArrayAddressing::new(array_type.clone())
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?
         .storage_byte_len();
+
     if byte_count > isize::MAX as usize {
         return Err(FfiError::invalid_argument(format!(
             "`{PRINT_CUSTOM_CALL_TARGET}` buffer exceeds the maximum slice length",
         )));
     }
-    let bytes = read_print_buffer_bytes(buffer, memory, byte_count)?;
+
+    let bytes = buffer_to_bytes(buffer, memory, byte_count)?;
     Array::new(array_type, bytes).map_err(|error| FfiError::invalid_argument(error.to_string()))
 }
 
 /// Reads the checked byte length of a print buffer from host memory or through the current CUDA stream.
-fn read_print_buffer_bytes(
-    buffer: &FfiBuffer<'_>,
-    memory: PrintBufferMemory,
-    byte_count: usize,
-) -> Result<Vec<u8>, FfiError> {
+fn buffer_to_bytes(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory, byte_count: usize) -> Result<Vec<u8>, FfiError> {
     // An empty buffer may have a null data pointer.
     if byte_count == 0 {
         return Ok(Vec::new());
     }
+
     // SAFETY: XLA keeps the buffer allocation alive for the entire callback invocation.
     let data = unsafe { buffer.data() };
     if data.is_null() {
@@ -458,6 +470,7 @@ fn read_print_buffer_bytes(
             "encountered null data pointer for a non-empty `{PRINT_CUSTOM_CALL_TARGET}` input buffer",
         )));
     }
+
     match memory {
         PrintBufferMemory::Host => {
             // SAFETY: The handler receives host memory in this path. The dense byte-aligned layout and the checked
@@ -467,14 +480,15 @@ fn read_print_buffer_bytes(
         #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
         PrintBufferMemory::Cuda(stream) => {
             let mut bytes = vec![0u8; byte_count];
-            // SAFETY: The device allocation and the host destination each hold at least `byte_count` bytes, and
-            // the stream is the stream of this invocation.
+            // SAFETY: The device allocation and the host destination each hold at least `byte_count` bytes,
+            // and the stream is the stream of this invocation.
             unsafe { copy_cuda_bytes(data, bytes.as_mut_ptr().cast(), byte_count, stream) }?;
             Ok(bytes)
         }
     }
 }
 
+// TODO(eaplatanios): Why do we need to perform a copy after we have printed the buffer?
 /// Copies the printed `value` buffer into every non-token output buffer of the provided call frame. In the calling
 /// convention that [`PRINT_CUSTOM_CALL_TARGET`] documents, the only result is a token, which carries no data and is
 /// skipped, so this is a no-op, but it keeps value passthrough result shapes working if a future lowering adds them.
@@ -491,6 +505,7 @@ fn copy_value_to_outputs(
         if output.element_type() == FfiBufferType::Token {
             continue;
         }
+
         match memory {
             PrintBufferMemory::Host => {}
             #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -500,15 +515,18 @@ fn copy_value_to_outputs(
                 )));
             }
         }
+
         if output.element_type() != value.element_type() || output.dimensions() != value.dimensions() {
             return Err(FfiError::invalid_argument(format!(
                 "expected the `{PRINT_CUSTOM_CALL_TARGET}` custom call outputs to be tokens or to match the \
                  printed value buffer",
             )));
         }
+
         if byte_count == 0 {
             continue;
         }
+
         // SAFETY: Both data pointers are provided by the XLA runtime, are valid for the duration of the handler
         // invocation, and are backed by allocations of at least `byte_count` bytes, as the shape and element type
         // equality checks above ensure. A custom call may declare an input-output alias.
@@ -523,6 +541,7 @@ fn copy_value_to_outputs(
             std::ptr::copy(source, destination, byte_count);
         }
     }
+
     Ok(())
 }
 
@@ -660,8 +679,8 @@ mod tests {
     fn test_with_captured_prints() {
         // Captured lines are returned in emission order together with the closure result.
         let (result, lines) = with_captured_prints(|| {
-            emit_print_line("x: 3.5".to_string());
-            emit_print_line("y: [1.5, 2.5]".to_string());
+            print_line("x: 3.5".to_string());
+            print_line("y: [1.5, 2.5]".to_string());
             42
         });
         assert_eq!(result, 42);
@@ -675,7 +694,7 @@ mod tests {
         // panic poisoned the session lock while it was held.
         let panic = std::panic::catch_unwind(|| with_captured_prints(|| panic!("boom")));
         assert!(panic.is_err());
-        let ((), lines) = with_captured_prints(|| emit_print_line("z: 4.5".to_string()));
+        let ((), lines) = with_captured_prints(|| print_line("z: 4.5".to_string()));
         assert_eq!(lines, vec!["z: 4.5".to_string()]);
     }
 
@@ -1153,25 +1172,25 @@ mod tests {
         let dimensions = [2, 2];
         let integers = ffi_buffer(FfiBufferType::I8, &[255, 2, 3, 4], &dimensions);
         let integers = unsafe { FfiBuffer::from_c_api(&integers) }?;
-        assert_eq!(read_print_buffer(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
+        assert_eq!(buffer_to_array(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
 
         let dimensions = [2];
         let predicates = ffi_buffer(FfiBufferType::Predicate, &[0, 1], &dimensions);
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
-        assert_eq!(read_print_buffer(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
+        assert_eq!(buffer_to_array(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
 
         // Empty buffers may have a null data pointer and still render their outer dimensions.
         let dimensions = [2, 0];
         let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::F32, &[], &dimensions) };
         let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
-        assert_eq!(read_print_buffer(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
+        assert_eq!(buffer_to_array(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
 
         // Raw sub-byte buffers lack the packing information needed to read their storage.
         let dimensions = [2];
         let packed = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::I4, &[], &dimensions) };
         let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
         assert!(matches!(
-            read_print_buffer(&packed, PrintBufferMemory::Host),
+            buffer_to_array(&packed, PrintBufferMemory::Host),
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
         ));
@@ -1183,14 +1202,14 @@ mod tests {
         let dimensions = [2];
         let bytes = ffi_buffer(FfiBufferType::U8, &[7, 9], &dimensions);
         let bytes = unsafe { FfiBuffer::from_c_api(&bytes) }?;
-        assert_eq!(read_print_buffer_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
+        assert_eq!(buffer_to_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
 
         // Only an empty buffer may have a null data pointer.
         let null = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &dimensions) };
         let null = unsafe { FfiBuffer::from_c_api(&null) }?;
-        assert_eq!(read_print_buffer_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
+        assert_eq!(buffer_to_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
         assert!(matches!(
-            read_print_buffer_bytes(&null, PrintBufferMemory::Host, 2),
+            buffer_to_bytes(&null, PrintBufferMemory::Host, 2),
             Err(FfiError::Internal { message, .. })
                 if message == "encountered null data pointer for a non-empty `ryft.print` input buffer",
         ));
