@@ -1,46 +1,42 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, CustomCallOperation, DataType, Dimension, EagerContext,
-    EffectClass, EffectClasses, FlatProgram, GuardOperation, IotaOperation, MeshAxisType, OneOperation,
-    Operation as CoreOperation, Parameterized, Program, ProgramError, RngBitGeneratorOperation, SCAN_OPERATION_NAME,
-    ScanOperation, Shape, Typed, TypedProgram, WHILE_OPERATION_NAME, WhileOperation, ZeroOperation,
+    ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, CustomCallOperation, EagerContext, EffectClass,
+    EffectClasses, FlatProgram, GuardOperation, IotaOperation, MeshAxisType, OneOperation, Operation as CoreOperation,
+    Parameterized, Program, ProgramError, RngBitGeneratorOperation, SCAN_OPERATION_NAME, ScanOperation, Typed,
+    TypedProgram, WHILE_OPERATION_NAME, WhileOperation, ZeroOperation,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
-    Block, BlockRef, Context as MlirContext, DetachedRegion, LocationRef, Operation as MlirOperation, Region,
-    Type as MlirType, TypeRef, Value as MlirValue, ValueRef,
+    Block, BlockRef, Context as MlirContext, DetachedRegion, LocationRef, Region, Type as MlirType, TypeRef, ValueRef,
 };
 
 use crate::lowering::effects::{EffectClassesExtension, EffectTokens};
 use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::sharding::OpenDimensions;
-use crate::lowering::types::{ArrayTypeLoweringExtension, dimension_extent_to_i32, dimension_extent_to_i64};
+use crate::lowering::types::lower_to_static_shape;
 use crate::operations::assertions::{lower_guard, validates_output_extents};
-use crate::{ArrayTypeExtension, Constant, Error, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
+use crate::{Constant, Error, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
-// TODO(eaplatanios): Review this module.
-
-pub(crate) mod condition;
-pub(crate) mod scan;
-pub(crate) mod select;
-pub(crate) mod r#while;
+pub mod condition;
+pub mod scan;
+pub mod select;
+pub mod r#while;
 
 impl<O: CoreOperation<Type = Type>> LoweringContext<'_, '_, '_, O> {
-    /// Validates the instruction boundary of a branch or loop whose regions must agree on the placement of their
-    /// inputs and outputs. Shardy cannot enforce that agreement for a value that carries a pending reduction on a mesh
-    /// with an auto axis, because the value's type does not record its placement along the auto axis. A loop over a
-    /// split value could then count its contributions twice, and Shardy can reject a replicated value for dropping an
-    /// unreduced axis. Axes bound by an enclosing manual region are excluded from the check.
-    ///
-    /// Call this from a control-flow operation's lowering before emitting its regions. The built-in condition, while,
-    /// and scan lowerers apply it, including scans that admit no iterations or are fully unrolled.
-    /// `operation` names the operation in the diagnostic.
+    /// Validates the instruction boundary of a branch or loop whose regions must agree on the placement of their inputs
+    /// and outputs. Shardy cannot enforce that agreement for a value that carries a pending reduction on a mesh with an
+    /// auto axis, because the value's type does not record its placement along the auto axis. A loop over a split value
+    /// could then count its contributions twice, and Shardy can reject a replicated value for dropping an unreduced
+    /// axis. Axes bound by an enclosing manual region are excluded from the check. Call this from a control-flow
+    /// operation's lowering before emitting its regions. The built-in condition, while, and scan lowerers apply it,
+    /// including scans that admit no iterations or are fully unrolled. `operation` names the operation in the
+    /// diagnostic.
     ///
     /// # Errors
     ///
-    /// Returns [`LoweringError::UnsupportedOperation`] when an input or output has both an unbound pending
-    /// reduction and an unbound auto mesh axis.
+    /// Returns [`LoweringError::UnsupportedOperation`] when an input or output has both an unbound pending reduction
+    /// and an unbound auto mesh axis.
     pub fn validate_pending_reductions_across_regions(
         &self,
         operation: &str,
@@ -62,9 +58,11 @@ impl<O: CoreOperation<Type = Type>> LoweringContext<'_, '_, '_, O> {
                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: operation.to_string(),
                     reason: format!(
-                        "a value of type `{type}` with a pending reduction cannot cross its regions on the mesh `{}`, which \
-                         also has auto mesh axes, along which no type records where the value is; complete the reduction \
-                         before the operation (e.g., with `reshard`), or use a mesh whose axes are all explicit",
+                        "a value of type `{}` with a pending reduction cannot cross its regions on the mesh `{}`, \
+                         which also has auto mesh axes, along which no type records where the value is; complete the \
+                         reduction before the operation (e.g., with `reshard`), or use a mesh whose axes are all \
+                         explicit",
+                        r#type,
                         sharding.mesh(),
                     ),
                 }));
@@ -98,6 +96,7 @@ pub(crate) fn lower_region_guard<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<(), Error> {
+    check_count!("input", values, actual_types.len(), ProgramError);
     let Some((guard, members)) =
         GuardOperation::for_entry(boundary, declared_types, actual_types).map_err(ProgramError::from)?
     else {
@@ -121,15 +120,15 @@ pub(crate) fn lower_region_guard<'b, 'c: 'b, 't: 'c>(
 /// [`EffectClass::OrderedAssertion`] when lowering synthesizes an assertion anywhere in it, at any depth. Lowering
 /// synthesizes the input relationship guard of a nested `condition`, `while`, or `scan` whose inputs leave
 /// relationships of its region inputs unproven, which [`lower_region_guard`] emits. It also synthesizes the validation
-/// of the extent inputs that a dynamic array constructor (i.e., `zero`, `one`, or `iota`), a random bit generator, or a
-/// custom call consumes for output axes that type inference refined to static extents, which
+/// of the extent inputs that a dynamic array constructor (i.e., `zero`, `one`, or `iota`), a random bit generator,
+/// or a custom call consumes for output axes that type inference refined to static extents, which
 /// [`validates_output_extents`] detects. A region that contains such an assertion must thread its tokens out, in the
 /// order of [`EffectClassesExtension::threaded_token_classes`], even when its source program is pure, so that later
 /// assertions and I/O follow it. A region input guard joins its assertion token into the ordered I/O chain, and every
 /// assertion advances the ordered assertion chain. Only the regions that lowering emits for no target platform are
 /// searched (refer to [`RegionLoweringExtension::emitted_regions`]), which omits only what lowering omits on every
-/// platform, so an assertion in the body of a scan that admits no iteration adds no token, while one in a body that the
-/// implementation of a named composite replaces only on some platform still adds one.
+/// platform, so an assertion in the body of a scan that admits no iteration adds no token, while one in a body that
+/// the implementation of a named composite replaces only on some platform still adds one.
 pub(crate) fn lowered_effect_classes<ProgramInput, ProgramOutput, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, ProgramInput, ProgramOutput>,
 ) -> Result<EffectClasses, Error>
@@ -141,6 +140,7 @@ where
     if classes.contains(EffectClass::OrderedAssertion) {
         return Ok(classes);
     }
+
     for region in program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter) {
         for instruction in region.instructions() {
             let input_types = instruction
@@ -148,12 +148,14 @@ where
                 .iter()
                 .map(|id| region.atoms()[id.index()].r#type().into_owned())
                 .collect::<Vec<_>>();
+
             let first_region_input_types = || -> Result<Vec<Type>, Error> {
                 let id = instruction.regions().first().copied().ok_or_else(|| {
                     ProgramError::MalformedProgram("control flow without an attached region".to_string())
                 })?;
                 Ok(program.region(id)?.input_types())
             };
+
             let operation = instruction.operation();
             let entry = if operation.projected_payload::<ConditionOperation<Type>>().is_some() {
                 Some((CONDITION_OPERATION_NAME, first_region_input_types()?, input_types.get(1..).unwrap_or_default()))
@@ -168,12 +170,14 @@ where
             } else {
                 None
             };
+
             if let Some((boundary, declared, actual)) = entry
                 && declared.len() == actual.len()
                 && GuardOperation::for_entry(boundary, &declared, actual).map_err(ProgramError::from)?.is_some()
             {
                 return Ok(classes.union(EffectClasses::single(EffectClass::OrderedAssertion)));
             }
+
             let output_types = || {
                 instruction
                     .outputs()
@@ -181,6 +185,7 @@ where
                     .map(|id| region.atoms()[id.index()].r#type().into_owned())
                     .collect::<Vec<_>>()
             };
+
             let extent_signature = if let Some(zero) = operation.projected_payload::<ZeroOperation<ArrayType>>() {
                 Some((std::slice::from_ref(zero.r#type()), output_types()))
             } else if let Some(one) = operation.projected_payload::<OneOperation<ArrayType>>() {
@@ -195,6 +200,7 @@ where
                     .projected_payload::<CustomCallOperation>()
                     .map(|custom_call| (custom_call.output_types(), output_types()))
             };
+
             if let Some((declared, outputs)) = extent_signature
                 && validates_output_extents(declared, &input_types, &outputs)?
             {
@@ -202,111 +208,13 @@ where
             }
         }
     }
+
     Ok(classes)
 }
 
-/// Converts the lowered value of one control flow input to the lowered type of the region input that it feeds, which
-/// the input type refines according to the `while`, `scan`, and `condition` type inference rules in `ryft-core`, or
-/// more generally to a type whose dynamic axes take either a static extent of the input or the runtime size of a
-/// dynamic axis of the input (e.g., the outputs of a region input guard or a `cast`). Regions receive every input at
-/// its declared type, and refinements that only add metadata (e.g., shardings or layouts) lower to the same tensor
-/// type, so those inputs are returned unchanged. A static extent that refines a bounded dynamic dimension, and a
-/// dynamic dimension whose physical bound differs from the declared one, lower to different tensor types. Such an input
-/// is exposed as its full physical buffer, padded up or sliced down to the physical bound of the declared type along
-/// every such axis, and then given the runtime size of every dynamic dimension of the declared type with
-/// `stablehlo.set_dimension_size`. That size is the static extent for a refined axis and the input's own runtime size
-/// for an axis that stays dynamic.
-pub(crate) fn lower_refined_region_input<'b, 'c: 'b, 't: 'c>(
-    value: ValueRef<'b, 'c, 't>,
-    input_type: &Type,
-    region_input_type: &Type,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let (Type::Array(input_type), Type::Array(declared_type)) = (input_type, region_input_type) else {
-        return Ok(value);
-    };
-    let dimension_pairs = declared_type.shape().dimensions().iter().zip(input_type.shape().dimensions());
-    if !dimension_pairs.clone().any(|pair| match pair {
-        (Dimension::Dynamic(_), Dimension::Static(_)) => true,
-        (Dimension::Dynamic(declared), Dimension::Dynamic(input)) => {
-            declared.bounds().upper() != input.bounds().upper()
-        }
-        _ => false,
-    }) {
-        return Ok(value);
-    }
-
-    // Read the runtime sizes of the axes that stay dynamic before exposing the physical buffer, which drops them.
-    let mut runtime_sizes = Vec::with_capacity(declared_type.rank());
-    for (axis, dimensions) in dimension_pairs.enumerate() {
-        runtime_sizes.push(match dimensions {
-            (Dimension::Static(_), _) => None,
-            (Dimension::Dynamic(_), Dimension::Static(extent)) => {
-                Some(ArrayType::scalar(DataType::I32).lower_i64_splat(
-                    i64::from(dimension_extent_to_i32(*extent)?),
-                    block,
-                    location,
-                )?)
-            }
-            (Dimension::Dynamic(_), Dimension::Dynamic(_)) => {
-                let size = block.append_operation(stable_hlo::get_dimension_size(value, axis, location)?)?;
-                Some(size.result(0).unwrap().as_ref())
-            }
-        });
-    }
-
-    let physical_value = input_type.lower_physical_storage(value, block, mlir_context, location)?;
-    let physical_input_type = input_type.physical_bound_type()?;
-    let physical_type = declared_type.physical_bound_type()?;
-    let rank = declared_type.rank();
-    // Negative padding slices a physical buffer down to a smaller bound, which keeps every element within the runtime
-    // size, because that size lies within both bounds.
-    let high_padding = physical_type
-        .shape()
-        .dimensions()
-        .iter()
-        .zip(physical_input_type.shape().dimensions())
-        .map(|(bound, extent)| {
-            Ok(dimension_extent_to_i64(bound.value().unwrap())? - dimension_extent_to_i64(extent.value().unwrap())?)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let padding_value = ArrayType::scalar(declared_type.data_type()).lower_i64_splat(0, block, location)?;
-    let padded = block.append_operation(stable_hlo::pad(
-        physical_value,
-        padding_value,
-        &vec![0; rank],
-        &high_padding,
-        &vec![0; rank],
-        location,
-    )?)?;
-    let mut value = padded.result(0).unwrap().as_ref();
-    let mut dimensions = physical_type.shape().dimensions().to_vec();
-    for (axis, size) in runtime_sizes.into_iter().enumerate() {
-        let Some(size) = size else { continue };
-        dimensions[axis] = declared_type.shape().dimensions()[axis].clone();
-        let refined_type = declared_type.clone().with_shape(Shape::new(dimensions.clone()));
-        let refined = block.append_operation(stable_hlo::set_dimension_size(
-            value,
-            size,
-            refined_type.lower(mlir_context, location)?,
-            axis,
-            location,
-        )?)?;
-        value = refined.result(0).unwrap().as_ref();
-    }
-    Ok(value)
-}
-
-/// Converts the lowered values of the outputs of one control flow instruction from the `region_output_types` that its
-/// lowering produced them at to the instruction's `output_types`, which refine them as
-/// `refine_control_flow_output_types` in `ryft-core` computes them. This is the inverse of
-/// [`lower_refined_region_input`]. Refinements only replace dynamic dimensions with static extents, so an output is
-/// exposed as its full physical buffer, sliced to the static extent of every refined axis, and then given back the
-/// runtime size of every axis that stays dynamic with `stablehlo.set_dimension_size`. Outputs whose types the
-/// instruction does not refine are returned unchanged.
-pub(crate) fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
+/// Converts a lowered region's outputs to the instruction's refined output types. Checks that both type lists agree
+/// with the number of outputs before refining any value.
+fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
     values: Vec<ValueRef<'b, 'c, 't>>,
     region_output_types: &[Type],
     output_types: &[Type],
@@ -316,127 +224,61 @@ pub(crate) fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     check_count!("output", values, region_output_types.len(), ProgramError);
     check_count!("output", region_output_types, output_types.len(), ProgramError);
-    let mut converted = Vec::with_capacity(values.len());
-    for ((value, region_output_type), output_type) in values.into_iter().zip(region_output_types).zip(output_types) {
-        let (Type::Array(declared_type), Type::Array(output_type)) = (region_output_type, output_type) else {
-            converted.push(value);
-            continue;
-        };
-        let dimension_pairs = declared_type.shape().dimensions().iter().zip(output_type.shape().dimensions());
-        if !dimension_pairs.clone().any(|pair| matches!(pair, (Dimension::Dynamic(_), Dimension::Static(_)))) {
-            converted.push(value);
-            continue;
-        }
+    values
+        .into_iter()
+        .zip(region_output_types)
+        .zip(output_types)
+        .map(|((value, region_output_type), output_type)| {
+            lower_to_static_shape(value, region_output_type, output_type, block, mlir_context, location)
+        })
+        .collect()
+}
 
-        // Read the runtime sizes of the axes that stay dynamic before exposing the physical buffer, which drops them.
-        let mut runtime_sizes = Vec::with_capacity(declared_type.rank());
-        for (axis, dimensions) in dimension_pairs.enumerate() {
-            runtime_sizes.push(match dimensions {
-                (Dimension::Dynamic(_), Dimension::Dynamic(_)) => {
-                    let size = block.append_operation(stable_hlo::get_dimension_size(value, axis, location)?)?;
-                    Some(size.result(0).unwrap().as_ref())
-                }
-                _ => None,
-            });
-        }
+// TODO(eaplatanios): Review from here onwards.
 
-        let physical_value = declared_type.lower_physical_storage(value, block, mlir_context, location)?;
-        let physical_type = declared_type.physical_bound_type()?;
-        let limits = physical_type
-            .shape()
-            .dimensions()
-            .iter()
-            .zip(output_type.shape().dimensions())
-            .map(|(physical, output)| output.value().or(physical.value()).unwrap())
-            .collect::<Vec<_>>();
-        let rank = limits.len();
-        let sliced = block.append_operation(stable_hlo::slice(
-            physical_value,
-            &vec![0; rank],
-            &limits,
-            &vec![1; rank],
+/// Lowers one nested control flow branch program into a fresh region with a single block. `entry_effect_tokens` are the
+/// active tokens of each effect class in the enclosing scope, which the region references through StableHLO's implicit
+/// region capture. This is the same mechanism that feeds `input_values` into `stablehlo.if` branches. Ordinary outputs
+/// are converted to `output_types` before the region returns one trailing token for each class in `threaded_effects`,
+/// in canonical effect order. A branch that is pure for one of those classes returns that class's incoming token
+/// unchanged. `threaded_effects` must cover every ordered class whose token the lowering of this program advances,
+/// as [`lowered_effect_classes`] computes them. The region cannot return the token of any other class, so an advanced
+/// token of such a class is reported as a [`ProgramError::MalformedProgram`] instead of being dropped, which would
+/// leave later effects of that class unordered with respect to the effects of the region. The region is lowered in the
+/// scope of `lowering_context`, whose captured values and manual regions it shares, with the MLIR context and the
+/// location of `lowering_context`.
+fn lower_control_flow_region<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+    program: &FlatProgram<EagerContext<Constant, O>>,
+    lowering_context: &LoweringContext<'b, 'c, 't, O>,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    output_types: &[Type],
+    entry_effect_tokens: EffectTokens<'b, 'c, 't>,
+    threaded_effects: EffectClasses,
+) -> Result<DetachedRegion<'c, 't>, Error> {
+    let (mlir_context, location) = (lowering_context.mlir_context(), lowering_context.location());
+    let mut region = mlir_context.region();
+    let block = mlir_context.block_with_no_arguments();
+    {
+        let mut block_ref = block.as_ref();
+        let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
+        let mut outputs = program.lower_inline(&mut region_context, input_values)?;
+        let region_effect_tokens = *region_context.effect_tokens();
+        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
+        // Normalize ordinary outputs before appending tokens so both conditional branches return the instruction's
+        // common refined shapes even when their declared dynamic and static output types differ.
+        outputs = lower_refined_region_outputs(
+            outputs,
+            &program.output_types(),
+            output_types,
+            &mut block_ref,
+            mlir_context,
             location,
-        )?)?;
-        let mut value = sliced.result(0).unwrap().as_ref();
-        let mut dimensions = limits.iter().copied().map(Dimension::Static).collect::<Vec<_>>();
-        for (axis, size) in runtime_sizes.into_iter().enumerate() {
-            let Some(size) = size else { continue };
-            dimensions[axis] = output_type.shape().dimensions()[axis].clone();
-            let refined_type = output_type.clone().with_shape(Shape::new(dimensions.clone()));
-            let refined = block.append_operation(stable_hlo::set_dimension_size(
-                value,
-                size,
-                refined_type.lower(mlir_context, location)?,
-                axis,
-                location,
-            )?)?;
-            value = refined.result(0).unwrap().as_ref();
-        }
-        converted.push(value);
+        )?;
+        outputs.extend(threaded_effect_token_values(region_effect_tokens, threaded_effects));
+        block_ref.append_operation(stable_hlo::r#return(outputs.as_slice(), location)?)?;
     }
-    Ok(converted)
-}
-
-/// Lowering of a nested program to the region of a StableHLO control flow operation.
-pub(crate) trait ControlFlowRegionLoweringExtension<O: ProgramLoweringOperation> {
-    /// Lowers one nested control flow branch program into a fresh region with a single block.
-    ///
-    /// `entry_effect_tokens` are the active tokens of each effect class in the enclosing scope, which the region
-    /// references through StableHLO's implicit region capture. This is the same mechanism that feeds `input_values`
-    /// into `stablehlo.if` branches. Ordinary outputs are converted to `output_types` before the region returns one
-    /// trailing token for each class in `threaded_effects`, in canonical effect order. A branch that is pure for one of
-    /// those classes returns that class's incoming token unchanged. `threaded_effects` must cover every ordered class
-    /// whose token the lowering of this program advances, as [`lowered_effect_classes`] computes them. The region
-    /// cannot return the token of any other class, so an advanced token of such a class is reported as a
-    /// [`ProgramError::MalformedProgram`] instead of being dropped, which would leave later effects of that class
-    /// unordered with respect to the effects of the region.
-    ///
-    /// The region is lowered in the scope of `lowering_context`, whose captured values and manual regions it shares,
-    /// with the MLIR context and the location of `lowering_context`.
-    fn lower_control_flow_region<'b, 'c: 'b, 't: 'c>(
-        &self,
-        lowering_context: &LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[Type],
-        entry_effect_tokens: EffectTokens<'b, 'c, 't>,
-        threaded_effects: EffectClasses,
-    ) -> Result<DetachedRegion<'c, 't>, Error>;
-}
-
-impl<O: ProgramLoweringOperation> ControlFlowRegionLoweringExtension<O> for FlatProgram<EagerContext<Constant, O>> {
-    fn lower_control_flow_region<'b, 'c: 'b, 't: 'c>(
-        &self,
-        lowering_context: &LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        output_types: &[Type],
-        entry_effect_tokens: EffectTokens<'b, 'c, 't>,
-        threaded_effects: EffectClasses,
-    ) -> Result<DetachedRegion<'c, 't>, Error> {
-        let (mlir_context, location) = (lowering_context.mlir_context(), lowering_context.location());
-        let mut region = mlir_context.region();
-        let block = mlir_context.block_with_no_arguments();
-        {
-            let mut block_ref = block.as_ref();
-            let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
-            let mut outputs = self.lower_inline(&mut region_context, input_values)?;
-            let region_effect_tokens = *region_context.effect_tokens();
-            validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
-            // Normalize ordinary outputs before appending tokens so both conditional branches return the instruction's
-            // common refined shapes even when their declared dynamic and static output types differ.
-            outputs = lower_refined_region_outputs(
-                outputs,
-                &self.output_types(),
-                output_types,
-                &mut block_ref,
-                mlir_context,
-                location,
-            )?;
-            outputs.extend(threaded_effect_token_values(region_effect_tokens, threaded_effects));
-            block_ref.append_operation(stable_hlo::r#return(outputs.as_slice(), location)?)?;
-        }
-        region.append_block(block)?;
-        Ok(region)
-    }
+    region.append_block(block)?;
+    Ok(region)
 }
 
 /// Validates that lowering a control flow region whose tokens were `entry_effect_tokens` when it started and are
@@ -511,6 +353,8 @@ pub(crate) fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
     effect_tokens: EffectTokens<'b, 'c, 't>,
     threaded_effects: EffectClasses,
 ) -> Vec<ValueRef<'b, 'c, 't>> {
+    // The signature is infallible because every caller enters the region through the token helpers above, so a missing
+    // token is an internal invariant violation rather than a reachable error.
     threaded_effects.threaded_token_classes().map(|effect| effect_tokens.get(effect).unwrap()).collect()
 }
 
@@ -530,6 +374,7 @@ pub(crate) fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: Program
     block: &mut BlockRef<'b, 'c, 't>,
     location: LocationRef<'c, 't>,
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    check_count!("output", outputs, output_types.len(), ProgramError);
     let mut constrained = Vec::with_capacity(outputs.len());
     for (output, output_type) in outputs.into_iter().zip(output_types) {
         let explicit_sharding = match output_type {
@@ -554,21 +399,20 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, ArrayOperation, AtomId, CallOperation, CompareOperation, ComparisonDirection, CompositeJvpRule,
-        CompositeOperation, Device, DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionType,
-        DimensionValue, DimensionVariable, Error as CoreError, LogicalMesh, MeshAxis, Placeholder, PrintOperation,
-        ProgramBuilder, Sharding, ZeroLikeOperation,
+        CompositeOperation, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionFromScalarOperation,
+        DimensionType, DimensionValue, DimensionVariable, Error as CoreError, LogicalMesh, MeshAxis, Placeholder,
+        PrintOperation, ProgramBuilder, Shape, Sharding, ShardingDimension, ZeroLikeOperation,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Location, Operation as MlirOperation, Value as MlirValue};
     use ryft_pjrt::{Client, Program as PjrtProgram};
 
     use crate::lowering::contexts::ProgramLoweringContext;
-    use crate::lowering::tests::{dynamic_dimension, test_vector_type};
-    use crate::lowering::types::TypeLoweringExtension;
+    use crate::lowering::tests::test_vector_type;
     use crate::operations::Operation;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeRequirement,
-        Session,
+        Array, ArrayTypeLoweringExtension, ExecutionArguments, FromPjrt, ProgramLoweringExtension,
+        ProgramLoweringOptions, RuntimeRequirement, Session, lower_index_constant,
     };
 
     use super::*;
@@ -581,51 +425,37 @@ mod tests {
     /// Stages whether each element of `value` is positive into `builder`. The mixed executable ABI of
     /// `execute_mixed_program` has no boolean inputs, so control flow that executes for both predicate values derives
     /// its predicate from a floating-point selector input.
-    pub(super) fn positive(builder: &mut ProgramBuilder<Constant, Operation>, value: AtomId) -> AtomId {
-        let zero = builder
-            .add_instruction(ZeroLikeOperation::<ArrayType>::new(), Vec::new(), vec![value], None)
-            .unwrap()[0];
-        builder
-            .add_instruction(compare(ComparisonDirection::GreaterThan), Vec::new(), vec![value, zero], None)
-            .unwrap()[0]
+    pub(super) fn positive(builder: &mut ProgramBuilder<Constant, Operation>, value: AtomId) -> Result<AtomId, Error> {
+        let zero = builder.add_instruction(ZeroLikeOperation::<ArrayType>::new(), Vec::new(), vec![value], None)?[0];
+        Ok(builder.add_instruction(compare(ComparisonDirection::GreaterThan), Vec::new(), vec![value, zero], None)?[0])
     }
 
     /// Lowers `program` with the boundary types of the mixed executable ABI of `execute_mixed_program`, in which
     /// first-class dimensions cross the boundary as `i64` scalars.
-    pub(super) fn lowered_mixed_module(program: &FlatProgram<Session>) -> String {
+    pub(super) fn lowered_mixed_module(program: &FlatProgram<Session>) -> Result<String, Error> {
         let boundary_type = |r#type: &Type| match r#type {
-            Type::Array(r#type) => r#type.clone(),
-            Type::Dimension(_) => ArrayType::scalar(DataType::I64),
-            Type::Reference(_) => panic!("mixed execution fixtures have no reference values"),
+            Type::Array(r#type) => Ok(r#type.clone()),
+            Type::Dimension(_) => Ok(ArrayType::scalar(DataType::I64)),
+            Type::Reference(_) => Err(LoweringError::UnresolvedReference { construct: r#type.to_string() }),
         };
-        let input_types = program.input_types().iter().map(boundary_type).collect::<Vec<_>>();
-        let output_types = program.output_types().iter().map(boundary_type).collect::<Vec<_>>();
-        program
-            .to_rendered_mlir(
-                "main",
-                &ProgramLoweringOptions::new()
-                    .without_pruning()
-                    .with_input_types(&input_types)
-                    .with_output_types(&output_types)
-                    .without_boundary_shardings(),
-            )
-            .unwrap()
+        let input_types = program.input_types().iter().map(boundary_type).collect::<Result<Vec<_>, _>>()?;
+        let output_types = program.output_types().iter().map(boundary_type).collect::<Result<Vec<_>, _>>()?;
+        program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings(),
+        )
     }
 
     /// Returns a two-device CPU client and a device mesh over its devices with the single mesh axis `x` of `axis_type`.
-    pub(super) fn two_device_mesh(axis_type: MeshAxisType) -> (&'static Client<'static>, DeviceMesh) {
+    pub(super) fn two_device_mesh(axis_type: MeshAxisType) -> Result<(&'static Client<'static>, DeviceMesh), Error> {
         let client = cpu_client(2);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap(),
-            client
-                .addressable_devices()
-                .unwrap()
-                .iter()
-                .map(|device| Device::from_pjrt(device).unwrap())
-                .collect(),
-        )
-        .unwrap();
-        (client, mesh)
+        let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type)?])?, devices)?;
+        Ok((client, mesh))
     }
 
     /// Compiles the SPMD `module` for the devices of a [`two_device_mesh`], executes it on global `f32` inputs of the
@@ -636,20 +466,14 @@ mod tests {
         mesh: &DeviceMesh,
         module: &str,
         inputs: &[(&ArrayType, Option<&Sharding>, &[f32])],
-    ) -> Vec<Vec<Vec<f32>>> {
-        let executable = client
-            .compile(
-                &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
-                &test_compilation_options(client, Some(2)),
-            )
-            .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
-        let device_ids = executable
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| device.id().unwrap())
-            .collect::<Vec<_>>();
+    ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
+            &test_compilation_options(client, Some(2)),
+        )?;
+        let session = Session::builder().client(client).build()?;
+        let device_ids =
+            executable.addressable_devices()?.iter().map(|device| device.id()).collect::<Result<Vec<_>, _>>()?;
         let inputs = inputs
             .iter()
             .map(|(r#type, sharding, values)| {
@@ -658,92 +482,257 @@ mod tests {
                     Some(sharding) => Array::from_host_buffer(&session, r#type, mesh, Some((*sharding).clone()), bytes),
                     None => Array::from_host_buffer(&session, r#type, mesh, None, bytes),
                 }
-                .unwrap()
             })
-            .collect();
-        let arguments = ExecutionArguments::from_arrays(inputs, device_ids.as_slice()).unwrap();
+            .collect::<Result<Vec<_>, _>>()?;
+        let arguments = ExecutionArguments::from_arrays(inputs, device_ids.as_slice())?;
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])
-            .unwrap()
-            .block_until_ready()
-            .unwrap();
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .block_until_ready()?;
         outputs
             .iter()
             .map(|output| {
                 output
                     .outputs
                     .iter()
-                    .map(|buffer| {
-                        let bytes = buffer.copy_to_host(None).unwrap().r#await().unwrap();
-                        values_from_bytes::<f32>(bytes.as_slice())
-                    })
+                    .map(|buffer| Ok(values_from_bytes::<f32>(buffer.copy_to_host(None)?.r#await()?.as_slice())))
                     .collect()
             })
             .collect()
     }
 
     #[test]
-    fn test_lowered_effect_classes_excludes_dormant_rule_regions() {
+    fn test_lowering_context_validate_pending_reductions_across_regions() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let block = context.block_with_no_arguments();
+        let lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let pending_type = |axis_types: [MeshAxisType; 2]| -> Result<Type, Error> {
+            let mesh =
+                LogicalMesh::new(vec![MeshAxis::new("d", 2, axis_types[0])?, MeshAxis::new("m", 2, axis_types[1])?])?;
+            let sharding = Sharding::replicated(mesh, 1).with_unreduced_axes(["m"])?;
+            Ok(ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding)?.into())
+        };
+        let dimension_type: Type =
+            DimensionType::from(DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?)).into();
+
+        // A pending reduction on a mesh whose axes are all explicit is recorded by its type, and dimensions carry none.
+        let explicit = pending_type([MeshAxisType::Explicit, MeshAxisType::Explicit])?;
+        lowering_context.validate_pending_reductions_across_regions(
+            "while",
+            &[explicit.clone(), dimension_type],
+            std::slice::from_ref(&explicit),
+        )?;
+
+        // An auto axis records no placement, so a pending reduction cannot cross the regions as an input or an output.
+        let mixed = pending_type([MeshAxisType::Auto, MeshAxisType::Explicit])?;
+        let expected_reason = "a value of type `f32[4][sharding={mesh<['d'=2:auto, 'm'=2:explicit]>, [{}], \
+                               unreduced={'m'}}]` with a pending reduction cannot cross its regions on the mesh \
+                               `['d'=2:auto, 'm'=2:explicit]`, which also has auto mesh axes, along which no type \
+                               records where the value is; complete the reduction before the operation (e.g., with \
+                               `reshard`), or use a mesh whose axes are all explicit";
+        for (input_types, output_types) in
+            [(std::slice::from_ref(&mixed), &[][..]), (&[][..], std::slice::from_ref(&mixed))]
+        {
+            assert!(matches!(
+                lowering_context.validate_pending_reductions_across_regions("while", input_types, output_types),
+                Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                    if operation == "while" && reason == expected_reason,
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_region_guard() -> Result<(), Error> {
+        // The entry `dimension<n>` must equal the extent of the exact `f32[3]` input that enters `f32[n]`, which only a
+        // runtime check proves. The guard joins its assertion token into the ordered I/O chain.
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?);
+        let extent_type: Type = DimensionType::from(extent.clone()).into();
+        let declared_types =
+            [extent_type.clone(), ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)])).into()];
+        let static_type = ArrayType::new_static(DataType::F32, [3]);
+        let actual_types = [extent_type, static_type.clone().into()];
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let module = context.module(location)?;
+        let mut block = module.body()?;
+        let extent = lower_index_constant(3, &mut block, location)?;
+        let array = static_type.lower_f64_splat(1.0, &mut block, location)?;
+        let mut effect_tokens = EffectTokens::default();
+        lower_region_guard(
+            "while",
+            &declared_types,
+            &actual_types,
+            &[extent, array],
+            &mut effect_tokens,
+            &mut block,
+            &context,
+            location,
+        )?;
+        assert_eq!(
+            module.to_string(),
+            indoc! {r#"
+                module {
+                  %c = stablehlo.constant dense<3> : tensor<i64>
+                  %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+                  %0 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<3xf32>
+                  %c_0 = stablehlo.constant dense<3> : tensor<i64>
+                  %1 = stablehlo.compare EQ, %c_0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                  %2 = stablehlo.after_all  : !stablehlo.token
+                  %3 = stablehlo.custom_call @ryft.assert(%1, %c, %c_0, %2) {api_version = 4 : i32, backend_config = {actor = "guard", kind = "generic", label_0 = "expected", label_1 = "actual", label_count = "2", message = "input dimension `n` must have one extent at the entry of `while`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                }
+            "#},
+        );
+        assert!(effect_tokens.get(EffectClass::OrderedAssertion).is_some());
+        assert_eq!(effect_tokens.get(EffectClass::OrderedIo), effect_tokens.get(EffectClass::OrderedAssertion));
+
+        // Exact types prove every relationship, so they need no guard.
+        let mut proven_tokens = EffectTokens::default();
+        let operation_count = block.operations()?.count();
+        lower_region_guard(
+            "while",
+            &actual_types,
+            &actual_types,
+            &[extent, array],
+            &mut proven_tokens,
+            &mut block,
+            &context,
+            location,
+        )?;
+        assert_eq!(block.operations()?.count(), operation_count);
+        assert_eq!(proven_tokens.get(EffectClass::OrderedIo), None);
+
+        // Every value needs its actual type.
+        assert!(matches!(
+            lower_region_guard(
+                "while",
+                &declared_types,
+                &actual_types,
+                &[extent],
+                &mut proven_tokens,
+                &mut block,
+                &context,
+                location,
+            ),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 1 }),
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowered_effect_classes() -> Result<(), Error> {
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(scalar_type.clone().into());
+        let pure = builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
+        assert!(lowered_effect_classes(&pure)?.is_empty());
+
+        // The source effects of a program are threaded as they are.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(scalar_type.clone().into());
+        let output =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![input], None)?[0];
+        let printing =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        assert_eq!(lowered_effect_classes(&printing)?, EffectClasses::single(EffectClass::OrderedIo));
+
+        // A pure loop whose exact `f32[3]` input leaves the extent of its `dimension<n>` state unproven needs an entry
+        // guard, which is an assertion that lowering synthesizes.
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?);
+        let state_types: [Type; 2] = [
+            DimensionType::from(extent.clone()).into(),
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())])).into(),
+        ];
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        for r#type in &state_types {
+            builder.add_input(r#type.clone());
+        }
+        let predicate = builder.add_constant(Constant::Boolean(true));
+        let condition =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])?;
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let states = state_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(states, vec![Placeholder; 2], vec![Placeholder; 2])?;
+        let program = |inputs: [Type; 2]| -> Result<_, Error> {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let condition = builder.import_region(condition.entry_region_ref());
+            let body = builder.import_region(body.entry_region_ref());
+            let inputs = inputs.into_iter().map(|r#type| builder.add_input(r#type)).collect::<Vec<_>>();
+            let outputs = builder
+                .add_instruction(Operation::While(WhileOperation::new()), vec![condition, body], inputs, None)?
+                .to_vec();
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?)
+        };
+        let guarded = program([state_types[0].clone(), ArrayType::new_static(DataType::F32, [3]).into()])?;
+        assert!(guarded.effects().classes().is_empty());
+        assert_eq!(lowered_effect_classes(&guarded)?, EffectClasses::single(EffectClass::OrderedAssertion));
+        assert!(lowered_effect_classes(&program(state_types.clone())?)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowered_effect_classes_excludes_dormant_rule_regions() -> Result<(), Error> {
         let array_type = test_vector_type(4);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array_type.clone().into());
-        let primal = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let primal =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array_type.clone().into());
         let tangent = builder.add_input(array_type.clone().into());
-        let scalar = builder
-            .add_instruction(
-                CustomCallOperation::new("ryft.test.runtime_extent", vec![ArrayType::scalar(DataType::I64)]),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-            .unwrap()[0];
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
-        let symbolic = builder
-            .add_instruction(DimensionFromScalarOperation::new(extent.clone().into()), Vec::new(), vec![scalar], None)
-            .unwrap()[0];
-        let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
-        builder
-            .add_instruction(
-                CustomCallOperation::new(
-                    "ryft.test.refined_extent",
-                    vec![ArrayType::new(DataType::F32, Shape::new(vec![extent.clone().into(), extent.into()]))],
-                ),
-                Vec::new(),
-                vec![symbolic, exact],
-                None,
-            )
-            .unwrap();
-        let jvp = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input, tangent], vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
-        assert_eq!(lowered_effect_classes(&jvp).unwrap(), EffectClasses::single(EffectClass::OrderedAssertion));
-        let active = jvp.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let scalar = builder.add_instruction(
+            CustomCallOperation::new("ryft.test.runtime_extent", vec![ArrayType::scalar(DataType::I64)]),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?[0];
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
+        let symbolic = builder.add_instruction(
+            DimensionFromScalarOperation::new(extent.clone().into()),
+            Vec::new(),
+            vec![scalar],
+            None,
+        )?[0];
+        let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+        builder.add_instruction(
+            CustomCallOperation::new(
+                "ryft.test.refined_extent",
+                vec![ArrayType::new(DataType::F32, Shape::new(vec![extent.clone().into(), extent.into()]))],
+            ),
+            Vec::new(),
+            vec![symbolic, exact],
+            None,
+        )?;
+        let jvp = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![input, tangent],
+            vec![Placeholder; 2],
+            vec![Placeholder; 2],
+        )?;
+        assert_eq!(lowered_effect_classes(&jvp)?, EffectClasses::single(EffectClass::OrderedAssertion));
+        let active = jvp.to_mlir("main", &ProgramLoweringOptions::new())?;
         let (_, boundary_mapping, runtime_requirements) = active.into_parts();
         assert!(boundary_mapping.requires_assertion_handler());
-        assert_eq!(runtime_requirements.as_ref(), &[RuntimeRequirement::builtin("ryft.assert")],);
+        assert_eq!(runtime_requirements.as_ref(), &[RuntimeRequirement::builtin("ryft.assert")]);
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(array_type.clone().into());
         let primal = builder.import_region(primal.entry_region_ref());
         let jvp = builder.import_region(jvp.entry_region_ref());
-        let output = builder
-            .add_instruction(
-                Operation::Composite(CompositeOperation::from_rule_regions(CompositeJvpRule::Explicit, false)),
-                vec![primal, jvp],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let dormant = program.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let output = builder.add_instruction(
+            Operation::Composite(CompositeOperation::from_rule_regions(CompositeJvpRule::Explicit, false)),
+            vec![primal, jvp],
+            vec![input],
+            None,
+        )?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let dormant = program.to_mlir("main", &ProgramLoweringOptions::new())?;
 
-        assert!(lowered_effect_classes(&program).unwrap().is_empty());
+        assert!(lowered_effect_classes(&program)?.is_empty());
         let (stable_hlo, boundary_mapping, runtime_requirements) = dormant.into_parts();
         assert!(!boundary_mapping.requires_assertion_handler());
         assert!(runtime_requirements.is_empty());
@@ -757,36 +746,37 @@ mod tests {
                 }
             "},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_lowered_effect_classes_ignores_the_bodies_of_scans_without_iterations() {
+    fn test_lowered_effect_classes_ignores_the_bodies_of_scans_without_iterations() -> Result<(), Error> {
         // Lowering emits nothing of the body of a scan that admits no iteration (refer to `omits_regions`), so the
         // validation of a refined extent in that body synthesizes no assertion, while the same body synthesizes one
         // when the scan iterates. The symbolic extent is a dimension carry, because a `dimension_from_scalar` in the
         // body would be an assertion of the source program, which every scan reports as its own effect.
         let array_type = test_vector_type(4);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9))?);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         builder.add_input(ArrayType::scalar(DataType::I64).into());
         let carry = builder.add_input(array_type.clone().into());
         let symbolic = builder.add_input(DimensionType::from(extent.clone()).into());
-        let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
-        builder
-            .add_instruction(
-                CustomCallOperation::new(
-                    "ryft.test.refined_extent",
-                    vec![ArrayType::new(DataType::F32, Shape::new(vec![extent.clone().into(), extent.clone().into()]))],
-                ),
-                Vec::new(),
-                vec![symbolic, exact],
-                None,
-            )
-            .unwrap();
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![carry, symbolic], vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
-        let program = |length: usize| {
+        let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+        builder.add_instruction(
+            CustomCallOperation::new(
+                "ryft.test.refined_extent",
+                vec![ArrayType::new(DataType::F32, Shape::new(vec![extent.clone().into(), extent.clone().into()]))],
+            ),
+            Vec::new(),
+            vec![symbolic, exact],
+            None,
+        )?;
+        let body = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![carry, symbolic],
+            vec![Placeholder; 3],
+            vec![Placeholder; 2],
+        )?;
+        let program = |length: usize| -> Result<_, Error> {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let inputs = vec![
                 builder.add_input(array_type.clone().into()),
@@ -794,83 +784,54 @@ mod tests {
             ];
             let region = builder.import_region(body.entry_region_ref());
             let scan = ScanOperation::<Type>::new(2, length);
-            let outputs = builder.add_instruction(scan, vec![region], inputs, None).unwrap().to_vec();
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-                .unwrap()
+            let outputs = builder.add_instruction(scan, vec![region], inputs, None)?.to_vec();
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?)
         };
-        assert!(program(0).effects().classes().is_empty());
-        assert!(lowered_effect_classes(&program(0)).unwrap().is_empty());
-        assert_eq!(lowered_effect_classes(&program(1)).unwrap(), EffectClasses::single(EffectClass::OrderedAssertion));
+        assert!(program(0)?.effects().classes().is_empty());
+        assert!(lowered_effect_classes(&program(0)?)?.is_empty());
+        assert_eq!(lowered_effect_classes(&program(1)?)?, EffectClasses::single(EffectClass::OrderedAssertion));
+        Ok(())
     }
 
     #[test]
-    fn test_lower_refined_region_input() {
-        // A static `f64[3]` input that enters the bounded dynamic region input type `f64[rows]` is padded to the
-        // physical bound of `rows` and given its static extent as the runtime size of that axis. An input of the
-        // declared type lowers to the same tensor type and is returned unchanged.
+    fn test_lower_refined_region_outputs() -> Result<(), Error> {
+        // A bounded loop result whose extent the loop inputs prove is sliced to that static extent, while a result that
+        // stays dynamic and a dimension pass through unchanged.
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5))?);
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
+        let static_type = ArrayType::new_static(DataType::F32, [3]);
+        let dimension_type: Type = DimensionType::from(extent).into();
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let input_type: Type = ArrayType::new_static(DataType::F64, [3]).into();
-        let region_input_type: Type =
-            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("rows", Some(5))])).into();
-        let block = context.block(&[(input_type.lower(&context, location).unwrap(), location)]);
-        let input = block.as_ref().argument(0).unwrap().as_ref();
-        let unchanged =
-            lower_refined_region_input(input, &input_type, &input_type, &mut block.as_ref(), &context, location);
-        assert_eq!(unchanged.unwrap(), input);
-        let refined =
-            lower_refined_region_input(input, &input_type, &region_input_type, &mut block.as_ref(), &context, location)
-                .unwrap();
-        assert_ne!(refined, input);
-        assert_eq!(
-            block
-                .as_ref()
-                .operations()
-                .unwrap()
-                .map(|operation| operation.unwrap().name().to_string())
-                .collect::<Vec<_>>(),
-            vec!["stablehlo.constant", "stablehlo.constant", "stablehlo.pad", "stablehlo.set_dimension_size",],
-        );
-    }
-
-    #[test]
-    fn test_lower_refined_region_outputs() {
-        // An output of the bounded dynamic region output type `f64[rows]` that the instruction refines to `f64[3]` is
-        // sliced to the static extent, while an output whose type the instruction does not refine is returned
-        // unchanged.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let region_output_type: Type =
-            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("rows", Some(5))])).into();
-        let output_type: Type = ArrayType::new_static(DataType::F64, [3]).into();
-        let lowered_type = region_output_type.lower(&context, location).unwrap();
-        let block = context.block(&[(lowered_type, location), (lowered_type, location)]);
-        let refined = block.as_ref().argument(0).unwrap().as_ref();
-        let unchanged = block.as_ref().argument(1).unwrap().as_ref();
-        let outputs = lower_refined_region_outputs(
-            vec![refined, unchanged],
-            &[region_output_type.clone(), region_output_type.clone()],
-            &[output_type, region_output_type],
+        let index_type = ArrayType::scalar(DataType::I64).lower(&context, location)?;
+        let block = context.block(&[
+            (dynamic_type.lower(&context, location)?, location),
+            (dynamic_type.lower(&context, location)?, location),
+            (index_type, location),
+        ]);
+        let values = (0..3)
+            .map(|index| Ok(block.as_ref().argument(index)?.as_ref()))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let refined = lower_refined_region_outputs(
+            values.clone(),
+            &[dynamic_type.clone().into(), dynamic_type.clone().into(), dimension_type.clone()],
+            &[static_type.clone().into(), dynamic_type.clone().into(), dimension_type],
             &mut block.as_ref(),
             &context,
             location,
-        )
-        .unwrap();
-        assert_eq!(outputs[1], unchanged);
-        assert_eq!(
-            block
-                .as_ref()
-                .operations()
-                .unwrap()
-                .map(|operation| operation.unwrap().name().to_string())
-                .collect::<Vec<_>>(),
-            vec!["stablehlo.constant", "stablehlo.set_dimension_size", "stablehlo.slice"],
-        );
+        )?;
+        let mut operation_names = Vec::new();
+        for operation in block.as_ref().operations()? {
+            operation_names.push(operation?.name().to_string());
+        }
+        assert_eq!(operation_names, vec!["stablehlo.constant", "stablehlo.set_dimension_size", "stablehlo.slice"]);
+        assert_eq!(&refined[1..], &values[1..]);
+        assert_eq!(refined[0].r#type()?, static_type.lower(&context, location)?.as_ref());
+        Ok(())
     }
 
     #[test]
-    fn test_lower_refined_region_outputs_validates_counts() {
+    fn test_lower_refined_region_outputs_validates_counts() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
         let block = context.block_with_no_arguments();
@@ -903,39 +864,38 @@ mod tests {
                 CoreError::Program(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }),
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_flat_program_lower_control_flow_region() {
+    fn test_lower_control_flow_region() -> Result<(), Error> {
         let scalar_type = ArrayType::scalar(DataType::F32);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(scalar_type.clone().into());
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let module = context.module(location).unwrap();
-        let mut block = module.body().unwrap();
+        let module = context.module(location)?;
+        let mut block = module.body()?;
         let predicate_type = ArrayType::scalar(DataType::Boolean);
-        let predicate = predicate_type.lower_f64_splat(1.0, &mut block, location).unwrap();
-        let input = scalar_type.lower_f64_splat(2.0, &mut block, location).unwrap();
+        let predicate = predicate_type.lower_f64_splat(1.0, &mut block, location)?;
+        let input = scalar_type.lower_f64_splat(2.0, &mut block, location)?;
 
         // The regions are rendered inside a conditional, because the program reads its input from the enclosing scope.
         let lowering_context: LoweringContext = LoweringContext::new(ProgramLoweringContext::new(), block, location);
         let lower = || {
-            program
-                .lower_control_flow_region(
-                    &lowering_context,
-                    &[input],
-                    &[scalar_type.clone().into()],
-                    EffectTokens::default(),
-                    EffectClasses::NONE,
-                )
-                .unwrap()
+            lower_control_flow_region(
+                &program,
+                &lowering_context,
+                &[input],
+                &[scalar_type.clone().into()],
+                EffectTokens::default(),
+                EffectClasses::NONE,
+            )
         };
-        block.append_operation(stable_hlo::r#if(predicate, lower(), lower(), location).unwrap()).unwrap();
+        block.append_operation(stable_hlo::r#if(predicate, lower()?, lower()?, location)?)?;
         assert_eq!(
             module.to_string(),
             indoc! {r#"
@@ -952,30 +912,30 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
     }
 
     #[test]
-    fn test_flat_program_lower_control_flow_region_rejects_unthreaded_token_advances() {
+    fn test_lower_control_flow_region_rejects_unthreaded_token_advances() -> Result<(), Error> {
         // A print advances the ordered I/O token. A region whose threaded classes include ordered I/O returns the
         // advanced token, whereas a region that threads no class could not return it, so lowering it would leave later
         // I/O unordered with respect to the print.
         let scalar_type = ArrayType::scalar(DataType::F64);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(scalar_type.clone().into());
-        let output = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![input], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let output =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![input], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let block = context.block(&[(scalar_type.lower(&context, location).unwrap(), location)]);
-        let input = block.as_ref().argument(0).unwrap().as_ref();
+        let block = context.block(&[(scalar_type.lower(&context, location)?, location)]);
+        let input = block.as_ref().argument(0)?.as_ref();
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
         let lower = |threaded_effects| {
-            program.lower_control_flow_region(
+            lower_control_flow_region(
+                &program,
                 &lowering_context,
                 &[input],
                 &[scalar_type.clone().into()],
@@ -983,16 +943,14 @@ mod tests {
                 threaded_effects,
             )
         };
-        let region = lower(EffectClasses::single(EffectClass::OrderedIo)).unwrap();
-        assert_eq!(
-            region
-                .blocks()
-                .unwrap()
-                .flat_map(|block| block.unwrap().operations().unwrap())
-                .map(|operation| operation.unwrap().name().to_string())
-                .collect::<Vec<_>>(),
-            vec!["stablehlo.after_all", "stablehlo.custom_call", "stablehlo.return"],
-        );
+        let region = lower(EffectClasses::single(EffectClass::OrderedIo))?;
+        let mut operation_names = Vec::new();
+        for block in region.blocks()? {
+            for operation in block?.operations()? {
+                operation_names.push(operation?.name().to_string());
+            }
+        }
+        assert_eq!(operation_names, vec!["stablehlo.after_all", "stablehlo.custom_call", "stablehlo.return"]);
         let expected_message =
             "control-flow region lowering advanced the `ordered_io` token, which the region does not thread";
         assert!(matches!(
@@ -1003,30 +961,31 @@ mod tests {
                     if *message == expected_message,
             ),
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_validate_unthreaded_effect_tokens() {
+    fn test_validate_unthreaded_effect_tokens() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let token_type = context.stable_hlo_token_type().unwrap();
+        let token_type = context.stable_hlo_token_type()?;
         let block = context.block(&[(token_type, location), (token_type, location)]);
-        let entry_token = block.as_ref().argument(0).unwrap().as_ref();
-        let advanced_token = block.as_ref().argument(1).unwrap().as_ref();
+        let entry_token = block.as_ref().argument(0)?.as_ref();
+        let advanced_token = block.as_ref().argument(1)?.as_ref();
         let mut entry_effect_tokens = EffectTokens::default();
         entry_effect_tokens.set(EffectClass::OrderedIo, entry_token);
         let ordered_io = EffectClasses::single(EffectClass::OrderedIo);
 
         // A region that leaves every token unchanged threads nothing it would have to return.
         let threaded_effects = EffectClasses::NONE;
-        validate_unthreaded_effect_tokens(entry_effect_tokens, entry_effect_tokens, threaded_effects).unwrap();
+        validate_unthreaded_effect_tokens(entry_effect_tokens, entry_effect_tokens, threaded_effects)?;
 
         // A region may advance the token of a class that it threads, and threading assertions threads I/O too.
         let mut region_effect_tokens = entry_effect_tokens;
         region_effect_tokens.set(EffectClass::OrderedIo, advanced_token);
-        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, ordered_io).unwrap();
+        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, ordered_io)?;
         let threaded_effects = EffectClasses::single(EffectClass::OrderedAssertion);
-        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects).unwrap();
+        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
 
         // The advanced token of a class that the region does not thread would be dropped, and so would a token that the
         // region creates for a class that had none when it started.
@@ -1045,17 +1004,18 @@ mod tests {
                     == "control-flow region lowering advanced the `ordered_assertion` token, which the region does \
                         not thread",
         ));
+        Ok(())
     }
 
     #[test]
-    fn test_append_loop_effect_tokens() {
+    fn test_append_loop_effect_tokens() -> Result<(), Error> {
         // Threading assertions threads the I/O slot too, in the canonical order assertion and then I/O. The assertion
         // class has no current token, so it gets a fresh one, while the current I/O token enters the loop as is.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let token_type = context.stable_hlo_token_type().unwrap();
+        let token_type = context.stable_hlo_token_type()?;
         let block = context.block(&[(token_type, location)]);
-        let io_token = block.as_ref().argument(0).unwrap().as_ref();
+        let io_token = block.as_ref().argument(0)?.as_ref();
         let mut effect_tokens = EffectTokens::default();
         effect_tokens.set(EffectClass::OrderedIo, io_token);
         let mut state_values = Vec::new();
@@ -1068,30 +1028,29 @@ mod tests {
             &mut block.as_ref(),
             &context,
             location,
-        )
-        .unwrap();
-        let assertion_token = effect_tokens.get(EffectClass::OrderedAssertion).unwrap();
-        assert_eq!(state_values, vec![assertion_token, io_token]);
-        assert_eq!(state_types, vec![token_type.as_ref(); 2]);
+        )?;
         assert_eq!(
-            block
-                .as_ref()
-                .operations()
-                .unwrap()
-                .map(|operation| operation.unwrap().name().to_string())
-                .collect::<Vec<_>>(),
-            vec!["stablehlo.after_all"]
+            state_values.iter().copied().map(Some).collect::<Vec<_>>(),
+            vec![effect_tokens.get(EffectClass::OrderedAssertion), Some(io_token)],
         );
+        assert_eq!(state_types, vec![token_type.as_ref(); 2]);
+        let mut operation_names = Vec::new();
+        for operation in block.as_ref().operations()? {
+            operation_names.push(operation?.name().to_string());
+        }
+        assert_eq!(operation_names, vec!["stablehlo.after_all"]);
+        Ok(())
     }
 
     #[test]
-    fn test_set_threaded_effect_tokens() {
+    fn test_set_threaded_effect_tokens() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let token_type = context.stable_hlo_token_type().unwrap();
+        let token_type = context.stable_hlo_token_type()?;
         let block = context.block(&[(token_type, location), (token_type, location), (token_type, location)]);
-        let [assertion_token, io_token, new_io_token] =
-            [0, 1, 2].map(|index| block.as_ref().argument(index).unwrap().as_ref());
+        let assertion_token = block.as_ref().argument(0)?.as_ref();
+        let io_token = block.as_ref().argument(1)?.as_ref();
+        let new_io_token = block.as_ref().argument(2)?.as_ref();
         let mut effect_tokens = EffectTokens::default();
 
         // Threading assertions sets the assertion token and then the I/O token, at offsets 0 and 1.
@@ -1110,15 +1069,17 @@ mod tests {
         });
         assert_eq!(effect_tokens.get(EffectClass::OrderedAssertion), Some(assertion_token));
         assert_eq!(effect_tokens.get(EffectClass::OrderedIo), Some(new_io_token));
+        Ok(())
     }
 
     #[test]
-    fn test_threaded_effect_token_values() {
+    fn test_threaded_effect_token_values() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
-        let token_type = context.stable_hlo_token_type().unwrap();
+        let token_type = context.stable_hlo_token_type()?;
         let block = context.block(&[(token_type, location), (token_type, location)]);
-        let [assertion_token, io_token] = [0, 1].map(|index| block.as_ref().argument(index).unwrap().as_ref());
+        let assertion_token = block.as_ref().argument(0)?.as_ref();
+        let io_token = block.as_ref().argument(1)?.as_ref();
         let mut effect_tokens = EffectTokens::default();
         effect_tokens.set(EffectClass::OrderedAssertion, assertion_token);
         effect_tokens.set(EffectClass::OrderedIo, io_token);
@@ -1131,25 +1092,81 @@ mod tests {
             vec![io_token]
         );
         assert_eq!(threaded_effect_token_values(effect_tokens, EffectClasses::NONE), Vec::<ValueRef>::new());
+        Ok(())
     }
 
     #[test]
-    fn test_program_to_rendered_mlir_lowers_differentiated_array_ir_control_flow() {
+    fn test_lower_explicit_sharding_constraints() -> Result<(), Error> {
+        // Only the output over a mesh with an explicit axis is constrained, including one that the sharding replicates,
+        // whereas outputs over an auto mesh, unsharded outputs, and dimensions are left to propagation.
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
+        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto)?])?;
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let output_types: [Type; 5] = [
+            vector_type
+                .clone()
+                .with_sharding(Sharding::new(explicit_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?)?
+                .into(),
+            vector_type.clone().with_sharding(Sharding::replicated(explicit_mesh, 1))?.into(),
+            vector_type.clone().with_sharding(Sharding::replicated(auto_mesh, 1))?.into(),
+            vector_type.clone().into(),
+            DimensionType::from(DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?)).into(),
+        ];
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let module = context.module(location)?;
+        let mut block = module.body()?;
+        let vector = vector_type.lower_f64_splat(1.0, &mut block, location)?;
+        let extent = lower_index_constant(3, &mut block, location)?;
+        let lowering_context: LoweringContext = LoweringContext::new(ProgramLoweringContext::new(), block, location);
+        let outputs = vec![vector, vector, vector, vector, extent];
+        let constrained = lower_explicit_sharding_constraints(
+            &lowering_context,
+            outputs.clone(),
+            &output_types,
+            &mut block,
+            location,
+        )?;
+        assert_eq!(&constrained[2..], &outputs[2..]);
+        // The module declares no mesh yet, because lowering records it at the module level, so it renders in the
+        // generic form.
+        assert_eq!(
+            module.to_string(),
+            indoc! {r#"
+                "builtin.module"() ({
+                  %0 = "stablehlo.constant"() <{value = dense<1.000000e+00> : tensor<f32>}> : () -> tensor<f32>
+                  %1 = "stablehlo.broadcast_in_dim"(%0) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<4xf32>
+                  %2 = "stablehlo.constant"() <{value = dense<3> : tensor<i64>}> : () -> tensor<i64>
+                  %3 = "sdy.sharding_constraint"(%1) <{sharding = #sdy.sharding<@mesh, [{"x"}]>}> : (tensor<4xf32>) -> tensor<4xf32>
+                  %4 = "sdy.sharding_constraint"(%1) <{sharding = #sdy.sharding<@mesh, [{}], replicated={"x"}>}> : (tensor<4xf32>) -> tensor<4xf32>
+                }) : () -> ()
+            "#},
+        );
+        assert!(matches!(
+            lower_explicit_sharding_constraints(&lowering_context, outputs, &output_types[1..], &mut block, location),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidOutputCount { expected: 4, actual: 5 }),
+            ),
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_program_to_rendered_mlir_lowers_differentiated_array_ir_control_flow() -> Result<(), Error> {
         let scalar_boolean = ArrayType::scalar(DataType::Boolean);
         let scalar_f32 = ArrayType::scalar(DataType::F32);
         let vector_f32 = test_vector_type(2);
 
-        let branch = |double: bool| {
+        let branch = |double: bool| -> Result<_, Error> {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_f32.clone().into());
             let output = if double {
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0]
+                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0]
             } else {
                 input
             };
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?)
         };
 
         let mut scan_body_builder = ProgramBuilder::<Constant, Operation>::new();
@@ -1157,68 +1174,65 @@ mod tests {
         let carry = scan_body_builder.add_input(scalar_f32.clone().into());
         let item = scan_body_builder.add_input(scalar_f32.clone().into());
         let next_carry =
-            scan_body_builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None).unwrap()[0];
-        let scan_body = scan_body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![next_carry, next_carry],
-                vec![Placeholder; 3],
-                vec![Placeholder; 2],
-            )
-            .unwrap();
+            scan_body_builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, item], None)?[0];
+        let scan_body = scan_body_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![next_carry, next_carry],
+            vec![Placeholder; 3],
+            vec![Placeholder; 2],
+        )?;
 
         let mut while_condition_builder = ProgramBuilder::<Constant, Operation>::new();
         let state = while_condition_builder.add_input(scalar_f32.clone().into());
-        let while_predicate = while_condition_builder
-            .add_instruction(compare(ComparisonDirection::LessThan), Vec::new(), vec![state, state], None)
-            .unwrap()[0];
-        let while_condition = while_condition_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![while_predicate], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let while_predicate = while_condition_builder.add_instruction(
+            compare(ComparisonDirection::LessThan),
+            Vec::new(),
+            vec![state, state],
+            None,
+        )?[0];
+        let while_condition = while_condition_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![while_predicate],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
         let mut while_body_builder = ProgramBuilder::<Constant, Operation>::new();
         let state = while_body_builder.add_input(scalar_f32.clone().into());
-        let next_state = while_body_builder
-            .add_instruction(AddOperation::new(), Vec::new(), vec![state, state], None)
-            .unwrap()[0];
-        let while_body = while_body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![next_state], vec![Placeholder], vec![Placeholder])
-            .unwrap();
+        let next_state =
+            while_body_builder.add_instruction(AddOperation::new(), Vec::new(), vec![state, state], None)?[0];
+        let while_body = while_body_builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![next_state],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
 
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let true_region = builder.import_region(branch(true).entry_region_ref());
-        let false_region = builder.import_region(branch(false).entry_region_ref());
+        let true_region = builder.import_region(branch(true)?.entry_region_ref());
+        let false_region = builder.import_region(branch(false)?.entry_region_ref());
         let scan_region = builder.import_region(scan_body.entry_region_ref());
         let while_condition_region = builder.import_region(while_condition.entry_region_ref());
         let while_body_region = builder.import_region(while_body.entry_region_ref());
         let predicate = builder.add_input(scalar_boolean.clone().into());
         let input = builder.add_input(scalar_f32.clone().into());
         let items = builder.add_input(vector_f32.clone().into());
-        let selected = builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, input],
-                None,
-            )
-            .unwrap()[0];
+        let selected = builder.add_instruction(
+            Operation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, input],
+            None,
+        )?[0];
         let scan_outputs = builder
-            .add_instruction(Operation::Scan(ScanOperation::new(1, 2)), vec![scan_region], vec![selected, items], None)
-            .unwrap()
+            .add_instruction(Operation::Scan(ScanOperation::new(1, 2)), vec![scan_region], vec![selected, items], None)?
             .to_vec();
-        let final_state = builder
-            .add_instruction(
-                Operation::While(WhileOperation::new().with_iteration_bound(2).unwrap()),
-                vec![while_condition_region, while_body_region],
-                vec![scan_outputs[0]],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![final_state, scan_outputs[1]],
-                vec![Placeholder; 3],
-                vec![Placeholder; 2],
-            )
-            .unwrap();
+        let final_state = builder.add_instruction(
+            Operation::While(WhileOperation::new().with_iteration_bound(2)?),
+            vec![while_condition_region, while_body_region],
+            vec![scan_outputs[0]],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![final_state, scan_outputs[1]],
+            vec![Placeholder; 3],
+            vec![Placeholder; 2],
+        )?;
 
         // Keep the complete mixed control flow program behind one compiled call boundary. Linearization must preserve
         // that boundary while deriving its primal and pullback callees, and lowering must still reach the nested
@@ -1229,18 +1243,16 @@ mod tests {
         let input = builder.add_input(scalar_f32.clone().into());
         let items = builder.add_input(vector_f32.clone().into());
         let outputs = builder
-            .add_instruction(Operation::Call(CallOperation::new(0)), vec![callee], vec![predicate, input, items], None)
-            .unwrap()
+            .add_instruction(Operation::Call(CallOperation::new(0)), vec![callee], vec![predicate, input, items], None)?
             .to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])
-            .unwrap();
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 2])?;
 
-        let linearization = program.linearize().unwrap();
+        let linearization = program.linearize()?;
         let primal = linearization.primal();
-        let primal_module = primal.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-        let pullback = linearization.pullback().unwrap().into_program();
-        let pullback_module = pullback.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let primal_module = primal.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let pullback = linearization.pullback()?.into_program();
+        let pullback_module = pullback.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         // The primal returns the predicate of the condition and the predicate of each loop iteration as residuals, and
         // the pullback replays the loop and the condition backwards over them.
         assert_eq!(
@@ -1483,5 +1495,6 @@ mod tests {
             "},
         );
         assert_eq!(linearization.residual_count(), 2);
+        Ok(())
     }
 }
