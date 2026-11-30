@@ -98,11 +98,8 @@ impl LowerableOperation for DimensionFromScalarOperation {
         };
 
         // StableHLO converts the `i1` carrier as a Boolean, while the set bit of a signed one-bit integer is `-1`.
-        let input = if <&ArrayType>::try_from(input_type)?.data_type() == DataType::I1 {
-            input.widen_i1_to_i8(block, location)?
-        } else {
-            *input
-        };
+        let data_type = <&ArrayType>::try_from(input_type)?.data_type();
+        let input = if data_type == DataType::I1 { input.widen_i1_to_i8(block, location)? } else { *input };
 
         let i64_type = ArrayType::scalar(DataType::I64).lower(mlir_context, location)?;
         let converted = block.append_operation(stable_hlo::convert(input, i64_type, location)?)?.result(0)?.as_ref();
@@ -140,9 +137,12 @@ impl LowerableOperation for DimensionFromScalarOperation {
             ),
         ]);
 
+        // A `u64` scalar above the largest `i64` value wraps in the `i64` carrier, which the predicate rejects,
+        // so the assertion observes the unsigned scalar itself to report its exact value.
+        let observed = if data_type == DataType::U64 { input } else { converted };
         lower_assertion_custom_call(
             predicate,
-            &[converted],
+            &[observed],
             backend_config,
             effect_tokens,
             block,
@@ -875,6 +875,48 @@ mod tests {
                 == "`dimension_from_scalar` failed: input dimension `extent` = 9 is outside its declared bounds [1, 9)",
         ));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_dimension_from_scalar_operation_lower_unsigned() -> Result<(), Error> {
+        // An unsigned 64-bit scalar above the largest `i64` value is reported with its exact value, as in the
+        // reference `Array`.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let input_type = replicated_scalar_type(&mesh, DataType::U64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5))?);
+
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.clone().into());
+        let dimension = builder.add_instruction(
+            DimensionFromScalarOperation::new(extent.clone().into()),
+            Vec::new(),
+            vec![input],
+            None,
+        )?[0];
+        let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![dimension], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let compiled = session.compile_program(&session.lower_program(&program, 0, &Options::new(mesh.clone()))?)?;
+        let input = |value: u64| {
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
+        };
+        let output = session.execute_program(&compiled, vec![input(4)?])?;
+        assert_eq!(read_first_shard::<i64>(client, &output[0]), vec![4]);
+        // The runtime diagnostic is the one that the reference reports for the same value.
+        for value in [5, 1 << 63, u64::MAX] {
+            let expected = CoreArray::scalar(value)?.to_dimension(extent.clone()).unwrap_err().to_string();
+            assert_eq!(
+                session
+                    .execute_program(&compiled, vec![input(value)?])
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                Err(expected),
+                "{value}",
+            );
+        }
         Ok(())
     }
 

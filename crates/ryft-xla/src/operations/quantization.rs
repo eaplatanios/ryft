@@ -11,7 +11,7 @@ use ryft_mlir::{
     Attribute, Block, Operation as MlirOperation, StringRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::operations::call::lower_shared_function_call;
+use crate::operations::calls::lower_shared_function_call;
 use crate::operations::composites::named_composition_input_types;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,

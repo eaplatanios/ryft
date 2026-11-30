@@ -7,7 +7,7 @@ use ryft_core::{
 use ryft_mlir::ValueRef;
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::call::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
+use crate::operations::calls::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
 
 impl<V: Typed + Parameter, RegionOperation, S: CustomRuleSource<V, RegionOperation>> LowerableOperation

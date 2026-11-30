@@ -1044,8 +1044,15 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
                 "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice stride to be an unsigned integer",
             ))
         })?;
-        let extents = scalar_extents(&buffers[1..], memory)?;
-        let [input_size, start, size] = extents[..] else { unreachable!() };
+        // An unsigned array start arrives as its `u64` value, which can exceed the `i64` extents.
+        if buffers[1].element_type() != FfiBufferType::I64 || buffers[3].element_type() != FfiBufferType::I64 {
+            return Err(FfiError::invalid_argument(format!(
+                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice input extent and size to be `i64` \
+                 buffers",
+            )));
+        }
+        let indices = scalar_indices(&[&buffers[1], &buffers[2], &buffers[3]], memory)?;
+        let [input_size, start, size] = indices[..] else { unreachable!() };
         return validate_dynamic_slice_with_dimensions(axis, stride, input_size, start, size)
             .map_err(FfiError::invalid_argument);
     }
@@ -1079,7 +1086,9 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
         return Ok(());
     }
     let left_name = string_attribute(call_frame, ASSERT_LEFT_ATTRIBUTE)?;
-    let left = scalar_i64(&buffers[1], memory)?;
+    // An unsigned 64-bit scalar arrives as its `u64` value, which can exceed the `i64` range.
+    let indices = scalar_indices(&[&buffers[1]], memory)?;
+    let [left] = indices[..] else { unreachable!() };
     let bounds = string_attribute(call_frame, ASSERT_DETAIL_ATTRIBUTE)?;
     Err(FfiError::invalid_argument(format!(
         "`{actor}` failed: input dimension `{left_name}` = {left} is outside its declared bounds {bounds}",
@@ -1549,37 +1558,65 @@ fn validate_concatenate(actor: &str, axis: &str, actual: i64, input_extents: &[i
     }
 }
 
-/// Validates one runtime dynamic shape slice axis using the same checked limit calculation as eager execution.
+/// Reads rank-0 `i64` and `u64` index buffers together and returns their exact values, including unsigned values
+/// beyond the `i64` range, using a single stream synchronization for CUDA memory.
+fn scalar_indices(buffers: &[&FfiBuffer<'_>], memory: AssertionBufferMemory) -> Result<Vec<i128>, FfiError> {
+    let sources = buffers
+        .iter()
+        .map(|buffer| match (buffer.element_type(), buffer.rank()) {
+            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+            (FfiBufferType::I64 | FfiBufferType::U64, 0) => Ok((unsafe { buffer.data() }, size_of::<i64>())),
+            (r#type, rank) => Err(FfiError::invalid_argument(format!(
+                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` index to be a rank-0 `i64` or `u64` buffer, but got a \
+                 rank-{rank} `{type}` buffer",
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    buffers
+        .iter()
+        .zip(buffer_bytes(&sources, memory)?)
+        .map(|(buffer, bytes)| {
+            let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| {
+                FfiError::internal(format!("read an index of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
+            })?;
+            Ok(match buffer.element_type() {
+                FfiBufferType::U64 => i128::from(u64::from_ne_bytes(bytes)),
+                _ => i128::from(i64::from_ne_bytes(bytes)),
+            })
+        })
+        .collect()
+}
+
+/// Validates one runtime dynamic shape slice axis with exactly the checked span, start, and limit calculation of
+/// eager execution, which resolves them as `usize` values. Dimension values are never negative, so only a malformed
+/// call frame can send a negative size, which has no eager counterpart.
 fn validate_dynamic_slice_with_dimensions(
     axis: usize,
     stride: usize,
-    input_size: i64,
-    start: i64,
-    size: i64,
+    input_size: i128,
+    start: i128,
+    size: i128,
 ) -> Result<(), String> {
-    let stride = i64::try_from(stride).map_err(|_| {
-        format!("`{DYNAMIC_SLICE_OPERATION_NAME}` stride is outside the portable dimension range on axis {axis}")
-    })?;
+    let size = usize::try_from(size)
+        .map_err(|_| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is negative on axis {axis}"))?;
     let span = if size == 0 {
         0
     } else {
         size.checked_sub(1)
             .and_then(|size| size.checked_mul(stride))
             .and_then(|span| span.checked_add(1))
-            .ok_or_else(|| {
-                format!("`{DYNAMIC_SLICE_OPERATION_NAME}` span is outside the portable dimension range on axis {axis}")
-            })?
+            .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` span overflows `usize` on axis {axis}"))?
     };
     // Dimension starts are never negative, but array starts can be.
-    if start < 0 {
-        return Err(format!(
+    let start = usize::try_from(start).map_err(|_| {
+        format!(
             "`{DYNAMIC_SLICE_OPERATION_NAME}` start {start} is out of bounds for input axis {axis} extent {input_size}",
-        ));
-    }
-    let limit = start.checked_add(span).ok_or_else(|| {
-        format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit is outside the portable dimension range on axis {axis}")
+        )
     })?;
-    if limit > input_size {
+    let limit = start
+        .checked_add(span)
+        .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit overflows `usize` on axis {axis}"))?;
+    if usize::try_from(input_size).map_or(true, |input_size| limit > input_size) {
         return Err(format!(
             "`{DYNAMIC_SLICE_OPERATION_NAME}` limit {limit} exceeds input axis {axis} extent {input_size}",
         ));
@@ -1640,16 +1677,6 @@ fn validate_arithmetic(kind: &str, left_name: &str, left: i64, right_name: &str,
         }
         _ => unreachable!(),
     })
-}
-
-/// Reads one rank-0 signed 64-bit extent buffer.
-fn scalar_i64(buffer: &FfiBuffer<'_>, memory: AssertionBufferMemory) -> Result<i64, FfiError> {
-    if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
-        return Err(FfiError::invalid_argument(format!(
-            "expected the `{ASSERT_CUSTOM_CALL_TARGET}` observed extent to be a rank-0 `i64` buffer",
-        )));
-    }
-    Ok(i64::from_ne_bytes(scalar_bytes(buffer, memory)?))
 }
 
 #[cfg(test)]
@@ -3921,6 +3948,48 @@ mod tests {
             Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
                 if message == "expected the `ryft.assert` custom call to receive a predicate",
         ));
+
+        // The start of a dynamic shape slice is a signed or an unsigned index, read exactly.
+        let slice_module = |start: &str| {
+            indoc! {r#"
+                module {
+                  func.func @main() {
+                    %predicate = stablehlo.constant dense<false> : tensor<i1>
+                    %extent = stablehlo.constant dense<4> : tensor<i64>
+                    %start = stablehlo.constant __START__
+                    %size = stablehlo.constant dense<2> : tensor<i64>
+                    %token = stablehlo.create_token : !stablehlo.token
+                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %extent, %start, %size, %token)
+                      {api_version = 4 : i32, backend_config = {actor = "dynamic_slice", kind = "dynamic_shape_slice",
+                      detail = "0:1"}, has_side_effect = true}
+                      : (tensor<i1>, tensor<i64>, __START_TYPE__, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    return
+                  }
+                }
+            "#}
+            .replace("__START__", start)
+            .replace("__START_TYPE__", start.split(" : ").nth(1).unwrap_or_default())
+        };
+        for (start, expected) in [
+            ("dense<3> : tensor<i64>", "`dynamic_slice` limit 5 exceeds input axis 0 extent 4"),
+            (
+                "dense<9223372036854775808> : tensor<ui64>",
+                "`dynamic_slice` limit 9223372036854775810 exceeds input axis 0 extent 4",
+            ),
+            (
+                "dense<3> : tensor<i32>",
+                "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a rank-0 `i32` \
+                 buffer",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    execute_assertion_module(&slice_module(start)),
+                    Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
+                ),
+                "{start}",
+            );
+        }
         Ok(())
     }
 
@@ -4368,6 +4437,32 @@ mod tests {
     }
 
     #[test]
+    fn test_scalar_indices() -> Result<(), FfiError> {
+        // Signed and unsigned indices are read together with their exact values.
+        let signed = (-3i64).to_ne_bytes();
+        let signed = ffi_buffer(FfiBufferType::I64, &signed, &[]);
+        let unsigned = u64::MAX.to_ne_bytes();
+        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
+        assert_eq!(
+            scalar_indices(&[&ffi_buffer_view(&signed)?, &ffi_buffer_view(&unsigned)?], AssertionBufferMemory::Host),
+            Ok(vec![-3, u64::MAX.into()]),
+        );
+        for (r#type, dimensions) in [(FfiBufferType::I32, &[][..]), (FfiBufferType::U64, &[1][..])] {
+            let bytes = 0u64.to_ne_bytes();
+            let buffer = ffi_buffer(r#type, &bytes, dimensions);
+            let rank = dimensions.len();
+            assert!(matches!(
+                scalar_indices(&[&ffi_buffer_view(&buffer)?], AssertionBufferMemory::Host),
+                Err(FfiError::InvalidArgument { message, .. }) if message == format!(
+                    "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a \
+                     rank-{rank} `{type}` buffer",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_validate_dynamic_slice_with_dimensions() {
         assert_eq!(validate_dynamic_slice_with_dimensions(1, 2, 8, 1, 3), Ok(()));
         assert_eq!(validate_dynamic_slice_with_dimensions(1, 2, 8, 8, 0), Ok(()));
@@ -4375,17 +4470,36 @@ mod tests {
             validate_dynamic_slice_with_dimensions(1, 2, 8, 3, 4),
             Err("`dynamic_slice` limit 10 exceeds input axis 1 extent 8".to_string()),
         );
+
+        // The span is computed in `usize`, so any stride is admitted until the span overflows.
+        assert_eq!(validate_dynamic_slice_with_dimensions(1, usize::MAX, 8, 3, 1), Ok(()));
         assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, usize::MAX, 8, 0, 2),
-            Err("`dynamic_slice` stride is outside the portable dimension range on axis 1".to_string()),
+            validate_dynamic_slice_with_dimensions(1, 1 << 62, 4, 0, 3),
+            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent 4", (1u64 << 63) + 1)),
         );
         assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, i64::MAX as usize, i64::MAX, 0, 3),
-            Err("`dynamic_slice` span is outside the portable dimension range on axis 1".to_string()),
+            validate_dynamic_slice_with_dimensions(1, usize::MAX, 8, 0, 3),
+            Err("`dynamic_slice` span overflows `usize` on axis 1".to_string()),
+        );
+
+        // Only a malformed call frame can send a negative size.
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(1, 1, 8, 0, -1),
+            Err("`dynamic_slice` size -1 is negative on axis 1".to_string()),
+        );
+
+        // Unsigned array starts can exceed the `i64` range, and their limits are computed exactly as `usize` values.
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(1, 1, i64::MAX.into(), i64::MAX.into(), 1),
+            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent {}", 1u64 << 63, i64::MAX)),
         );
         assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, i64::MAX, i64::MAX, 1),
-            Err("`dynamic_slice` limit is outside the portable dimension range on axis 1".to_string()),
+            validate_dynamic_slice_with_dimensions(1, 1, 4, 1 << 63, 2),
+            Err("`dynamic_slice` limit 9223372036854775810 exceeds input axis 1 extent 4".to_string()),
+        );
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(1, 1, 4, u64::MAX.into(), 2),
+            Err("`dynamic_slice` limit overflows `usize` on axis 1".to_string()),
         );
 
         // An array start can be negative, which no window admits.
@@ -4398,8 +4512,8 @@ mod tests {
     #[test]
     fn test_validate_dynamic_slice_with_dimensions_matches_eager_diagnostics() -> Result<(), ProgramError> {
         // The host callback checks the window of a dynamic slice, so it must report an invalid window exactly as the
-        // eager dynamic slice does. The stride, span, and limit range diagnostics are limits of the `i64` carriers with
-        // no eager counterpart, so only `test_validate_dynamic_slice_with_dimensions` pins them.
+        // eager dynamic slice does. A negative size can only come from a malformed call frame and has no eager
+        // counterpart, so only `test_validate_dynamic_slice_with_dimensions` pins it.
         let input = ArrayIrValue::Array(CoreArray::vector(vec![10i32, 20, 30, 40])?);
         let dimension =
             |extent: usize| Ok::<_, ProgramError>(ArrayIrValue::Dimension(DimensionValue::constant(extent)?));
@@ -4422,6 +4536,28 @@ mod tests {
             validate_dynamic_slice_with_dimensions(0, 1, 4, -1, 2),
             Err(eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?),
         );
+
+        // A large stride reaches the limit check, or overflows the span, as in eager execution.
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, 1 << 62, 4, 0, 3),
+            Err(eager(dimension(0)?, 3, 1 << 62, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, usize::MAX, 4, 4, 1),
+            Err(eager(dimension(4)?, 1, usize::MAX, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            validate_dynamic_slice_with_dimensions(0, usize::MAX, 4, 0, 3),
+            Err(eager(dimension(0)?, 3, usize::MAX, DynamicSliceBounds::Checked)?),
+        );
+
+        // Unsigned array starts beyond the `i64` range report their exact limit, or its `usize` overflow.
+        for start in [1u64 << 63, u64::MAX] {
+            assert_eq!(
+                validate_dynamic_slice_with_dimensions(0, 1, 4, start.into(), 2),
+                Err(eager(ArrayIrValue::Array(CoreArray::scalar(start)?), 2, 1, DynamicSliceBounds::Checked)?),
+            );
+        }
 
         // A clamped span that exceeds the extent fails for every start. The lowering clamps the start to zero before
         // the callback sees it, as the eager path clamps the start 2 to zero.
@@ -4506,21 +4642,6 @@ mod tests {
 
         // No pair of `i64` extents overflows the eager `usize` addition, whose result fits in 64 unsigned bits, so the
         // addition overflow has no eager counterpart and only `test_validate_arithmetic` pins it.
-        Ok(())
-    }
-
-    #[test]
-    fn test_scalar_i64() -> Result<(), FfiError> {
-        let extent = (-3i64).to_ne_bytes();
-        let extent = ffi_buffer(FfiBufferType::I64, &extent, &[]);
-        assert_eq!(scalar_i64(&ffi_buffer_view(&extent)?, AssertionBufferMemory::Host), Ok(-3));
-        let bytes = 3i64.to_ne_bytes();
-        let vector = ffi_buffer(FfiBufferType::I64, &bytes, &[1]);
-        assert!(matches!(
-            scalar_i64(&ffi_buffer_view(&vector)?, AssertionBufferMemory::Host),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "expected the `ryft.assert` observed extent to be a rank-0 `i64` buffer",
-        ));
         Ok(())
     }
 }
