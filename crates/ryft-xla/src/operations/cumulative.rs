@@ -412,7 +412,7 @@ mod tests {
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        Type, Value, compile,
+        Type, Value, compile, stage,
     };
 
     use super::*;
@@ -1358,7 +1358,7 @@ mod tests {
                 .with_sharding(sharding.clone())?;
 
         // The traced closure cannot return errors, so a failed scan panics the test.
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| associative_scan(&input, 1, false, &|left, right| left.max(right)).unwrap(),
             dynamic_type,
             Options::new(mesh.clone()),

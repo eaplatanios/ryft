@@ -797,6 +797,7 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use crate::Platform;
     use crate::compilation::CompilationError;
+    use crate::compilation::functions::stage;
     use crate::compilation::options::Options;
     use crate::compilation::tests::external_reference_read_program;
     #[cfg(feature = "cuda-13")]
@@ -1314,7 +1315,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(4)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
             .unwrap()
             .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
@@ -1468,10 +1469,9 @@ mod tests {
         // that requests it lowers to the module of the identity, but it commits every output of that function.
         let session = Session::builder().client(client).build().unwrap();
         let lower = |function: fn(CompileTracer) -> CompileTracer| {
-            let staged =
-                crate::stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), Options::new(mesh.clone()))
-                    .unwrap()
-                    .into_inner();
+            let staged = stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
             staged.lower(&session).unwrap().lowered_program().clone()
         };
         let placed = lower(memory_placement);
@@ -1746,13 +1746,10 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
-            |input| input.clone() + input,
-            dynamic_type,
-            Options::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         assert_eq!(session.cached_program_count(), 1);

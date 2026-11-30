@@ -10148,7 +10148,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The traced closure of `stage` is infallible, so it unwraps.
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 // Runtime dimension operations live in the mixed IR family. Explicitly retain that family while
                 // indexing symbolic extents, and project the array outputs back to the public JIT signature.

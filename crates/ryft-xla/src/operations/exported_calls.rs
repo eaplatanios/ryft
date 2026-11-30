@@ -623,7 +623,7 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
     use crate::tests::{cpu_client, execution_client, values_to_bytes};
     use crate::{
-        Array, ExportOptions, Options, Session, StagedFunction, Value, ensure_print_handler_registered,
+        Array, ExportOptions, Options, Session, StagedFunction, Value, ensure_print_handler_registered, stage,
         with_captured_prints,
     };
 
@@ -636,7 +636,7 @@ mod tests {
         let client = cpu_client(device_count);
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", device_count);
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(mesh.clone()),
@@ -661,7 +661,7 @@ mod tests {
 
         // Calls are equal and hash equally when their exported functions have equal records.
         let same = ExportedCallOperation::new(Arc::new(exported)).unwrap();
-        let other_staged = crate::stage::<_, ArrayType, ArrayType>(
+        let other_staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() + input,
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(mesh.clone()),
@@ -677,8 +677,7 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let dynamic =
-            crate::stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh))
-                .unwrap();
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh)).unwrap();
         let dynamic = session.export_staged_function(&dynamic, &ExportOptions::new()).unwrap();
         assert_eq!(
             ExportedCallOperation::new(Arc::new(dynamic)).map(|_| ()),
@@ -714,7 +713,7 @@ mod tests {
         // The call passes its input to the imported entry function, constrained to the exported input sharding, and
         // constrains the result to the exported output sharding.
         let (session, mesh, exported) = exported_sine(1);
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input.clone()]).unwrap().remove(0) + input,
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(mesh),
@@ -755,13 +754,13 @@ mod tests {
         let (session, mesh, exported) = exported_sine(1);
         let client = session.client();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input.clone()]).unwrap().remove(0) * input,
             vector_type.clone(),
             Options::new(mesh.clone()),
         )
         .unwrap();
-        let original = crate::stage::<_, ArrayType, ArrayType>(
+        let original = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap() * input,
             vector_type,
             Options::new(mesh.clone()),
@@ -775,7 +774,7 @@ mod tests {
         assert_eq!(output.r#type(), expected.r#type());
         assert_eq!(read_first_shard::<f32>(client, &output), read_first_shard::<f32>(client, &expected));
 
-        let sine = crate::stage::<_, ArrayType, ArrayType>(
+        let sine = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(mesh),
@@ -805,23 +804,20 @@ mod tests {
         let options = Options::new(mesh.clone())
             .with_input_shardings(vec![sharding.clone()])
             .with_output_shardings(vec![sharding.clone()]);
-        let square = crate::stage::<_, ArrayType, ArrayType>(
-            |input| input.clone() * input,
-            vector_type.clone(),
-            options.clone(),
-        )
-        .unwrap();
+        let square =
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() * input, vector_type.clone(), options.clone())
+                .unwrap();
         let exported = session.export_staged_function(&square, &ExportOptions::new()).unwrap();
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
         assert_eq!(exported.device_count(), 4);
 
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input.clone()]).unwrap().remove(0) + input,
             vector_type.clone(),
             options.clone(),
         )
         .unwrap();
-        let original = crate::stage::<_, ArrayType, ArrayType>(
+        let original = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() * input.clone() + input,
             vector_type.clone(),
             options,
@@ -862,7 +858,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let maximum = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let maximum = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type.clone()),
             Options::new(mesh.clone()),
@@ -871,7 +867,7 @@ mod tests {
         let exported = session
             .export_staged_function(&maximum, &ExportOptions::new().with_platforms(["cuda", "cpu"]))
             .unwrap();
-        let caller = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let caller = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| exported.call(vec![left, right]).unwrap().remove(0),
             (vector_type.clone(), vector_type),
             Options::new(mesh.clone()),
@@ -947,7 +943,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let maximum = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let maximum = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type.clone()),
             Options::new(mesh.clone()),
@@ -957,7 +953,7 @@ mod tests {
             .export_staged_function(&maximum, &ExportOptions::new().with_platforms(["cpu", "cuda"]))
             .unwrap();
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
-        let caller = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let caller = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| exported.call(vec![left, right]).unwrap().remove(0),
             (vector_type.clone(), vector_type),
             Options::new(mesh.clone()),
@@ -992,7 +988,7 @@ mod tests {
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
         assert_eq!(exported.hidden_input_count(), 1);
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input]).unwrap().remove(0),
             vector_type,
             Options::new(mesh.clone()),
@@ -1015,7 +1011,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let input = input.print("exported input").unwrap();
                 (input.clone() + input).print("exported output").unwrap()
@@ -1028,7 +1024,7 @@ mod tests {
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
         let operation = ExportedCallOperation::new(Arc::new(exported.clone())).unwrap();
         assert_eq!(operation.effects().into_owned(), Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)));
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let input = input.print("before").unwrap();
                 let output = exported.call(vec![input]).unwrap().remove(0);
@@ -1113,7 +1109,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let four_devices = domain_mesh(client, "x", 4);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input]).unwrap().remove(0),
             vector_type,
             Options::new(four_devices.clone()),
@@ -1130,14 +1126,14 @@ mod tests {
         // A call cannot appear inside a manual region.
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
         let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let local_function = crate::stage::<_, ArrayType, ArrayType>(
+        let local_function = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(four_devices.clone()),
         )
         .unwrap();
         let local = session.export_staged_function(&local_function, &ExportOptions::new()).unwrap();
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| {
                 shard_map(
                     |local_input| Ok(local.call(vec![local_input])?.remove(0)),
@@ -1172,7 +1168,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let original = crate::stage::<_, ArrayType, ArrayType>(
+        let original = stage::<_, ArrayType, ArrayType>(
             |input| (input.sin().unwrap() * input).reduce(&[0], ReductionKind::Sum).unwrap(),
             vector_type.clone(),
             Options::new(mesh.clone()),
@@ -1180,7 +1176,7 @@ mod tests {
         .unwrap();
         let exported = session.export_staged_function(&original, &ExportOptions::new().with_vjp_order(1)).unwrap();
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
-        let caller = crate::stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<_, ArrayType, ArrayType>(
             |input| exported.call(vec![input]).unwrap().remove(0),
             vector_type,
             Options::new(mesh.clone()),
@@ -1235,7 +1231,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let scalar_type = ArrayType::scalar(DataType::F32);
-        let cube = crate::stage::<_, ArrayType, ArrayType>(
+        let cube = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() * input.clone() * input,
             scalar_type.clone(),
             Options::new(mesh.clone()),
@@ -1248,7 +1244,7 @@ mod tests {
             let exported =
                 session.export_staged_function(&cube, &ExportOptions::new().with_vjp_order(vjp_order)).unwrap();
             let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
-            let caller = crate::stage::<_, ArrayType, ArrayType>(
+            let caller = stage::<_, ArrayType, ArrayType>(
                 |input| exported.call(vec![input]).unwrap().remove(0),
                 scalar_type.clone(),
                 Options::new(mesh.clone()),
@@ -1280,7 +1276,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let original = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let original = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, _)| left.sin().unwrap().reduce(&[0], ReductionKind::Sum).unwrap(),
             (vector_type.clone(), vector_type.clone()),
             Options::new(mesh.clone()),
@@ -1303,12 +1299,9 @@ mod tests {
         let (Value::Array(left_gradient), Value::Array(right_gradient)) = (left_gradient, right_gradient) else {
             panic!("unexpected gradients");
         };
-        let cosine = crate::stage::<_, ArrayType, ArrayType>(
-            |input| input.cos().unwrap(),
-            vector_type,
-            Options::new(mesh.clone()),
-        )
-        .unwrap();
+        let cosine =
+            stage::<_, ArrayType, ArrayType>(|input| input.cos().unwrap(), vector_type, Options::new(mesh.clone()))
+                .unwrap();
         let expected = session.compile_staged_function(cosine).unwrap().executable().execute(&session, left).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &left_gradient), read_first_shard::<f32>(client, &expected));
         assert_eq!(read_first_shard::<f32>(client, &right_gradient), vec![0.0; 4]);

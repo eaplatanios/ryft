@@ -2308,7 +2308,7 @@ mod tests {
     use crate::{
         Array, CompileTracer, Constant, Error, ExecutionError, Operation, Options, PRINT_CUSTOM_CALL_TARGET, Platform,
         Reference, RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, Session,
-        StatefulCompiledFunction, Type, Value, compile_statefully, with_captured_prints,
+        StatefulCompiledFunction, Type, Value, compile_statefully, stage, with_captured_prints,
     };
 
     use super::*;
@@ -2598,7 +2598,7 @@ mod tests {
         // Types record no placement over auto mesh axes, so the placements are input and output sharding overrides.
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() + input,
             input_type.clone(),
             Options::new(mesh.clone())
@@ -2670,13 +2670,10 @@ mod tests {
         // Outputs with open (i.e., `Unconstrained`) dimensions and outputs without declared shardings have no output
         // plans, so their programs validate the returned buffers instead.
         for input_type in [unconstrained_type, unsharded_type] {
-            let staged = crate::stage::<_, ArrayType, ArrayType>(
-                |input| input.clone() + input,
-                input_type,
-                Options::new(mesh.clone()),
-            )
-            .unwrap()
-            .into_inner();
+            let staged =
+                stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
+                    .unwrap()
+                    .into_inner();
             let compiled: CompiledFunction<Session, Type, Type> =
                 staged.lower(&session).unwrap().compile(&session).unwrap();
             assert_eq!(compiled.compiled_program().execution_plan().output_plans.as_ref().map(Vec::len), None);
@@ -2701,7 +2698,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = crate::stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| left + right,
             (vector_type.clone(), vector_type),
             Options::new(mesh.clone()),
@@ -3190,7 +3187,7 @@ mod tests {
         // anonymous mesh of one device, where the commitment of its inputs decides.
         let second_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![wide_mesh.devices()[1]]).unwrap();
         let scalar_type = replicated_scalar_type(&second_mesh, DataType::F32);
-        let staged = crate::stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+        let staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
             |(left, right)| (right, left),
             (scalar_type.clone(), scalar_type.clone()),
             Options::new(second_mesh.clone()),
@@ -3242,7 +3239,7 @@ mod tests {
         let staged_type = vector_type.with_sharding(sharded.without_auto_axes()).unwrap();
         let lower = |function: fn(CompileTracer, &Placement) -> CompileTracer, options: Options| {
             let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-            crate::stage::<_, ArrayType, ArrayType>(move |input| function(input, &target), staged_type.clone(), options)
+            stage::<_, ArrayType, ArrayType>(move |input| function(input, &target), staged_type.clone(), options)
                 .unwrap()
                 .into_inner()
                 .lower(&session)
@@ -3277,7 +3274,7 @@ mod tests {
 
         // A request commits every output of the function, including outputs that it does not reach.
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let staged = crate::stage::<_, ArrayType, (ArrayType, ArrayType)>(
+        let staged = stage::<_, ArrayType, (ArrayType, ArrayType)>(
             move |input: CompileTracer| {
                 let placed = input.clone().place(&target, None).unwrap();
                 (placed.clone() + placed, input)
@@ -3391,7 +3388,7 @@ mod tests {
         .unwrap();
         assert!(!uncommitted.is_committed());
         let execute = |mesh: &DeviceMesh| {
-            let staged = crate::stage::<_, ArrayType, (ArrayType, ArrayType)>(
+            let staged = stage::<_, ArrayType, (ArrayType, ArrayType)>(
                 |input: CompileTracer| (input.clone() + input.clone(), input),
                 replicated_vector_type(mesh, 2),
                 Options::new(mesh.clone()),
@@ -3433,7 +3430,7 @@ mod tests {
         assert!(Arc::ptr_eq(uncommitted.shards()[0].buffer().unwrap(), committed.shards()[0].buffer().unwrap()));
         let execute = |first: &Array, second: &Array| {
             let (first, second) = (RetainedArray::new(first), RetainedArray::new(second));
-            let staged = crate::stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<_, ArrayType, ArrayType>(
                 move |input: CompileTracer| {
                     let context = input.value().context().clone();
                     let first = context.lift(Constant::Session(first)).unwrap();
@@ -3473,15 +3470,14 @@ mod tests {
         let input_type = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged =
-            crate::stage::<_, ArrayType, ArrayType>(|input| input, input_type.clone(), Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+        let staged = stage::<_, ArrayType, ArrayType>(|input| input, input_type.clone(), Options::new(mesh.clone()))
+            .unwrap()
+            .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         assert_eq!(compiled.compiled_program().output_types(), std::slice::from_ref(&input_type));
 
-        let donated_staged: StagedFunction<Session, Type, Type> = crate::stage::<_, ArrayType, ArrayType>(
+        let donated_staged: StagedFunction<Session, Type, Type> = stage::<_, ArrayType, ArrayType>(
             |input| input,
             input_type.clone(),
             Options::new(mesh.clone()).with_donate(true),
@@ -3499,7 +3495,7 @@ mod tests {
         // empty physical signature. Their retained logical metadata also keeps their compilation identities distinct.
         let boolean_type = input_type.clone().with_data_type(DataType::Boolean);
         let boolean_staged: StagedFunction<Session, Type, Type> =
-            crate::stage::<_, ArrayType, ArrayType>(|input| input, boolean_type, Options::new(mesh.clone()))
+            stage::<_, ArrayType, ArrayType>(|input| input, boolean_type, Options::new(mesh.clone()))
                 .unwrap()
                 .into_inner();
         let boolean_lowered = boolean_staged.lower(&session).unwrap();
@@ -3530,7 +3526,7 @@ mod tests {
             .with_sharding(sharding)
             .unwrap();
         let options = Options::new(mesh.clone()).with_donate((false, true));
-        let staged = crate::stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+        let staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
             |(value, zero)| (zero, value),
             (value_type.clone(), zero_type.clone()),
             options,
@@ -3595,13 +3591,10 @@ mod tests {
         )
         .with_sharding(sharding.clone())
         .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
-            |input| input.clone() + input,
-            declared_type,
-            Options::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, declared_type, Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         let executable_options = compiled
@@ -3659,7 +3652,7 @@ mod tests {
             vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
         )
         .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() + input,
             dynamic_type,
             Options::new(mesh).with_input_shardings(vec![sharded]),

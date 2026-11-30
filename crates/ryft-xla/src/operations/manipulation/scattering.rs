@@ -457,7 +457,7 @@ mod tests {
     };
     use crate::{
         Array, ArrayConstant, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt,
-        Type,
+        Type, stage,
     };
 
     use super::*;
@@ -1082,8 +1082,8 @@ mod tests {
         // operation rule runs, so the joint rule is driven through the dynamic extent policy directly, with the mapped
         // extent read from the staged input. The staged and compiled closures cannot return errors, so they unwrap
         // them.
-        let stage = |operation: ScatterOperation| -> Result<FlatProgram<Session>, Error> {
-            Ok(crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let stage_scatter = |operation: ScatterOperation| -> Result<FlatProgram<Session>, Error> {
+            Ok(stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
                 |inputs| {
                     let extent = inputs[0].dimension_size(0).unwrap();
                     let context = BatchingContext::<_, DynamicPolicy>::with_policy(
@@ -1185,7 +1185,7 @@ mod tests {
         // The additive scatter is linear, so its pullback is the dual gather over the paired batching axes with the
         // zero window, applied to the cotangent directly.
         let add = ScatterOperation::new(dimensions.clone(), ScatterReductionKind::Add).with_mode(ScatterMode::Clip);
-        let program = stage(add)?;
+        let program = stage_scatter(add)?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -1233,7 +1233,7 @@ mod tests {
         // The minimum scatter is nonlinear, and its JVP coefficient graph reads each update's target back through the
         // shared dual gather, so the pullback routes the cotangent to whichever of the input and the update won.
         let minimum = ScatterOperation::new(dimensions, ScatterReductionKind::Min).with_mode(ScatterMode::Clip);
-        let program = stage(minimum)?;
+        let program = stage_scatter(minimum)?;
         assert_eq!(
             program.to_string(),
             indoc! {"
@@ -1304,7 +1304,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
                 vec![

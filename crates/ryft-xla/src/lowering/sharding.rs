@@ -625,7 +625,7 @@ pub(crate) mod tests {
     use crate::tests::{cpu_client, logical_mesh_3x2x1, values_to_bytes};
     use crate::{
         ArrayTracer, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, compile, trace,
+        ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
     };
 
     use super::*;
@@ -979,7 +979,7 @@ pub(crate) mod tests {
             let y = x.clone() + x;
             y.clone() + y
         };
-        let lowered = crate::stage::<_, ArrayType, ArrayType>(body, input_type.clone(), options.clone())
+        let lowered = stage::<_, ArrayType, ArrayType>(body, input_type.clone(), options.clone())
             .unwrap()
             .into_inner()
             .lower(&session)
@@ -1067,12 +1067,11 @@ pub(crate) mod tests {
                 .with_output_shardings(vec![split.clone()]);
             let body = move |(a, b): (CompileTracer, CompileTracer)| if split_first { a + b } else { b + a };
             let input_types = (input_type.clone(), input_type.clone());
-            let lowered =
-                crate::stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
-                    .unwrap()
-                    .into_inner()
-                    .lower(&session)
-                    .unwrap();
+            let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
+                .unwrap()
+                .into_inner()
+                .lower(&session)
+                .unwrap();
             let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
             let function: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
                 compile(body, input_types, &session, options).unwrap();
@@ -1123,12 +1122,11 @@ pub(crate) mod tests {
                 .with_output_shardings(vec![rows.clone()]);
             let body = |(a, b): (CompileTracer, CompileTracer)| a + b;
             let input_types = (matrix_type.clone(), matrix_type.clone());
-            let lowered =
-                crate::stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
-                    .unwrap()
-                    .into_inner()
-                    .lower(&session)
-                    .unwrap();
+            let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
+                .unwrap()
+                .into_inner()
+                .lower(&session)
+                .unwrap();
             let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
             let collectives = ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"]
                 .into_iter()
@@ -1366,7 +1364,7 @@ pub(crate) mod tests {
                         let construct = Rc::clone(&construct);
                         move |(x, p, n): (CompileTracer, CompileTracer, CompileTracer)| construct(x, p, n)
                     };
-                    let compiled = crate::stage::<_, (ArrayType, ArrayType, ArrayType), ArrayType>(
+                    let compiled = stage::<_, (ArrayType, ArrayType, ArrayType), ArrayType>(
                         body.clone(),
                         input_types.clone(),
                         options.clone(),
@@ -1621,9 +1619,9 @@ pub(crate) mod tests {
                         let options = Options::new(mesh.clone()).with_input_shardings(vec![state(carried)]);
                         let declared_sharding = state(declared);
                         let staged: Result<crate::StagedFunction<ArrayType, ArrayType>, Error> = if site == "output" {
-                            crate::stage(|x| x, input_type, options.with_output_shardings(vec![declared_sharding]))
+                            stage(|x| x, input_type, options.with_output_shardings(vec![declared_sharding]))
                         } else {
-                            crate::stage(
+                            stage(
                                 move |x: CompileTracer| x.constrain_sharding(&declared_sharding).unwrap(),
                                 input_type,
                                 options,
@@ -1736,10 +1734,10 @@ pub(crate) mod tests {
                 let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
                 if axis_type == MeshAxisType::Auto {
                     let output = options.clone().with_output_shardings(vec![pending(UnreducedKind::Sum)]);
-                    cells.push(format!("output {}", lowered(crate::stage(|x| x, input_type.clone(), output))));
+                    cells.push(format!("output {}", lowered(stage(|x| x, input_type.clone(), output))));
                 }
                 let declared = pending(UnreducedKind::Sum);
-                let constrained = crate::stage(
+                let constrained = stage(
                     move |x: CompileTracer| x.constrain_sharding(&declared).unwrap(),
                     input_type.clone(),
                     options,
@@ -1750,10 +1748,7 @@ pub(crate) mod tests {
                         let options = Options::new(mesh.clone())
                             .with_input_shardings(vec![pending(kind)])
                             .with_output_shardings(vec![replicated.clone()]);
-                        cells.push(format!(
-                            "entry {kind} {}",
-                            lowered(crate::stage(|x| x, input_type.clone(), options))
-                        ));
+                        cells.push(format!("entry {kind} {}", lowered(stage(|x| x, input_type.clone(), options))));
                     }
                 }
             }
@@ -1935,12 +1930,12 @@ pub(crate) mod tests {
             let options = Options::new(partial_mesh)
                 .with_input_shardings(vec![replicated.clone().with_unreduced_axes(["x", "y"]).unwrap()])
                 .with_output_shardings(vec![replicated.with_unreduced_axes(["x"]).unwrap()]);
-            let partial = lowered(crate::stage(|x| x, input_type.clone(), options));
+            let partial = lowered(stage(|x| x, input_type.clone(), options));
             let (full_mesh, replicated) = mesh(MeshAxisType::Auto);
             let options = Options::new(full_mesh)
                 .with_input_shardings(vec![replicated.clone().with_unreduced_axes(["x", "y"]).unwrap()])
                 .with_output_shardings(vec![replicated]);
-            let full = lowered(crate::stage(|x| x, input_type, options));
+            let full = lowered(stage(|x| x, input_type, options));
             outcomes.push(format!("{data_type} partial {partial}, full {full}"));
         }
         assert_eq!(

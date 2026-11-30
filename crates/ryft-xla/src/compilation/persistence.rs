@@ -1660,6 +1660,7 @@ mod tests {
     use tempfile::tempdir;
 
     use crate::compilation::CompilationError;
+    use crate::compilation::functions::stage;
     use crate::compilation::options::Options;
     use crate::compilation::tests::external_reference_read_program;
     use crate::sessions::tests::{
@@ -1688,7 +1689,7 @@ mod tests {
 
         fn stage(&self, places_on_device: bool) -> crate::StagedFunction<ArrayType, ArrayType> {
             let device = self.device;
-            crate::stage::<_, ArrayType, ArrayType>(
+            stage::<_, ArrayType, ArrayType>(
                 move |input| {
                     if places_on_device {
                         input.place(&device, None).unwrap()
@@ -2344,7 +2345,7 @@ mod tests {
             Options::new(second_mesh.clone()),
         )
         .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |x| callee.call(x).unwrap(),
             vector_type.clone(),
             Options::new(second_mesh),
@@ -2851,13 +2852,10 @@ mod tests {
 
         let disk_cache = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let first_session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
-            |x| x.sin().unwrap(),
-            input_type.clone(),
-            Options::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
         let first: CompiledFunction<Session, Type, Type> =
             staged.lower(&first_session).unwrap().compile(&first_session).unwrap();
         assert_eq!(first_session.compilation_cache().statistics().compilations, 1);
@@ -2865,7 +2863,7 @@ mod tests {
         drop(first_session);
 
         let second_session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
             .unwrap()
             .into_inner();
         let _restored: CompiledFunction<Session, Type, Type> =

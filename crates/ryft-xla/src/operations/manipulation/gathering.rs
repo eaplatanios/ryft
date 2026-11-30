@@ -312,7 +312,7 @@ mod tests {
     };
     use crate::{
         Array, ArrayConstant, Constant, Error, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        ToPjrt, Type,
+        ToPjrt, Type, stage,
     };
 
     #[test]
@@ -860,7 +860,7 @@ mod tests {
         // operation rule runs, so the joint rule is driven through the dynamic extent policy directly, with the mapped
         // extent read from the staged input.
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 let extent = inputs[0].dimension_size(0).unwrap();
                 let context = BatchingContext::<_, ArrayBatchingPolicy<DynamicArrayExtentBatchingPolicy>>::with_policy(
@@ -972,7 +972,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
                 vec![inputs[0].gather_axis(&indices, 0, GatherMode::Clip).unwrap()]

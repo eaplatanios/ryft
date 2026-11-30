@@ -695,7 +695,7 @@ mod tests {
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::domain_mesh;
     use crate::tests::cpu_client;
-    use crate::{ExportOptions, Options, Session};
+    use crate::{ExportOptions, Options, Session, stage};
 
     use super::*;
 
@@ -768,7 +768,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             ArrayType::new_static(DataType::F32, [2, 3]),
             Options::new(mesh.clone())
@@ -1052,7 +1052,7 @@ mod tests {
         );
 
         // So is the VJP of another function, whose signature is not that of the VJP of this function.
-        let sum = crate::stage::<_, ArrayType, ArrayType>(
+        let sum = stage::<_, ArrayType, ArrayType>(
             |input| input.reduce(&[0], ReductionKind::Sum).unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             Options::new(domain_mesh(session.client(), "x", 1)),
@@ -1095,12 +1095,9 @@ mod tests {
 
         // So is the module of another function, whose entry function has other types than the contract describes.
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let other = crate::stage::<_, ArrayType, ArrayType>(
-            |input| input.sin().unwrap(),
-            input_type,
-            Options::new(mesh.clone()),
-        )
-        .unwrap();
+        let other =
+            stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type, Options::new(mesh.clone()))
+                .unwrap();
         let other = session.export_staged_function(&other, &ExportOptions::new()).unwrap().serialize().unwrap();
         assert_eq!(
             load(&with_module(&bytes, &module_of(&other))),
@@ -1120,8 +1117,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
         let export = |options: Options| {
             let staged =
-                crate::stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type.clone(), options)
-                    .unwrap();
+                stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type.clone(), options).unwrap();
             session.export_staged_function(&staged, &ExportOptions::new()).unwrap().serialize().unwrap()
         };
         let sharded = export(

@@ -1350,7 +1350,7 @@ mod tests {
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
 
-    use crate::compilation::functions::StatefulCompileTracer;
+    use crate::compilation::functions::{StatefulCompileTracer, stage};
     use crate::compilation::placements::with_input_shardings;
     use crate::compilation::tests::external_reference_read_program;
     use crate::sessions::tests::{
@@ -1416,7 +1416,7 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let options = Options::new(mesh.clone());
-        let staged = crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
             .unwrap()
             .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> = staged.lower(&engine).unwrap().compile(&engine).unwrap();
@@ -1455,13 +1455,10 @@ mod tests {
         // Equivalent lowerings share the entry populated by the first compilation, independent of source location.
         let program_count_before = engine.cached_program_count();
         for _ in 0..3 {
-            let staged = crate::stage::<_, ArrayType, ArrayType>(
-                |x| x.sin().unwrap(),
-                input_type.clone(),
-                Options::new(mesh.clone()),
-            )
-            .unwrap()
-            .into_inner();
+            let staged =
+                stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone()))
+                    .unwrap()
+                    .into_inner();
             let _: CompiledFunction<Session, Type, Type> = staged.lower(&engine).unwrap().compile(&engine).unwrap();
         }
         assert_eq!(
@@ -1700,8 +1697,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged =
-            crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh)).unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh)).unwrap();
         let staged = staged.staged_program();
 
         // A module for several platforms takes the platform index as its last input, even when every platform shares
@@ -5252,7 +5248,7 @@ mod tests {
         // The foreign executable keeps the requesting lowering's boundary types so that it loads and passes every
         // output type check in the core crate, and differs only in the donation contract the runtime call path trusts.
         let producer = Session::builder().client(client).build().unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |x| x.sin().unwrap(),
             input_type.clone(),
             Options::new(mesh.clone()).with_donate(true),
@@ -5272,7 +5268,7 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let staged = crate::stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
             .unwrap()
             .into_inner();
 
@@ -5536,8 +5532,7 @@ mod tests {
         let interpreted = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
             let caller: crate::StagedFunction<ArrayType, ArrayType> =
-                crate::stage(|x| function.call(x).unwrap(), input.r#type().into_owned(), Options::new(mesh.clone()))
-                    .unwrap();
+                stage(|x| function.call(x).unwrap(), input.r#type().into_owned(), Options::new(mesh.clone())).unwrap();
             let program = caller.source_program().to_program_with_lifted_captures().unwrap();
             let mut inputs = caller.source_program().captures().to_vec();
             inputs.push(Value::Array(input));
@@ -5704,7 +5699,7 @@ mod tests {
             });
             let interpreted = compiled().and_then(|(function, types, (first, second))| {
                 let caller: crate::StagedFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
-                    crate::stage(|inputs| function.call(inputs).unwrap(), types, Options::new(mesh.clone())).unwrap();
+                    stage(|inputs| function.call(inputs).unwrap(), types, Options::new(mesh.clone())).unwrap();
                 let program = caller.source_program().to_program_with_lifted_captures().unwrap();
                 let mut inputs = caller.source_program().captures().to_vec();
                 inputs.extend([Value::Array(first), Value::Array(second)]);

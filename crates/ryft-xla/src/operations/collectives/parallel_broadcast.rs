@@ -143,7 +143,7 @@ mod tests {
     use crate::tests::values_to_bytes;
     use crate::tests::{cpu_client, test_compilation_options};
     #[cfg(feature = "cuda-13")]
-    use crate::{Array, FromPjrt, Options, Value};
+    use crate::{Array, FromPjrt, Options, Value, stage};
     use crate::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace_with_context};
 
     use super::*;
@@ -491,7 +491,7 @@ mod tests {
             )
             .unwrap();
 
-            let staged = crate::stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<_, ArrayType, ArrayType>(
                 |x| {
                     shard_map(
                         |x| Ok(x.parallel_broadcast("x", 1)?),

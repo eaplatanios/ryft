@@ -3326,7 +3326,7 @@ pub(crate) mod tests {
     };
     use crate::{
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
-        LoweringError, LoweringRuleContext, PlacementOptions, Reference, compile, jit,
+        LoweringError, LoweringRuleContext, PlacementOptions, Reference, compile, jit, stage,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -5174,7 +5174,7 @@ pub(crate) mod tests {
             assert_eq!(read(executed), expected);
             assert_eq!(read(function.call(input.clone()).map_err(|error| error.to_string())), expected);
             let staged: crate::StagedFunction<ArrayType, ArrayType> =
-                crate::stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
+                stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
                     .unwrap();
             let program = staged.source_program().to_program_with_lifted_captures().unwrap();
             let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]);
@@ -5249,7 +5249,7 @@ pub(crate) mod tests {
             assert_eq!(observe(function.call(input.clone()).unwrap()), expected);
 
             let staged: crate::StagedFunction<ArrayType, ArrayType> =
-                crate::stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
+                stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
                     .unwrap();
             let program = staged.source_program().to_program_with_lifted_captures().unwrap();
             let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]).unwrap();

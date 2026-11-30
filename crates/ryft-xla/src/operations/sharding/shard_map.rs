@@ -377,7 +377,7 @@ pub(crate) mod tests {
     use crate::{
         Array, ArrayConstant, ArrayShard, ArrayTracer, Constant, DistributedRuntime, ExecutionArguments, FromPjrt,
         Options, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions, Reference, Session,
-        TracedProgram, Tracer, Value, compile_statefully, trace, trace_with_context,
+        TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
     };
 
     use super::*;
@@ -1115,7 +1115,7 @@ pub(crate) mod tests {
                     .unwrap(),
             )
             .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let output = batch(
                     |item| {
@@ -5694,7 +5694,7 @@ pub(crate) mod tests {
                     .unwrap(),
             )
             .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let output = batch(
                     |item| {
@@ -5760,7 +5760,7 @@ pub(crate) mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [4])
             .with_sharding(Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
             .unwrap();
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
                 let output = batch(
                     |item| {

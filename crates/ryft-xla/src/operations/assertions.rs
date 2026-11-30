@@ -1662,7 +1662,7 @@ mod tests {
     use crate::operations::debugging::{ensure_print_handler_registered, with_captured_prints};
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client};
-    use crate::{Array, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, Type};
+    use crate::{Array, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, Type, stage};
 
     use super::*;
 
@@ -2756,7 +2756,7 @@ mod tests {
         for mode in [0, 1, 2] {
             let predicates = boolean_vector(&session, &mesh, &[true, false, false, false]);
             let observations = f32_vector(&session, &mesh, &[10., 20., 30., 40.]);
-            let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
                 |inputs| {
                     if mode == 1 {
                         batch(
@@ -2831,7 +2831,7 @@ mod tests {
         ] {
             let predicates = boolean_vector(&session, &mesh, &[false; 4]);
             let observations = f32_vector(&session, &mesh, &values);
-            let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
                 |inputs| {
                     let observation = inputs[1].convert_element_type(data_type).unwrap();
                     inputs[0]
@@ -2942,7 +2942,7 @@ mod tests {
 
         let predicates = boolean_vector(&session, &mesh, &[true, false, false]);
         let observations = f32_vector(&session, &mesh, &[10., 20., 30.]);
-        let staged = crate::stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| {
                 batch(
                     |(predicate, observation)| predicate.assert("mapped check", &[("value", observation)]),

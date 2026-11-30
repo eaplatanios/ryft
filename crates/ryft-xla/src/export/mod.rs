@@ -216,7 +216,7 @@ mod tests {
 
     use crate::sessions::tests::{domain_mesh, f32_vector};
     use crate::tests::cpu_client;
-    use crate::{Options, Session, StagedFunction};
+    use crate::{Options, Session, StagedFunction, stage};
 
     /// Returns a session of a CPU client with one device and a function staged on the mesh `x` of that device, which
     /// computes the elementwise sine of an `f32` vector with four elements.
@@ -224,7 +224,7 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = crate::stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             input_type,
             Options::new(domain_mesh(client, "x", 1)),

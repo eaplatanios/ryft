@@ -512,12 +512,19 @@ fn lower_slice_start_indices<'b, 'c: 'b, 't: 'c>(
     // Unsigned extremes, one-bit starts, mixed scalar types, and extents beyond the index type need normalization.
     if let Some(static_shape) = input_type.static_shape()
         && start_types.first().is_none_or(|first| {
-            matches!(first.data_type(), DataType::I8 | DataType::I16 | DataType::I32 | DataType::I64)
-                && start_types.iter().all(|r#type| r#type.data_type() == first.data_type())
+            let data_type = first.data_type();
+            let maximum_extent = match data_type {
+                DataType::I8 => i64::from(i8::MAX),
+                DataType::I16 => i64::from(i16::MAX),
+                DataType::I32 => i64::from(i32::MAX),
+                DataType::I64 => i64::MAX,
+                _ => return false,
+            };
+            start_types.iter().all(|r#type| r#type.data_type() == data_type)
                 && static_shape
                     .dimensions()
                     .iter()
-                    .all(|extent| i64::try_from(*extent).is_ok_and(|extent| extent <= max_value(first.data_type())))
+                    .all(|&extent| i64::try_from(extent).is_ok_and(|extent| extent <= maximum_extent))
         })
     {
         if !allow_negative_indices {
@@ -596,23 +603,13 @@ fn lower_slice_start_indices<'b, 'c: 'b, 't: 'c>(
         .collect()
 }
 
-/// Returns the largest value a signed integer start of `data_type` can hold, so static extents can be checked to fit
-/// the index type before a negative start is wrapped in that type.
-fn max_value(data_type: DataType) -> i64 {
-    match data_type {
-        DataType::I8 => i64::from(i8::MAX),
-        DataType::I16 => i64::from(i16::MAX),
-        DataType::I32 => i64::from(i32::MAX),
-        _ => i64::MAX,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Add, Array as CoreArray, ArrayOperation, BatchAxis, ConstantOperation, Context, CotangentDestinationKind,
         DimensionConstant, DimensionFromScalar, DimensionFromScalarOperation, DimensionOperation, DimensionValue,
@@ -621,7 +618,7 @@ mod tests {
         ProgramBuilder as ArrayIrProgramBuilder, Reshape, Slice, StagingContext, TracingContext, Typed, TypedProgram,
         UpdateSlice, ValueProjection, batch,
     };
-    use ryft_mlir::Location;
+    use ryft_mlir::{Location, Type as MlirType};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::contexts::ProgramLoweringContext;
@@ -2211,14 +2208,17 @@ mod tests {
     fn test_lower_slice_start_indices() -> Result<(), Error> {
         let mlir_context = MlirContext::new();
         let location = mlir_context.unknown_location();
-        let input_type = ArrayType::new_static(DataType::I32, [4]);
-        let start_type = ArrayType::scalar(DataType::I32);
+        let input_type = ArrayType::new_static(DataType::I32, [i8::MAX as usize]);
+        let wider_input_type = ArrayType::new_static(DataType::I32, [i8::MAX as usize + 1]);
+        let start_type = ArrayType::scalar(DataType::I8);
         let block = mlir_context.block(&[
             (input_type.lower(&mlir_context, location)?, location),
+            (wider_input_type.lower(&mlir_context, location)?, location),
             (start_type.lower(&mlir_context, location)?, location),
         ]);
         let input = block.argument(0)?.as_ref();
-        let start = block.argument(1)?.as_ref();
+        let wider_input = block.argument(1)?.as_ref();
+        let start = block.argument(2)?.as_ref();
         let mut block_ref = block.as_ref();
         let location = location.as_ref();
 
@@ -2228,7 +2228,7 @@ mod tests {
             input,
             &input_type,
             &[start],
-            &[start_type.clone()],
+            std::slice::from_ref(&start_type),
             &[2],
             false,
             &mut block_ref,
@@ -2236,6 +2236,20 @@ mod tests {
             location,
         )?;
         assert_eq!(starts, vec![start]);
+
+        // An extent one greater than the signed start type can represent requires normalization in i64.
+        let starts = lower_slice_start_indices(
+            wider_input,
+            &wider_input_type,
+            &[start],
+            &[start_type],
+            &[2],
+            false,
+            &mut block_ref,
+            &mlir_context,
+            location,
+        )?;
+        assert_eq!(starts[0].r#type()?, ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?.as_ref());
 
         // Every input axis needs exactly one start.
         assert!(matches!(
@@ -2256,13 +2270,5 @@ mod tests {
             ),
         ));
         Ok(())
-    }
-
-    #[test]
-    fn test_max_value() {
-        assert_eq!(max_value(DataType::I8), 127);
-        assert_eq!(max_value(DataType::I16), 32_767);
-        assert_eq!(max_value(DataType::I32), 2_147_483_647);
-        assert_eq!(max_value(DataType::I64), i64::MAX);
     }
 }
