@@ -23,7 +23,8 @@ impl LowerableOperation for PadOperation<ArrayType> {
         input_types: &[ArrayType],
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        self.lower_to_mlir(
+        lower_pad(
+            self,
             input_values,
             input_types,
             output_types,
@@ -99,7 +100,8 @@ impl LowerableOperation for PadOperation<Type> {
             }
         }
 
-        let results = self.lower_to_mlir(
+        let results = lower_pad(
+            self,
             &input_values[..2],
             &input_types[..2]
                 .iter()
@@ -117,219 +119,201 @@ impl LowerableOperation for PadOperation<Type> {
     }
 }
 
-/// Provides lowering support for [`PadOperation`]s to StableHLO.
-trait PadOperationLoweringExtension {
-    /// Lowers a [`PadOperation`] to StableHLO for both `PadOperation<ArrayType>`, which passes no `output_extents`,
-    /// and `PadOperation<Type>`, which passes its explicit first-class output extents in `output_extents`.
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>, L: Copy + Location<'c, 't>>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        output_extents: Option<&[ValueRef<'b, 'c, 't>]>,
-        block: &mut B,
-        mlir_context: &'c MlirContext<'t>,
-        location: L,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
-}
+/// Lowers a [`PadOperation`] to StableHLO for both `PadOperation<ArrayType>`, which passes no `output_extents`,
+/// and `PadOperation<Type>`, which passes its explicit first-class output extents in `output_extents`.
+#[allow(clippy::too_many_arguments)]
+fn lower_pad<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>, L: Copy + Location<'c, 't>, T: CoreType>(
+    operation: &PadOperation<T>,
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[ArrayType],
+    output_types: &[ArrayType],
+    output_extents: Option<&[ValueRef<'b, 'c, 't>]>,
+    block: &mut B,
+    mlir_context: &'c MlirContext<'t>,
+    location: L,
+) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+    check_count!("input", input_values, 2, ProgramError);
+    check_count!("input", input_types, 2, ProgramError);
+    check_count!("output", output_types, 1, ProgramError);
 
-impl<T: CoreType> PadOperationLoweringExtension for PadOperation<T> {
-    #[allow(clippy::too_many_arguments)]
-    fn lower_to_mlir<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>, L: Copy + Location<'c, 't>>(
-        &self,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-        output_extents: Option<&[ValueRef<'b, 'c, 't>]>,
-        block: &mut B,
-        mlir_context: &'c MlirContext<'t>,
-        location: L,
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        check_count!("input", input_values, 2, ProgramError);
-        check_count!("input", input_types, 2, ProgramError);
-        check_count!("output", output_types, 1, ProgramError);
+    let rank = input_types[0].rank();
+    if let Some(extents) = output_extents {
+        // The explicit output extents are inputs of the instruction.
+        check_count!("input", extents, rank, ProgramError);
+    }
 
-        let rank = input_types[0].rank();
-        if let Some(extents) = output_extents {
-            // The explicit output extents are inputs of the instruction.
-            check_count!("input", extents, rank, ProgramError);
-        }
+    if operation.interior_padding().len() != rank {
+        return Err(ProgramError::from(TypeError::invalid(
+            "`pad` padding configuration must match the input rank".to_string(),
+        ))
+        .into());
+    }
 
-        if self.interior_padding().len() != rank {
-            return Err(ProgramError::from(TypeError::invalid(
-                "`pad` padding configuration must match the input rank".to_string(),
-            ))
-            .into());
-        }
+    let output_type = &output_types[0];
 
-        let output_type = &output_types[0];
-
-        // Keep ordinary static padding in its canonical native form. Interior amounts on axes with zero or one element
-        // are unobservable and need not fit a native attribute. Extreme opposing edges require the safe cropped form
-        // below.
-        let interior_padding = self
-            .interior_padding()
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(axis, interior)| {
-                if input_types[0].shape().dimensions()[axis].value().is_some_and(|extent| extent <= 1) {
-                    0
-                } else {
-                    interior
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let ordinary_static_padding = input_types[0].static_shape().is_some()
-            && output_type.static_shape().is_some()
-            && input_types[0].shape().dimensions().iter().enumerate().all(|(axis, dimension)| {
-                // The static input shape checked above makes every extent known.
-                let extent = dimension.value().unwrap() as i128;
-                let expanded = extent
-                    + (extent - 1).max(0) * interior_padding[axis] as i128
-                    + i128::from(self.edge_padding_low()[axis].max(0))
-                    + i128::from(self.edge_padding_high()[axis].max(0));
-                expanded <= i128::from(i64::MAX)
-                    && self.edge_padding_low()[axis] != i64::MIN
-                    && self.edge_padding_high()[axis] != i64::MIN
-            });
-        if ordinary_static_padding {
-            let result = block.append_operation(stable_hlo::pad(
-                input_values[0],
-                input_values[1],
-                self.edge_padding_low(),
-                self.edge_padding_high(),
-                &interior_padding,
-                location,
-            )?)?;
-            return Ok(vec![result.result(0)?.as_ref()]);
-        }
-
-        let physical_input_type = input_types[0].physical_bound_type()?;
-        let physical_output_type = output_type.physical_bound_type()?;
-
-        let mut starts = Vec::with_capacity(rank);
-        let mut limits = Vec::with_capacity(rank);
-        let mut low_padding = Vec::with_capacity(rank);
-        let mut high_padding = Vec::with_capacity(rank);
-        let mut retained_interior = Vec::with_capacity(rank);
-        let mut entirely_padding = false;
-        let mut crops_input = false;
-        for axis in 0..rank {
-            // Physical bound types are static, so every extent is known.
-            let input_extent = physical_input_type.shape().dimensions()[axis].value().unwrap() as i128;
-            let output_extent = physical_output_type.shape().dimensions()[axis].value().unwrap() as i128;
-            let low = i128::from(self.edge_padding_low()[axis]);
-            let stride = self.interior_padding()[axis] as i128 + 1;
-
-            // Input position k lands at low + k * stride. Intersect those positions with the output capacity before
-            // constructing a native pad, so neither huge interior gaps nor opposing edges create oversized temporaries.
-            let first = if low < 0 { (-low + stride - 1) / stride } else { 0 };
-            let limit =
-                if output_extent <= low { 0 } else { ((output_extent - 1 - low) / stride + 1).min(input_extent) };
-            if first >= limit || output_extent == 0 {
-                entirely_padding = true;
-                break;
+    // Keep ordinary static padding in its canonical native form. Interior amounts on axes with zero or one element are
+    // unobservable and need not fit a native attribute. Extreme opposing edges require the safe cropped form below.
+    let interior_padding = operation
+        .interior_padding()
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(axis, interior)| {
+            if input_types[0].shape().dimensions()[axis].value().is_some_and(|extent| extent <= 1) {
+                0
+            } else {
+                interior
             }
+        })
+        .collect::<Vec<_>>();
 
-            crops_input |= first != 0 || limit != input_extent;
+    let ordinary_static_padding = input_types[0].static_shape().is_some()
+        && output_type.static_shape().is_some()
+        && input_types[0].shape().dimensions().iter().enumerate().all(|(axis, dimension)| {
+            // The static input shape checked above makes every extent known.
+            let extent = dimension.value().unwrap() as i128;
+            let expanded = extent
+                + (extent - 1).max(0) * interior_padding[axis] as i128
+                + i128::from(operation.edge_padding_low()[axis].max(0))
+                + i128::from(operation.edge_padding_high()[axis].max(0));
+            expanded <= i128::from(i64::MAX)
+                && operation.edge_padding_low()[axis] != i64::MIN
+                && operation.edge_padding_high()[axis] != i64::MIN
+        });
+    if ordinary_static_padding {
+        let result = block.append_operation(stable_hlo::pad(
+            input_values[0],
+            input_values[1],
+            operation.edge_padding_low(),
+            operation.edge_padding_high(),
+            &interior_padding,
+            location,
+        )?)?;
+        return Ok(vec![result.result(0)?.as_ref()]);
+    }
 
-            let retained = limit - first;
-            let first_position = low + first * stride;
-            let last_position = first_position + (retained - 1) * stride;
+    let physical_input_type = input_types[0].physical_bound_type()?;
+    let physical_output_type = output_type.physical_bound_type()?;
 
-            starts.push(first as usize);
-            limits.push(limit as usize);
-            low_padding.push(first_position as i64);
-            high_padding.push((output_extent - last_position - 1) as i64);
-            retained_interior.push(if retained <= 1 { 0 } else { self.interior_padding()[axis] });
+    let mut starts = Vec::with_capacity(rank);
+    let mut limits = Vec::with_capacity(rank);
+    let mut low_padding = Vec::with_capacity(rank);
+    let mut high_padding = Vec::with_capacity(rank);
+    let mut retained_interior = Vec::with_capacity(rank);
+    let mut entirely_padding = false;
+    let mut crops_input = false;
+    for axis in 0..rank {
+        // Physical bound types are static, so every extent is known.
+        let input_extent = physical_input_type.shape().dimensions()[axis].value().unwrap() as i128;
+        let output_extent = physical_output_type.shape().dimensions()[axis].value().unwrap() as i128;
+        let low = i128::from(operation.edge_padding_low()[axis]);
+        let stride = operation.interior_padding()[axis] as i128 + 1;
+
+        // Input position k lands at low + k * stride. Intersect those positions with the output capacity before
+        // constructing a native pad, so neither huge interior gaps nor opposing edges create oversized temporaries.
+        let first = if low < 0 { (-low + stride - 1) / stride } else { 0 };
+        let limit = if output_extent <= low { 0 } else { ((output_extent - 1 - low) / stride + 1).min(input_extent) };
+        if first >= limit || output_extent == 0 {
+            entirely_padding = true;
+            break;
         }
 
-        let mut block = block.as_ref();
-        let location = location.as_ref();
-        let mut result = if entirely_padding {
+        crops_input |= first != 0 || limit != input_extent;
+
+        let retained = limit - first;
+        let first_position = low + first * stride;
+        let last_position = first_position + (retained - 1) * stride;
+
+        starts.push(first as usize);
+        limits.push(limit as usize);
+        low_padding.push(first_position as i64);
+        high_padding.push((output_extent - last_position - 1) as i64);
+        retained_interior.push(if retained <= 1 { 0 } else { operation.interior_padding()[axis] });
+    }
+
+    let mut block = block.as_ref();
+    let location = location.as_ref();
+    let mut result = if entirely_padding {
+        block
+            .append_operation(stable_hlo::broadcast(
+                input_values[1],
+                physical_output_type.lower(mlir_context, location)?,
+                &[],
+                location,
+            )?)?
+            .result(0)?
+            .as_ref()
+    } else {
+        // Inactive input elements must contain the actual padding scalar, not a converted approximation or zero.
+        // This makes every retained output prefix correct even when the runtime input is smaller than its capacity.
+        let input = input_types[0].lower_padded_physical_storage(
+            input_values[0],
+            PhysicalStoragePadding::Scalar(input_values[1]),
+            &mut block,
+            mlir_context,
+            location,
+        )?;
+
+        let input = if crops_input {
             block
-                .append_operation(stable_hlo::broadcast(
-                    input_values[1],
-                    physical_output_type.lower(mlir_context, location)?,
-                    &[],
-                    location,
-                )?)?
+                .append_operation(stable_hlo::slice(input, &starts, &limits, &vec![1; rank], location)?)?
                 .result(0)?
                 .as_ref()
         } else {
-            // Inactive input elements must contain the actual padding scalar, not a converted approximation or zero.
-            // This makes every retained output prefix correct even when the runtime input is smaller than its capacity.
-            let input = input_types[0].lower_padded_physical_storage(
-                input_values[0],
-                PhysicalStoragePadding::Scalar(input_values[1]),
-                &mut block,
-                mlir_context,
-                location,
-            )?;
-
-            let input = if crops_input {
-                block
-                    .append_operation(stable_hlo::slice(input, &starts, &limits, &vec![1; rank], location)?)?
-                    .result(0)?
-                    .as_ref()
-            } else {
-                input
-            };
-
-            block
-                .append_operation(stable_hlo::pad(
-                    input,
-                    input_values[1],
-                    &low_padding,
-                    &high_padding,
-                    &retained_interior,
-                    location,
-                )?)?
-                .result(0)?
-                .as_ref()
+            input
         };
 
-        let mut refined_type = physical_output_type;
-        for (axis, dimension) in output_type.shape().dimensions().iter().enumerate() {
-            if matches!(dimension, Dimension::Static(_)) {
-                continue;
-            }
+        block
+            .append_operation(stable_hlo::pad(
+                input,
+                input_values[1],
+                &low_padding,
+                &high_padding,
+                &retained_interior,
+                location,
+            )?)?
+            .result(0)?
+            .as_ref()
+    };
 
-            let extent = match output_extents {
-                Some(extents) => extents[axis],
-                // Homogeneous padding retains a dynamic axis only when its size is unchanged.
-                None => input_values[0].widen_dimension_to_i64(axis, &mut block, location)?,
-            };
-
-            let extent = block
-                .append_operation(stable_hlo::convert(
-                    extent,
-                    ArrayType::scalar(DataType::I32).lower(mlir_context, location)?,
-                    location,
-                )?)?
-                .result(0)?
-                .as_ref();
-
-            let mut dimensions = refined_type.shape().dimensions().to_vec();
-            dimensions[axis] = dimension.clone();
-            refined_type = refined_type.with_shape(Shape::new(dimensions));
-
-            result = block
-                .append_operation(stable_hlo::set_dimension_size(
-                    result,
-                    extent,
-                    refined_type.lower(mlir_context, location)?,
-                    axis,
-                    location,
-                )?)?
-                .result(0)?
-                .as_ref();
+    let mut refined_type = physical_output_type;
+    for (axis, dimension) in output_type.shape().dimensions().iter().enumerate() {
+        if matches!(dimension, Dimension::Static(_)) {
+            continue;
         }
 
-        Ok(vec![result])
+        let extent = match output_extents {
+            Some(extents) => extents[axis],
+            // Homogeneous padding retains a dynamic axis only when its size is unchanged.
+            None => input_values[0].widen_dimension_to_i64(axis, &mut block, location)?,
+        };
+
+        let extent = block
+            .append_operation(stable_hlo::convert(
+                extent,
+                ArrayType::scalar(DataType::I32).lower(mlir_context, location)?,
+                location,
+            )?)?
+            .result(0)?
+            .as_ref();
+
+        let mut dimensions = refined_type.shape().dimensions().to_vec();
+        dimensions[axis] = dimension.clone();
+        refined_type = refined_type.with_shape(Shape::new(dimensions));
+
+        result = block
+            .append_operation(stable_hlo::set_dimension_size(
+                result,
+                extent,
+                refined_type.lower(mlir_context, location)?,
+                axis,
+                location,
+            )?)?
+            .result(0)?
+            .as_ref();
     }
+
+    Ok(vec![result])
 }
 
 #[cfg(test)]
@@ -772,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pad_operation_lower_to_mlir() -> Result<(), Error> {
+    fn test_lower_pad() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location();
         let input_type = ArrayType::new(DataType::I64, Shape::new(vec![Dimension::Static(1)]));
@@ -785,7 +769,8 @@ mod tests {
         let padding = block.argument(1)?.as_ref();
         let operation = PadOperation::<ArrayType>::new(vec![1], vec![1], vec![usize::MAX])?;
         assert!(matches!(
-            operation.lower_to_mlir(
+            lower_pad(
+                &operation,
                 &[input, padding],
                 &[input_type.clone(), padding_type.clone()],
                 std::slice::from_ref(&output_type),
@@ -801,7 +786,8 @@ mod tests {
         ));
 
         // Interior padding is unobservable on a one-element axis, so it need not fit the native attribute type.
-        let results = operation.lower_to_mlir(
+        let results = lower_pad(
+            &operation,
             &[input, padding],
             &[input_type, padding_type],
             std::slice::from_ref(&output_type),
@@ -815,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pad_operation_lower_to_mlir_reconciles_requested_dynamic_bound() -> Result<(), Error> {
+    fn test_lower_pad_reconciles_requested_dynamic_bound() -> Result<(), Error> {
         let context = MlirContext::new();
         let location = context.unknown_location();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("input", Some(5))]));
@@ -829,7 +815,8 @@ mod tests {
         let padding_value = block.argument(1)?.as_ref();
 
         let output_extent = lower_index_constant(6, &mut block.as_ref(), location)?;
-        let results = PadOperation::<ArrayType>::new(vec![1], vec![2], vec![1])?.lower_to_mlir(
+        let results = lower_pad(
+            &PadOperation::<ArrayType>::new(vec![1], vec![2], vec![1])?,
             &[input, padding_value],
             &[input_type, padding_value_type],
             std::slice::from_ref(&requested_output_type),
