@@ -24,116 +24,44 @@ use crate::{
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use crate::operations::assertions::copy_cuda_bytes;
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Should we allow configuring whether this prints to standard error or some other stream?
 
-/// Name of the XLA custom call target that implements the host callback side of `print` lowering.
-///
-/// A lowered [`PrintOperation`] becomes a `stablehlo.custom_call` with the following calling convention, which the FFI
-/// handler registered by [`ensure_print_handler_registered`] decodes:
+/// Name of the XLA custom call target that implements the host callback side of `print` lowering. A lowered
+/// [`PrintOperation`] becomes a `stablehlo.custom_call` with the following calling convention, which the FFI handler
+/// registered by [`ensure_print_handler_registered`] decodes:
 ///
 ///   - `call_target_name` is [`PRINT_CUSTOM_CALL_TARGET`] (i.e., `"ryft.print"`).
 ///   - `api_version` is `4` (i.e., the typed FFI API version), so that the `backend_config` dictionary entries arrive
 ///     in the XLA FFI call frame as decoded [`FfiAttribute`]s.
 ///   - `has_side_effect` is `true`, so that the XLA compiler never elides or reorders the call.
 ///   - `backend_config` contains the string label to print and may supply the logical type of the printed buffer.
-///   - The operands are `[value, token]`, which consist of the dense row-major array value to print followed by a
-///     `!stablehlo.token` that orders this print relative to other operations with side effects.
+///   - The operands are `[value, token]`, which consist of the dense row-major array value to print followed by
+///     a `!stablehlo.token` that orders this print relative to other operations with side effects.
 ///   - The single result is a `!stablehlo.token` that continues the effect ordering token chain.
 ///
-/// The handler prints the first non-token operand buffer and ignores token operands and results, so it also
-/// tolerates the degenerate `[value] -> [token]` shape. If a future variant adds a non-token result (e.g., a
-/// value passthrough), the handler copies the printed operand into any result buffer with a matching element
-/// type and shape.
+/// The handler prints the first non-token operand buffer and ignores token operands and results, so it also tolerates
+/// the degenerate `[value] -> [token]` shape. If a future variant adds a non-token result (e.g., a value passthrough),
+/// the handler copies the printed operand into any result buffer with a matching element type and shape.
 pub const PRINT_CUSTOM_CALL_TARGET: &str = "ryft.print";
 
-/// Name of the `backend_config` dictionary entry that carries the label of a [`PRINT_CUSTOM_CALL_TARGET`]
-/// custom call. Refer to the documentation of [`PRINT_CUSTOM_CALL_TARGET`] for the full calling convention.
+/// Name of the `backend_config` dictionary entry that carries the label of a [`PRINT_CUSTOM_CALL_TARGET`] custom call.
+/// Refer to the documentation of [`PRINT_CUSTOM_CALL_TARGET`] for the full calling convention.
 pub const PRINT_LABEL_ATTRIBUTE: &str = "label";
 
+// TODO(eaplatanios): Should we just call this "type"?
 /// Name of the optional attribute that identifies a logical type whose formatting differs from its FFI carrier.
 const PRINT_LOGICAL_TYPE_ATTRIBUTE: &str = "logical_type";
 
-/// Serializes [`with_captured_prints`] sessions across threads. Because the print sink is process-global,
-/// two concurrently capturing tests would otherwise interleave their captured lines. Holding this lock for
-/// the whole duration of a capture session keeps each session's captured output self-contained.
+/// [`Mutex`] used to serialize [`with_captured_prints`] sessions across threads. Because the print sink is
+/// process-global, two concurrently capturing tests would otherwise interleave their captured lines. Holding this lock
+/// for the whole duration of a capture session keeps each session's captured output self-contained.
 static PRINT_CAPTURE_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
-/// Capture buffer of the process-global print sink. When it is `None`, which is the default, printed lines are
-/// written to standard error. While a [`with_captured_prints`] session is active, this holds `Some` buffer that
-/// collects the printed lines instead. This lock is only held for the duration of a single line append, never while
-/// user code runs, so executions that print never deadlock against an active capture session.
-static CAPTURED_PRINT_LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
-
-/// Registers the [`PRINT_CUSTOM_CALL_TARGET`] XLA FFI handler with the plugin backing the provided
-/// [`Client`], making `stablehlo.custom_call @ryft.print` operations executable by that plugin.
-///
-/// Registration is lazy because it requires a live plugin exposing the FFI extension. It may be repeated, e.g., once
-/// per session, because XLA accepts re-registration of an identical handler for the same target and platform.
-///
-/// The handler is selected by the platform reported by the provided client. The CPU handler renders its operand
-/// buffer directly from host memory. With a `cuda-*` feature enabled, the CUDA handler copies the operand through
-/// the invocation's CUDA stream before rendering it. Other platforms are rejected because these handlers cannot
-/// read their buffers. An integration for another platform can provide its own runtime provider and handler.
-pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error> {
-    let platform_name = client.platform_name()?.into_owned();
-    if platform_name.eq_ignore_ascii_case("cpu") {
-        return Ok(client.register_ffi_handler(
-            PRINT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_print_for_host as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    if platform_name.eq_ignore_ascii_case("cuda") {
-        return Ok(client.register_ffi_handler(
-            PRINT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_print_for_cuda as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
-    Err(PjrtError::unimplemented(format!(
-        "the `{PRINT_CUSTOM_CALL_TARGET}` handler cannot read operand buffers of the `{platform_name}` platform",
-    ))
-    .into())
-}
-
-/// Executes the provided closure while capturing all lines written to the process-global print sink, and returns
-/// the closure result together with the captured lines in emission order.
-///
-/// Capture sessions are serialized through a process-global lock so that concurrently running tests cannot
-/// interleave their captured output, and parallel test threads block until the active session finishes. If the
-/// closure panics, the capture buffer is uninstalled before the panic propagates, so subsequent prints fall
-/// back to standard error instead of accumulating into a dead buffer.
-pub fn with_captured_prints<R, F: FnOnce() -> R>(body: F) -> (R, Vec<String>) {
-    /// Guard that uninstalls the capture buffer when dropped, including during panic unwinding.
-    struct CaptureGuard;
-
-    impl Drop for CaptureGuard {
-        fn drop(&mut self) {
-            *CAPTURED_PRINT_LINES.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        }
-    }
-
-    let _session = PRINT_CAPTURE_SESSION_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let guard = CaptureGuard;
-    *CAPTURED_PRINT_LINES.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
-    let result = body();
-    let lines = CAPTURED_PRINT_LINES.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
-    drop(guard);
-    (result, lines)
-}
-
-/// Returns the built-in print provider without loading a PJRT plugin.
-pub(crate) fn print_runtime_provider() -> Arc<dyn RuntimeProvider> {
-    Arc::new(PrintRuntimeProvider)
-}
-
-/// Returns the built-in ordered I/O transport provider without performing native initialization.
-pub(crate) fn ordered_io_runtime_provider() -> Arc<dyn RuntimeProvider> {
-    Arc::new(OrderedIoRuntimeProvider)
-}
+/// Capture buffer of the process-global print sink. When it is `None`, which is the default, printed lines are written
+/// to standard error. While a [`with_captured_prints`] session is active, this holds `Some` buffer that collects the
+/// printed lines instead. This lock is only held for the duration of a single line append, never while user code runs,
+/// so executions that print never deadlock against an active capture session.
+static PRINT_CAPTURED_LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 impl LowerableOperation for PrintOperation<ArrayType> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
@@ -144,12 +72,15 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = output_types;
+
         // `print` is the identity on its data flow output, and its observable effect lowers to a host callback custom
         // call that consumes and produces a StableHLO token, so the effect ordering rides the scope's token chain
         // instead of the value data flow.
         check_count!("input", input_values, 1, ProgramError);
         check_count!("input", input_types, 1, ProgramError);
+
         context.add_runtime_requirement(RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET))?;
+
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let label = self.label();
         let ordered = self.effect_class().is_ordered();
@@ -157,6 +88,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
         let value_type = &input_types[0];
         let effect_tokens = context.effect_tokens_mut();
         let block = &mut block;
+
         // Unordered calls retain the registered handler ABI, using a fresh local token with no boundary dependency.
         let mut local_tokens = EffectTokens::default();
         let effect_tokens = if ordered { effect_tokens } else { &mut local_tokens };
@@ -166,6 +98,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             mlir_context
                 .named_attribute(mlir_context.identifier(PRINT_LABEL_ATTRIBUTE), mlir_context.string_attribute(label)),
         ];
+
         let data_type = value_type.data_type();
         if matches!(data_type, DataType::Zero | DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN) {
             attributes.push(mlir_context.named_attribute(
@@ -173,6 +106,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
                 mlir_context.string_attribute(data_type.to_string().as_str()),
             ));
         }
+
         let backend_config = mlir_context.dictionary_attribute(&attributes);
         let value = if data_type == DataType::I1 {
             value.widen_i1_to_i8(block, location)?
@@ -191,11 +125,13 @@ impl LowerableOperation for PrintOperation<ArrayType> {
                 value
             }
         };
+
         // An FFI view carries dimensions and an element type. Pin the layout so its bytes are in logical order.
         let memory_layouts = CustomCallMemoryLayouts {
             operands: vec![(0..value_type.rank()).rev().collect(), Vec::new()],
             results: vec![Vec::new()],
         };
+
         let operation = block.append_operation(stable_hlo::custom_call(
             &[value, input_token],
             PRINT_CUSTOM_CALL_TARGET,
@@ -209,9 +145,92 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             &[token_type],
             location,
         )?)?;
+
         effect_tokens.set(EffectClass::OrderedIo, operation.result(0)?.as_ref());
+
         Ok(vec![input_values[0]])
     }
+}
+
+// TODO(eaplatanios): Shouldn't this happen for all sessions at construction time removing the need for a public helper?
+//  Is there any performance cost associated with doing that?
+/// Registers the [`PRINT_CUSTOM_CALL_TARGET`] XLA FFI handler with the plugin backing the provided [`Client`], making
+/// `stablehlo.custom_call @ryft.print` operations executable by that plugin. Registration is lazy because it requires
+/// a live plugin exposing the FFI extension. It may be repeated (e.g., once per session) because XLA accepts
+/// re-registration of an identical handler for the same target and platform.
+///
+/// The handler is selected by the platform reported by the provided client. The CPU handler renders its operand buffer
+/// directly from host memory. With a `cuda-*` feature enabled, the CUDA handler copies the operand through the
+/// invocation's CUDA stream before rendering it. Other platforms are rejected because these handlers cannot read their
+/// buffers. An integration for another platform can provide its own runtime provider and handler.
+pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error> {
+    let platform_name = client.platform_name()?.into_owned();
+    if platform_name.eq_ignore_ascii_case("cpu") {
+        return Ok(client.register_ffi_handler(
+            PRINT_CUSTOM_CALL_TARGET,
+            platform_name,
+            FfiHandler::from(handle_print_for_host as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?);
+    }
+
+    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    if platform_name.eq_ignore_ascii_case("cuda") {
+        return Ok(client.register_ffi_handler(
+            PRINT_CUSTOM_CALL_TARGET,
+            platform_name,
+            FfiHandler::from(handle_print_for_cuda as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?);
+    }
+
+    // TODO(eaplatanios): What about other platforms? This doesn't feel very extensible? Can we not make it applicable
+    //  to all platforms whose PJRT plugins support the FFI extension?
+
+    Err(PjrtError::unimplemented(format!(
+        "the `{PRINT_CUSTOM_CALL_TARGET}` handler cannot read operand buffers of the `{platform_name}` platform",
+    ))
+    .into())
+}
+
+// TODO(eaplatanios): Review from here onwards.
+
+/// Executes the provided closure while capturing all lines written to the process-global print sink, and returns
+/// the closure result together with the captured lines in emission order.
+///
+/// Capture sessions are serialized through a process-global lock so that concurrently running tests cannot
+/// interleave their captured output, and parallel test threads block until the active session finishes. If the
+/// closure panics, the capture buffer is uninstalled before the panic propagates, so subsequent prints fall
+/// back to standard error instead of accumulating into a dead buffer.
+pub fn with_captured_prints<R, F: FnOnce() -> R>(body: F) -> (R, Vec<String>) {
+    /// Guard that uninstalls the capture buffer when dropped, including during panic unwinding.
+    struct CaptureGuard;
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            *PRINT_CAPTURED_LINES.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
+    let _session = PRINT_CAPTURE_SESSION_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = CaptureGuard;
+    *PRINT_CAPTURED_LINES.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+    let result = body();
+    let lines = PRINT_CAPTURED_LINES.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
+    drop(guard);
+    (result, lines)
+}
+
+/// Returns the built-in print provider without loading a PJRT plugin.
+#[inline]
+pub(crate) fn print_runtime_provider() -> Arc<dyn RuntimeProvider> {
+    Arc::new(PrintRuntimeProvider)
+}
+
+/// Returns the built-in ordered I/O transport provider without performing native initialization.
+#[inline]
+pub(crate) fn ordered_io_runtime_provider() -> Arc<dyn RuntimeProvider> {
+    Arc::new(OrderedIoRuntimeProvider)
 }
 
 /// Built-in platform admission and registration for printing.
@@ -342,7 +361,7 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
         )));
     };
 
-    let array = buffer_to_array(&value, memory)?;
+    let array = copy_buffer_to_array(&value, memory)?;
     let byte_count = array.storage_bytes().len();
 
     let array = match (logical_type, value.element_type()) {
@@ -361,7 +380,7 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
 
     print_line(format!("{label}: {array}"));
 
-    copy_value_to_outputs(call_frame, &value, memory, byte_count)
+    copy_buffer_to_outputs(call_frame, &value, memory, byte_count)
 }
 
 /// Writes one line to the process-global print sink, which is standard error by default, or the
@@ -369,7 +388,7 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
 /// [`PoisonError::into_inner`] because the sink state is a plain buffer that remains valid even if a
 /// capturing test panicked while holding the lock.
 fn print_line(line: String) {
-    let mut captured = CAPTURED_PRINT_LINES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut captured = PRINT_CAPTURED_LINES.lock().unwrap_or_else(PoisonError::into_inner);
     match captured.as_mut() {
         Some(lines) => lines.push(line),
         None => eprintln!("{line}"),
@@ -422,7 +441,7 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
 // TODO(eaplatanios): Is doing this conversion too inefficient involving allocating a copy? Should/could we be handling
 //  this without the additional allocation/copy?
 /// Materializes a checked host array from a dense row-major print buffer.
-fn buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<Array, FfiError> {
+fn copy_buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<Array, FfiError> {
     let data_type = DataType::from_pjrt(BufferType::from_proto(buffer.element_type().proto()))
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
     if data_type.is_token() || !data_type.bit_width().is_multiple_of(8) {
@@ -452,12 +471,16 @@ fn buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<
         )));
     }
 
-    let bytes = buffer_to_bytes(buffer, memory, byte_count)?;
+    let bytes = copy_buffer_to_bytes(buffer, memory, byte_count)?;
     Array::new(array_type, bytes).map_err(|error| FfiError::invalid_argument(error.to_string()))
 }
 
 /// Reads the checked byte length of a print buffer from host memory or through the current CUDA stream.
-fn buffer_to_bytes(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory, byte_count: usize) -> Result<Vec<u8>, FfiError> {
+fn copy_buffer_to_bytes(
+    buffer: &FfiBuffer<'_>,
+    memory: PrintBufferMemory,
+    byte_count: usize,
+) -> Result<Vec<u8>, FfiError> {
     // An empty buffer may have a null data pointer.
     if byte_count == 0 {
         return Ok(Vec::new());
@@ -488,13 +511,13 @@ fn buffer_to_bytes(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory, byte_count
     }
 }
 
-// TODO(eaplatanios): Why do we need to perform a copy after we have printed the buffer?
+// TODO(eaplatanios): Why do we need to perform a copy after we have printed the buffer? Does JAX also do this?
 /// Copies the printed `value` buffer into every non-token output buffer of the provided call frame. In the calling
 /// convention that [`PRINT_CUSTOM_CALL_TARGET`] documents, the only result is a token, which carries no data and is
 /// skipped, so this is a no-op, but it keeps value passthrough result shapes working if a future lowering adds them.
 /// Only host buffers can be copied, because a CUDA device passthrough would need a device-to-device copy that no
 /// current lowering requires.
-fn copy_value_to_outputs(
+fn copy_buffer_to_outputs(
     call_frame: &FfiCallFrame<'_>,
     value: &FfiBuffer<'_>,
     memory: PrintBufferMemory,
@@ -1172,25 +1195,25 @@ mod tests {
         let dimensions = [2, 2];
         let integers = ffi_buffer(FfiBufferType::I8, &[255, 2, 3, 4], &dimensions);
         let integers = unsafe { FfiBuffer::from_c_api(&integers) }?;
-        assert_eq!(buffer_to_array(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
+        assert_eq!(copy_buffer_to_array(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
 
         let dimensions = [2];
         let predicates = ffi_buffer(FfiBufferType::Predicate, &[0, 1], &dimensions);
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
-        assert_eq!(buffer_to_array(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
+        assert_eq!(copy_buffer_to_array(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
 
         // Empty buffers may have a null data pointer and still render their outer dimensions.
         let dimensions = [2, 0];
         let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::F32, &[], &dimensions) };
         let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
-        assert_eq!(buffer_to_array(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
+        assert_eq!(copy_buffer_to_array(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
 
         // Raw sub-byte buffers lack the packing information needed to read their storage.
         let dimensions = [2];
         let packed = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::I4, &[], &dimensions) };
         let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
         assert!(matches!(
-            buffer_to_array(&packed, PrintBufferMemory::Host),
+            copy_buffer_to_array(&packed, PrintBufferMemory::Host),
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
         ));
@@ -1202,14 +1225,14 @@ mod tests {
         let dimensions = [2];
         let bytes = ffi_buffer(FfiBufferType::U8, &[7, 9], &dimensions);
         let bytes = unsafe { FfiBuffer::from_c_api(&bytes) }?;
-        assert_eq!(buffer_to_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
+        assert_eq!(copy_buffer_to_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
 
         // Only an empty buffer may have a null data pointer.
         let null = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &dimensions) };
         let null = unsafe { FfiBuffer::from_c_api(&null) }?;
-        assert_eq!(buffer_to_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
+        assert_eq!(copy_buffer_to_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
         assert!(matches!(
-            buffer_to_bytes(&null, PrintBufferMemory::Host, 2),
+            copy_buffer_to_bytes(&null, PrintBufferMemory::Host, 2),
             Err(FfiError::Internal { message, .. })
                 if message == "encountered null data pointer for a non-empty `ryft.print` input buffer",
         ));
