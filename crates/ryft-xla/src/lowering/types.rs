@@ -1,7 +1,9 @@
 use std::collections::HashSet;
 
 use ryft_core::macros::check_count;
-use ryft_core::{ArrayType, DataType, Dimension, DimensionError, Layout, Memory, ProgramError, Shape};
+use ryft_core::{
+    ArrayType, CAST_OPERATION_NAME, DataType, Dimension, DimensionError, Layout, Memory, ProgramError, Shape,
+};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::CustomCallApiVersion;
 use ryft_mlir::{
@@ -13,6 +15,7 @@ use ryft_mlir::{
 use crate::devices::MemoryExtension;
 use crate::lowering::LoweringError;
 use crate::lowering::values::DimensionExtension;
+use crate::operations::control_flow::{lower_refined_region_input, lower_refined_region_outputs};
 use crate::{ArrayTypeExtension, Error, Type};
 
 /// Provides lowering support for transfers to a [`Memory`] to StableHLO.
@@ -296,6 +299,23 @@ pub trait ArrayTypeLoweringExtension {
         location: LocationRef<'c, 't>,
     ) -> Result<ValueRef<'b, 'c, 't>, Error>;
 
+    /// Converts a lowered `value` to the physical layout specified by this array type. This exposes the static physical
+    /// buffer, applies [`Self::lower_layout_constraint`], and restores the original runtime extents. The caller must
+    /// establish that `value` has this type's element type and logical shape, with matching physical bounds for its
+    /// dynamic axes. Each dynamic axis needs a finite physical bound that fits in `i32`. This type must specify a
+    /// [`Layout::Tiled`] with no tiles and a minor-to-major ordering that is a permutation of its axes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from exposing the physical buffer, constraining its layout, and restoring its runtime extents.
+    fn lower_layout_conversion<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
+
     /// Restores the dynamic dimensions of this type on a value of its [`ArrayTypeExtension::physical_bound_type`].
     /// Each entry in `sources` identifies the value and axis that define the corresponding output dimension.
     fn restore_dynamic_dimensions<'b, 'c: 'b, 't: 'c>(
@@ -520,6 +540,20 @@ impl ArrayTypeLoweringExtension for ArrayType {
         Ok(constrained.result(0)?.as_ref())
     }
 
+    fn lower_layout_conversion<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let physical_type = self.physical_bound_type()?;
+        let physical = self.lower_physical_storage(value, block, mlir_context, location)?;
+        let result = physical_type.lower_layout_constraint(physical, block, location)?;
+        let sources = (0..self.rank()).map(|axis| (value, axis)).collect::<Vec<_>>();
+        self.restore_dynamic_dimensions(result, &sources, block, mlir_context, location)
+    }
+
     fn restore_dynamic_dimensions<'b, 'c: 'b, 't: 'c>(
         &self,
         mut value: ValueRef<'b, 'c, 't>,
@@ -566,6 +600,30 @@ pub trait TypeLoweringExtension {
         mlir_context: &'c MlirContext<'t>,
         location: L,
     ) -> Result<TensorTypeRef<'c, 't>, Error>;
+
+    /// Adapts the StableHLO shape of an already-lowered `value` from this type to `output_type`. Refining a dynamic
+    /// axis to a static extent slices the physical buffer. Widening a static axis or changing a dynamic axis's physical
+    /// bound pads or slices the buffer and restores its runtime extents. First-class dimensions use the same scalar
+    /// `i64` carrier. The caller must supply a value lowered at this type and establish that the source and destination
+    /// describe the same logical value. For arrays, validate the element type and rank, and prove or check that the
+    /// runtime extents satisfy the destination's static extents, dynamic bounds, and shared dimension identities.
+    /// A checked cast or guard must order the conversion after any required runtime checks. Refer to the documentation
+    /// of [`ryft_core::CastType::infer_cast_output_type`] for information on the cast compatibility rules. Layout and
+    /// sharding constraints are applied separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::UnsupportedOperation`] when changing the physical shape requires a buffer for an
+    /// unbounded dynamic axis. When the tensor type needs no shape conversion, unbounded axes are permitted. Errors
+    /// constructing the StableHLO operations also propagate.
+    fn lower_cast<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        output_type: &Type,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error>;
 }
 
 impl TypeLoweringExtension for Type {
@@ -582,6 +640,87 @@ impl TypeLoweringExtension for Type {
                 Err(Error::Lowering(LoweringError::UnresolvedReference { construct: self.to_string() }))
             }
         }
+    }
+
+    fn lower_cast<'b, 'c: 'b, 't: 'c>(
+        &self,
+        value: ValueRef<'b, 'c, 't>,
+        output_type: &Type,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        // Converting any axis materializes the static physical buffer of the whole value, which needs a finite physical
+        // bound for every dynamic axis of both types, including axes that this conversion leaves unchanged.
+        if let (Type::Array(input), Type::Array(output)) = (self, output_type) {
+            let dimension_pairs =
+                input.shape().dimensions().iter().zip(output.shape().dimensions()).collect::<Vec<_>>();
+            let changed_axis = dimension_pairs.iter().position(|pair| match pair {
+                (Dimension::Static(_), Dimension::Static(_)) => false,
+                (Dimension::Dynamic(input), Dimension::Dynamic(output)) => {
+                    input.bounds().upper() != output.bounds().upper()
+                }
+                _ => true,
+            });
+
+            let unbounded_dimension = |axis: usize| {
+                let (input, output) = dimension_pairs[axis];
+                [input, output].into_iter().find(|dimension| dimension.bounds().upper().is_none())
+            };
+
+            if let Some(changed_axis) = changed_axis {
+                if let Some(dimension) = unbounded_dimension(changed_axis) {
+                    return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                        operation: CAST_OPERATION_NAME.to_string(),
+                        reason: format!(
+                            "shape conversion along axis {changed_axis} requires a finite physical bound, but that \
+                             axis has unbounded dimension `{dimension}`",
+                        ),
+                    }));
+                }
+
+                if let Some((axis, dimension)) = (0..dimension_pairs.len())
+                    .find_map(|axis| unbounded_dimension(axis).map(|dimension| (axis, dimension)))
+                {
+                    return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                        operation: CAST_OPERATION_NAME.to_string(),
+                        reason: format!(
+                            "shape conversion along axis {changed_axis} requires finite physical bounds for every \
+                             axis, but axis {axis} has unbounded dimension `{dimension}`",
+                        ),
+                    }));
+                }
+            }
+        }
+
+        let intermediate_type = match (self, output_type) {
+            (Type::Array(input), Type::Array(output)) if input.rank() == output.rank() => {
+                let dimensions = input
+                    .shape()
+                    .dimensions()
+                    .iter()
+                    .zip(output.shape().dimensions())
+                    .map(|(input, output)| match (input, output) {
+                        (Dimension::Dynamic(_), Dimension::Static(_)) => output.clone(),
+                        _ => input.clone(),
+                    })
+                    .collect();
+                Type::Array(input.clone().with_shape(Shape::new(dimensions)))
+            }
+            _ => self.clone(),
+        };
+
+        let value = lower_refined_region_outputs(
+            vec![value],
+            std::slice::from_ref(self),
+            std::slice::from_ref(&intermediate_type),
+            block,
+            mlir_context,
+            location,
+        )?
+        .remove(0);
+
+        lower_refined_region_input(value, &intermediate_type, output_type, block, mlir_context, location)
     }
 }
 
@@ -1105,6 +1244,39 @@ mod tests {
     }
 
     #[test]
+    fn test_array_type_lower_layout_conversion() -> Result<(), Error> {
+        // The layout constraint takes the static physical buffer, so the runtime extent of the bounded dynamic axis is
+        // read from the input and restored on the constrained buffer. The operations are rendered outside any
+        // function, so their detached inputs print as unknown SSA values.
+        let input_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(5)), 3.into()]));
+        let output_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let input = block.argument(0)?.as_ref();
+        let output = output_type.lower_layout_conversion(input, &mut block.as_ref(), &context, location.as_ref())?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        // The conversion appends at least its layout constraint to the block.
+        assert_eq!(output, operations.last().unwrap().result(0)?.as_ref());
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%c = stablehlo.constant dense<4> : tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>, tensor<i32>) -> tensor<4x3xf64>",
+                "%0 = stablehlo.custom_call @LayoutConstraint(<<UNKNOWN SSA VALUE>>) {operand_layouts = \
+                 [dense<[0, 1]> : tensor<2xindex>], result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : \
+                 (tensor<4x3xf64>) -> tensor<4x3xf64>",
+                "%0 = stablehlo.get_dimension_size <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?x3xf64, #stablehlo.bounds<4, ?>>) -> tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<4x3xf64>, tensor<i32>) -> tensor<?x3xf64, #stablehlo.bounds<4, ?>>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_array_type_restore_dynamic_dimensions() {
         // The runtime size of the dynamic dimension is read from the source value and axis.
         let bounded_type =
@@ -1160,6 +1332,42 @@ mod tests {
             Err(Error::Lowering(LoweringError::UnresolvedReference { construct }))
                 if construct == reference_type.to_string(),
         ));
+    }
+
+    #[test]
+    fn test_type_lower_cast() -> Result<(), Error> {
+        // Widening a static axis to a bounded dynamic one pads the physical buffer to the bound and restores the
+        // runtime extent, whereas narrowing that axis back slices the physical buffer to the static extent. The
+        // operations are rendered outside any function, so their detached inputs print as unknown SSA values.
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(5))?);
+        let exact = ArrayType::new_static(DataType::F32, [2]);
+        let symbolic = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()]));
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let block = context.block(&[(exact.lower(&context, location)?, location)]);
+        let input = block.argument(0)?.as_ref();
+        let (exact, symbolic) = (Type::from(exact), Type::from(symbolic));
+        let widened = exact.lower_cast(input, &symbolic, &mut block.as_ref(), &context, location.as_ref())?;
+        let narrowed = symbolic.lower_cast(widened, &exact, &mut block.as_ref(), &context, location.as_ref())?;
+        let operations = block.operations()?.collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(widened, operations[3].result(0)?.as_ref());
+        assert_eq!(narrowed, operations[6].result(0)?.as_ref());
+        assert_eq!(
+            operations.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            vec![
+                "%c = stablehlo.constant dense<2> : tensor<i32>",
+                "%cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>",
+                "%0 = stablehlo.pad <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, low = [0], high = [2], \
+                 interior = [0] : (tensor<2xf32>, tensor<f32>) -> tensor<4xf32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<4xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<4>>",
+                "%c = stablehlo.constant dense<4> : tensor<i32>",
+                "%0 = stablehlo.set_dimension_size <<UNKNOWN SSA VALUE>>, <<UNKNOWN SSA VALUE>>, dim = 0 : \
+                 (tensor<?xf32, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<4xf32>",
+                "%0 = stablehlo.slice <<UNKNOWN SSA VALUE>> [0:2] : (tensor<4xf32>) -> tensor<2xf32>",
+            ],
+        );
+        Ok(())
     }
 
     #[test]
