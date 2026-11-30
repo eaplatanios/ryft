@@ -72,50 +72,6 @@ impl<O: CoreOperation<Type = Type>> LoweringContext<'_, '_, '_, O> {
     }
 }
 
-/// Lowers the input relationship guard of a region invoked with `values` of the `actual_types`, before any conversion
-/// to the region's declared input types. Lowering retypes each region input independently, so a relationship between
-/// inputs that their actual types leave unproven (e.g., a `dimension<n>` input that must equal the extent of an exact
-/// `f32[3]` input entering `f32[n]`) is checked by a [`GuardOperation`] before the region runs, exactly as eager
-/// validation of region inputs would reject it. Static extents are checked as constants and dynamic ones are read from
-/// the values, so the guard needs no conversion and can precede every path that invokes the region, including paths
-/// that never run the region. Inputs whose actual types prove every relationship need no guard.
-///
-/// # Parameters
-///
-///   - `boundary`: Name of the operation whose region is entered.
-///   - `declared_types`: Declared input types of the region.
-///   - `actual_types`: Types of the values entering the region.
-///   - `values`: Lowered values entering the region, of the `actual_types`.
-pub(crate) fn lower_region_guard<'b, 'c: 'b, 't: 'c>(
-    boundary: &str,
-    declared_types: &[Type],
-    actual_types: &[Type],
-    values: &[ValueRef<'b, 'c, 't>],
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    check_count!("input", values, actual_types.len(), ProgramError);
-    let Some((guard, members)) =
-        GuardOperation::for_entry(boundary, declared_types, actual_types).map_err(ProgramError::from)?
-    else {
-        return Ok(());
-    };
-    let member_values = members.iter().map(|&index| values[index]).collect::<Vec<_>>();
-    let member_types = members.iter().map(|&index| actual_types[index].clone()).collect::<Vec<_>>();
-    lower_guard(
-        boundary,
-        guard.declared_types(),
-        &member_values,
-        &member_types,
-        effect_tokens,
-        block,
-        mlir_context,
-        location,
-    )
-}
-
 /// Returns the [`EffectClasses`] whose tokens lowering `program` threads, which are its source effect classes, plus
 /// [`EffectClass::OrderedAssertion`] when lowering synthesizes an assertion anywhere in it, at any depth. Lowering
 /// synthesizes the input relationship guard of a nested `condition`, `while`, or `scan` whose inputs leave
@@ -212,6 +168,50 @@ where
     Ok(classes)
 }
 
+/// Lowers the input relationship guard of a region invoked with `values` of the `actual_types`, before any conversion
+/// to the region's declared input types. Lowering retypes each region input independently, so a relationship between
+/// inputs that their actual types leave unproven (e.g., a `dimension<n>` input that must equal the extent of an exact
+/// `f32[3]` input entering `f32[n]`) is checked by a [`GuardOperation`] before the region runs, exactly as eager
+/// validation of region inputs would reject it. Static extents are checked as constants and dynamic ones are read from
+/// the values, so the guard needs no conversion and can precede every path that invokes the region, including paths
+/// that never run the region. Inputs whose actual types prove every relationship need no guard.
+///
+/// # Parameters
+///
+///   - `boundary`: Name of the operation whose region is entered.
+///   - `declared_types`: Declared input types of the region.
+///   - `actual_types`: Types of the values entering the region.
+///   - `values`: Lowered values entering the region, of the `actual_types`.
+fn lower_region_guard<'b, 'c: 'b, 't: 'c>(
+    boundary: &str,
+    declared_types: &[Type],
+    actual_types: &[Type],
+    values: &[ValueRef<'b, 'c, 't>],
+    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<(), Error> {
+    check_count!("input", values, actual_types.len(), ProgramError);
+    let Some((guard, members)) =
+        GuardOperation::for_entry(boundary, declared_types, actual_types).map_err(ProgramError::from)?
+    else {
+        return Ok(());
+    };
+    let member_values = members.iter().map(|&index| values[index]).collect::<Vec<_>>();
+    let member_types = members.iter().map(|&index| actual_types[index].clone()).collect::<Vec<_>>();
+    lower_guard(
+        boundary,
+        guard.declared_types(),
+        &member_values,
+        &member_types,
+        effect_tokens,
+        block,
+        mlir_context,
+        location,
+    )
+}
+
 /// Converts a lowered region's outputs to the instruction's refined output types. Checks that both type lists agree
 /// with the number of outputs before refining any value.
 fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
@@ -233,8 +233,6 @@ fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
         })
         .collect()
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Lowers one nested control flow branch program into a fresh region with a single block. `entry_effect_tokens` are the
 /// active tokens of each effect class in the enclosing scope, which the region references through StableHLO's implicit
@@ -258,104 +256,28 @@ fn lower_control_flow_region<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     let (mlir_context, location) = (lowering_context.mlir_context(), lowering_context.location());
     let mut region = mlir_context.region();
     let block = mlir_context.block_with_no_arguments();
-    {
-        let mut block_ref = block.as_ref();
-        let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
-        let mut outputs = program.lower_inline(&mut region_context, input_values)?;
-        let region_effect_tokens = *region_context.effect_tokens();
-        validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
-        // Normalize ordinary outputs before appending tokens so both conditional branches return the instruction's
-        // common refined shapes even when their declared dynamic and static output types differ.
-        outputs = lower_refined_region_outputs(
-            outputs,
-            &program.output_types(),
-            output_types,
-            &mut block_ref,
-            mlir_context,
-            location,
-        )?;
-        outputs.extend(threaded_effect_token_values(region_effect_tokens, threaded_effects));
-        block_ref.append_operation(stable_hlo::r#return(outputs.as_slice(), location)?)?;
-    }
+    let mut block_ref = block.as_ref();
+    let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
+    let outputs = program.lower_inline(&mut region_context, input_values)?;
+    let region_effect_tokens = *region_context.effect_tokens();
+
+    validate_unthreaded_effect_tokens(entry_effect_tokens, region_effect_tokens, threaded_effects)?;
+
+    // Normalize ordinary outputs before appending tokens so both conditional branches return the instruction's
+    // common refined shapes even when their declared dynamic and static output types differ.
+    let mut outputs = lower_refined_region_outputs(
+        outputs,
+        &program.output_types(),
+        output_types,
+        &mut block_ref,
+        mlir_context,
+        location,
+    )?;
+
+    outputs.extend(threaded_effect_token_values(region_effect_tokens, threaded_effects));
+    block_ref.append_operation(stable_hlo::r#return(outputs.as_slice(), location)?)?;
     region.append_block(block)?;
     Ok(region)
-}
-
-/// Validates that lowering a control flow region whose tokens were `entry_effect_tokens` when it started and are
-/// `region_effect_tokens` when it ends advanced no token of an ordered class outside `threaded_effects`. A region
-/// returns only the tokens of its threaded classes, which [`EffectClassesExtension::threaded_token_classes`] yields, so
-/// the advanced token of any other class would be dropped, leaving later effects of that class unordered with respect
-/// to the effects of the region. The threaded classes come from [`lowered_effect_classes`], which must predict every
-/// ordered class whose token lowering advances, so a violation is an internal error. A region that returns no token at
-/// all (e.g., the condition region of a `stablehlo.while`) validates with [`EffectClasses::NONE`].
-///
-/// # Errors
-///
-/// Returns [`ProgramError::MalformedProgram`] naming the first advanced token of an unthreaded class.
-pub(crate) fn validate_unthreaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
-    entry_effect_tokens: EffectTokens<'b, 'c, 't>,
-    region_effect_tokens: EffectTokens<'b, 'c, 't>,
-    threaded_effects: EffectClasses,
-) -> Result<(), ProgramError> {
-    for effect in [EffectClass::OrderedAssertion, EffectClass::OrderedIo] {
-        if !threaded_effects.threaded_token_classes().any(|threaded| threaded == effect)
-            && region_effect_tokens.get(effect) != entry_effect_tokens.get(effect)
-        {
-            return Err(ProgramError::MalformedProgram(format!(
-                "control-flow region lowering advanced the `{effect}` token, which the region does not thread",
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Appends the current token of each class in `threaded_effects` to the initial `state_values` of a
-/// `stablehlo.while` and one token type per class to its `state_types`, in the canonical effect order of
-/// [`EffectClassesExtension::threaded_token_classes`]. A class without a current token gets a fresh one. The loop
-/// carries these tokens as its trailing state elements, so its regions read them with [`set_threaded_effect_tokens`]
-/// and its results become the current tokens of the enclosing scope the same way.
-pub(crate) fn append_loop_effect_tokens<'b, 'c: 'b, 't: 'c>(
-    threaded_effects: EffectClasses,
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    state_values: &mut Vec<ValueRef<'b, 'c, 't>>,
-    state_types: &mut Vec<TypeRef<'c, 't>>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    for effect in threaded_effects.threaded_token_classes() {
-        state_values.push(effect_tokens.get_or_create(effect, block, location)?);
-        state_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
-    }
-    Ok(())
-}
-
-/// Sets the token of each class in `threaded_effects` to `token(offset)`, where `offset` is the position of the class
-/// in the canonical effect order of [`EffectClassesExtension::threaded_token_classes`], and keeps the tokens of all
-/// other classes. Control flow regions and operations carry the tokens of their threaded classes as trailing block
-/// arguments or results in that order, so `token` reads them from the block arguments of a region that it enters, or
-/// from the results of the operation that it leaves.
-pub(crate) fn set_threaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    threaded_effects: EffectClasses,
-    mut token: impl FnMut(usize) -> ValueRef<'b, 'c, 't>,
-) {
-    for (offset, effect) in threaded_effects.threaded_token_classes().enumerate() {
-        effect_tokens.set(effect, token(offset));
-    }
-}
-
-/// Returns the current token of each class in `threaded_effects`, in the canonical effect order of
-/// [`EffectClassesExtension::threaded_token_classes`], which a control flow region returns as its trailing results.
-/// Every threaded class has a token in a region whose tokens entered through [`set_threaded_effect_tokens`] or that
-/// started from tokens returned by [`append_loop_effect_tokens`].
-pub(crate) fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
-    effect_tokens: EffectTokens<'b, 'c, 't>,
-    threaded_effects: EffectClasses,
-) -> Vec<ValueRef<'b, 'c, 't>> {
-    // The signature is infallible because every caller enters the region through the token helpers above, so a missing
-    // token is an internal invariant violation rather than a reachable error.
-    threaded_effects.threaded_token_classes().map(|effect| effect_tokens.get(effect).unwrap()).collect()
 }
 
 /// Constrains each of the lowered `outputs` of a control flow operation whose array type in `output_types` carries a
@@ -367,7 +289,7 @@ pub(crate) fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
 /// or `Manual` axes), references, and first-class dimensions remain unconstrained. The constraints are lowered in the
 /// scope of `lowering_context` (refer to [`LoweringContext::lower_sharding_constraint`]), which excludes the mesh
 /// axes that the enclosing manual regions bind and records the mesh of each constraint as the mesh of the module.
-pub(crate) fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     lowering_context: &LoweringContext<'_, '_, '_, O>,
     outputs: Vec<ValueRef<'b, 'c, 't>>,
     output_types: &[Type],
@@ -393,10 +315,88 @@ pub(crate) fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: Program
     Ok(constrained)
 }
 
+/// Validates that lowering a control flow region whose tokens were `entry_effect_tokens` when it started and are
+/// `region_effect_tokens` when it ends advanced no token of an ordered class outside `threaded_effects`. A region
+/// returns only the tokens of its threaded classes, which [`EffectClassesExtension::threaded_token_classes`] yields,
+/// so the advanced token of any other class would be dropped, leaving later effects of that class unordered with
+/// respect to the effects of the region. The threaded classes come from [`lowered_effect_classes`], which must predict
+/// every ordered class whose token lowering advances, so a violation is an internal error. A region that returns no
+/// token at all (e.g., the condition region of a `stablehlo.while`) validates with [`EffectClasses::NONE`].
+///
+/// # Errors
+///
+/// Returns [`ProgramError::MalformedProgram`] naming the first advanced token of an unthreaded class.
+fn validate_unthreaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
+    entry_effect_tokens: EffectTokens<'b, 'c, 't>,
+    region_effect_tokens: EffectTokens<'b, 'c, 't>,
+    threaded_effects: EffectClasses,
+) -> Result<(), ProgramError> {
+    for effect in [EffectClass::OrderedAssertion, EffectClass::OrderedIo] {
+        if !threaded_effects.threaded_token_classes().any(|threaded| threaded == effect)
+            && region_effect_tokens.get(effect) != entry_effect_tokens.get(effect)
+        {
+            return Err(ProgramError::MalformedProgram(format!(
+                "control-flow region lowering advanced the `{effect}` token, which the region does not thread",
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Appends the current token of each class in `threaded_effects` to the initial `state_values`
+/// of a `stablehlo.while` and one token type per class to its `state_types`, in the canonical effect order of
+/// [`EffectClassesExtension::threaded_token_classes`]. A class without a current token gets a fresh one. The loop
+/// carries these tokens as its trailing state elements, so its regions read them with [`set_threaded_effect_tokens`]
+/// and its results become the current tokens of the enclosing scope the same way.
+fn append_loop_effect_tokens<'b, 'c: 'b, 't: 'c>(
+    threaded_effects: EffectClasses,
+    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+    state_values: &mut Vec<ValueRef<'b, 'c, 't>>,
+    state_types: &mut Vec<TypeRef<'c, 't>>,
+    block: &mut BlockRef<'b, 'c, 't>,
+    mlir_context: &'c MlirContext<'t>,
+    location: LocationRef<'c, 't>,
+) -> Result<(), Error> {
+    for effect in threaded_effects.threaded_token_classes() {
+        state_values.push(effect_tokens.get_or_create(effect, block, location)?);
+        state_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
+    }
+    Ok(())
+}
+
+/// Sets the token of each class in `threaded_effects` to `token(offset)`, where `offset` is the position of the class
+/// in the canonical effect order of [`EffectClassesExtension::threaded_token_classes`], and keeps the tokens of all
+/// other classes. Control flow regions and operations carry the tokens of their threaded classes as trailing block
+/// arguments or results in that order, so `token` reads them from the block arguments of a region that it enters,
+/// or from the results of the operation that it leaves.
+fn set_threaded_effect_tokens<'b, 'c: 'b, 't: 'c>(
+    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+    threaded_effects: EffectClasses,
+    mut token: impl FnMut(usize) -> ValueRef<'b, 'c, 't>,
+) {
+    for (offset, effect) in threaded_effects.threaded_token_classes().enumerate() {
+        effect_tokens.set(effect, token(offset));
+    }
+}
+
+/// Returns the current token of each class in `threaded_effects`, in the canonical effect order of
+/// [`EffectClassesExtension::threaded_token_classes`], which a control flow region returns as its trailing results.
+/// Every threaded class has a token in a region whose tokens entered through [`set_threaded_effect_tokens`] or that
+/// started from tokens returned by [`append_loop_effect_tokens`].
+fn threaded_effect_token_values<'b, 'c: 'b, 't: 'c>(
+    effect_tokens: EffectTokens<'b, 'c, 't>,
+    threaded_effects: EffectClasses,
+) -> Vec<ValueRef<'b, 'c, 't>> {
+    // The signature is infallible because every caller enters the region through the token helpers above,
+    // so a missing token is an internal invariant violation rather than a reachable error.
+    threaded_effects.threaded_token_classes().map(|effect| effect_tokens.get(effect).unwrap()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, ArrayOperation, AtomId, CallOperation, CompareOperation, ComparisonDirection, CompositeJvpRule,
         CompositeOperation, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionFromScalarOperation,
