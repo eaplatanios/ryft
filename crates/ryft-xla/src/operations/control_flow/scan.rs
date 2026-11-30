@@ -768,6 +768,7 @@ mod tests {
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
+    use crate::lowering::rules::LoweringRules;
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
     use crate::operations::assertions::ensure_assertion_handler_registered;
     use crate::operations::control_flow::tests::{
