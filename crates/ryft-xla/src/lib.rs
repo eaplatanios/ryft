@@ -51,22 +51,12 @@ pub use distributed::DistributedRuntime;
 pub use errors::Error;
 pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
-#[cfg(feature = "cutile")]
-pub use kernels::CuTileEmbedding;
-#[cfg(feature = "mosaic-gpu")]
-pub use kernels::MosaicGpuEmbedding;
-#[cfg(feature = "rocm")]
-pub use kernels::RocmKernelEmbedding;
-#[cfg(feature = "triton")]
-pub use kernels::TritonEmbedding;
 pub use kernels::{
-    CUDA_KERNEL_CUSTOM_CALL_TARGET, CompiledKernel, CudaKernelBufferBinding, CudaKernelEmbedding,
-    CudaKernelParameterBinding, DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelAotBundle,
+    CompiledKernel, DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelAotBundle,
     KernelAotError, KernelCompilationReport, KernelCompilerBinding, KernelDeviceFacts, KernelEmbeddingError,
     KernelExecutionFacts, KernelExtension, KernelOperation, KernelOutputEmbedding, KernelTarget, KernelTuner,
     KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
-    ROCM_KERNEL_CUSTOM_CALL_TARGET, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,
-    stage_kernel_with_rules, stage_kernel_with_vjp,
+    stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, CompositeReplacement, DataTypeLoweringExtension, DimensionExtension,

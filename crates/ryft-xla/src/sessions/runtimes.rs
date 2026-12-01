@@ -85,15 +85,25 @@ impl RuntimeRequirement {
         Ok(Self { identifier, abi_version })
     }
 
-    /// Creates a requirement for a known built-in contract identifier using the built-in ABI version.
+    /// Creates a requirement for a known built-in contract identifier using the built-in ABI version, which is the
+    /// ABI version of the runtime providers of this crate and of the platform crates that integrate with it (e.g., the
+    /// CUDA kernel runtime of `ryft-cuda`). A provider of such a requirement checks it with [`Self::validate_builtin`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `identifier` is not a valid identifier (refer to [`Self::new`]), which a known built-in contract
+    /// identifier always is.
     #[inline]
-    pub(crate) fn builtin(identifier: &str) -> Self {
+    pub fn builtin(identifier: &str) -> Self {
         Self::new(identifier, Self::BUILTIN_ABI_VERSION).unwrap()
     }
 
-    /// Validates that this requirement names `identifier` and uses the built-in ABI version.
+    /// Validates that this requirement names `identifier` and uses the built-in ABI version (refer to
+    /// [`Self::builtin`]). A [`RuntimeProvider`] of a built-in contract calls this function before it initializes
+    /// its runtime, and it returns [`RuntimeError::InvalidRequirement`] for another identifier and
+    /// [`RuntimeError::UnsupportedVersion`] for another ABI version.
     #[inline]
-    pub(crate) fn validate_builtin(&self, identifier: &str) -> Result<(), Error> {
+    pub fn validate_builtin(&self, identifier: &str) -> Result<(), Error> {
         if self.identifier() != identifier {
             return Err(RuntimeError::InvalidRequirement {
                 reason: format!("expected runtime extension `{identifier}`"),
@@ -587,17 +597,17 @@ pub struct RuntimeExtensions {
 
 impl RuntimeExtensions {
     /// Creates the built-in [`RuntimeExtensions`], with providers for assertions (i.e., `ryft.assert`), ordered I/O
-    /// (i.e., `ryft.ordered-io`), and printing (i.e., `ryft.print`). Either `cuda-12` or `cuda-13` adds the CUDA
-    /// kernel provider (i.e., `ryft.kernel.cuda`). The `rocm` feature adds the ROCm kernel provider (i.e.,
-    /// `ryft.kernel.rocm`). The session initializes runtime extensions only as programs require them.
-    /// Creating this configuration does not load accelerator drivers.
+    /// (i.e., `ryft.ordered-io`), and printing (i.e., `ryft.print`). Sessions install no platform kernel runtime.
+    /// Kernel runtimes belong to the crates of their platforms, which expose their providers as `xla::runtime_provider`
+    /// (e.g., in `ryft-cuda`) for [`Self::with_provider`]. The session initializes runtime extensions only as programs
+    /// require them. Creating this configuration does not load accelerator drivers.
     pub fn new() -> Self {
         let mut configuration = Self::empty();
-        let mut providers = crate::kernels::runtime_providers();
-        providers.push(ordered_io_runtime_provider(std::iter::empty::<String>()));
-        providers.push(crate::operations::debugging::print_runtime_provider(None));
-        providers.push(crate::operations::assertions::assertion_runtime_provider());
-        for provider in providers {
+        for provider in [
+            ordered_io_runtime_provider(std::iter::empty::<String>()),
+            crate::operations::debugging::print_runtime_provider(None),
+            crate::operations::assertions::assertion_runtime_provider(),
+        ] {
             configuration = configuration.with_provider(provider).unwrap();
         }
         configuration
@@ -1328,15 +1338,7 @@ mod tests {
 
     #[test]
     fn test_runtime_extensions_new() {
-        let expected = [
-            "ryft.assert",
-            #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-            "ryft.kernel.cuda",
-            #[cfg(feature = "rocm")]
-            "ryft.kernel.rocm",
-            "ryft.ordered-io",
-            "ryft.print",
-        ];
+        let expected = ["ryft.assert", "ryft.ordered-io", "ryft.print"];
         assert_eq!(RuntimeExtensions::new().identifiers().collect::<Vec<_>>(), expected);
         assert_eq!(RuntimeExtensions::default().identifiers().collect::<Vec<_>>(), expected);
     }

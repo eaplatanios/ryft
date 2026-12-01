@@ -3331,9 +3331,6 @@ pub(crate) mod tests {
     use std::thread;
     use std::time::Instant;
 
-    #[cfg(feature = "cuda-13")]
-    use std::convert::Infallible;
-
     use half::{bf16, f16};
     use indoc::formatdoc;
     use num_complex::Complex;
@@ -3363,17 +3360,6 @@ pub(crate) mod tests {
     use ryft_pjrt::protos::Precision;
     use ryft_pjrt::{CpuClientOptions, ExecutionFence, load_cpu_plugin};
 
-    #[cfg(feature = "cuda-13")]
-    use ryft_core::{EffectClass, OneLike, ReferenceRead, ReferenceWrite};
-    #[cfg(feature = "cuda-13")]
-    use ryft_cuda::{
-        CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
-    };
-    #[cfg(feature = "cuda-13")]
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelDefinition, KernelSchedule, VerifiedKernel};
-    #[cfg(feature = "cuda-13")]
-    use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
-
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
     use crate::sessions::effects::EffectCallbackGuard;
@@ -3387,9 +3373,6 @@ pub(crate) mod tests {
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
         LoweringError, LoweringRuleContext, PlacementOptions, PrintCapture, Reference, compile, jit, stage,
     };
-
-    #[cfg(feature = "cuda-13")]
-    use crate::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, KernelCompilerBinding, Options, stage_kernel};
 
     use super::*;
 
@@ -9882,186 +9865,5 @@ pub(crate) mod tests {
         let eager_region = NestedTracingContext::new(session);
         let imported = ImportingContext::<Session, ThroughSession>::import(&eager_region, Value::Array(array)).unwrap();
         assert_eq!(imported.r#type().into_owned(), array_type);
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_session_cuda_kernel_execution_and_persistence() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace(crate::kernels::tests::definition().operation().clone(), |(references, _)| {
-                let value = ProjectedValue::new(references[0].read()?, ArrayType::scalar(DataType::I32));
-                references[0].write(value.add(&value.one_like()?)?.value())?;
-                Ok(())
-            })
-            .unwrap();
-
-        // The observable scalar increment must execute through the handler. Keeping inputs live verifies that XLA
-        // preserves functional array semantics while supplying an initialized aliased writable result.
-        let artifact = CudaKernelArtifact::new(
-            CudaArtifactFormat::Ptx,
-            b".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry increment(.param .u64 data) {\n\
-              .reg .b64 pointer;\n.reg .b32 value;\nld.param.u64 pointer, [data];\nld.global.u32 value, [pointer];\n\
-              add.u32 value, value, 1;\nst.global.u32 [pointer], value;\nret;\n}\n"
-                .to_vec(),
-            "increment",
-            "compute_80",
-            CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap(),
-            CudaKernelAbi::new("ryft.kernel.pointer", 1, vec![CudaKernelParameterType::DevicePointer]).unwrap(),
-        )
-        .unwrap();
-
-        /// Hand-authored artifact fixture admitted only for the exact verified scalar increment body.
-        struct IncrementCompiler {
-            artifact: CudaKernelArtifact,
-            semantic: String,
-        }
-
-        /// PTX fixture target requiring the actual CUDA platform, FFI ABI, and supported device architecture.
-        struct IncrementTarget;
-
-        impl crate::kernels::KernelTarget for IncrementTarget {
-            fn admit_execution(
-                &self,
-                facts: &crate::kernels::KernelExecutionFacts,
-            ) -> Result<(), crate::kernels::KernelEmbeddingError> {
-                let supported_devices = !facts.devices().is_empty()
-                    && facts.devices().iter().all(|device| match device.attributes().get("compute_capability") {
-                        Some(ryft_pjrt::Value::String(capability)) => capability
-                            .split('.')
-                            .next()
-                            .and_then(|major| major.parse::<usize>().ok())
-                            .is_some_and(|major| major >= 8),
-                        _ => false,
-                    });
-                if !facts.platform_name().eq_ignore_ascii_case("cuda")
-                    || !facts.has_ffi_extension()
-                    || facts.pjrt_version().major != ryft_pjrt::VERSION.major
-                    || facts.pjrt_version().minor < ryft_pjrt::VERSION.minor
-                    || !supported_devices
-                {
-                    return Err(crate::kernels::KernelEmbeddingError::Invalid {
-                        message:
-                            "increment fixture requires CUDA compute capability 8.0 or newer and compatible PJRT FFI"
-                                .to_owned(),
-                    });
-                }
-                Ok(())
-            }
-        }
-
-        impl KernelCompiler for IncrementCompiler {
-            type Target = IncrementTarget;
-            type Options = ();
-            type Output = CudaKernelArtifact;
-            type Error = Infallible;
-
-            fn admit(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &IncrementTarget,
-                options: &(),
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Infallible>> {
-                let _ = (target, options, schedule);
-                if kernel.definition().semantic_key().unwrap() != self.semantic {
-                    return Err(KernelCompilationError::Incompatible {
-                        message: "increment fixture body changed".to_owned(),
-                    });
-                }
-                Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &IncrementTarget,
-                options: &(),
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-                let _ = (target, options, schedule);
-                let mut key = b"increment-fixture-v1;compute_80;pointer-abi-v1;grid1;block1;shared0".to_vec();
-                key.extend_from_slice(self.artifact.bytes());
-                Ok(key)
-            }
-
-            fn compile(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &IncrementTarget,
-                options: &(),
-                schedule: &KernelSchedule,
-            ) -> Result<CudaKernelArtifact, KernelCompilationError<Infallible>> {
-                let _ = (kernel, target, options, schedule);
-                Ok(self.artifact.clone())
-            }
-        }
-
-        let compiler = KernelCompilerBinding::new(
-            IncrementCompiler { artifact, semantic: definition.semantic_key().unwrap() },
-            IncrementTarget,
-            (),
-            KernelSchedule::default(),
-            CudaKernelEmbedding::new(CUDA_KERNEL_CUSTOM_CALL_TARGET.to_owned(), vec![0]),
-            1,
-        )
-        .unwrap();
-        let scalar = ArrayType::scalar(DataType::I32);
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<CoreTracer<TracingContext<Constant, Operation>>>| {
-                stage_kernel(inputs[0].context(), &definition, &inputs)
-            },
-            definition.operation().input_types(),
-        )
-        .unwrap();
-        assert!(program.effects().classes().contains(EffectClass::OrderedState));
-
-        let options = Options::new(mesh.clone()).with_kernel_compiler(compiler);
-        let lowered = session.lower_program(&program, 0, &options).unwrap();
-        assert!(
-            lowered
-                .invocation()
-                .runtime_requirements()
-                .iter()
-                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
-        );
-        assert!(lowered.invocation().kernel_execution_facts().is_some());
-        assert!(!lowered.invocation().boundary_mapping().has_effects());
-
-        let compiled = session.compile_program(&lowered).unwrap();
-        let input = Array::from_host_buffer(&session, scalar, None, None, 42i32.to_ne_bytes()).unwrap();
-        let outputs = session.execute_program(&compiled, vec![input.clone()]).unwrap();
-        let bytes = compiled.serialize().unwrap().unwrap();
-        let restored_session = Session::builder().client(&client).build().unwrap();
-        let restored = restored_session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
-        assert!(
-            restored
-                .invocation()
-                .runtime_requirements()
-                .iter()
-                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
-        );
-
-        let restored_outputs = restored_session.execute_program(&restored, vec![outputs[0].clone()]).unwrap();
-        for (array, expected) in [(&input, 42), (&outputs[0], 43), (&restored_outputs[0], 44)] {
-            assert_eq!(array.copy_to_host().unwrap().elements::<i32>().unwrap(), vec![expected]);
-        }
-        drop(outputs);
-        drop(restored_outputs);
-
-        // Both sessions retain their native launchers until the final queued execution completes, even though
-        // neither this call's outputs nor the session's public handles are retained by the caller.
-        drop(session.execute_program(&compiled, vec![input.clone()]).unwrap());
-        drop(restored_session.execute_program(&restored, vec![input.clone()]).unwrap());
-        drop(input);
-        drop(restored_session);
-        drop(session);
     }
 }

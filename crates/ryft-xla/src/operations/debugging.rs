@@ -13,13 +13,12 @@ use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayo
 use ryft_mlir::{Attribute, Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 use ryft_pjrt::extensions::ffi::{
     FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits,
-    FfiInput, FfiOutput, FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+    FfiInput, FfiOutput, FfiStream, FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error,
+    XLA_FFI_Handler,
 };
 use ryft_pjrt::{BufferType, Client, Error as PjrtError};
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use ryft_pjrt::extensions::ffi::FfiStream;
-
+use crate::devices::DeviceDriver;
 use crate::lowering::effects::EffectTokens;
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
@@ -27,9 +26,6 @@ use crate::{
     LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
     ValueRefExtension,
 };
-
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use crate::operations::assertions::copy_cuda_bytes;
 
 /// Name of the XLA custom call target that implements the host callback side of `print` lowering. A lowered
 /// [`PrintOperation`] becomes a `stablehlo.custom_call` with the following calling convention, which the FFI handler
@@ -260,9 +256,9 @@ impl LowerableOperation for PrintOperation<ArrayType> {
 /// because XLA accepts re-registration of an identical type and handler for the same target and platform.
 ///
 /// The handler is selected by the platform reported by the provided client. The CPU handler renders its operand buffer
-/// directly from host memory. With a `cuda-*` feature enabled, the CUDA handler copies the operand through the
-/// invocation's CUDA stream before rendering it. Other platforms are rejected because these handlers cannot read their
-/// buffers. An integration for another platform can provide its own runtime provider and handler.
+/// directly from host memory. The CUDA handler copies the operand through the invocation's CUDA stream before rendering
+/// it, and the ROCm handler does the same through the invocation's HIP stream. An integration for another platform can
+/// provide its own runtime provider and handler.
 pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
     if platform_name.eq_ignore_ascii_case("cpu") {
@@ -275,7 +271,6 @@ pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error>
         )?);
     }
 
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     if platform_name.eq_ignore_ascii_case("cuda") {
         client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
         return Ok(client.register_ffi_handler(
@@ -286,9 +281,19 @@ pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error>
         )?);
     }
 
-    // TODO(eaplatanios): What about other platforms? This doesn't feel very extensible? Can we not make it applicable
-    //  to all platforms whose PJRT plugins support the FFI extension?
+    if platform_name.eq_ignore_ascii_case("rocm") {
+        client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
+        return Ok(client.register_ffi_handler(
+            PRINT_CUSTOM_CALL_TARGET,
+            platform_name,
+            FfiHandler::from(handle_print_for_rocm as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?);
+    }
 
+    // There is no handler that serves every plugin with the FFI extension, because a handler must read its operand,
+    // which is a device pointer on GPU backends, and XLA offers no in-program host copy for the operand of a handler.
+    // The plugins with the FFI extension are XLA's own CPU, CUDA and ROCm backends, which are all handled above.
     Err(PjrtError::unimplemented(format!(
         "the `{PRINT_CUSTOM_CALL_TARGET}` handler cannot read operand buffers of the `{platform_name}` platform",
     ))
@@ -354,10 +359,8 @@ enum PrintBufferMemory {
     /// CPU buffer that the callback can read directly.
     Host,
 
-    // TODO(eaplatanios): Why is this hardcoding a specific platform name? Can we generalize it to `Ffi(FfiStream)`?
-    /// CUDA device buffer read back through the invocation's stream.
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    Cuda(FfiStream),
+    /// Device buffer read back through the stream of the invocation with the driver of its platform.
+    Device(DeviceDriver, FfiStream),
 }
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in host memory. Refer to the
@@ -367,14 +370,27 @@ unsafe extern "C" fn handle_print_for_host(call_frame: *mut XLA_FFI_CallFrame) -
     unsafe { handle_print_for_memory(call_frame, |_| Ok(PrintBufferMemory::Host)) }
 }
 
-// TODO(eaplatanios): Why is this hardcoding a specific platform name? Can we generalize it to `handle_print_for_ffi`?
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in CUDA device memory.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
     unsafe {
-        handle_print_for_memory(call_frame, |call_frame| Ok(PrintBufferMemory::Cuda(call_frame.context()?.stream()?)))
+        handle_print_for_memory(call_frame, |call_frame| {
+            Ok(PrintBufferMemory::Device(DeviceDriver::Cuda, call_frame.context()?.stream()?))
+        })
+    }
+}
+
+/// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in ROCm device memory. It copies
+/// the operand to the host with `hipMemcpyDtoHAsync` on the HIP stream that the call frame context returns, and waits
+/// for it with `hipStreamSynchronize`, through a HIP library handle that the process loads on the first ROCm read.
+unsafe extern "C" fn handle_print_for_rocm(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+    // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
+    // stream that the call frame context returns stays valid for the same duration.
+    unsafe {
+        handle_print_for_memory(call_frame, |call_frame| {
+            Ok(PrintBufferMemory::Device(DeviceDriver::Rocm, call_frame.context()?.stream()?))
+        })
     }
 }
 
@@ -574,7 +590,7 @@ fn format_print_buffer(
     }
 }
 
-/// Borrows the dense CPU buffer for the callback or reads the device buffer through its CUDA stream.
+/// Borrows the dense CPU buffer for the callback or reads the device buffer through its CUDA or HIP stream.
 fn read_print_buffer<'a>(
     buffer: &'a FfiBuffer<'_>,
     memory: PrintBufferMemory,
@@ -627,20 +643,16 @@ fn read_print_buffer<'a>(
             // the maximum slice length.
             Cow::Borrowed(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count) })
         }
-        #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-        PrintBufferMemory::Cuda(stream) => {
-            let mut bytes = vec![0u8; byte_count];
-            // SAFETY: The device allocation and the host destination each hold at least `byte_count` bytes,
-            // and the stream is the stream of this invocation.
-            unsafe { copy_cuda_bytes(data, bytes.as_mut_ptr().cast(), byte_count, stream) }?;
-            Cow::Owned(bytes)
+        PrintBufferMemory::Device(driver, stream) => {
+            // SAFETY: The device allocation holds at least `byte_count` bytes, XLA keeps it alive while the handler
+            // runs, and the stream is the stream of this invocation.
+            let mut bytes = unsafe { driver.copy_to_host(stream, &[(data, byte_count)]) }?;
+            Cow::Owned(bytes.pop().ok_or_else(|| FfiError::internal("the device read returned no operand bytes"))?)
         }
     };
 
     Ok((addressing, bytes))
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
