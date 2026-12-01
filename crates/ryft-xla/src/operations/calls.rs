@@ -2081,13 +2081,13 @@ mod tests {
                 Ok(ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints)).transpose()?;
         executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                 Vec::new(),
                 0,
-                capture.as_ref().map(PrintCaptureExecution::context),
+                capture.as_ref().map(PrintCaptureExecution::context).transpose()?,
                 Some(file!()),
                 None,
                 None,
@@ -5545,7 +5545,7 @@ mod tests {
         // the call threads the ordered I/O token of the caller through the exported function.
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F64, [2]);
         let staged = StagedFunction::<ArrayType, ArrayType>::stage(
@@ -5572,6 +5572,7 @@ mod tests {
         let caller = session.compile_staged_function(caller)?;
         let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f64>(&[1.5, 2.5]))?;
         let output = caller.executable().execute(&session, input);
+        session.synchronize()?;
         let lines = prints.take_lines();
         assert_eq!(
             lines,
@@ -5592,7 +5593,7 @@ mod tests {
         // the prints of the caller only when that branch runs.
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F32, [2]);
         let predicate_type = ArrayType::scalar(DataType::Boolean);
@@ -5629,6 +5630,7 @@ mod tests {
             let predicate =
                 Array::from_host_buffer(&session, predicate_type.clone(), mesh.clone(), None, [u8::from(predicate)])?;
             let output = caller.executable().execute(&session, (input, predicate));
+            session.synchronize()?;
             let lines = prints.take_lines();
             assert_eq!(lines, expected_lines);
             assert_eq!(output?.copy_to_host()?.elements::<f32>()?, vec![1f32, 2.0]);

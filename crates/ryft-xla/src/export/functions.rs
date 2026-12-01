@@ -1625,7 +1625,7 @@ mod tests {
         let client = cpu_client(1);
         ensure_print_handler_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
@@ -1658,6 +1658,7 @@ mod tests {
         )
         .unwrap();
         let outputs = loaded.execute(&session, vec![input]).unwrap();
+        session.synchronize().unwrap();
         let lines = prints.take_lines();
         assert_eq!(lines, vec!["input: [1.5, 2.5]".to_string(), "doubled: [3.0, 5.0]".to_string()]);
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), vec![3.0, 5.0]);
@@ -2102,7 +2103,7 @@ mod tests {
         let client = cpu_client(4);
         ensure_print_handler_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 4);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.print("input").unwrap(),

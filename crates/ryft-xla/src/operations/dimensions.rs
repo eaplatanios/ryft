@@ -696,7 +696,7 @@ mod tests {
                 &program,
                 &[MixedValue::Dimension(i64::MAX), MixedValue::Dimension(0)],
                 &[],
-                None
+                None,
             )?,
             vec![MixedValue::Dimension(i64::MAX)],
         );

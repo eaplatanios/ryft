@@ -616,7 +616,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(storage.clone(), vec![4, 3])],
                     &extents,
-                    None
+                    None,
                 )?,
                 expected,
             );
@@ -651,7 +651,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![2., 5., 7., 9.], vec![2, 2])],
                 &[2],
-                None
+                None,
             )?,
             vec![
                 MixedValue::Array(vec![2., 5., 7., 9.], vec![2, 2]),
@@ -665,7 +665,7 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![1., 2., 3., 4.], vec![2, 2])],
                 &[2, 2],
-                None
+                None,
             )?,
             vec![MixedValue::Array(vec![1., 2., 3., 4.], vec![2, 2]), MixedValue::Dimension(2)],
         );
@@ -693,7 +693,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![2., 5., 0., 0.], vec![4, 1])],
                 &[2],
-                None
+                None,
             )?,
             vec![MixedValue::Array(vec![2., 2., 2., 5., 5., 5.], vec![2, 3]), MixedValue::Dimension(2)],
         );

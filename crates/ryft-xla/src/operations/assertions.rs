@@ -2823,7 +2823,7 @@ mod tests {
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let session = session.with_device_mesh(mesh.clone());
         let input_type = replicated_scalar_type(&mesh, DataType::I64);
         let bounds = DimensionBounds::new(0, Some(10))?;
@@ -2876,6 +2876,7 @@ mod tests {
         };
 
         let output = session.execute_program(&compiled, vec![input(3)?, input(4)?]);
+        session.synchronize()?;
         let lines = prints.take_lines();
         let output = output?;
         assert_eq!(lines.len(), 2);

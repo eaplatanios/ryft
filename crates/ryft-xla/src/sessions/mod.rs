@@ -151,9 +151,9 @@ pub mod targets;
 
 pub use platforms::Platform;
 pub use runtimes::{
-    CustomCallOperationExtension, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES, RUNTIME_REQUIREMENTS_ATTRIBUTE,
-    RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement,
-    normalize_runtime_requirements,
+    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
+    RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
+    RuntimeRequirement, normalize_runtime_requirements,
 };
 pub use targets::{Target, TargetDevice};
 
@@ -2927,11 +2927,18 @@ impl SessionBuilder {
     /// of standard error, which is the default. Each session writes only to its own sink, so sessions that share a
     /// client, a configuration of [`Self::runtime_extensions`], or compiled programs never see each other's lines.
     ///
-    /// The sink takes the place of the provider for `ryft.print` (i.e., [`PRINT_CUSTOM_CALL_TARGET`]) of the session's
-    /// [`RuntimeExtensions`], whether this function is called before or after [`Self::runtime_extensions`], and it is
-    /// added to a configuration that has no such provider. The session keeps the sink alive until its executions that
-    /// print have completed, even if the caller drops their outputs. A session without a sink attaches nothing to its
-    /// executions, so the default costs nothing.
+    /// The sink takes the place of whatever provider for `ryft.print` (i.e., [`PRINT_CUSTOM_CALL_TARGET`]) the
+    /// session's [`RuntimeExtensions`] hold, including one that the caller installed, whether this function is called
+    /// before or after [`Self::runtime_extensions`], and it is added to a configuration that has no such provider.
+    /// When this function is called several times, the last sink applies. The session keeps the sink alive until its
+    /// executions that print have completed, even if the caller drops their outputs. A session without a sink attaches
+    /// nothing to its executions, so the default costs nothing.
+    ///
+    /// The sink receives the lines of the programs that declare the `ryft.print` runtime requirement, which every
+    /// lowered `print` operation does, and a hand-written custom call must declare as well (refer to
+    /// [`PRINT_CUSTOM_CALL_TARGET`]). The session passes the sink to the native handler through the execution context
+    /// and the custom execute options of each execution, so on a platform whose plugin does not forward those options
+    /// to FFI handlers, the lines go to standard error.
     ///
     /// # Example
     ///
@@ -9686,10 +9693,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_builder_print_sink() {
+    fn test_session_builder_print_sink() -> Result<(), Error> {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
 
         // The sink applies whether it is set before or after the runtime extensions, and sessions that are built from
         // one configuration keep their own sinks.
@@ -9699,48 +9705,109 @@ pub(crate) mod tests {
             .client(client)
             .print_sink(first_prints.clone())
             .runtime_extensions(extensions.clone())
-            .build()
-            .unwrap();
+            .build()?;
         let second = Session::builder()
             .client(client)
-            .runtime_extensions(extensions.clone())
+            .runtime_extensions(extensions)
             .print_sink(second_prints.clone())
-            .build()
-            .unwrap();
+            .build()?;
+        f64_vector(&first, &mesh, &[1.0]).print("first")?;
+        f64_vector(&second, &mesh, &[2.0]).print("second")?;
+        first.synchronize()?;
+        second.synchronize()?;
+        assert_eq!(first_prints.take_lines(), vec!["first: [1.0]"]);
+        assert_eq!(second_prints.take_lines(), vec!["second: [2.0]"]);
 
+        // The last sink wins.
+        let (replaced_prints, last_prints) = (PrintCapture::new(), PrintCapture::new());
+        let session = Session::builder()
+            .client(client)
+            .print_sink(replaced_prints.clone())
+            .print_sink(last_prints.clone())
+            .build()?;
+        f64_vector(&session, &mesh, &[3.0]).print("last")?;
+        session.synchronize()?;
+        assert_eq!(replaced_prints.take_lines(), Vec::<String>::new());
+        assert_eq!(last_prints.take_lines(), vec!["last: [3.0]"]);
+
+        // The sink also takes the place of a print provider that the caller installed.
+        let (installed_prints, sink_prints) = (PrintCapture::new(), PrintCapture::new());
+        let installed: Arc<dyn PrintSink> = Arc::new(installed_prints.clone());
+        let extensions = RuntimeExtensions::new().with_replaced_provider(print_runtime_provider(Some(installed)))?;
+        let session = Session::builder()
+            .client(client)
+            .runtime_extensions(extensions)
+            .print_sink(sink_prints.clone())
+            .build()?;
+        f64_vector(&session, &mesh, &[4.0]).print("sink")?;
+        session.synchronize()?;
+        assert_eq!(installed_prints.take_lines(), Vec::<String>::new());
+        assert_eq!(sink_prints.take_lines(), vec!["sink: [4.0]"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_session_builder_print_sink_isolates_concurrent_sessions() -> Result<(), Error> {
         // Two sessions that print concurrently on one client receive only their own lines, in their own order.
-        thread::scope(|threads| {
-            for (session, label) in [(&first, "first"), (&second, "second")] {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let (first_prints, second_prints) = (PrintCapture::new(), PrintCapture::new());
+        let first = Session::builder().client(client).print_sink(first_prints.clone()).build()?;
+        let second = Session::builder().client(client).print_sink(second_prints.clone()).build()?;
+        thread::scope(|threads| -> Result<(), Error> {
+            let handles = [(&first, "first"), (&second, "second")].map(|(session, label)| {
                 let mesh = &mesh;
-                threads.spawn(move || {
+                threads.spawn(move || -> Result<(), Error> {
                     for index in 0..8 {
-                        f64_vector(session, mesh, &[f64::from(index)]).print(label).unwrap();
+                        f64_vector(session, mesh, &[f64::from(index)]).print(label)?;
                     }
-                    session.synchronize().unwrap();
-                });
+                    session.synchronize()
+                })
+            });
+            for handle in handles {
+                // Joining fails only if the thread panicked, which then fails the test.
+                handle.join().unwrap()?;
             }
-        });
+            Ok(())
+        })?;
         let expected = |label| (0..8).map(|index| format!("{label}: [{index}.0]")).collect::<Vec<_>>();
         assert_eq!(first_prints.take_lines(), expected("first"));
         assert_eq!(second_prints.take_lines(), expected("second"));
+        Ok(())
+    }
 
+    #[test]
+    fn test_session_builder_print_sink_attaches_no_context_by_default() -> Result<(), Error> {
         // A session without a sink attaches nothing to its executions, while a session with one attaches its sink.
-        let default = Session::builder().client(client).runtime_extensions(extensions).build().unwrap();
-        let (context, retained) = default.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
+        let session = Session::builder().client(client).build()?;
+        let (context, options, retained) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
         assert!(context.is_none());
+        assert_eq!(options, Vec::new());
         assert!(retained.is_none());
-        let (context, _) = first.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+        let session = Session::builder().client(client).print_sink(PrintCapture::new()).build()?;
+        let (context, options, _) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
         assert!(context.is_some());
+        assert_eq!(options.len(), 1);
+        Ok(())
+    }
 
+    #[test]
+    fn test_session_builder_print_sink_with_empty_runtime_extensions() -> Result<(), Error> {
         // A configuration without a print provider gains one that carries the sink.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
         let session = Session::builder()
             .client(client)
             .runtime_extensions(RuntimeExtensions::empty())
             .print_sink(PrintCapture::new())
-            .build()
-            .unwrap();
-        let (context, _) = session.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+            .build()?;
+        let (context, _, _) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
         assert!(context.is_some());
+        Ok(())
     }
 
     #[test]

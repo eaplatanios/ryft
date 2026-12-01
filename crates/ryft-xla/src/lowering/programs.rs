@@ -7486,13 +7486,13 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints).unwrap();
         let outputs = executable
             .execute(
                 inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
                 Vec::new(),
                 0,
-                Some(capture.context()),
+                Some(capture.context().unwrap()),
                 Some(file!()),
                 None,
                 None,

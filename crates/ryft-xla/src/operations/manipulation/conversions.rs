@@ -3708,7 +3708,7 @@ mod tests {
     fn test_cast_operation_lower_preserves_dynamic_row_major_layout_with_ordered_io() -> Result<(), Error> {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let (session, captured) = session_with_print_capture(client);
+        let (session, captured) = session_with_print_capture(client)?;
         let session = session.with_device_mesh(mesh.clone());
         let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5))?);
         let source_type = ArrayType::new(DataType::F64, Shape::new(vec![extent.into(), 3.into()]));
@@ -3748,6 +3748,7 @@ mod tests {
                 values_to_bytes(&[1f64]),
             )?;
             let outputs = session.execute_program(&compiled, vec![input, scalar]);
+            session.synchronize()?;
             let prints = captured.take_lines();
             let outputs = outputs?;
             assert_eq!(outputs[0].shape().as_slice(), &[rows, 3]);

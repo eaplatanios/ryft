@@ -2387,7 +2387,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(values.clone(), vec![8])],
                     &[extent],
-                    None
+                    None,
                 )?,
                 vec![
                     MixedValue::Array(values[..extent as usize].to_vec(), vec![extent as u64]),
@@ -4826,7 +4826,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(Vec::new(), vec![0, 4])],
                 &[3],
-                None
+                None,
             )?,
             vec![MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(3)],
         );
@@ -4865,7 +4865,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![0.0; 8], vec![8])],
                 &[3],
-                None
+                None,
             )?,
             vec![MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(3)],
         );

@@ -84,8 +84,8 @@ pub use operations::{
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
-    CustomCallOperationExtension, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES, Platform,
-    RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
+    CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
+    Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
     RuntimeRequirement, Session, SessionBuilder, SessionError, Target, TargetDevice, ThroughSession, Tracer,
     normalize_runtime_requirements,
 };
@@ -121,7 +121,7 @@ pub(crate) mod tests {
     use crate::operations::debugging::PRINT_SINK_TYPE_ID;
     use crate::sessions::runtimes::execution_context_options;
     use crate::sessions::tests::DeclareRemoteDevices;
-    use crate::{Array, FromPjrt, PrintCapture, PrintSink, Session, ensure_print_handler_registered};
+    use crate::{Array, Error, FromPjrt, PrintCapture, PrintSink, Session, ensure_print_handler_registered};
 
     #[cfg(any(feature = "cuda-13", feature = "mps"))]
     use crate::Platform;
@@ -228,10 +228,12 @@ pub(crate) mod tests {
     /// Returns a session of `client` that writes the lines of its `print` operations to the returned [`PrintCapture`]
     /// instead of standard error. Sessions capture independently, so tests that capture this way can run in parallel.
     /// Read the lines after the executions that print complete (e.g., after `session.synchronize()`).
-    pub(crate) fn session_with_print_capture(client: &'static Client<'static>) -> (Session, PrintCapture) {
+    pub(crate) fn session_with_print_capture(
+        client: &'static Client<'static>,
+    ) -> Result<(Session, PrintCapture), Error> {
         let prints = PrintCapture::new();
-        let session = Session::builder().client(client).print_sink(prints.clone()).build().unwrap();
-        (session, prints)
+        let session = Session::builder().client(client).print_sink(prints.clone()).build()?;
+        Ok((session, prints))
     }
 
     /// Execution contexts and custom options that make the executables that PJRT runs directly on a client (i.e.,
@@ -253,21 +255,21 @@ pub(crate) mod tests {
 
     impl PrintCaptureExecution {
         /// Registers the print handler with `client` and prepares execution contexts that write to `prints`.
-        pub(crate) fn new(client: &'static Client<'static>, prints: &PrintCapture) -> Self {
-            ensure_print_handler_registered(client).unwrap();
+        pub(crate) fn new(client: &'static Client<'static>, prints: &PrintCapture) -> Result<Self, Error> {
+            ensure_print_handler_registered(client)?;
             let sink: Arc<dyn PrintSink> = Arc::new(prints.clone());
-            Self { client, sink: Box::new(sink), options: execution_context_options() }
+            Ok(Self { client, sink: Box::new(sink), options: execution_context_options() })
         }
 
         /// Returns a new execution context for one execution, which carries the sink.
-        pub(crate) fn context(&self) -> ExecutionContext {
-            let context = self.client.execution_context().unwrap();
+        pub(crate) fn context(&self) -> Result<ExecutionContext, Error> {
+            let context = self.client.execution_context()?;
             let data = std::ptr::from_ref(&*self.sink).cast_mut().cast();
             // SAFETY: `data` points to the `Arc<dyn PrintSink>` that the print handler expects under
             // `PRINT_SINK_TYPE_ID`. The box keeps its address fixed, and the caller keeps this value alive until every
             // execution that uses the context completes.
-            unsafe { context.add_ffi_user_data(FfiUserData::new(PRINT_SINK_TYPE_ID, data)) }.unwrap();
-            context
+            unsafe { context.add_ffi_user_data(FfiUserData::new(PRINT_SINK_TYPE_ID, data)) }?;
+            Ok(context)
         }
 
         /// Returns the custom options to pass to each execution that uses a context of [`Self::context`].

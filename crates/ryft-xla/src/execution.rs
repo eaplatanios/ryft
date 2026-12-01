@@ -37,7 +37,6 @@ use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
-use crate::sessions::runtimes::execution_context_options;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
@@ -1533,15 +1532,13 @@ impl Session {
                 "injected failure before execution submission".to_string(),
             )));
         }
-        let (context, retained_resources) = resources.take().unwrap().into_parts();
-        // Native handlers look up user data only in executions that are marked as carrying a context.
-        let custom_options = context.as_ref().map(|_| execution_context_options());
-        let custom_options = custom_options.as_ref().map_or(&[][..], |options| &options[..]);
+        // The custom options mark exactly the executions that carry a context, for native handlers to check.
+        let (context, custom_options, retained_resources) = resources.take().unwrap().into_parts();
         // These leases stay in this stack frame on every error path. PJRT destroys the context before returning an
         // error, and if submission succeeded it first waits for every device, so the leases outlive all native use.
         let (mut device_outputs, fence) = program
             .executable()
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, custom_options)?
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &custom_options)?
             .into_parts();
         work.track_fence(fence.clone());
         // The fence releases the context before it reports readiness, and the session releases these leases only after
@@ -4569,7 +4566,7 @@ mod tests {
     fn test_session_execute_pjrt_buffers_withholds_effects_from_failed_inputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client).unwrap();
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(replicated_scalar_type(&mesh, DataType::F32).into());
         builder

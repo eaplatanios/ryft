@@ -495,13 +495,13 @@ mod tests {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let arguments = ExecutionArguments::from_arrays(inputs, device_ids.as_slice())?;
-        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints)).transpose()?;
         let outputs = executable
             .execute(
                 arguments.as_execution_device_inputs(),
                 Vec::new(),
                 0,
-                capture.as_ref().map(PrintCaptureExecution::context),
+                capture.as_ref().map(PrintCaptureExecution::context).transpose()?,
                 Some(file!()),
                 None,
                 None,

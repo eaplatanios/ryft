@@ -201,13 +201,13 @@ mod tests {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         let outputs = executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                 Vec::new(),
                 0,
-                Some(capture.context()),
+                Some(capture.context()?),
                 Some(file!()),
                 None,
                 None,

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::fmt::{Display, Write};
+use std::fmt::{Debug, Display, Formatter, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,11 +22,10 @@ use ryft_pjrt::extensions::ffi::FfiStream;
 
 use crate::lowering::effects::EffectTokens;
 use crate::sessions::effects::EffectCallbackGuard;
-use crate::sessions::runtimes::EXECUTION_CONTEXT_OPTION;
 use crate::{
-    ArrayTypeLoweringExtension, Error, ExecutionError, ExecutionResources, FromPjrt, LowerableOperation,
-    LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
-    ValueRefExtension,
+    ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionError, ExecutionResources, FromPjrt,
+    LowerableOperation, LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider,
+    RuntimeRequirement, ValueRefExtension,
 };
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -48,6 +47,13 @@ use crate::operations::assertions::copy_cuda_bytes;
 ///
 /// The handler prints the first non-token operand buffer and ignores token operands and results, so it also tolerates
 /// the degenerate `[value] -> [token]` shape. A non-token result is rejected before printing.
+///
+/// The handler writes each line to the [`PrintSink`] of the executing session, or to standard error when the execution
+/// carries none. A session attaches its sink only to the programs that declare the `ryft.print` runtime requirement.
+/// A lowered [`PrintOperation`] always does, and a hand-written custom call declares it explicitly, as in
+/// `CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, inputs).with_runtime_requirements([RuntimeRequirement::new(
+/// PRINT_CUSTOM_CALL_TARGET, 1)?])?`. Refer to [`CustomCallOperationExtension`](crate::CustomCallOperationExtension)
+/// for more information.
 pub const PRINT_CUSTOM_CALL_TARGET: &str = "ryft.print";
 
 /// Name of the `backend_config` dictionary entry that carries the label of a [`PRINT_CUSTOM_CALL_TARGET`] custom call.
@@ -72,12 +78,22 @@ pub(crate) const PRINT_SINK_TYPE_ID: FfiTypeId = FfiTypeId::from_name(PRINT_SINK
 ///
 /// Each call of [`Self::write_line`] receives one complete line, of the form `"<label>: <value>"` and without a
 /// trailing newline. The lines arrive in the order in which the prints run, which their [`EffectClass`]es constrain.
-/// Each device runs its prints on its own thread, so a sink may be called concurrently from several threads. The device
-/// waits for the sink to return, so a sink should return quickly, and a sink cannot execute XLA/PJRT programs (such
-/// executions fail with [`ExecutionError::ReentrantDispatch`]). A sink that panics fails its print with an error that
-/// carries the panic message, and the panic never unwinds into XLA.
+/// Each device runs its prints on its own thread, so a sink may be called concurrently from several threads, and the
+/// device waits for the sink to return. A sink therefore:
+///
+///   - Should return quickly, because a slow sink delays the device threads that all sessions on its client share.
+///   - Must not wait for its session or for arrays that depend on the printing execution. Executing programs,
+///     synchronizing, and waiting at or acknowledging effect barriers fail with [`ExecutionError::ReentrantDispatch`],
+///     but a read such as [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot
+///     complete before the sink returns.
+///   - Cannot report errors, so it handles recoverable failures itself. A sink that panics fails its print, and with it
+///     the execution, with an error that carries the panic message, and the panic never unwinds into XLA.
+///   - Should not own its session or an array of it, because the session owns the sink, and that cycle keeps the
+///     session alive forever.
 ///
 /// [`PrintCapture`] collects lines in memory, and every closure of type `Fn(&str) + Send + Sync` is a sink as well.
+/// `Arc<S>`, `&S`, and `Box<dyn PrintSink>` are not, so share a sink through a closure that forwards to it (e.g.,
+/// `move |line: &str| shared.write_line(line)`).
 ///
 /// # Example
 ///
@@ -104,7 +120,7 @@ impl<F: Fn(&str) + Send + Sync> PrintSink for F {
 /// (e.g., by a test). Clones share one buffer, so a clone that a session writes to collects the lines that the original
 /// reads, in the order in which they arrived. Read the lines after the executions that print complete (e.g., after
 /// [`Session::synchronize`](crate::Session::synchronize)), because executions are asynchronous.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct PrintCapture {
     /// Lines received so far, in the order in which they arrived.
     lines: Arc<Mutex<Vec<String>>>,
@@ -128,6 +144,13 @@ impl PrintCapture {
     #[inline]
     pub fn take_lines(&self) -> Vec<String> {
         std::mem::take(&mut *self.lines.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Debug for PrintCapture {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("PrintCapture").field("lines", &self.lines()).finish()
     }
 }
 
@@ -453,7 +476,11 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
     // error. It may have no execution context at all, in which case looking up user data would crash, or a context
     // without user data of the sink type.
     let sink = match call_frame.context() {
-        Ok(context) if context.custom_options().is_ok_and(|options| options.get(EXECUTION_CONTEXT_OPTION).is_ok()) => {
+        Ok(context)
+            if context
+                .custom_options()
+                .is_ok_and(|options| options.contains_key(EXECUTION_CONTEXT_OPTION) == Ok(true)) =>
+        {
             context.user_data(PRINT_SINK_TYPE_ID).map_or(std::ptr::null_mut(), |user_data| user_data.data)
         }
         _ => std::ptr::null_mut(),
@@ -681,7 +708,7 @@ mod tests {
     /// the payload passes through unchanged.
     fn assert_eager_bind_executes_print_effect(client: &'static Client<'static>) -> Result<(), Error> {
         let mesh = domain_mesh(client, "x", 1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let values = [1.5f32, 2.5, 3.5, 4.5, 5.5, 6.5];
         let r#type = ArrayType::new_static(DataType::F32, [2, 3])
             .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new())));
@@ -737,16 +764,13 @@ mod tests {
 
     #[test]
     fn test_print_sink_write_line() {
-        // Closures are sinks, and a sink receives each line as it is written.
-        let lines = Mutex::new(Vec::new());
-        let sink = |line: &str| lines.lock().unwrap().push(line.to_owned());
+        // Closures are sinks, which is how a sink is shared, and a sink receives each line as it is written.
+        let capture = PrintCapture::new();
+        let shared = capture.clone();
+        let sink = move |line: &str| shared.write_line(line);
         sink.write_line("x: 3.5");
         sink.write_line("y: [1.5, 2.5]");
-        assert_eq!(lines.into_inner().unwrap(), vec!["x: 3.5", "y: [1.5, 2.5]"]);
-
-        let capture = PrintCapture::new();
-        capture.write_line("x: 3.5");
-        assert_eq!(capture.lines(), vec!["x: 3.5"]);
+        assert_eq!(capture.lines(), vec!["x: 3.5", "y: [1.5, 2.5]"]);
     }
 
     #[test]
@@ -757,10 +781,6 @@ mod tests {
         assert_eq!(capture.lines(), Vec::<String>::new());
         clone.write_line("x: 3.5");
         assert_eq!(capture.lines(), vec!["x: 3.5"]);
-        assert_eq!(
-            format!("{:?}", PrintCapture::default()),
-            "PrintCapture { lines: Mutex { data: [], poisoned: false, .. } }",
-        );
     }
 
     #[test]
@@ -788,6 +808,14 @@ mod tests {
     }
 
     #[test]
+    fn test_print_capture_debug() {
+        let capture = PrintCapture::new();
+        assert_eq!(format!("{capture:?}"), "PrintCapture { lines: [] }");
+        capture.write_line("x: 3.5");
+        assert_eq!(format!("{capture:?}"), r#"PrintCapture { lines: ["x: 3.5"] }"#);
+    }
+
+    #[test]
     fn test_ensure_print_handler_registered() -> Result<(), Error> {
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
@@ -797,7 +825,7 @@ mod tests {
         // The program threads one token chain through three prints of an `f64` vector argument, an `f64` scalar
         // constant, and an `f32` vector constant.
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         let outputs = execute_print_module(
             client,
             indoc! {r#"
@@ -819,7 +847,7 @@ mod tests {
                   }
                 }
             "#},
-            Some(capture.context()),
+            Some(capture.context()?),
             capture.options(),
         );
         assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
@@ -855,16 +883,18 @@ mod tests {
         // The default sink attaches nothing, so an execution that prints needs no execution context.
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(None))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let (context, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
+        let (context, options, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
         assert!(context.is_none());
+        assert_eq!(options, Vec::new());
         assert!(retained.is_none());
 
         // A sink is attached through an execution context, which the registry then tracks until execution completes.
         let sink: Arc<dyn PrintSink> = Arc::new(PrintCapture::new());
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(Some(sink)))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let (context, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
+        let (context, options, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
         assert!(context.is_some());
+        assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
         assert_eq!(retained.map(|retained| retained.len()), Some(0));
         Ok(())
     }
@@ -1012,7 +1042,7 @@ mod tests {
         ensure_print_handler_registered(client)?;
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
 
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
@@ -1044,7 +1074,7 @@ mod tests {
         let client = cpu_client(2);
         ensure_print_handler_registered(client)?;
         let mesh = domain_mesh(client, "x", 2);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let input_type = ArrayType::new_static(DataType::F64, [2])
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
         // The traced closure cannot return errors, so a failed print panics the test.
@@ -1070,6 +1100,32 @@ mod tests {
     }
 
     #[test]
+    fn test_print_operation_lower_executes_through_several_sessions() -> Result<(), Error> {
+        // A program that one session compiled writes its lines to the sink of whichever session executes it.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let (first, first_prints) = session_with_print_capture(client)?;
+        let (second, second_prints) = session_with_print_capture(client)?;
+        let input_type = f64_vector(&first, &mesh, &[1.5]).r#type().into_owned();
+        // The staged closure cannot return errors, so a failed print panics the test.
+        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            |inputs| vec![inputs[0].clone().print("x").unwrap()],
+            vec![input_type],
+            Options::new(mesh.clone()),
+        )?
+        .into_inner();
+        let lowered = first.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
+        let compiled = first.compile_program(&lowered)?;
+        first.execute_program(&compiled, vec![f64_vector(&first, &mesh, &[1.5])])?;
+        second.execute_program(&compiled, vec![f64_vector(&second, &mesh, &[2.5])])?;
+        first.synchronize()?;
+        second.synchronize()?;
+        assert_eq!(first_prints.take_lines(), vec!["x: [1.5]"]);
+        assert_eq!(second_prints.take_lines(), vec!["x: [2.5]"]);
+        Ok(())
+    }
+
+    #[test]
     fn test_print_operation_lower_executes_once_on_multiple_devices() -> Result<(), Error> {
         let values = [1.5f64, 2.5, 3.5, 4.5];
 
@@ -1084,7 +1140,7 @@ mod tests {
             )?;
             let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
             let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
-            let (session, prints) = session_with_print_capture(client);
+            let (session, prints) = session_with_print_capture(client)?;
             let replicated = Sharding::replicated(logical_mesh.clone(), 1);
             let sharded =
                 Sharding::new(logical_mesh, vec![ShardingDimension::sharded(axes.iter().map(|(name, _)| *name))])?;
@@ -1140,12 +1196,12 @@ mod tests {
                 .collect::<Result<Vec<_>, Error>>()?;
             let inputs = inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect();
             let prints = PrintCapture::new();
-            let capture = PrintCaptureExecution::new(client, &prints);
+            let capture = PrintCaptureExecution::new(client, &prints)?;
             let execution = executable.execute(
                 inputs,
                 Vec::new(),
                 0,
-                Some(capture.context()),
+                Some(capture.context()?),
                 None,
                 None,
                 None,
@@ -1170,7 +1226,7 @@ mod tests {
     fn test_print_operation_lower_executes_eagerly_in_shard_map() -> Result<(), Error> {
         // A print in the body of an eager map runs once for each shard, and its lines reach the session's sink.
         let client = cpu_client(2);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual)?])?;
         let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
         let mesh = DeviceMesh::new(logical_mesh.clone(), devices)?;
@@ -1219,7 +1275,7 @@ mod tests {
     #[test]
     fn test_print_operation_lower_preserves_sub_byte_and_zero_values() -> Result<(), Error> {
         let client = cpu_client(1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let mesh = domain_mesh(client, "x", 1);
         for (data_type, bytes, expected) in [
             (DataType::I1, &[0, 1][..], "x: [0, -1]"),
@@ -1245,7 +1301,7 @@ mod tests {
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
         let session = session.with_device_mesh(mesh.clone());
         let input = f64_vector(&session, &mesh, &[1.5, 2.5]);
 
@@ -1284,7 +1340,7 @@ mod tests {
 
         // A call without a value buffer has nothing to print.
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         let outputs = execute_print_module(
             client,
             indoc! {r#"
@@ -1298,7 +1354,7 @@ mod tests {
                   }
                 }
             "#},
-            Some(capture.context()),
+            Some(capture.context()?),
             capture.options(),
         );
         assert!(matches!(
@@ -1310,7 +1366,7 @@ mod tests {
 
         // A data type that needs a carrier must arrive in that carrier.
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         let outputs = execute_print_module(
             client,
             indoc! {r#"
@@ -1324,7 +1380,7 @@ mod tests {
                   }
                 }
             "#},
-            Some(capture.context()),
+            Some(capture.context()?),
             capture.options(),
         );
         assert!(matches!(
@@ -1356,9 +1412,9 @@ mod tests {
         // this test could read, so it checks only that each execution succeeds with its outputs, and that the sink
         // of the unmarked context receives nothing.
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         assert_eq!(execute_print_module(client, module, None, &[])?, vec![vec![1.5, 2.5]]);
-        assert_eq!(execute_print_module(client, module, Some(capture.context()), &[])?, vec![vec![1.5, 2.5]]);
+        assert_eq!(execute_print_module(client, module, Some(capture.context()?), &[])?, vec![vec![1.5, 2.5]]);
         let context = Some(client.execution_context()?);
         assert_eq!(execute_print_module(client, module, context, capture.options())?, vec![vec![1.5, 2.5]]);
         assert_eq!(prints.take_lines(), Vec::<String>::new());
@@ -1373,7 +1429,7 @@ mod tests {
             .client(client)
             .print_sink(|line: &str| panic!("the sink rejected `{line}`"))
             .build()?;
-        let (session, prints) = session_with_print_capture(client);
+        let (session, prints) = session_with_print_capture(client)?;
 
         // The panic fails the print instead of unwinding into XLA, and the session remains usable.
         assert!(matches!(
@@ -1399,10 +1455,44 @@ mod tests {
     }
 
     #[test]
+    fn test_handle_print_call_frame_with_reentrant_print_sink() -> Result<(), Error> {
+        // A sink that owns its session keeps the session alive forever, so this sink holds the session only while the
+        // test needs it. The locks ignore poisoning because nothing panics while holding them.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let slot = Arc::new(Mutex::new(None::<Session>));
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let sink = {
+            let (slot, results) = (Arc::clone(&slot), Arc::clone(&results));
+            move |_: &str| {
+                if let Some(session) = slot.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                    let result = session.synchronize().map_err(|error| error.to_string());
+                    results.lock().unwrap_or_else(PoisonError::into_inner).push(result);
+                }
+            }
+        };
+        let session = Session::builder().client(client).print_sink(sink).build()?;
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(session.clone());
+
+        // Synchronizing the session from inside its sink is rejected instead of waiting for the printing execution.
+        f64_vector(&session, &mesh, &[1.5]).print("x")?;
+        session.synchronize()?;
+        let reentrant = ExecutionError::ReentrantDispatch.to_string();
+        assert_eq!(*results.lock().unwrap_or_else(PoisonError::into_inner), vec![Err(reentrant.clone())]);
+
+        // The session stays usable after the sink releases it.
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        f64_vector(&session, &mesh, &[2.5]).print("x")?;
+        session.synchronize()?;
+        assert_eq!(*results.lock().unwrap_or_else(PoisonError::into_inner), vec![Err(reentrant)]);
+        Ok(())
+    }
+
+    #[test]
     fn test_handle_print_call_frame_rejects_non_token_results_before_printing() {
         let client = cpu_client(1);
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints).unwrap();
         let outputs = execute_print_module(
             client,
             indoc! {r#"
@@ -1416,7 +1506,7 @@ mod tests {
                   }
                 }
             "#},
-            Some(capture.context()),
+            Some(capture.context().unwrap()),
             capture.options(),
         );
         assert!(matches!(
@@ -1447,11 +1537,11 @@ mod tests {
 
         // Unrelated attributes are ignored.
         let prints = PrintCapture::new();
-        let capture = PrintCaptureExecution::new(client, &prints);
+        let capture = PrintCaptureExecution::new(client, &prints)?;
         let outputs = execute_print_module(
             client,
             &module("{label = \"x\", other = 1 : i32}"),
-            Some(capture.context()),
+            Some(capture.context()?),
             capture.options(),
         );
         assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
@@ -1463,9 +1553,9 @@ mod tests {
             ("{label = \"x\", data_type = \"f32\"}", "unsupported data type `f32` for the `ryft.print` custom call"),
         ] {
             let prints = PrintCapture::new();
-            let capture = PrintCaptureExecution::new(client, &prints);
+            let capture = PrintCaptureExecution::new(client, &prints)?;
             let outputs =
-                execute_print_module(client, &module(backend_config), Some(capture.context()), capture.options());
+                execute_print_module(client, &module(backend_config), Some(capture.context()?), capture.options());
             assert!(matches!(
                 outputs,
                 Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,

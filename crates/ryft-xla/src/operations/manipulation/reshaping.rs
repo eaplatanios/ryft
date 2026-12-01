@@ -595,7 +595,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(wide_storage, vec![2, 3, 4, 2, 2])],
                 &[2],
-                None
+                None,
             )?,
             vec![
                 MixedValue::Array(
@@ -887,7 +887,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(Vec::new(), vec![4, 0])],
                 &[2],
-                None
+                None,
             )?,
             vec![MixedValue::Array(Vec::new(), vec![0, 7])],
         );
@@ -1660,7 +1660,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(values.clone(), vec![2, 6])],
                 &[],
-                None
+                None,
             )?,
             vec![MixedValue::Array(values, vec![2, 2, 3])],
         );

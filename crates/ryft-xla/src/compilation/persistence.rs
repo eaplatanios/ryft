@@ -2808,7 +2808,7 @@ mod tests {
     fn test_session_restore_compiled_program_validates_ordered_io_signature() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let (session, captured) = session_with_print_capture(client);
+        let (session, captured) = session_with_print_capture(client).unwrap();
         let input = f64_vector(&session, &mesh, &[3.0]);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input_atom = builder.add_input(input.r#type().into_owned().into());

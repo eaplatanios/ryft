@@ -359,13 +359,13 @@ pub(crate) mod tests {
             .map(|buffer| ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             .collect::<Vec<_>>();
 
-        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints)).transpose()?;
         let outputs = executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                 Vec::new(),
                 0,
-                capture.as_ref().map(PrintCaptureExecution::context),
+                capture.as_ref().map(PrintCaptureExecution::context).transpose()?,
                 Some(file!()),
                 None,
                 None,
