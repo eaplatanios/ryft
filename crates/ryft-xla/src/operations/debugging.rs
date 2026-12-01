@@ -1,7 +1,12 @@
+use std::borrow::Cow;
+use std::fmt::{Display, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ryft_core::macros::check_count;
-use ryft_core::{Array, ArrayAddressing, ArrayType, DataType, EffectClass, PrintOperation, Typed};
+use ryft_core::{
+    ArrayAddressing, ArrayElement, ArrayType, DataType, EffectClass, PrintOperation, ProgramError, f4e2m1fn, f6e2m3fn,
+    f6e3m2fn,
+};
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
 use ryft_mlir::{Attribute, Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
@@ -40,8 +45,7 @@ use crate::operations::assertions::copy_cuda_bytes;
 ///   - The single result is a `!stablehlo.token` that continues the effect ordering token chain.
 ///
 /// The handler prints the first non-token operand buffer and ignores token operands and results, so it also tolerates
-/// the degenerate `[value] -> [token]` shape. If a future variant adds a non-token result (e.g., a value passthrough),
-/// the handler copies the printed operand into any result buffer with a matching element type and shape.
+/// the degenerate `[value] -> [token]` shape. A non-token result is rejected before printing.
 pub const PRINT_CUSTOM_CALL_TARGET: &str = "ryft.print";
 
 /// Name of the `backend_config` dictionary entry that carries the label of a [`PRINT_CUSTOM_CALL_TARGET`] custom call.
@@ -342,9 +346,18 @@ unsafe fn handle_print_for_memory(
     }
 }
 
-/// Decodes a [`PRINT_CUSTOM_CALL_TARGET`] call frame, writes one `"<label>: <rendered value>"` line to the
-/// process-global print sink, and fills any non-token result buffers.
+/// Decodes a [`PRINT_CUSTOM_CALL_TARGET`] call frame and writes one `"<label>: <rendered value>"` line to the
+/// process-global print sink.
 fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMemory) -> Result<(), FfiError> {
+    for output in call_frame.outputs() {
+        let FfiOutput::Buffer { buffer } = output?;
+        if buffer.element_type() != FfiBufferType::Token {
+            return Err(FfiError::invalid_argument(format!(
+                "expected the `{PRINT_CUSTOM_CALL_TARGET}` custom call to have only token results",
+            )));
+        }
+    }
+
     let (label, logical_type) = decode_print_attributes(call_frame)?;
     let mut value = None;
     for input in call_frame.inputs() {
@@ -361,26 +374,8 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
         )));
     };
 
-    let array = copy_buffer_to_array(&value, memory)?;
-    let byte_count = array.storage_bytes().len();
-
-    let array = match (logical_type, value.element_type()) {
-        (None, _) => Ok(array),
-        (Some(DataType::Zero), FfiBufferType::Predicate) => {
-            Array::new(array.r#type().into_owned().with_data_type(DataType::Zero), Vec::new())
-        }
-        (Some(data_type), FfiBufferType::F32) if !data_type.is_zero() => array.converted_to(data_type),
-        (Some(data_type), carrier) => {
-            return Err(FfiError::invalid_argument(format!(
-                "invalid `{PRINT_CUSTOM_CALL_TARGET}` buffer type `{carrier}` for logical type `{data_type}`",
-            )));
-        }
-    }
-    .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
-
-    print_line(format!("{label}: {array}"));
-
-    copy_buffer_to_outputs(call_frame, &value, memory, byte_count)
+    print_line(format_print_buffer(label, logical_type, &value, memory)?);
+    Ok(())
 }
 
 /// Writes one line to the process-global print sink, which is standard error by default, or the
@@ -438,10 +433,59 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
     Ok((label, logical_type))
 }
 
-// TODO(eaplatanios): Is doing this conversion too inefficient involving allocating a copy? Should/could we be handling
-//  this without the additional allocation/copy?
-/// Materializes a checked host array from a dense row-major print buffer.
-fn copy_buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Result<Array, FfiError> {
+/// Formats a dense row-major print buffer in its logical element type using the core array formatter.
+fn format_print_buffer(
+    label: &str,
+    logical_type: Option<DataType>,
+    buffer: &FfiBuffer<'_>,
+    memory: PrintBufferMemory,
+) -> Result<String, FfiError> {
+    /// Formats the sub-byte floats that the FFI carries as `f32`. Converting each element as it is written
+    /// preserves the logical type's rounding and scalar spelling without allocating a second array.
+    fn format_floats<T: ArrayElement + Display>(
+        label: &str,
+        addressing: &ArrayAddressing,
+        bytes: &[u8],
+    ) -> Result<String, FfiError> {
+        let mut line = format!("{label}: ");
+        addressing
+            .fmt_elements(&mut line, |line, index| -> Result<(), Box<dyn std::error::Error>> {
+                let value = f32::decode(&bytes[addressing.byte_range_for_flat_index(index)]).convert_to::<T>()?;
+                write!(line, "{value}")?;
+                Ok(())
+            })
+            .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
+        Ok(line)
+    }
+
+    let invalid_storage = |error: ProgramError| FfiError::invalid_argument(error.to_string());
+    let (addressing, bytes) = read_print_buffer(buffer, memory)?;
+    match (logical_type, buffer.element_type()) {
+        (None, _) => {
+            let value = addressing.display_storage(&bytes).map_err(invalid_storage)?;
+            Ok(format!("{label}: {value}"))
+        }
+        (Some(DataType::Zero), FfiBufferType::Predicate) => {
+            addressing.validate_storage_bytes(&bytes).map_err(invalid_storage)?;
+            let logical = ArrayAddressing::new(addressing.r#type().clone().with_data_type(DataType::Zero))
+                .map_err(invalid_storage)?;
+            let value = logical.display_storage(&[]).map_err(invalid_storage)?;
+            Ok(format!("{label}: {value}"))
+        }
+        (Some(DataType::F4E2M1FN), FfiBufferType::F32) => format_floats::<f4e2m1fn>(label, &addressing, &bytes),
+        (Some(DataType::F6E2M3FN), FfiBufferType::F32) => format_floats::<f6e2m3fn>(label, &addressing, &bytes),
+        (Some(DataType::F6E3M2FN), FfiBufferType::F32) => format_floats::<f6e3m2fn>(label, &addressing, &bytes),
+        (Some(logical_type), carrier) => Err(FfiError::invalid_argument(format!(
+            "invalid `{PRINT_CUSTOM_CALL_TARGET}` buffer type `{carrier}` for logical type `{logical_type}`",
+        ))),
+    }
+}
+
+/// Borrows the dense CPU buffer for the callback or reads the device buffer through its CUDA stream.
+fn read_print_buffer<'a>(
+    buffer: &'a FfiBuffer<'_>,
+    memory: PrintBufferMemory,
+) -> Result<(ArrayAddressing, Cow<'a, [u8]>), FfiError> {
     let data_type = DataType::from_pjrt(BufferType::from_proto(buffer.element_type().proto()))
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
     if data_type.is_token() || !data_type.bit_width().is_multiple_of(8) {
@@ -461,29 +505,17 @@ fn copy_buffer_to_array(buffer: &FfiBuffer<'_>, memory: PrintBufferMemory) -> Re
         .collect::<Result<Vec<_>, _>>()?;
 
     let array_type = ArrayType::new_static(data_type, dimensions);
-    let byte_count = ArrayAddressing::new(array_type.clone())
-        .map_err(|error| FfiError::invalid_argument(error.to_string()))?
-        .storage_byte_len();
-
+    let addressing = ArrayAddressing::new(array_type).map_err(|error| FfiError::invalid_argument(error.to_string()))?;
+    let byte_count = addressing.storage_byte_len();
     if byte_count > isize::MAX as usize {
         return Err(FfiError::invalid_argument(format!(
             "`{PRINT_CUSTOM_CALL_TARGET}` buffer exceeds the maximum slice length",
         )));
     }
 
-    let bytes = copy_buffer_to_bytes(buffer, memory, byte_count)?;
-    Array::new(array_type, bytes).map_err(|error| FfiError::invalid_argument(error.to_string()))
-}
-
-/// Reads the checked byte length of a print buffer from host memory or through the current CUDA stream.
-fn copy_buffer_to_bytes(
-    buffer: &FfiBuffer<'_>,
-    memory: PrintBufferMemory,
-    byte_count: usize,
-) -> Result<Vec<u8>, FfiError> {
     // An empty buffer may have a null data pointer.
     if byte_count == 0 {
-        return Ok(Vec::new());
+        return Ok((addressing, Cow::Borrowed(&[])));
     }
 
     // SAFETY: XLA keeps the buffer allocation alive for the entire callback invocation.
@@ -494,11 +526,13 @@ fn copy_buffer_to_bytes(
         )));
     }
 
-    match memory {
+    let bytes = match memory {
         PrintBufferMemory::Host => {
-            // SAFETY: The handler receives host memory in this path. The dense byte-aligned layout and the checked
-            // buffer shape bound the byte count to the allocation and to the maximum slice size.
-            Ok(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count) }.to_vec())
+            // SAFETY: XLA keeps this host input readable for the callback, and nothing writes to it meanwhile, because
+            // the handler rejects every result other than a token before it reads its inputs, so no result buffer can
+            // alias this one. Its dense byte-aligned layout and checked shape bound the slice to the allocation and
+            // the maximum slice length.
+            Cow::Borrowed(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count) })
         }
         #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
         PrintBufferMemory::Cuda(stream) => {
@@ -506,66 +540,10 @@ fn copy_buffer_to_bytes(
             // SAFETY: The device allocation and the host destination each hold at least `byte_count` bytes,
             // and the stream is the stream of this invocation.
             unsafe { copy_cuda_bytes(data, bytes.as_mut_ptr().cast(), byte_count, stream) }?;
-            Ok(bytes)
+            Cow::Owned(bytes)
         }
-    }
-}
-
-// TODO(eaplatanios): Why do we need to perform a copy after we have printed the buffer? Does JAX also do this?
-/// Copies the printed `value` buffer into every non-token output buffer of the provided call frame. In the calling
-/// convention that [`PRINT_CUSTOM_CALL_TARGET`] documents, the only result is a token, which carries no data and is
-/// skipped, so this is a no-op, but it keeps value passthrough result shapes working if a future lowering adds them.
-/// Only host buffers can be copied, because a CUDA device passthrough would need a device-to-device copy that no
-/// current lowering requires.
-fn copy_buffer_to_outputs(
-    call_frame: &FfiCallFrame<'_>,
-    value: &FfiBuffer<'_>,
-    memory: PrintBufferMemory,
-    byte_count: usize,
-) -> Result<(), FfiError> {
-    for output in call_frame.outputs() {
-        let FfiOutput::Buffer { buffer: output } = output?;
-        if output.element_type() == FfiBufferType::Token {
-            continue;
-        }
-
-        match memory {
-            PrintBufferMemory::Host => {}
-            #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-            PrintBufferMemory::Cuda(_) => {
-                return Err(FfiError::unimplemented(format!(
-                    "the `{PRINT_CUSTOM_CALL_TARGET}` custom call cannot copy its value to a CUDA device output buffer",
-                )));
-            }
-        }
-
-        if output.element_type() != value.element_type() || output.dimensions() != value.dimensions() {
-            return Err(FfiError::invalid_argument(format!(
-                "expected the `{PRINT_CUSTOM_CALL_TARGET}` custom call outputs to be tokens or to match the \
-                 printed value buffer",
-            )));
-        }
-
-        if byte_count == 0 {
-            continue;
-        }
-
-        // SAFETY: Both data pointers are provided by the XLA runtime, are valid for the duration of the handler
-        // invocation, and are backed by allocations of at least `byte_count` bytes, as the shape and element type
-        // equality checks above ensure. A custom call may declare an input-output alias.
-        unsafe {
-            let source = value.data() as *const u8;
-            let destination = output.data() as *mut u8;
-            if source.is_null() || destination.is_null() {
-                return Err(FfiError::internal(format!(
-                    "encountered null data pointer while copying a `{PRINT_CUSTOM_CALL_TARGET}` value to an output",
-                )));
-            }
-            std::ptr::copy(source, destination, byte_count);
-        }
-    }
-
-    Ok(())
+    };
+    Ok((addressing, bytes))
 }
 
 #[cfg(test)]
@@ -576,7 +554,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, BatchAxis, Device, DeviceMesh, Dimension, Layout, LogicalMesh, MeshAxis, MeshAxisType,
-        Placeholder, Print, Shape, ShardMapOptions, Sharding, ShardingDimension, TiledLayout, batch,
+        Placeholder, Print, Shape, ShardMapOptions, Sharding, ShardingDimension, TiledLayout, Typed, batch,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
     #[cfg(feature = "cuda-13")]
@@ -1150,6 +1128,31 @@ mod tests {
     }
 
     #[test]
+    fn test_handle_print_call_frame_rejects_non_token_results_before_printing() {
+        let client = cpu_client(1);
+        let (outputs, lines) = execute_print_module(
+            client,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
+                    %token0 = stablehlo.create_token : !stablehlo.token
+                    %token1, %value = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
+                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
+                      : (tensor<2xf64>, !stablehlo.token) -> (!stablehlo.token, tensor<2xf64>)
+                    return %value : tensor<2xf64>
+                  }
+                }
+            "#},
+        );
+        assert!(matches!(
+            outputs,
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "expected the `ryft.print` custom call to have only token results",
+        ));
+        assert_eq!(lines, Vec::<String>::new());
+    }
+
+    #[test]
     fn test_decode_print_attributes() -> Result<(), Error> {
         let client = cpu_client(1);
         let module = |backend_config: &str| {
@@ -1191,98 +1194,61 @@ mod tests {
     }
 
     #[test]
-    fn test_read_print_buffer() -> Result<(), FfiError> {
+    fn test_format_print_buffer() -> Result<(), FfiError> {
         let dimensions = [2, 2];
         let integers = ffi_buffer(FfiBufferType::I8, &[255, 2, 3, 4], &dimensions);
         let integers = unsafe { FfiBuffer::from_c_api(&integers) }?;
-        assert_eq!(copy_buffer_to_array(&integers, PrintBufferMemory::Host)?.to_string(), "[[-1, 2], [3, 4]]");
+        assert_eq!(format_print_buffer("x", None, &integers, PrintBufferMemory::Host)?, "x: [[-1, 2], [3, 4]]");
 
         let dimensions = [2];
         let predicates = ffi_buffer(FfiBufferType::Predicate, &[0, 1], &dimensions);
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
-        assert_eq!(copy_buffer_to_array(&predicates, PrintBufferMemory::Host)?.to_string(), "[false, true]");
+        assert_eq!(format_print_buffer("p", None, &predicates, PrintBufferMemory::Host)?, "p: [false, true]");
+
+        // Hand-written FFI calls can contain f32 values that require rounding or saturation in the logical format.
+        let dimensions = [2, 2];
+        let bytes = values_to_bytes(&[0.75f32, -0.0, f32::NAN, -10.0]);
+        let floats = ffi_buffer(FfiBufferType::F32, &bytes, &dimensions);
+        let floats = unsafe { FfiBuffer::from_c_api(&floats) }?;
+        assert_eq!(
+            format_print_buffer("x", Some(DataType::F4E2M1FN), &floats, PrintBufferMemory::Host)?,
+            "x: [[1, -0], [6, -6]]",
+        );
 
         // Empty buffers may have a null data pointer and still render their outer dimensions.
         let dimensions = [2, 0];
         let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::F32, &[], &dimensions) };
         let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
-        assert_eq!(copy_buffer_to_array(&empty, PrintBufferMemory::Host)?.to_string(), "[[], []]");
-
-        // Raw sub-byte buffers lack the packing information needed to read their storage.
-        let dimensions = [2];
-        let packed = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::I4, &[], &dimensions) };
-        let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
-        assert!(matches!(
-            copy_buffer_to_array(&packed, PrintBufferMemory::Host),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
-        ));
+        assert_eq!(format_print_buffer("x", None, &empty, PrintBufferMemory::Host)?, "x: [[], []]");
         Ok(())
     }
 
     #[test]
-    fn test_read_print_buffer_bytes() -> Result<(), FfiError> {
+    fn test_read_print_buffer() -> Result<(), FfiError> {
         let dimensions = [2];
-        let bytes = ffi_buffer(FfiBufferType::U8, &[7, 9], &dimensions);
-        let bytes = unsafe { FfiBuffer::from_c_api(&bytes) }?;
-        assert_eq!(copy_buffer_to_bytes(&bytes, PrintBufferMemory::Host, 2)?, vec![7, 9]);
+        let storage = [7, 9];
+        let buffer = ffi_buffer(FfiBufferType::U8, &storage, &dimensions);
+        let buffer = unsafe { FfiBuffer::from_c_api(&buffer) }?;
+        let (_, bytes) = read_print_buffer(&buffer, PrintBufferMemory::Host)?;
+        assert!(matches!(bytes, Cow::Borrowed(bytes) if std::ptr::eq(bytes, storage.as_slice())));
 
-        // Only an empty buffer may have a null data pointer.
+        // A non-empty byte-aligned buffer must have a data pointer.
         let null = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &dimensions) };
         let null = unsafe { FfiBuffer::from_c_api(&null) }?;
-        assert_eq!(copy_buffer_to_bytes(&null, PrintBufferMemory::Host, 0)?, Vec::<u8>::new());
         assert!(matches!(
-            copy_buffer_to_bytes(&null, PrintBufferMemory::Host, 2),
+            read_print_buffer(&null, PrintBufferMemory::Host),
             Err(FfiError::Internal { message, .. })
                 if message == "encountered null data pointer for a non-empty `ryft.print` input buffer",
         ));
-        Ok(())
-    }
 
-    #[test]
-    fn test_copy_value_to_outputs() -> Result<(), Error> {
-        let client = cpu_client(1);
-
-        // A result that matches the printed value receives a copy of it.
-        let (outputs, lines) = execute_print_module(
-            client,
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
-                    %token0 = stablehlo.create_token : !stablehlo.token
-                    %value, %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
-                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
-                      : (tensor<2xf64>, !stablehlo.token) -> (tensor<2xf64>, !stablehlo.token)
-                    return %value : tensor<2xf64>
-                  }
-                }
-            "#},
-        );
-        assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
-        assert_eq!(lines, vec!["x: [1.5, 2.5]"]);
-
-        // Any other result is rejected.
-        let (outputs, lines) = execute_print_module(
-            client,
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<2xf64>) -> tensor<3xf64> {
-                    %token0 = stablehlo.create_token : !stablehlo.token
-                    %value, %token1 = stablehlo.custom_call @"__TARGET__"(%arg0, %token0)
-                      {api_version = 4 : i32, backend_config = {label = "x"}, has_side_effect = true}
-                      : (tensor<2xf64>, !stablehlo.token) -> (tensor<3xf64>, !stablehlo.token)
-                    return %value : tensor<3xf64>
-                  }
-                }
-            "#},
-        );
-        let expected =
-            "expected the `ryft.print` custom call outputs to be tokens or to match the printed value buffer";
+        // Raw sub-byte buffers lack the packing information needed to read their storage.
+        let packed = ffi_buffer(FfiBufferType::I4, &[0], &dimensions);
+        let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
         assert!(matches!(
-            outputs,
-            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
+            read_print_buffer(&packed, PrintBufferMemory::Host),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
         ));
-        assert_eq!(lines, vec!["x: [1.5, 2.5]"]);
         Ok(())
     }
 }

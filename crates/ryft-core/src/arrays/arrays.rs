@@ -693,73 +693,10 @@ impl Debug for Array {
 }
 
 impl Display for Array {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Arrays render in logical shape order. Specifically, a scalar renders as one element, and every array
-        // dimension contributes one bracketed nesting level. Real floating-point payloads use debug formatting so
-        // integral values retain a decimal point (e.g., `1.0` rather than `1`), keeping the element type visually
-        // apparent in diagnostics.
-
-        /// Renders elements in logical row-major order, adding one bracketed level per static array dimension.
-        fn write_elements(
-            formatter: &mut std::fmt::Formatter<'_>,
-            dimensions: &[Dimension],
-            mut write_element: impl FnMut(&mut std::fmt::Formatter<'_>, usize) -> std::fmt::Result,
-        ) -> std::fmt::Result {
-            // Renders the suffix of dimensions rooted at `dimensions`, consuming leaf elements through `flat_index`.
-            fn write_dimensions(
-                formatter: &mut std::fmt::Formatter<'_>,
-                dimensions: &[Dimension],
-                flat_index: &mut usize,
-                write_element: &mut impl FnMut(&mut std::fmt::Formatter<'_>, usize) -> std::fmt::Result,
-            ) -> std::fmt::Result {
-                let Some((dimension, nested_dimensions)) = dimensions.split_first() else {
-                    let index = *flat_index;
-                    *flat_index += 1;
-                    return write_element(formatter, index);
-                };
-                let Dimension::Static(extent) = dimension else {
-                    unreachable!("materialized arrays always have static shapes")
-                };
-                formatter.write_str("[")?;
-                for index in 0..*extent {
-                    if index > 0 {
-                        formatter.write_str(", ")?;
-                    }
-                    write_dimensions(formatter, nested_dimensions, flat_index, write_element)?;
-                }
-                formatter.write_str("]")
-            }
-            let mut flat_index = 0;
-            write_dimensions(formatter, dimensions, &mut flat_index, &mut write_element)
-        }
-
-        let dimensions = self.r#type.shape().dimensions();
-        let data_type = self.r#type.data_type();
-        if matches!(data_type, DataType::Token | DataType::Zero) {
-            return write_elements(formatter, dimensions, |formatter, _| {
-                formatter.write_str(if data_type == DataType::Token { "token" } else { "zero" })
-            });
-        }
-
-        let addressing = ArrayAddressing::new(self.r#type.clone()).unwrap();
-        match data_type {
-            // `f32` and `f64` payloads keep a decimal point through debug formatting,
-            // per the rendering contract stated above this implementation.
-            DataType::F32 => write_elements(formatter, dimensions, |formatter, element| {
-                let value = f32::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                write!(formatter, "{value:?}")
-            }),
-            DataType::F64 => write_elements(formatter, dimensions, |formatter, element| {
-                let value = f64::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                write!(formatter, "{value:?}")
-            }),
-            _ => dispatch_on_array_element_type!(data_type, |Element| {
-                write_elements(formatter, dimensions, |formatter, element| {
-                    let value = Element::decode(&self.bytes[addressing.byte_range_for_flat_index(element)]);
-                    Display::fmt(&value, formatter)
-                })
-            }),
-        }
+        let addressing = ArrayAddressing::new(self.r#type.clone()).expect("materialized arrays have valid addressing");
+        Display::fmt(&addressing.display_storage_unchecked(&self.bytes), formatter)
     }
 }
 

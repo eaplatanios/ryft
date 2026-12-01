@@ -1,8 +1,10 @@
+use std::fmt::Display;
 use std::ops::Range;
 
 use ryft_macros::Parameter;
 
-use crate::arrays::elements::validate_element_bytes;
+use crate::arrays::elements::{ArrayElement, validate_element_bytes};
+use crate::arrays::macros::dispatch_on_array_element_type;
 use crate::arrays::types::arrays::ArrayType;
 use crate::arrays::types::data::DataType;
 use crate::arrays::types::dimensions::Dimension;
@@ -387,6 +389,104 @@ impl ArrayAddressing {
         }
 
         Ok(())
+    }
+
+    /// Returns a borrowed display of the values in `bytes` using the same logical element order and formatting as
+    /// [`Array`](crate::Array). Formatting decodes each element from its physical storage.
+    ///
+    /// # Parameters
+    ///
+    ///   - `bytes`: Complete physical storage in the layout of this descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] if [`Self::validate_storage_bytes`] rejects the storage.
+    #[inline]
+    pub fn display_storage(&self, bytes: &[u8]) -> Result<impl Display, ProgramError> {
+        self.validate_storage_bytes(bytes)?;
+        Ok(self.display_storage_unchecked(bytes))
+    }
+
+    /// Returns a borrowed display of the values in `bytes` without validating them, which [`Self::display_storage`]
+    /// does first. `bytes` must be storage that [`Self::validate_storage_bytes`] accepts (e.g., the storage of an
+    /// [`Array`](crate::Array), which is validated when the array is created). The display renders the storage in
+    /// logical row-major order. A scalar renders as one element, and every dimension adds one bracketed level. Real
+    /// floating-point elements use debug formatting, so that integral values keep a decimal point (e.g., `1.0`
+    /// rather than `1`) and the element type stays apparent in diagnostics.
+    pub(super) fn display_storage_unchecked(&self, bytes: &[u8]) -> impl Display {
+        std::fmt::from_fn(move |formatter| {
+            let data_type = self.r#type.data_type();
+            if matches!(data_type, DataType::Token | DataType::Zero) {
+                return self.fmt_elements(formatter, |formatter, _| {
+                    formatter.write_str(if data_type == DataType::Token { "token" } else { "zero" })
+                });
+            }
+
+            match data_type {
+                // Debug formatting keeps the decimal point of integral values, as the documentation
+                // of this function says.
+                DataType::F32 => self.fmt_elements(formatter, |formatter, element| {
+                    let value = f32::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                    write!(formatter, "{value:?}")
+                }),
+                DataType::F64 => self.fmt_elements(formatter, |formatter, element| {
+                    let value = f64::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                    write!(formatter, "{value:?}")
+                }),
+                _ => dispatch_on_array_element_type!(data_type, |Element| {
+                    self.fmt_elements(formatter, |formatter, element| {
+                        let value = Element::decode(&bytes[self.byte_range_for_flat_index(element)]);
+                        Display::fmt(&value, formatter)
+                    })
+                }),
+            }
+        })
+    }
+
+    /// Formats elements in logical row-major order with one level of brackets per dimension. The caller can decode
+    /// values on demand when their storage encoding differs from that of an [`Array`](crate::Array).
+    ///
+    /// # Parameters
+    ///
+    ///   - `writer`: Sink for the formatted array.
+    ///   - `write_element_fn`: Writes the element at the given flat logical index to the same sink.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from the writer or from `write_element_fn`.
+    pub fn fmt_elements<W: std::fmt::Write, E: From<std::fmt::Error>>(
+        &self,
+        writer: &mut W,
+        mut write_element_fn: impl FnMut(&mut W, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        /// Writes the remaining dimensions, advancing the flat index at each leaf.
+        fn write_dimensions<W: std::fmt::Write, E: From<std::fmt::Error>>(
+            writer: &mut W,
+            dimensions: &[Dimension],
+            flat_index: &mut usize,
+            write_element_fn: &mut impl FnMut(&mut W, usize) -> Result<(), E>,
+        ) -> Result<(), E> {
+            let Some((dimension, nested_dimensions)) = dimensions.split_first() else {
+                let index = *flat_index;
+                *flat_index += 1;
+                return write_element_fn(writer, index);
+            };
+            let Dimension::Static(extent) = dimension else {
+                unreachable!("materialized arrays always have static shapes")
+            };
+            writer.write_char('[')?;
+            for index in 0..*extent {
+                if index > 0 {
+                    writer.write_str(", ")?;
+                }
+                write_dimensions(writer, nested_dimensions, flat_index, write_element_fn)?;
+            }
+            writer.write_char(']')?;
+            Ok(())
+        }
+
+        let mut flat_index = 0;
+        write_dimensions(writer, self.r#type.shape().dimensions(), &mut flat_index, &mut write_element_fn)
     }
 
     /// Returns the checked logical payload byte length, rejecting static element counts or byte lengths
@@ -804,6 +904,8 @@ impl Iterator for ArrayIndexRanges<'_> {
 #[allow(clippy::reversed_empty_ranges)]
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write;
+
     use pretty_assertions::assert_eq;
 
     use crate::arrays::types::arrays::ArrayType;
@@ -1346,5 +1448,47 @@ mod tests {
             Err(ProgramError::Type(TypeError::Invalid { message }))
                 if message == "array selection index calculation overflowed on axis 0",
         ));
+    }
+
+    #[test]
+    fn test_array_addressing_display_storage() -> Result<(), ProgramError> {
+        let r#type = ArrayType::new_static(DataType::Boolean, [2, 2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![1, 2])));
+        let addressing = ArrayAddressing::new(r#type)?;
+        assert_eq!(addressing.display_storage(&[0, 0, 1, 1])?.to_string(), "[[false, true], [false, true]]");
+        assert!(matches!(
+            addressing.display_storage(&[0, 0, 2, 1]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "array element 1 has invalid `bool` byte encoding [2]",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_addressing_display_storage_unchecked() -> Result<(), ProgramError> {
+        // Integral floats keep their decimal point, and the types without storage render one word per element.
+        let floats = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [2]))?;
+        let bytes = [1.0f32, 2.5].map(f32::to_ne_bytes).concat();
+        assert_eq!(floats.display_storage_unchecked(&bytes).to_string(), "[1.0, 2.5]");
+        let zeros = ArrayAddressing::new(ArrayType::new_static(DataType::Zero, [2]))?;
+        assert_eq!(zeros.display_storage_unchecked(&[]).to_string(), "[zero, zero]");
+        let scalar = ArrayAddressing::new(ArrayType::scalar(DataType::I8))?;
+        assert_eq!(scalar.display_storage_unchecked(&[0xff]).to_string(), "-1");
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_addressing_fmt_elements() -> Result<(), ProgramError> {
+        let addressing = ArrayAddressing::new(ArrayType::new_static(DataType::F32, [2, 2]))?;
+        let mut output = String::new();
+        let result = addressing.fmt_elements(&mut output, |output, index| {
+            if index == 2 {
+                return Err(std::fmt::Error);
+            }
+            write!(output, "{index}")
+        });
+        assert_eq!(result, Err(std::fmt::Error));
+        assert_eq!(output, "[[0, 1], [");
+        Ok(())
     }
 }
