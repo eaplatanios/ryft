@@ -152,8 +152,8 @@ pub mod targets;
 pub use platforms::Platform;
 pub use runtimes::{
     CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
-    RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
-    RuntimeRequirement, normalize_runtime_requirements,
+    ORDERED_IO_RUNTIME_IDENTIFIER, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions,
+    RuntimeProvider, RuntimeRequirement, normalize_runtime_requirements,
 };
 pub use targets::{Target, TargetDevice};
 
@@ -3377,6 +3377,7 @@ pub(crate) mod tests {
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
     use crate::sessions::effects::EffectCallbackGuard;
+    use crate::sessions::runtimes::ORDERED_IO_RUNTIME_IDENTIFIER;
     use crate::tests::{
         assert_send_sync, cpu_client, device_mesh_2x2, execution_client, loopback_address, other_cpu_client,
         peer_devices, read_addressable_f32s, replicated_array, session_with_remote_devices, values_from_bytes,
@@ -9682,13 +9683,13 @@ pub(crate) mod tests {
         // The supplied configuration replaces the built-in providers, so a session with an empty configuration cannot
         // satisfy a requirement that the default configuration satisfies.
         let client = execution_client();
-        let requirement = RuntimeRequirement::builtin("ryft.ordered-io");
+        let requirement = RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER);
         let session = Session::builder().client(client).build().unwrap();
         session.runtimes().ensure(std::slice::from_ref(&requirement)).unwrap();
         let session = Session::builder().client(client).runtime_extensions(RuntimeExtensions::empty()).build().unwrap();
         assert!(matches!(
             session.runtimes().ensure(&[requirement]),
-            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == "ryft.ordered-io",
+            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == ORDERED_IO_RUNTIME_IDENTIFIER,
         ));
     }
 

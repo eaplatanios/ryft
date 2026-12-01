@@ -23,9 +23,9 @@ use ryft_pjrt::extensions::ffi::FfiStream;
 use crate::lowering::effects::EffectTokens;
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
-    ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionError, ExecutionResources, FromPjrt,
-    LowerableOperation, LoweringContext, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringOperation, RuntimeExtension,
-    RuntimeProvider, RuntimeRequirement, ValueRefExtension,
+    ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionResources, FromPjrt, LowerableOperation,
+    LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
+    ValueRefExtension,
 };
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -83,9 +83,10 @@ pub(crate) const PRINT_SINK_TYPE_ID: FfiTypeId = FfiTypeId::from_name(PRINT_SINK
 ///
 ///   - Should return quickly, because a slow sink delays the device threads that all sessions on its client share.
 ///   - Must not wait for its session or for arrays that depend on the printing execution. Executing programs,
-///     synchronizing, and waiting at or acknowledging effect barriers fail with [`ExecutionError::ReentrantDispatch`],
-///     but a read such as [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot
-///     complete before the sink returns.
+///     synchronizing, and waiting at or acknowledging effect barriers fail with
+///     [`ExecutionError::ReentrantDispatch`](crate::ExecutionError::ReentrantDispatch), but a read such as
+///     [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot complete before
+///     the sink returns.
 ///   - Cannot report errors, so it handles recoverable failures itself. A sink that panics fails its print, and with it
 ///     the execution, with an error that carries the panic message, and the panic never unwinds into XLA.
 ///   - Should not own its session or an array of it, because the session owns the sink, and that cycle keeps the
@@ -303,12 +304,6 @@ pub(crate) fn print_runtime_provider(sink: Option<Arc<dyn PrintSink>>) -> Arc<dy
     Arc::new(PrintRuntimeProvider { sink })
 }
 
-/// Returns the built-in ordered I/O transport provider without performing native initialization.
-#[inline]
-pub(crate) fn ordered_io_runtime_provider() -> Arc<dyn RuntimeProvider> {
-    Arc::new(OrderedIoRuntimeProvider)
-}
-
 /// Built-in platform admission and registration for printing.
 struct PrintRuntimeProvider {
     /// [`PrintSink`] of the runtimes that this provider initializes, or [`None`] for standard error.
@@ -354,34 +349,6 @@ impl RuntimeExtension for PrintRuntime {
         unsafe { resources.add_ffi_user_data(FfiUserData::new(PRINT_SINK_TYPE_ID, data)) }
     }
 }
-
-/// Verified native ordered I/O token transport admission, independent of print registration.
-struct OrderedIoRuntimeProvider;
-
-impl RuntimeProvider for OrderedIoRuntimeProvider {
-    fn identifier(&self) -> &str {
-        ORDERED_IO_RUNTIME_IDENTIFIER
-    }
-
-    fn initialize(
-        &self,
-        client: &'static Client<'static>,
-        requirement: &RuntimeRequirement,
-    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
-        requirement.validate_builtin(self.identifier())?;
-        let platform_name = client.platform_name()?;
-        // TODO(eaplatanios): Why is this hardcoding specific platform names? Isn't this hurting portability?
-        if !["cpu", "cuda"].iter().any(|platform| platform_name.eq_ignore_ascii_case(platform)) {
-            return Err(ExecutionError::UnsupportedEffectPlatform { platform: platform_name.into_owned() }.into());
-        }
-        Ok(Arc::new(OrderedIoRuntime))
-    }
-}
-
-/// Ordered I/O admission introduces no per invocation user data of its own.
-struct OrderedIoRuntime;
-
-impl RuntimeExtension for OrderedIoRuntime {}
 
 /// Memory location of the value buffer passed to one print callback.
 #[derive(Copy, Clone)]
@@ -683,18 +650,18 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, BatchAxis, Device, DeviceMesh, Dimension, DomainTracer, Layout, LogicalMesh, MeshAxis,
         MeshAxisType, Placeholder, Print, ProjectedValue, Shape, ShardMapOptions, Sharding, ShardingDimension,
         TiledLayout, Typed, batch, shard_map,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
-    #[cfg(feature = "cuda-13")]
-    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
     use ryft_pjrt::{ExecutionContext, ExecutionDeviceInputs, ExecutionInput, NamedValue, Program};
 
     #[cfg(feature = "cuda-13")]
-    use crate::Platform;
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+
     use crate::lowering::tests::{ProgramBuilder, shard_map_module, test_sharding, unproject_plain_program};
     use crate::sessions::runtimes::RuntimeRegistry;
     use crate::sessions::tests::{domain_mesh, f64_vector, read_first_shard};
@@ -703,9 +670,12 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        RuntimeError, RuntimeExtensions, Session, compile, stage,
+        Array, ArrayConstant, ArrayTracer, CompiledFunction, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, Options,
+        ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, RuntimeExtensions, Session, compile, stage,
     };
+
+    #[cfg(feature = "cuda-13")]
+    use crate::Platform;
 
     use super::*;
 
@@ -901,21 +871,6 @@ mod tests {
         assert!(context.is_some());
         assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
         assert_eq!(retained.map(|retained| retained.len()), Some(0));
-        Ok(())
-    }
-
-    #[test]
-    fn test_ordered_io_runtime_provider() -> Result<(), Error> {
-        let client = cpu_client(1);
-        let provider = ordered_io_runtime_provider();
-        provider.initialize(client, &RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER))?;
-
-        let requirement = RuntimeRequirement::new(ORDERED_IO_RUNTIME_IDENTIFIER, 2)?;
-        assert!(matches!(
-            provider.initialize(client, &requirement),
-            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == ORDERED_IO_RUNTIME_IDENTIFIER,
-        ));
         Ok(())
     }
 

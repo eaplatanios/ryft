@@ -12,10 +12,11 @@
 
 use std::sync::Arc;
 
-use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, Sharding};
-use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_minimum_version};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, Sharding};
+use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_minimum_version};
 
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentBoundaryDimension, PersistentEnvelope, PersistentEnvelopeError,
@@ -24,7 +25,8 @@ use crate::compilation::persistence::{
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::{
-    ArrayTypeExtension, Error, MlirProgramBoundaryMapping, RuntimeRequirement, normalize_runtime_requirements,
+    ArrayTypeExtension, Error, MlirProgramBoundaryMapping, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement,
+    normalize_runtime_requirements,
 };
 
 use super::ExportError;
@@ -475,7 +477,7 @@ impl ExportedFunctionRecord {
             return Err(malformed("device-ordered I/O requires an ordered boundary slot".to_string()));
         }
         for (required, identifier) in
-            [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, "ryft.ordered-io")]
+            [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, ORDERED_IO_RUNTIME_IDENTIFIER)]
         {
             if required && !runtime_requirements.contains(&RuntimeRequirement::builtin(identifier)) {
                 return Err(malformed(format!("effects require runtime extension `{identifier}` with ABI version 1")));

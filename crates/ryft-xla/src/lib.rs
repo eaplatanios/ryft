@@ -85,9 +85,9 @@ pub use operations::{
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
     CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
-    Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
-    RuntimeRequirement, Session, SessionBuilder, SessionError, Target, TargetDevice, ThroughSession, Tracer,
-    normalize_runtime_requirements,
+    ORDERED_IO_RUNTIME_IDENTIFIER, Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension,
+    RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, SessionBuilder, SessionError, Target,
+    TargetDevice, ThroughSession, Tracer, normalize_runtime_requirements,
 };
 pub use tracing::{ArrayTracer, TracedProgram, trace, trace_with_context};
 pub use types::ArrayTypeExtension;

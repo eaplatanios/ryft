@@ -20,6 +20,8 @@
 use std::time::Duration;
 
 use prost::Message;
+use serde::{Deserialize, Serialize};
+
 use ryft_core::{
     ArrayType, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
     Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceSource, Shape, Sharding, ShardingDimension,
@@ -27,7 +29,6 @@ use ryft_core::{
 };
 use ryft_pjrt::protos::{CompilationOptions, DeviceAssignment};
 use ryft_pjrt::{BufferType, LoadOptions};
-use serde::{Deserialize, Serialize};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
 use crate::compilation::options::persistent_compilation_options_bytes;
@@ -38,7 +39,9 @@ use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::flatten_device_assignment;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::targets::TargetIdentity;
-use crate::{Error, RuntimeRequirement, Session, Target, normalize_runtime_requirements};
+use crate::{
+    Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target, normalize_runtime_requirements,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -672,7 +675,7 @@ impl PersistentInvocation {
             return Err(invalid("device-ordered I/O metadata requires an ordered boundary slot".into()));
         }
         for (required, identifier) in
-            [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, "ryft.ordered-io")]
+            [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, ORDERED_IO_RUNTIME_IDENTIFIER)]
         {
             if required && !runtime_requirements.contains(&RuntimeRequirement::builtin(identifier)) {
                 return Err(invalid(format!(
@@ -1993,12 +1996,14 @@ mod tests {
                 if identifier == "test.missing-runtime"
         ));
         let mut explicit = decode_envelope(&bytes).0;
-        explicit.invocation.runtime_requirements =
-            vec![RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")];
+        explicit.invocation.runtime_requirements = vec![
+            RuntimeRequirement::builtin("ryft.assert"),
+            RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER),
+        ];
         let explicit = session.deserialize_program(lowered, &encode(explicit)).unwrap().unwrap();
         assert_eq!(
             explicit.invocation().runtime_requirements(),
-            &[RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin("ryft.ordered-io")],
+            &[RuntimeRequirement::builtin("ryft.assert"), RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER)],
         );
         assert!(!explicit.invocation().boundary_mapping().requires_assertion_handler());
         assert!(!explicit.invocation().boundary_mapping().has_ordered_io());
@@ -2780,7 +2785,7 @@ mod tests {
         );
 
         // The effect ABI requires a compatible runtime contract for each declared handler.
-        for identifier in ["ryft.assert", "ryft.ordered-io"] {
+        for identifier in ["ryft.assert", ORDERED_IO_RUNTIME_IDENTIFIER] {
             for replacement in [None, Some(2)] {
                 let mut metadata = decode_envelope(&bytes).0;
                 metadata

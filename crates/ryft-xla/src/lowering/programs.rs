@@ -42,8 +42,8 @@ use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::calls::{NamedFunctionKey, plan_call_functions};
 use crate::{
-    CompilationError, Constant, Error, ExecutionError, ProgramBoundarySide, RetainedArray, RuntimeRequirement, ToPjrt,
-    Type, normalize_runtime_requirements,
+    CompilationError, Constant, Error, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide,
+    RetainedArray, RuntimeRequirement, ToPjrt, Type, normalize_runtime_requirements,
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
@@ -1264,7 +1264,7 @@ where
     }
 
     if boundary_mapping.has_ordered_io() {
-        runtime_requirements.push(RuntimeRequirement::builtin("ryft.ordered-io"));
+        runtime_requirements.push(RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER));
     }
 
     let runtime_requirements = normalize_runtime_requirements(runtime_requirements)?.into();

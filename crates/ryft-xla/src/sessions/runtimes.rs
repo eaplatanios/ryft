@@ -10,7 +10,7 @@ use ryft_core::{CustomCallAttribute, CustomCallOperation, DeviceMesh};
 use ryft_pjrt::extensions::ffi::{FfiTypeId, FfiUserData};
 use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
-use crate::Error;
+use crate::{Error, ExecutionError};
 
 /// Represents errors produced while declaring [`RuntimeRequirement`]s, configuring [`RuntimeExtensions`], initializing
 /// a [`RuntimeExtension`], or attaching native user data to [`ExecutionResources`]. Runtime APIs return these errors
@@ -385,6 +385,38 @@ pub trait RuntimeExtension: Send + Sync {
     }
 }
 
+/// Identifier of the built-in runtime provider for programs that carry an ordered I/O token across their executable
+/// boundary. Lowering records this identifier in their [`RuntimeRequirement`]s.
+pub const ORDERED_IO_RUNTIME_IDENTIFIER: &str = "ryft.ordered-io";
+
+/// Built-in provider that checks whether the platform supports ordered I/O token transport.
+struct OrderedIoRuntimeProvider;
+
+impl RuntimeProvider for OrderedIoRuntimeProvider {
+    fn identifier(&self) -> &str {
+        ORDERED_IO_RUNTIME_IDENTIFIER
+    }
+
+    fn initialize(
+        &self,
+        client: &'static Client<'static>,
+        requirement: &RuntimeRequirement,
+    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+        requirement.validate_builtin(self.identifier())?;
+        let platform_name = client.platform_name()?;
+        // TODO(eaplatanios): Why is this hardcoding specific platform names? Isn't this hurting portability?
+        if !["cpu", "cuda"].iter().any(|platform| platform_name.eq_ignore_ascii_case(platform)) {
+            return Err(ExecutionError::UnsupportedEffectPlatform { platform: platform_name.into_owned() }.into());
+        }
+        Ok(Arc::new(OrderedIoRuntime))
+    }
+}
+
+/// Runtime for ordered I/O token transport, which requires no per-invocation resources.
+struct OrderedIoRuntime;
+
+impl RuntimeExtension for OrderedIoRuntime {}
+
 /// Invocation data and retained resources for one native submission. Retain stable allocations such as `Arc<T>`
 /// before attaching pointers into them. If preparation fails, the context is destroyed before the retained resources.
 /// After submission, the session keeps the resources alive through the joined execution fence, including when callers
@@ -508,8 +540,8 @@ impl RuntimeExtensions {
     pub fn new() -> Self {
         let mut configuration = Self::empty();
         let mut providers = crate::kernels::runtime_providers();
+        providers.push(Arc::new(OrderedIoRuntimeProvider));
         providers.push(crate::operations::debugging::print_runtime_provider(None));
-        providers.push(crate::operations::debugging::ordered_io_runtime_provider());
         providers.push(crate::operations::assertions::assertion_runtime_provider());
         for provider in providers {
             configuration = configuration.with_provider(provider).unwrap();
@@ -876,7 +908,7 @@ mod tests {
     use ryft_pjrt::extensions::ffi::FfiTypeInformation;
 
     use crate::sessions::tests::domain_mesh;
-    use crate::tests::execution_client;
+    use crate::tests::{cpu_client, execution_client};
 
     use super::*;
 
@@ -1127,6 +1159,20 @@ mod tests {
             Err(Error::SizeLimitExceeded { message })
                 if message == "runtime requirements exceed the metadata size limit",
         ));
+    }
+
+    #[test]
+    fn test_ordered_io_runtime_provider() -> Result<(), Error> {
+        let client = cpu_client(1);
+        OrderedIoRuntimeProvider.initialize(client, &RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER))?;
+
+        let requirement = RuntimeRequirement::new(ORDERED_IO_RUNTIME_IDENTIFIER, 2)?;
+        assert!(matches!(
+            OrderedIoRuntimeProvider.initialize(client, &requirement),
+            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
+                if identifier == ORDERED_IO_RUNTIME_IDENTIFIER,
+        ));
+        Ok(())
     }
 
     #[test]
