@@ -1840,6 +1840,7 @@ name = "ryft"
 version = "0.0.3"
 dependencies = [
  "ryft-core",
+ "ryft-cuda",
  "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
