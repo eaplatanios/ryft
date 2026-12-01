@@ -42,16 +42,58 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Adapter operation families enabled in this XLA integration.
+/// Kernel extension operation of any adapter family, carried by XLA staging until explicit compiler selection.
 ///
-/// Portable operations remain ordinary [`PortableKernelOperation`](ryft_kernels::KernelOperation) variants. This enum
-/// owns only the typed conversion between enabled adapter families and XLA staging. It does not choose a compiler or
-/// erase extension semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KernelExtension {
-    /// Exact Mosaic GPU instruction semantics, admitted only by an explicitly selected Mosaic compiler.
-    #[cfg(feature = "mosaic-gpu")]
-    Mosaic(ryft_mosaic::kernels::gpu::GpuOperation),
+/// Portable operations remain ordinary [`PortableKernelOperation`](ryft_kernels::KernelOperation) variants. This
+/// carrier erases the family of an extension operation (i.e., the type that implements
+/// [`KernelExtension`](ryft_kernels::KernelExtension) for an adapter), so that the XLA operation family does not name
+/// any adapter. It forwards every operation contract to the operation that it holds, and two carriers are equal only
+/// when they hold equal operations of the same family. It does not choose a compiler or erase extension semantics. A
+/// [`KernelCompilerBinding`] recovers the family of its compiler with [`Self::downcast`] and rejects every other one.
+///
+/// An adapter makes its family usable with [`stage_kernel`] and [`KernelCompilerBinding::new_with_extensions`] by
+/// implementing `From<Family> for KernelExtension` with [`Self::new`] and `TryFrom<KernelExtension> for Family` with
+/// [`Self::downcast`].
+#[derive(Clone, Debug)]
+pub struct KernelExtension(Arc<dyn ErasedKernelExtension>);
+
+impl KernelExtension {
+    /// Creates a new [`KernelExtension`] that holds the provided extension `operation` of an adapter family.
+    pub fn new<Extension>(operation: Extension) -> Self
+    where
+        Extension: PortableKernelExtension + Clone + Debug + Eq + std::hash::Hash + Send + Sync,
+    {
+        Self(Arc::new(operation))
+    }
+
+    /// Returns the extension operation that this carrier holds, if it belongs to the `Extension` family, and an error
+    /// that names the operation otherwise.
+    pub fn downcast<Extension: 'static + Clone>(&self) -> Result<Extension, ProgramError> {
+        self.0
+            .as_any()
+            .downcast_ref::<Extension>()
+            .cloned()
+            .ok_or_else(|| ProgramError::UnsupportedOperation {
+                message: format!(
+                    "kernel extension operation `{}` does not belong to the family of the selected compiler",
+                    self.0.erased_name(),
+                ),
+            })
+    }
+}
+
+impl PartialEq for KernelExtension {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.erased_eq(other.0.as_any())
+    }
+}
+
+impl Eq for KernelExtension {}
+
+impl std::hash::Hash for KernelExtension {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.erased_hash(state);
+    }
 }
 
 impl From<NoKernelExtension> for KernelExtension {
@@ -64,30 +106,245 @@ impl TryFrom<KernelExtension> for NoKernelExtension {
     type Error = ProgramError;
 
     fn try_from(extension: KernelExtension) -> Result<Self, Self::Error> {
-        match extension {
-            #[cfg(feature = "mosaic-gpu")]
-            KernelExtension::Mosaic(_) => Err(ProgramError::UnsupportedOperation {
-                message: "portable kernel compiler binding cannot consume a Mosaic GPU extension".to_owned(),
-            }),
-        }
+        Err(ProgramError::UnsupportedOperation {
+            message: format!(
+                "portable kernel compiler binding cannot consume kernel extension operation `{}`",
+                extension.0.erased_name(),
+            ),
+        })
     }
 }
 
-#[cfg(feature = "mosaic-gpu")]
-impl From<ryft_mosaic::kernels::gpu::GpuOperation> for KernelExtension {
-    fn from(extension: ryft_mosaic::kernels::gpu::GpuOperation) -> Self {
-        Self::Mosaic(extension)
-    }
+/// Object-safe form of the contracts of an extension operation, which [`KernelExtension`] forwards to. It is
+/// implemented for every type that [`KernelExtension::new`] accepts. A function that returns `Self` in those
+/// contracts returns a [`KernelExtension`] here.
+trait ErasedKernelExtension: 'static + Debug + Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+    fn erased_eq(&self, other: &dyn std::any::Any) -> bool;
+    fn erased_hash(&self, state: &mut dyn std::hash::Hasher);
+    fn erased_base_input_count(&self) -> usize;
+    fn erased_reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>>;
+    fn erased_with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<KernelExtension, ProgramError>;
+    fn erased_semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError>;
+    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError>;
+    fn erased_completion_protocol(&self) -> KernelCompletionProtocol;
+    fn erased_replay_cost(&self) -> Option<usize>;
+    fn erased_name(&self) -> &'static str;
+    fn erased_defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]>;
+    fn erased_region_slots(&self) -> &'static [RegionSlot];
+    fn erased_validate_region_interfaces(
+        &self,
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<(), ProgramError>;
+    fn erased_infer_region_input_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Option<Vec<Type>>>, TypeError>;
+    fn erased_infer_output_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Type>, TypeError>;
+    fn erased_fold(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError>;
+    fn erased_input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance;
+    fn erased_output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance>;
+    fn erased_region_data_flow(&self) -> RegionDataFlow<'_>;
+    fn erased_prune_boundary(
+        &self,
+        input_types: &[Type],
+        used_outputs: &[bool],
+        regions: &mut dyn RegionLiveness,
+    ) -> Result<Option<OperationBoundaryPruning<KernelExtension>>, ProgramError>;
+    fn erased_is_zero(&self, output_index: usize) -> bool;
+    fn erased_region_capture_input_count(&self, region_index: usize) -> Option<usize>;
+    fn erased_reference_output_identity_input(&self, output_index: usize) -> Option<usize>;
+    fn erased_allows_reference_access_through_region_input(
+        &self,
+        region_index: usize,
+        mode: ReferenceAccessMode,
+    ) -> bool;
+    fn erased_defers_reference_discharge(&self) -> bool;
+    fn erased_requires_fresh_storage(&self) -> bool;
+    fn erased_effects(&self) -> Cow<'_, Effects>;
+    fn erased_render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result;
+    fn erased_rename_type_identities(
+        &self,
+        renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
+    ) -> Result<KernelExtension, TypeError>;
 }
 
-#[cfg(feature = "mosaic-gpu")]
-impl TryFrom<KernelExtension> for ryft_mosaic::kernels::gpu::GpuOperation {
-    type Error = ProgramError;
+impl<Extension> ErasedKernelExtension for Extension
+where
+    Extension: PortableKernelExtension + Clone + Debug + Eq + std::hash::Hash + Send + Sync,
+{
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
 
-    fn try_from(extension: KernelExtension) -> Result<Self, Self::Error> {
-        match extension {
-            KernelExtension::Mosaic(extension) => Ok(extension),
-        }
+    fn erased_eq(&self, other: &dyn std::any::Any) -> bool {
+        other.downcast_ref::<Self>().is_some_and(|other| self == other)
+    }
+
+    fn erased_hash(&self, mut state: &mut dyn std::hash::Hasher) {
+        // Operations of different families may hash their payloads alike, so the family is part of the hash.
+        std::hash::Hash::hash(&std::any::TypeId::of::<Self>(), &mut state);
+        std::hash::Hash::hash(self, &mut state);
+    }
+
+    fn erased_base_input_count(&self) -> usize {
+        ReferenceAccessOperation::base_input_count(self)
+    }
+
+    fn erased_reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        ReferenceAccessOperation::reference_access_descriptor(self, input_index)
+    }
+
+    fn erased_with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<KernelExtension, ProgramError> {
+        ReferenceAccessOperation::with_reference_access_transforms(self, input_index, transforms)
+            .map(KernelExtension::new)
+    }
+
+    fn erased_semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+        PortableKernelExtension::semantic_key(self, identity)
+    }
+
+    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+        PortableKernelExtension::memory_semantics(self)
+    }
+
+    fn erased_completion_protocol(&self) -> KernelCompletionProtocol {
+        PortableKernelExtension::completion_protocol(self)
+    }
+
+    fn erased_replay_cost(&self) -> Option<usize> {
+        PortableKernelExtension::replay_cost(self)
+    }
+
+    fn erased_name(&self) -> &'static str {
+        CoreOperation::name(self)
+    }
+
+    fn erased_defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
+        CoreOperation::defined_type_identities(self)
+    }
+
+    fn erased_region_slots(&self) -> &'static [RegionSlot] {
+        CoreOperation::region_slots(self)
+    }
+
+    fn erased_validate_region_interfaces(
+        &self,
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<(), ProgramError> {
+        CoreOperation::validate_region_interfaces(self, region_interfaces)
+    }
+
+    fn erased_infer_region_input_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Option<Vec<Type>>>, TypeError> {
+        CoreOperation::infer_region_input_types(self, input_types, region_interfaces)
+    }
+
+    fn erased_infer_output_types(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Vec<Type>, TypeError> {
+        CoreOperation::infer_output_types(self, input_types, region_interfaces)
+    }
+
+    fn erased_fold(
+        &self,
+        input_types: &[Type],
+        region_interfaces: &[RegionInterface<Type>],
+    ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError> {
+        CoreOperation::fold(self, input_types, region_interfaces)
+    }
+
+    fn erased_input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
+        CoreOperation::input_region_provenance(self, region_index, input_index)
+    }
+
+    fn erased_output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
+        CoreOperation::output_region_provenance(self, output_index)
+    }
+
+    fn erased_region_data_flow(&self) -> RegionDataFlow<'_> {
+        CoreOperation::region_data_flow(self)
+    }
+
+    fn erased_prune_boundary(
+        &self,
+        input_types: &[Type],
+        used_outputs: &[bool],
+        regions: &mut dyn RegionLiveness,
+    ) -> Result<Option<OperationBoundaryPruning<KernelExtension>>, ProgramError> {
+        Ok(CoreOperation::prune_boundary(self, input_types, used_outputs, regions)?
+            .map(|pruning| pruning.map_operation(KernelExtension::new)))
+    }
+
+    fn erased_is_zero(&self, output_index: usize) -> bool {
+        CoreOperation::is_zero(self, output_index)
+    }
+
+    fn erased_region_capture_input_count(&self, region_index: usize) -> Option<usize> {
+        CoreOperation::region_capture_input_count(self, region_index)
+    }
+
+    fn erased_reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
+        CoreOperation::reference_output_identity_input(self, output_index)
+    }
+
+    fn erased_allows_reference_access_through_region_input(
+        &self,
+        region_index: usize,
+        mode: ReferenceAccessMode,
+    ) -> bool {
+        CoreOperation::allows_reference_access_through_region_input(self, region_index, mode)
+    }
+
+    fn erased_defers_reference_discharge(&self) -> bool {
+        CoreOperation::defers_reference_discharge(self)
+    }
+
+    fn erased_requires_fresh_storage(&self) -> bool {
+        CoreOperation::requires_fresh_storage(self)
+    }
+
+    fn erased_effects(&self) -> Cow<'_, Effects> {
+        CoreOperation::effects(self)
+    }
+
+    fn erased_render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        CoreOperation::render(self, formatter, indentation)
+    }
+
+    fn erased_rename_type_identities(
+        &self,
+        renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
+    ) -> Result<KernelExtension, TypeError> {
+        CoreOperation::rename_type_identities(self, renaming).map(KernelExtension::new)
     }
 }
 
@@ -101,21 +358,14 @@ impl ReferenceAccessOperation for KernelExtension {
     type Transform = ArrayReferenceTransform;
 
     fn base_input_count(&self) -> usize {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.base_input_count(),
-        }
+        self.0.erased_base_input_count()
     }
 
     fn reference_access_descriptor(
         &self,
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
-        let _ = input_index;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.reference_access_descriptor(input_index),
-        }
+        self.0.erased_reference_access_descriptor(input_index)
     }
 
     fn with_reference_access_transforms(
@@ -123,44 +373,25 @@ impl ReferenceAccessOperation for KernelExtension {
         input_index: usize,
         transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
-        let _ = (input_index, &transforms);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => {
-                operation.with_reference_access_transforms(input_index, transforms).map(Self::Mosaic)
-            }
-        }
+        self.0.erased_with_reference_access_transforms(input_index, transforms)
     }
 }
 
 impl PortableKernelExtension for KernelExtension {
     fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
-        let _ = &identity;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.semantic_key(identity),
-        }
+        self.0.erased_semantic_key(identity)
     }
 
     fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.memory_semantics(),
-        }
+        self.0.erased_memory_semantics()
     }
 
     fn completion_protocol(&self) -> KernelCompletionProtocol {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.completion_protocol(),
-        }
+        self.0.erased_completion_protocol()
     }
 
     fn replay_cost(&self) -> Option<usize> {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.replay_cost(),
-        }
+        self.0.erased_replay_cost()
     }
 }
 
@@ -168,32 +399,19 @@ impl CoreOperation for KernelExtension {
     type Type = Type;
 
     fn name(&self) -> &'static str {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.name(),
-        }
+        self.0.erased_name()
     }
 
     fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.defined_type_identities(),
-        }
+        self.0.erased_defined_type_identities()
     }
 
     fn region_slots(&self) -> &'static [RegionSlot] {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.region_slots(),
-        }
+        self.0.erased_region_slots()
     }
 
     fn validate_region_interfaces(&self, region_interfaces: &[RegionInterface<Type>]) -> Result<(), ProgramError> {
-        let _ = region_interfaces;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.validate_region_interfaces(region_interfaces),
-        }
+        self.0.erased_validate_region_interfaces(region_interfaces)
     }
 
     fn infer_region_input_types(
@@ -201,11 +419,7 @@ impl CoreOperation for KernelExtension {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Option<Vec<Type>>>, TypeError> {
-        let _ = (input_types, region_interfaces);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.infer_region_input_types(input_types, region_interfaces),
-        }
+        self.0.erased_infer_region_input_types(input_types, region_interfaces)
     }
 
     fn infer_output_types(
@@ -213,11 +427,7 @@ impl CoreOperation for KernelExtension {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Type>, TypeError> {
-        let _ = (input_types, region_interfaces);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.infer_output_types(input_types, region_interfaces),
-        }
+        self.0.erased_infer_output_types(input_types, region_interfaces)
     }
 
     fn fold(
@@ -225,34 +435,19 @@ impl CoreOperation for KernelExtension {
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Option<Vec<OperationFoldOutput>>, TypeError> {
-        let _ = (input_types, region_interfaces);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.fold(input_types, region_interfaces),
-        }
+        self.0.erased_fold(input_types, region_interfaces)
     }
 
     fn input_region_provenance(&self, region_index: usize, input_index: usize) -> InputRegionProvenance {
-        let _ = (input_index, region_index);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.input_region_provenance(region_index, input_index),
-        }
+        self.0.erased_input_region_provenance(region_index, input_index)
     }
 
     fn output_region_provenance(&self, output_index: usize) -> Vec<OutputRegionProvenance> {
-        let _ = output_index;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.output_region_provenance(output_index),
-        }
+        self.0.erased_output_region_provenance(output_index)
     }
 
     fn region_data_flow(&self) -> RegionDataFlow<'_> {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.region_data_flow(),
-        }
+        self.0.erased_region_data_flow()
     }
 
     fn prune_boundary(
@@ -261,87 +456,46 @@ impl CoreOperation for KernelExtension {
         used_outputs: &[bool],
         regions: &mut dyn RegionLiveness,
     ) -> Result<Option<OperationBoundaryPruning<Self>>, ProgramError> {
-        let _ = (input_types, used_outputs, &regions);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => Ok(operation
-                .prune_boundary(input_types, used_outputs, regions)?
-                .map(|pruning| pruning.map_operation(Self::Mosaic))),
-        }
+        self.0.erased_prune_boundary(input_types, used_outputs, regions)
     }
 
     fn is_zero(&self, output_index: usize) -> bool {
-        let _ = output_index;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.is_zero(output_index),
-        }
+        self.0.erased_is_zero(output_index)
     }
 
     fn region_capture_input_count(&self, region_index: usize) -> Option<usize> {
-        let _ = region_index;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.region_capture_input_count(region_index),
-        }
+        self.0.erased_region_capture_input_count(region_index)
     }
 
     fn reference_output_identity_input(&self, output_index: usize) -> Option<usize> {
-        let _ = output_index;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.reference_output_identity_input(output_index),
-        }
+        self.0.erased_reference_output_identity_input(output_index)
     }
 
     fn allows_reference_access_through_region_input(&self, region_index: usize, mode: ReferenceAccessMode) -> bool {
-        let _ = (mode, region_index);
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.allows_reference_access_through_region_input(region_index, mode),
-        }
+        self.0.erased_allows_reference_access_through_region_input(region_index, mode)
     }
 
     fn defers_reference_discharge(&self) -> bool {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.defers_reference_discharge(),
-        }
+        self.0.erased_defers_reference_discharge()
     }
 
     fn requires_fresh_storage(&self) -> bool {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.requires_fresh_storage(),
-        }
+        self.0.erased_requires_fresh_storage()
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.effects(),
-        }
+        self.0.erased_effects()
     }
 
     fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        let _ = indentation;
-        #[cfg(not(feature = "mosaic-gpu"))]
-        let _ = &formatter;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => operation.render(formatter, indentation),
-        }
+        self.0.erased_render(formatter, indentation)
     }
 
     fn rename_type_identities(
         &self,
         renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
     ) -> Result<Self, TypeError> {
-        let _ = renaming;
-        match *self {
-            #[cfg(feature = "mosaic-gpu")]
-            Self::Mosaic(ref operation) => Ok(Self::Mosaic(operation.rename_type_identities(renaming)?)),
-        }
+        self.0.erased_rename_type_identities(renaming)
     }
 }
 
@@ -1665,6 +1819,7 @@ fn definition_from_body(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::error::Error as _;
+    use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use indoc::indoc;
@@ -1686,23 +1841,101 @@ pub(crate) mod tests {
         KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
         mapped_call, whole_array_parameter,
     };
-    #[cfg(feature = "mosaic-gpu")]
-    use ryft_mosaic::kernels::gpu::{
-        Compiler as GpuCompiler, GpuOperation, Mma, Options as GpuOptions, Target as GpuTarget,
-    };
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
-    #[cfg(feature = "mosaic-gpu")]
-    use crate::kernels::MosaicGpuEmbedding;
     use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding};
     use crate::{Array, ArrayConstant, FromPjrt, Options, Platform, Session, Value};
 
     use super::*;
 
-    /// Typed fixture compiler that admits only a caller-selected target and retains exact option identity.
+    /// Pure kernel extension family whose one operation returns its input unchanged and carries an opaque `key`.
+    /// `FAMILY` distinguishes otherwise identical families, so that tests can stage the operations of one family and
+    /// select a compiler for another.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct FixtureExtension<const FAMILY: usize> {
+        key: u32,
+    }
+
+    impl<const FAMILY: usize> CoreOperation for FixtureExtension<FAMILY> {
+        type Type = Type;
+
+        fn name(&self) -> &'static str {
+            "fixture.identity"
+        }
+
+        fn infer_output_types(
+            &self,
+            input_types: &[Type],
+            region_interfaces: &[RegionInterface<Type>],
+        ) -> Result<Vec<Type>, TypeError> {
+            let _ = region_interfaces;
+            Ok(input_types.to_vec())
+        }
+
+        fn render(&self, formatter: &mut Formatter<'_>, indentation: usize) -> std::fmt::Result {
+            let _ = indentation;
+            write!(formatter, "{}[family={FAMILY}, key={}]", self.name(), self.key)
+        }
+    }
+
+    impl<const FAMILY: usize> ReferenceAccessOperation for FixtureExtension<FAMILY> {
+        type Transform = ArrayReferenceTransform;
+
+        fn base_input_count(&self) -> usize {
+            1
+        }
+
+        fn reference_access_descriptor(
+            &self,
+            input_index: usize,
+        ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+            let _ = input_index;
+            None
+        }
+
+        fn with_reference_access_transforms(
+            &self,
+            input_index: usize,
+            transforms: Vec<ArrayReferenceTransform>,
+        ) -> Result<Self, ProgramError> {
+            let _ = (input_index, transforms);
+            Err(ProgramError::UnsupportedOperation { message: "fixture extension has no reference inputs".to_owned() })
+        }
+    }
+
+    impl<const FAMILY: usize> PortableKernelExtension for FixtureExtension<FAMILY> {
+        fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+            Ok(KernelExtensionMemory::Synchronous)
+        }
+
+        fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+            let _ = identity;
+            let mut key = b"ryft-xla.test.fixture\0v1\0".to_vec();
+            key.extend_from_slice(&(FAMILY as u64).to_le_bytes());
+            key.extend_from_slice(&self.key.to_le_bytes());
+            Ok(key)
+        }
+    }
+
+    impl<const FAMILY: usize> From<FixtureExtension<FAMILY>> for KernelExtension {
+        fn from(extension: FixtureExtension<FAMILY>) -> Self {
+            Self::new(extension)
+        }
+    }
+
+    impl<const FAMILY: usize> TryFrom<KernelExtension> for FixtureExtension<FAMILY> {
+        type Error = ProgramError;
+
+        fn try_from(extension: KernelExtension) -> Result<Self, Self::Error> {
+            extension.downcast()
+        }
+    }
+
+    /// Typed fixture compiler of any extension family that admits only a caller-selected target and retains exact
+    /// option identity.
     struct Compiler;
 
-    impl KernelCompiler for Compiler {
+    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for Compiler {
         type Target = FixtureTarget;
         type Options = u32;
         type Output = ();
@@ -1710,7 +1943,7 @@ pub(crate) mod tests {
 
         fn admit(
             &self,
-            kernel: &VerifiedKernel<'_>,
+            kernel: &VerifiedKernel<'_, Extension>,
             target: &FixtureTarget,
             options: &u32,
             schedule: &KernelSchedule,
@@ -1737,7 +1970,7 @@ pub(crate) mod tests {
 
         fn compile(
             &self,
-            kernel: &VerifiedKernel<'_>,
+            kernel: &VerifiedKernel<'_, Extension>,
             target: &FixtureTarget,
             options: &u32,
             schedule: &KernelSchedule,
@@ -1767,14 +2000,14 @@ pub(crate) mod tests {
     /// Deferred output written by hand, whose identity includes its actual handler selection.
     struct Embedding(&'static str);
 
-    impl KernelOutputEmbedding<()> for Embedding {
+    impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for Embedding {
         fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
             Ok(self.0.as_bytes().to_vec())
         }
 
         fn custom_call(
             &self,
-            kernel: &VerifiedKernel<'_>,
+            kernel: &VerifiedKernel<'_, Extension>,
             output: &(),
         ) -> Result<CustomCallOperation, KernelEmbeddingError> {
             let _ = output;
@@ -1904,6 +2137,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_extension() {
+        let extension = KernelExtension::new(FixtureExtension::<0> { key: 1 });
+        let same = KernelExtension::from(FixtureExtension::<0> { key: 1 });
+        let different_operation = KernelExtension::new(FixtureExtension::<0> { key: 2 });
+        let different_family = KernelExtension::new(FixtureExtension::<1> { key: 1 });
+
+        // Equal operations of one family are equal carriers with equal hashes, and anything else differs.
+        assert_eq!(extension, same);
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(&extension), state.hash_one(&same));
+        assert_ne!(extension, different_operation);
+        assert_ne!(extension, different_family);
+        let indices = HashMap::from([(extension.clone(), 0), (different_operation.clone(), 1)]);
+        assert_eq!(indices.get(&same), Some(&0));
+        assert_eq!(indices.get(&different_operation), Some(&1));
+        assert_eq!(indices.get(&different_family), None);
+
+        // Downcasting recovers only operations of the requested family.
+        assert_eq!(extension.downcast::<FixtureExtension<0>>(), Ok(FixtureExtension::<0> { key: 1 }));
+        assert_eq!(FixtureExtension::<0>::try_from(same), Ok(FixtureExtension::<0> { key: 1 }));
+        assert!(matches!(
+            extension.downcast::<FixtureExtension<1>>(),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "kernel extension operation `fixture.identity` does not belong to the family of the \
+                    selected compiler",
+        ));
+
+        // Operation contracts and rendering forward to the held operation.
+        assert_eq!(extension.name(), "fixture.identity");
+        assert_eq!(extension.to_string(), "fixture.identity[family=0, key=1]");
+        assert_eq!(different_family.to_string(), "fixture.identity[family=1, key=1]");
+        assert_eq!(extension.base_input_count(), 1);
+        assert_eq!(extension.semantic_key(&mut |_| 0), FixtureExtension::<0> { key: 1 }.semantic_key(&mut |_| 0));
+    }
+
+    #[test]
     fn test_kernel_operation_new() {
         let definition = crate::kernels::tests::definition();
         let carrier = KernelOperation::new(PortableKernelOperation::Call(definition.operation().clone()));
@@ -1933,9 +2202,8 @@ pub(crate) mod tests {
         };
         assert!(std::ptr::eq(forwarded, expected));
 
-        #[cfg(feature = "mosaic-gpu")]
         assert!(matches!(
-            KernelExtension::Mosaic(ryft_mosaic::kernels::gpu::GpuOperation::Wgmma).region_data_flow(),
+            KernelExtension::new(FixtureExtension::<0> { key: 1 }).region_data_flow(),
             RegionDataFlow::Opaque,
         ));
     }
@@ -2618,50 +2886,6 @@ pub(crate) mod tests {
                 program.output_types().as_ref(),
                 &[Type::Array(ArrayType::new_static(DataType::F32, [4, 3]).with_sharding(output_sharding).unwrap())],
             );
-        }
-    }
-
-    #[cfg(feature = "triton")]
-    #[test]
-    fn test_kernel_operation_batch_sharded_batch_axes_triton_admission() {
-        // The kernel that the staged `shard_map` applies on each device has physical parameter types, so the Triton
-        // lowering admits it. Only admission runs here, and nothing is compiled.
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sharding =
-            Sharding::new(mesh, vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])]).unwrap();
-        let (program, _) = batch_sharded(&item_copy_definition(false), sharding, Vec::new()).unwrap();
-        let body = program.region_ref(program.instructions()[0].regions()[0]).unwrap();
-        let Operation::Kernel(KernelOperation(PortableKernelOperation::Call(call))) =
-            body.instructions()[0].operation()
-        else {
-            panic!("expected a kernel call in the body of the staged `shard_map`");
-        };
-        let local =
-            definition_from_body(call, program.region_ref(body.instructions()[0].regions()[0]).unwrap()).unwrap();
-        let local = KernelDefinition::new(
-            local.operation().clone(),
-            local
-                .body()
-                .map_operations(|operation| operation.clone().map_extension(NoKernelExtension::try_from))
-                .unwrap(),
-        )
-        .unwrap();
-        let verified = VerifiedKernel::new(&local, 16).unwrap();
-        let admission = ryft_triton::kernels::Compiler::new().admit(
-            &verified,
-            &ryft_triton::kernels::Target::Cuda { major: 12, minor: 1 },
-            &ryft_triton::kernels::Options::default(),
-            &KernelSchedule::default(),
-        );
-
-        // Admission lowers the kernel before it asks the linked native archive for the target, so an archive without
-        // the CUDA target reports that it is unavailable only after the lowering admitted the kernel.
-        match admission {
-            Ok(()) => {}
-            Err(ryft_kernels::KernelCompilationError::Unavailable { message }) => {
-                assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
-            }
-            Err(error) => panic!("Triton admission rejected the local kernel: {error}"),
         }
     }
 
@@ -3542,39 +3766,21 @@ pub(crate) mod tests {
         assert_ne!(first, different);
     }
 
-    #[cfg(feature = "mosaic-gpu")]
     #[test]
     fn test_kernel_compiler_binding_new_with_extensions() {
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![
-                whole_array_parameter(
-                    ArrayType::new_static(DataType::F16, vec![64, 16]),
-                    KernelParameterAccess::ReadOnly,
-                )
-                .unwrap(),
-                whole_array_parameter(
-                    ArrayType::new_static(DataType::F16, vec![16, 8]),
-                    KernelParameterAccess::ReadOnly,
-                )
-                .unwrap(),
-                whole_array_parameter(
-                    ArrayType::new_static(DataType::F32, vec![64, 8]),
-                    KernelParameterAccess::WriteOnly,
-                )
-                .unwrap(),
-            ],
+            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
-        let definition = KernelDefinition::<GpuOperation>::trace(call, |(references, _)| {
-            let left = references[0].read()?;
-            let right = references[1].read()?;
+        let definition = KernelDefinition::<FixtureExtension<0>>::trace(call, |(references, _)| {
+            let input = references[0].read()?;
             let output = references[0].context().bind(
-                PortableKernelOperation::Extension(GpuOperation::Wgmma),
+                PortableKernelOperation::Extension(FixtureExtension::<0> { key: 1 }),
                 vec![],
-                &[left, right],
+                &[input],
             )?;
-            references[2].write(&output[0])
+            references[0].write(&output[0])
         })
         .unwrap();
         let (_, program) = TracingContext::<Constant, Operation>::trace(
@@ -3594,9 +3800,8 @@ pub(crate) mod tests {
                 .filter(|instruction| {
                     matches!(
                         instruction.operation(),
-                        Operation::Kernel(KernelOperation(PortableKernelOperation::Extension(
-                            KernelExtension::Mosaic(GpuOperation::Wgmma)
-                        )))
+                        Operation::Kernel(KernelOperation(PortableKernelOperation::Extension(extension)))
+                            if *extension == KernelExtension::new(FixtureExtension::<0> { key: 1 })
                     )
                 })
                 .count(),
@@ -3605,54 +3810,51 @@ pub(crate) mod tests {
         let restored = definition_from_body(definition.operation(), program.region_ref(body_id).unwrap()).unwrap();
         assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
 
-        let target = GpuTarget::new(9, 0).unwrap().with_threads_per_block(128).unwrap();
-        let options = GpuOptions::default().with_mma(Mma::Wgmma);
-        let gpu_facts = || {
-            Ok(KernelExecutionFacts {
-                platform_name: "CUDA".to_owned(),
-                platform_version: "cuda 13020".to_owned(),
-                pjrt_version: ryft_pjrt::VERSION,
-                has_ffi_extension: true,
-                attributes: BTreeMap::new(),
-                devices: vec![KernelDeviceFacts {
-                    kind: "fixture GPU".to_owned(),
-                    attributes: BTreeMap::from([(
-                        "compute_capability".to_owned(),
-                        ryft_pjrt::Value::String("9.0".to_owned()),
-                    )]),
-                }],
-            })
-        };
         let portable = KernelCompilerBinding::new(
-            GpuCompiler,
-            target.clone(),
-            options.clone(),
+            Compiler,
+            FixtureTarget(true),
+            1,
             KernelSchedule::default(),
-            MosaicGpuEmbedding,
+            Embedding("fixture"),
             1,
         )
         .unwrap();
-        assert!(matches!(select_kernels(&program, Some(&portable), gpu_facts),
+        assert!(matches!(select_kernels(&program, Some(&portable), facts),
             Err(KernelEmbeddingError::Invalid { message })
-                if message == "portable kernel compiler binding cannot consume a Mosaic GPU extension"));
+                if message == "portable kernel compiler binding cannot consume kernel extension operation `fixture.identity`"));
 
-        let binding = KernelCompilerBinding::new_with_extensions::<_, _, GpuOperation>(
-            GpuCompiler,
-            target,
-            options,
+        let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
+            Compiler,
+            FixtureTarget(true),
+            1,
             KernelSchedule::default(),
-            MosaicGpuEmbedding,
+            Embedding("fixture"),
             1,
         )
         .unwrap();
         // Identical compiler configuration never bypasses the current body's family admission.
         assert_eq!(portable.configuration(), binding.configuration());
-        let selected = select_kernels(&program, Some(&binding), gpu_facts).unwrap().unwrap();
+        let selected = select_kernels(&program, Some(&binding), facts).unwrap().unwrap();
         assert_eq!(selected.instructions().len(), 1);
         assert_eq!(selected.instructions()[0].operation().name(), "custom_call");
         assert_eq!(selected.output_types(), definition.operation().output_types());
         assert!(!selected.effects().classes().contains(EffectClass::OrderedState));
         assert_eq!(selected.regions().len(), 1);
+
+        // A binding for another family rejects the operation rather than reinterpreting it.
+        let other = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<1>>(
+            Compiler,
+            FixtureTarget(true),
+            1,
+            KernelSchedule::default(),
+            Embedding("fixture"),
+            1,
+        )
+        .unwrap();
+        assert!(matches!(select_kernels(&program, Some(&other), facts),
+            Err(KernelEmbeddingError::Invalid { message })
+                if message == "kernel extension operation `fixture.identity` does not belong to the family of the \
+                    selected compiler"));
     }
 
     #[test]

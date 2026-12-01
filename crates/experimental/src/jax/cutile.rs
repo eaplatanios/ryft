@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::{env, fs};
 
+use ryft_cuda::xla::{ClientExtension, FfiBufferExtension, FfiExecutionContextExtension};
 use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunchDimensions,
     CudaKernelLauncher, CudaKernelParameterType, CudaScalarType, CudaScalarValue, Error,

@@ -577,8 +577,10 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, DataType};
-    use ryft_kernels::{KernelCallOperation, KernelDefinition, kernel};
+    use ryft_core::{ArrayIrType, ArrayType, DataType, ReferenceRead, ReferenceWrite};
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, kernel, whole_array_parameter,
+    };
 
     use super::*;
 
@@ -841,6 +843,48 @@ mod tests {
             ),
             Err(KernelCompilationError::Unsupported { operation: "ordered_assertion", .. })
         ));
+    }
+
+    #[test]
+    fn test_compiler_admit_batched_kernel() {
+        // The XLA batching rule of a kernel whose batch axis is placed on a mesh axis applies the kernel to the local
+        // batch of each device inside a `shard_map`, and that local kernel is the kernel batched along the physical
+        // parameter types, which `ryft-xla` covers. Batching this `f32[3]` item copy over two items along axis 1 of its
+        // input and axis 0 of its output yields that local kernel, which the lowering admits. Only admission runs here,
+        // and nothing is compiled.
+        let item = ArrayType::new_static(DataType::F32, [3]);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(item.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(item, KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+        let local = definition.batched(2, &[Some(1), Some(0)], 16).unwrap();
+        assert_eq!(
+            local.operation().input_types(),
+            vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [3, 2]))],
+        );
+        let verified = VerifiedKernel::new(&local, 16).unwrap();
+        let admission = Compiler::new().admit(
+            &verified,
+            &Target::Cuda { major: 12, minor: 1 },
+            &Options::default(),
+            &KernelSchedule::default(),
+        );
+
+        // Admission lowers the kernel before it asks the linked native archive for the target, so an archive without
+        // the CUDA target reports that it is unavailable only after the lowering admitted the kernel.
+        match admission {
+            Ok(()) => {}
+            Err(KernelCompilationError::Unavailable { message }) => {
+                assert_eq!(message, "linked native archive does not include the requested Triton compiler target");
+            }
+            Err(error) => panic!("Triton admission rejected the batched kernel: {error}"),
+        }
     }
 
     #[test]

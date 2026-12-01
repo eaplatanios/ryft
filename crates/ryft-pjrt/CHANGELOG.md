@@ -54,8 +54,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Plugin::clear_xla_transform` for the new `PJRT_Clear_Xla_Transform` extension function.
 - Added `XlaTransformExtension::hlo_pass_pipeline_trace` to run the HLO pass pipeline on a serialized `HloModuleProto`
   and return an owned serialized `HloModuleMetadataProto` trace, releasing the plugin-owned trace storage.
-- Added adapters from CUDA PJRT clients and XLA FFI streams/buffers to the producer-neutral `ryft-cuda` artifact
-  launcher behind the `cuda-12` and `cuda-13` features.
 - Added `Error::MissingFunction`.
 - Added `HostDestination` and `HostDestinationSlice`, a host allocation that several concurrent device-to-host copies
   fill in place through disjoint owned slices (e.g., every shard of an array copied directly into its range of the

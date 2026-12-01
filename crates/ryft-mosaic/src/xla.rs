@@ -7,17 +7,24 @@
 //! responsible for driver compatibility because PJRT does not expose those provider or driver versions here.
 //! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.2
 //! runtime and PTX 9.0. These target names are checked against actual device facts rather than silently normalized.
+//!
+//! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier, so that kernels with GPU
+//! extension operations can be staged with [`ryft_xla::stage_kernel`] and compiled through a binding made with
+//! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
 
-use ryft_core::{CustomCallOperation, EffectClass, Typed};
+use ryft_core::{CustomCallOperation, EffectClass, ProgramError, Typed};
 use ryft_kernels::{KernelExtension, KernelParameterAccess, VerifiedKernel};
-use ryft_mosaic::kernels::gpu::{CompiledKernel, Target};
+use ryft_xla::kernels::dense_memory_layouts;
+use ryft_xla::{
+    KernelEmbeddingError, KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelOutputEmbedding,
+    KernelTarget,
+};
 use ryft_xla_sys::mlir::dialects::mosaic::gpu::{
     MOSAIC_GPU_FFI_TARGET, MOSAIC_GPU_RESOURCE_SCHEMA_VERSION, MOSAIC_GPU_SERDE_VERSION,
 };
 use sha2::{Digest, Sha256};
 
-use crate::kernels::staging::{KernelExecutionFacts, KernelTarget};
-use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding, dense_memory_layouts};
+use crate::kernels::gpu::{CompiledKernel, GpuOperation, Target};
 
 // TODO(eaplatanios): Review this module.
 
@@ -154,6 +161,20 @@ impl KernelTarget for Target {
     }
 }
 
+impl From<GpuOperation> for XlaKernelExtension {
+    fn from(extension: GpuOperation) -> Self {
+        Self::new(extension)
+    }
+}
+
+impl TryFrom<XlaKernelExtension> for GpuOperation {
+    type Error = ProgramError;
+
+    fn try_from(extension: XlaKernelExtension) -> Result<Self, Self::Error> {
+        extension.downcast()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -167,11 +188,25 @@ mod tests {
         Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, KernelSchedule, NoKernelExtension,
         VerifiedKernel, whole_array_parameter,
     };
-    use ryft_mosaic::kernels::gpu::{Compiler, Options};
+    use ryft_xla::{CompiledKernel as XlaCompiledKernel, KernelDeviceFacts};
 
-    use crate::kernels::staging::KernelDeviceFacts;
+    use crate::kernels::gpu::{Compiler, Options, TmemOperation};
 
     use super::*;
+
+    /// A scalar identity with a functional read-write alias and no external reference slot.
+    fn definition() -> KernelDefinition {
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap()
+    }
 
     /// Deterministic device facts with the provided platform version, PJRT version, FFI extension availability, and
     /// compute capability of the one device, without loading a hardware plugin.
@@ -219,7 +254,7 @@ mod tests {
 
     #[test]
     fn test_mosaic_gpu_embedding_custom_call() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let output = verified
             .compile(&Compiler, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default())
@@ -275,15 +310,14 @@ mod tests {
         assert_eq!(output.parameter_slots(), &[2]);
         assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I64), ArrayType::scalar(DataType::I64)]);
         let compiled =
-            crate::kernels::CompiledKernel::from_output(&verified, b"assertion fixture", &output, &MosaicGpuEmbedding)
-                .unwrap();
+            XlaCompiledKernel::from_output(&verified, b"assertion fixture", &output, &MosaicGpuEmbedding).unwrap();
         assert_eq!(compiled.custom_call().effect_class(), Some(EffectClass::OrderedAssertion));
         assert!(compiled.custom_call().has_side_effect());
     }
 
     #[test]
     fn test_mosaic_gpu_embedding_custom_call_rejects_different_boundary() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -343,5 +377,20 @@ mod tests {
         let execution = facts_with("cuda 13020", ryft_pjrt::VERSION, true, "10.1");
         assert!(matches!(legacy.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
             if message == "compute capability `10.1` requires the pinned CUDA 12.9 runtime"));
+    }
+
+    #[test]
+    fn test_gpu_operation_from_kernel_extension() {
+        let extension = XlaKernelExtension::from(GpuOperation::Wgmma);
+        assert_eq!(extension, XlaKernelExtension::new(GpuOperation::Wgmma));
+        assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Wgmma));
+
+        // A carrier of another extension family is rejected rather than reinterpreted.
+        assert!(matches!(
+            GpuOperation::try_from(XlaKernelExtension::new(TmemOperation::Commit)),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "kernel extension operation `mosaic_gpu.tmem.commit` does not belong to the family of \
+                    the selected compiler",
+        ));
     }
 }

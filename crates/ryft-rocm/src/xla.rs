@@ -1,4 +1,22 @@
-//! Concrete HSACO embedding and HIP execution owned by the session through XLA FFI.
+//! XLA integration of ROCm artifacts, including their custom call embedding, payload reconstruction, and runtime.
+//!
+//! [`RocmKernelEmbedding`] embeds a validated HSACO [`RocmKernelArtifact`] into an XLA custom call whose versioned
+//! payload records the artifact together with its pointer bindings, and [`RocmKernelEmbedding::from_custom_call`]
+//! reconstructs and validates that payload before any native loading. Embedding and payload validation are available
+//! on hosts without HIP.
+//!
+//! Calls with the [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require the ROCm kernel runtime, which loads the HIP
+//! runtime, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
+//! stream. Sessions do not install it by default. Add [`runtime_provider`] to the session's runtime extensions:
+//!
+//! ```ignore
+//! use ryft_xla::{RuntimeExtensions, Session};
+//!
+//! let extensions = RuntimeExtensions::new().with_provider(ryft_rocm::xla::runtime_provider())?;
+//! let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+//! ```
+//!
+//! AMD hardware execution of this runtime remains unqualified.
 
 use std::sync::Arc;
 
@@ -11,21 +29,24 @@ use ryft_pjrt::extensions::ffi::{
     FfiAttribute, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
     FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
-use ryft_rocm::{
-    RocmDevicePointer, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensions, RocmKernelLauncher, RocmStream,
+use ryft_xla::kernels::dense_memory_layouts;
+use ryft_xla::kernels::distributed::validate_kernel_participants;
+use ryft_xla::{
+    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelEmbeddingError, KernelOutputEmbedding,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::{
-    KernelEmbeddingError, KernelOutputEmbedding, ROCM_KERNEL_CUSTOM_CALL_TARGET, dense_memory_layouts,
-};
 use crate::{
-    CustomCallOperationExtension, Error, ExecutionResources, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
-    ToPjrt, Type,
+    Error, RocmDevicePointer, RocmKernelArtifact, RocmKernelLaunch, RocmKernelLaunchDimensions, RocmKernelLauncher,
+    RocmStream,
 };
 
 // TODO(eaplatanios): Review this module.
+
+/// Custom call target for the built-in ROCm artifact handler.
+pub const ROCM_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.rocm";
 
 /// Name of the native type through which the built-in ROCm artifact handler recovers its session runtime.
 const ROCM_RUNTIME_TYPE_NAME: &str = "ryft.kernel.rocm.runtime";
@@ -33,16 +54,25 @@ const ROCM_RUNTIME_TYPE_NAME: &str = "ryft.kernel.rocm.runtime";
 /// Explicit native type ID registered under [`ROCM_RUNTIME_TYPE_NAME`] and used to look up the session runtime.
 const ROCM_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(ROCM_RUNTIME_TYPE_NAME);
 
-impl From<ryft_rocm::Error> for Error {
-    fn from(error: ryft_rocm::Error) -> Self {
+// ROCm errors are platform errors of kernel embedding, which retain the concrete error.
+impl From<Error> for KernelEmbeddingError {
+    fn from(error: Error) -> Self {
+        Self::Platform(Box::new(error))
+    }
+}
+
+impl From<Error> for XlaError {
+    fn from(error: Error) -> Self {
         Self::custom(error)
     }
 }
 
 /// Embeds a validated HSACO artifact with one pointer per canonical logical parameter.
 ///
-/// With the `rocm` feature, CPU hosts can embed and validate artifacts without loading the HIP driver. The session
-/// loads the driver when it initializes the built-in handler for a ROCm client.
+/// CPU hosts can embed and validate artifacts without loading the HIP runtime. Select
+/// [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] and add [`runtime_provider`] to the session's runtime extensions to use the
+/// built-in native handler, whose runtime loads HIP when the session initializes it for a ROCm client. Other target
+/// names select explicitly registered handlers with the same payload contract.
 ///
 /// Buffers use dense row-major layouts and canonical declaration order. Read-only parameters use operands and
 /// write-only parameters use result buffers. Read-write aliases, scalar prefetch, and device assertion transports
@@ -210,8 +240,16 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
     }
 }
 
-/// Returns the built-in ROCm provider without loading HIP or a PJRT plugin.
-pub(super) fn runtime_provider() -> Arc<dyn RuntimeProvider> {
+/// Returns the [`RuntimeProvider`] of the ROCm kernel runtime (i.e., `ryft.kernel.rocm`), which calls with the
+/// [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require. Creating it loads neither HIP nor a PJRT plugin.
+///
+/// Sessions do not install this provider by default. Add it to their runtime extensions with
+/// [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
+/// [`RuntimeExtensions::new`](ryft_xla::RuntimeExtensions::new) to keep the built-in providers, and pass those to
+/// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the
+/// runtime only when a program requires it, at which point the provider rejects a client whose platform is not ROCm,
+/// loads the HIP runtime, and registers the shared native handler with the PJRT plugin.
+pub fn runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(RocmRuntimeProvider)
 }
 
@@ -324,7 +362,7 @@ struct RocmKernelRuntime {
 
 impl RocmKernelRuntime {
     /// Creates the HIP owner and idempotently registers the concrete ROCm handler.
-    fn new(client: &'static Client<'static>) -> Result<Self, Error> {
+    fn new(client: &'static Client<'static>) -> Result<Self, XlaError> {
         let launcher = RocmKernelLauncher::new()?;
         client.register_ffi_type(ROCM_RUNTIME_TYPE_NAME, ROCM_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
         client.register_ffi_handler(
@@ -338,13 +376,14 @@ impl RocmKernelRuntime {
 }
 
 impl RuntimeExtension for RocmKernelRuntime {
-    fn validate(&self, mesh: &DeviceMesh) -> Result<(), Error> {
-        crate::kernels::distributed::validate_kernel_participants(self.client, mesh)?;
+    fn validate(&self, mesh: &DeviceMesh) -> Result<(), XlaError> {
+        validate_kernel_participants(self.client, mesh)?;
         Ok(())
     }
 
-    fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), Error> {
-        // The session owns this stable instance and retains its invocation lease until the whole launch completes.
+    fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
+        // SAFETY: The session owns this stable instance and retains its invocation lease until the whole launch
+        // completes, and the handler reads the data only as a `RocmKernelRuntime` under `ROCM_RUNTIME_TYPE_ID`.
         let data = (self as *const Self).cast_mut().cast();
         unsafe { resources.add_ffi_user_data(FfiUserData::new(ROCM_RUNTIME_TYPE_ID, data)) }
     }
@@ -362,10 +401,10 @@ impl RuntimeProvider for RocmRuntimeProvider {
         &self,
         client: &'static Client<'static>,
         requirement: &RuntimeRequirement,
-    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+    ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
         if !client.platform_name()?.eq_ignore_ascii_case("rocm") {
-            return Err(Error::custom(KernelEmbeddingError::Invalid {
+            return Err(XlaError::custom(KernelEmbeddingError::Invalid {
                 message: "rocm artifact calls require a rocm platform".to_owned(),
             }));
         }
@@ -406,7 +445,8 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     if data.is_null() {
         return Err(FfiError::invalid_argument("missing session rocm runtime"));
     }
-    // The runtime preparation hook inserts this pointer. Its session retains the stable instance through completion.
+    // SAFETY: The runtime preparation hook inserts this pointer. Its session retains the stable instance through
+    // completion.
     let runtime = unsafe { &*data.cast::<RocmKernelRuntime>() };
     // Each raw buffer pointer stays valid for the duration of this handler call, because XLA owns the operand and
     // result buffers of the invocation until the handler returns and the launch below is enqueued on its stream.
@@ -435,21 +475,24 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
             return Err(FfiError::invalid_argument("rocm buffer differs from its declared element type or shape"));
         }
         arguments.push(
+            // SAFETY: XLA owns this device buffer for the duration of the invocation, as explained above.
             unsafe { RocmDevicePointer::from_raw(buffer.data()) }
                 .map_err(|error| FfiError::invalid_argument(error.to_string()))?,
         );
     }
-    // XLA supplies the ordering of the current stream and owns the buffers of the primary context. The HIP owner
-    // validates capture, device, artifact resources, and module lifetime, and the session retains its existing
+    // SAFETY: XLA supplies the ordering of the current stream and owns the buffers of the primary context. The HIP
+    // owner validates capture, device, artifact resources, and module lifetime, and the session retains its existing
     // execution fence.
     let stream = unsafe { RocmStream::from_raw(context.stream()?) }
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
+    // SAFETY: The same ownership of the stream and buffers covers the launch, which the session fence outlives.
     unsafe { runtime.launcher.launch(&artifact, &RocmKernelLaunch::new(stream, arguments)) }
         .map_err(|error| FfiError::internal(error.to_string()))
 }
 
 /// Concrete XLA FFI entry point for the HIP artifact owner.
 unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+    // SAFETY: XLA passes a valid call frame that outlives this invocation.
     let frame = match unsafe { FfiCallFrame::from_c_api(frame) } {
         Ok(frame) => frame,
         Err(_) => return std::ptr::null_mut(),
@@ -460,6 +503,7 @@ unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
     match launch_rocm_kernel(&frame) {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => match frame.api() {
+            // SAFETY: The API belongs to the invocation, which takes ownership of the returned error.
             Ok(api) => unsafe { error.to_c_api(api) },
             Err(_) => std::ptr::null_mut(),
         },
@@ -469,10 +513,11 @@ unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayIrValue, ArrayOperation, ArrayType, Placeholder, ProgramBuilder};
-    use ryft_kernels::{KernelDefinition, KernelOperation, kernel};
-
-    use crate::{Platform, RuntimeError};
+    use ryft_core::{
+        Array, ArrayIrValue, ArrayOperation, ArrayType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite,
+    };
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelOperation, kernel, whole_array_parameter};
+    use ryft_xla::{Platform, RuntimeError, RuntimeExtensions};
 
     use super::*;
 
@@ -486,10 +531,24 @@ mod tests {
         output.store(left.load() + right.load());
     }
 
-    /// Shares the compiler-produced HSACO fixture owned and validated by the concrete ROCm crate.
+    /// A scalar identity with a functional read-write alias and no external reference slot.
+    fn definition() -> KernelDefinition {
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Shares the compiler-produced HSACO fixture validated by this crate's artifact tests.
     fn artifact() -> RocmKernelArtifact {
         RocmKernelArtifact::new(
-            Arc::from(include_bytes!("../../../ryft-rocm/src/fixtures/vector-gfx942.hsaco").as_slice()),
+            Arc::from(include_bytes!("fixtures/vector-gfx942.hsaco").as_slice()),
             "ryft_kernel",
             "gfx942",
             3,
@@ -499,12 +558,25 @@ mod tests {
     }
 
     #[test]
-    fn test_error_from_rocm_error() {
-        let error = Error::from(ryft_rocm::Error::Unavailable { message: "missing HIP runtime".into() });
+    fn test_kernel_embedding_error_from_error() {
+        let error = KernelEmbeddingError::from(Error::Unavailable { message: "missing HIP runtime".into() });
         assert_eq!(error.to_string(), "missing HIP runtime");
         assert!(matches!(
-            error.downcast_custom::<ryft_rocm::Error>(),
-            Some(ryft_rocm::Error::Unavailable { message }) if message == "missing HIP runtime",
+            error,
+            KernelEmbeddingError::Platform(error) if matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Unavailable { message }) if message == "missing HIP runtime",
+            ),
+        ));
+    }
+
+    #[test]
+    fn test_xla_error_from_error() {
+        let error = XlaError::from(Error::Unavailable { message: "missing HIP runtime".into() });
+        assert_eq!(error.to_string(), "missing HIP runtime");
+        assert!(matches!(
+            error.downcast_custom::<Error>(),
+            Some(Error::Unavailable { message }) if message == "missing HIP runtime",
         ));
     }
 
@@ -581,7 +653,7 @@ mod tests {
     #[test]
     fn test_rocm_kernel_embedding_custom_call_rejects_effects() {
         for effect in [EffectClass::OrderedIo, EffectClass::OrderedState, EffectClass::OrderedAssertion] {
-            let logical = crate::kernels::tests::definition().operation().clone();
+            let logical = definition().operation().clone();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             builder.add_input(logical.parameters()[0].body_type());
             builder
@@ -606,11 +678,37 @@ mod tests {
 
     #[test]
     fn test_rocm_kernel_embedding_custom_call_rejects_aliases() {
-        let definition = crate::kernels::tests::definition();
+        let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let embedding = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         assert!(matches!(embedding.custom_call(&verified, &artifact()), Err(KernelEmbeddingError::Invalid { message })
             if message == "rocm embedding requires specialized prefetch and no read-write aliases"));
+    }
+
+    #[test]
+    fn test_runtime_provider() {
+        let provider = runtime_provider();
+        assert_eq!(provider.identifier(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
+        let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
+        assert!(extensions.identifiers().any(|identifier| identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET));
+    }
+
+    #[test]
+    fn test_runtime_provider_initialize() {
+        let client = Platform::Cpu.client(None).unwrap();
+        let provider = runtime_provider();
+        let error = provider
+            .initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error.downcast_custom::<KernelEmbeddingError>(), Some(KernelEmbeddingError::Invalid { message })
+            if message == "rocm artifact calls require a rocm platform")
+        );
+        let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
+        assert!(matches!(provider.initialize(client, &requirement),
+            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
+                if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET));
     }
 
     #[test]
@@ -633,23 +731,5 @@ mod tests {
         envelope.version = 2;
         assert!(matches!(envelope.artifact(), Err(KernelEmbeddingError::Invalid { message })
             if message == "invalid rocm embedding schema or parameter count"));
-    }
-
-    #[test]
-    fn test_rocm_runtime_provider_initialize() {
-        let client = Platform::Cpu.client(None).unwrap();
-        let provider = runtime_provider();
-        let error = provider
-            .initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET))
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error.downcast_custom::<KernelEmbeddingError>(), Some(KernelEmbeddingError::Invalid { message })
-            if message == "rocm artifact calls require a rocm platform")
-        );
-        let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
-        assert!(matches!(provider.initialize(client, &requirement),
-            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET));
     }
 }

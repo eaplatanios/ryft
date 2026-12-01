@@ -724,6 +724,17 @@ fn test_nonpositive_exp_sum() {
     assert_eq!(nonpositive_exp_sum(&input), Ok(Array::scalar(2.0f32).unwrap()));
 }
 
+/// Returns a session over `client` whose runtime extensions also include the CUDA kernel runtime of `ryft_cuda` when a
+/// CUDA kernel integration (i.e., cuTile or Triton) is enabled, because sessions do not install it by default.
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
+    let builder = ryft_xla::Session::builder().client(client);
+    #[cfg(any(feature = "cutile", feature = "triton"))]
+    let builder = builder
+        .runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider())?);
+    builder.build()
+}
+
 /// Exports a macro-authored whole-array kernel, reloads it in a fresh session, and awaits its native output.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 fn execute_aot_case(
@@ -740,7 +751,7 @@ fn execute_aot_case(
     use sha2::{Digest, Sha256};
 
     use ryft_xla::kernels::{KernelAotBundle, KernelExecutionFacts};
-    use ryft_xla::{Array as XlaArray, FromPjrt, Options, Session};
+    use ryft_xla::{Array as XlaArray, FromPjrt, Options};
 
     /// Uses the portable source codec's whole-array subset with no hidden captures or runtime references.
     #[kernel]
@@ -760,7 +771,7 @@ fn execute_aot_case(
         vec![Device::from_pjrt(&device).unwrap()],
     )
     .unwrap();
-    let producer = Session::builder().client(client).build().unwrap();
+    let producer = kernel_session(client).unwrap();
     let bundle = KernelAotBundle::compile(
         &definition,
         &producer,
@@ -775,7 +786,7 @@ fn execute_aot_case(
     drop(bundle);
     drop(producer);
     let restored = KernelAotBundle::from_bytes(&bytes, 1024).unwrap();
-    let runtime = Session::builder().client(client).build().unwrap();
+    let runtime = kernel_session(client).unwrap();
     let loaded = restored.load(&runtime, &deployment_binding, &mesh).unwrap();
     let inputs: Vec<_> = [1.0f32, 2.0]
         .into_iter()
@@ -951,7 +962,8 @@ mod gpu {
     use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ProjectedValue, Typed};
     use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Options as MosaicOptions, Target};
-    use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, MosaicGpuEmbedding, stage_kernel};
+    use ryft_mosaic::xla::MosaicGpuEmbedding;
+    use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, stage_kernel};
     use ryft_xla::{Array as XlaArray, CompileTracer, CompiledFunction, Error, FromPjrt, Options, Session, compile};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -1637,8 +1649,9 @@ mod cutile {
         LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
     };
     use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options as CuTileOptions, Target};
+    use ryft_cuda::xla::CuTileEmbedding;
     use ryft_kernels::{KernelSchedule, VerifiedKernel};
-    use ryft_xla::kernels::{CuTileEmbedding, KernelCompilerBinding, stage_kernel};
+    use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
     use ryft_xla::{Array as XlaArray, Error, FromPjrt, Session, Value};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -1742,7 +1755,7 @@ mod cutile {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let producer = Session::builder().client(client).build()?;
+        let producer = kernel_session(client)?;
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<ryft_core::CompilationTracer<Session>>| {
                 Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
@@ -1760,7 +1773,7 @@ mod cutile {
             CompiledKernel::from_manifest(&verified, output.manifest(), output.artifact().bytes().to_vec()).unwrap();
         assert_eq!(restored_output.artifact().bytes(), output.artifact().bytes());
         assert_eq!(restored_output.arguments(), output.arguments());
-        let runtime_session = Session::builder().client(client).build()?;
+        let runtime_session = kernel_session(client)?;
         let runtime = runtime_session.clone();
         let restored = runtime.deserialize_program(lowered.lowered_program(), &executable_bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
@@ -1941,7 +1954,7 @@ mod cutile {
                     Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
                 let r#type = ArrayType::new_static(DataType::F32, [17]).with_sharding(sharding.clone()).unwrap();
                 let mesh = DeviceMesh::new(logical_mesh.clone(), vec![Device::from_pjrt(&device).unwrap()]).unwrap();
-                let session = Session::builder().client(client).build().unwrap();
+                let session = kernel_session(client).unwrap();
                 let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
                     |input: CompileTracer| {
                         shard_map(
@@ -2223,7 +2236,7 @@ mod tuning {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let session = Session::builder().client(client).build().unwrap();
+        let session = kernel_session(client).unwrap();
         let facts = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
         let candidates = vec![
             KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(1).unwrap()),
@@ -2312,7 +2325,7 @@ mod tuning {
                     compiler,
                     ryft_triton::kernels::Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() },
                     ryft_triton::kernels::Options::default(),
-                    ryft_xla::kernels::TritonEmbedding,
+                    ryft_triton::xla::TritonEmbedding,
                     &AtomicBool::new(false),
                 );
                 executed = true;
@@ -2340,7 +2353,7 @@ mod tuning {
                     ryft_mosaic::kernels::gpu::Compiler,
                     ryft_mosaic::kernels::gpu::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     ryft_mosaic::kernels::gpu::Options::default(),
-                    ryft_xla::kernels::MosaicGpuEmbedding,
+                    ryft_mosaic::xla::MosaicGpuEmbedding,
                     &AtomicBool::new(false),
                 );
                 executed = true;
@@ -2373,7 +2386,7 @@ mod tuning {
                     compiler,
                     ryft_cuda::kernels::cutile::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     ryft_cuda::kernels::cutile::Options::default(),
-                    ryft_xla::kernels::CuTileEmbedding,
+                    ryft_cuda::xla::CuTileEmbedding,
                     &cancellation,
                 );
                 executed = true;
@@ -2660,7 +2673,8 @@ mod triton {
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
-    use ryft_xla::kernels::{KernelCompilerBinding, TritonEmbedding, stage_kernel};
+    use ryft_triton::xla::TritonEmbedding;
+    use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
     use ryft_xla::{Array as XlaArray, FromPjrt, Options, Session, Value};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -2698,7 +2712,7 @@ mod triton {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let producer = Session::builder().client(client).build().unwrap();
+        let producer = kernel_session(client).unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
             |_, _, inputs: Vec<ryft_core::CompilationTracer<Session>>| {
                 Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
@@ -2712,7 +2726,7 @@ mod triton {
         let compiled = lowered.compile(&producer).unwrap();
         let bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = kernel_session(client).unwrap();
         let runtime = session.clone();
         let restored = runtime.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));

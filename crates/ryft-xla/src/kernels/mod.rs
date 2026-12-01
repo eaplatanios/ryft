@@ -28,17 +28,18 @@
 //! calls over an existing distributed runtime using explicit host transfers and the canonical pending completion.
 //! See [`distributed`] for ordering, cancellation, topology admission, and publication semantics.
 //!
-//! The optional `triton` feature adds direct typed TTIR compilation with `TritonEmbedding`. CUDA artifacts reuse
-//! [`CudaKernelEmbedding`], and ROCm artifacts use a HIP runtime extension enabled by `rocm`. Both retain the same
-//! staging, persistence, and completion path over the whole execution. Triton AOT loading without a compiler
+//! Platform crates own their compiler outputs, their [`KernelOutputEmbedding`]s, and the
+//! [`RuntimeProvider`](crate::RuntimeProvider)s that execute the embedded calls, and they configure this module only
+//! through its public interfaces. Sessions install no platform kernel runtime, so the provider that the crate of a
+//! platform exposes as `xla::runtime_provider` (e.g., in `ryft-cuda`) must be added to the session's runtime extensions
+//! with [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider). Embedded calls of every platform
+//! retain the same staging, persistence, and completion path over the whole execution. AOT loading without a compiler
 //! reconstructs the binding with recorded compiler configuration, but it still requires a compatible runtime and
-//! device. AMD hardware
-//! execution remains unqualified, and unsupported portable operations fail before native compilation.
+//! device. Unsupported portable operations fail before native compilation.
 
 // TODO(eaplatanios): Review this module.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use ryft_core::{
     ArrayType, Context, CustomCallOperation, DataType, EffectClass, Layout, Memory, MeshAxis, MeshAxisType, Operation,
@@ -52,29 +53,12 @@ use ryft_mlir::dialects::stable_hlo::CustomCallMemoryLayouts;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::{RuntimeProvider, Type};
+use crate::Type;
 
 mod aot;
-mod cuda;
-#[cfg(feature = "cutile")]
-mod cutile;
 pub mod distributed;
-#[cfg(feature = "mosaic-gpu")]
-mod mosaic;
-#[cfg(feature = "rocm")]
-mod rocm;
 mod staging;
-#[cfg(feature = "triton")]
-mod triton;
 mod tuning;
-
-#[cfg(feature = "cutile")]
-pub use cutile::CuTileEmbedding;
-#[cfg(feature = "mosaic-gpu")]
-pub use mosaic::MosaicGpuEmbedding;
-
-#[cfg(feature = "triton")]
-pub use triton::TritonEmbedding;
 
 pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
@@ -86,13 +70,6 @@ pub(crate) use staging::select_kernels;
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
-};
-
-#[cfg(feature = "rocm")]
-pub use rocm::RocmKernelEmbedding;
-
-pub use cuda::{
-    CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelBufferBinding, CudaKernelEmbedding, CudaKernelParameterBinding,
 };
 
 // TODO(eaplatanios): Promote kernel embedding errors to dedicated `ryft_xla::Error` variants after
@@ -107,14 +84,9 @@ pub enum KernelEmbeddingError {
     #[error(transparent)]
     Runtime(#[from] ryft_pjrt::Error),
 
-    /// Canonical CUDA artifact validation failed.
+    /// Validation or runtime initialization owned by a platform integration failed, retaining its concrete error.
     #[error(transparent)]
-    Cuda(#[from] ryft_cuda::Error),
-
-    /// Concrete HIP artifact validation or runtime initialization failed.
-    #[cfg(feature = "rocm")]
-    #[error(transparent)]
-    Rocm(#[from] ryft_rocm::Error),
+    Platform(Box<dyn std::error::Error + Send + Sync>),
 
     /// Versioned payload serialization or parsing failed.
     #[error(transparent)]
@@ -157,9 +129,6 @@ impl From<ryft_kernels::KernelError> for crate::Error {
         Self::custom(error)
     }
 }
-
-/// Typed FFI target used by persisted ROCm kernel calls.
-pub const ROCM_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.rocm";
 
 /// Conversion, owned by XLA, of one compiler output owned by an adapter into a canonical custom call.
 ///
@@ -418,19 +387,12 @@ pub(crate) fn placed_custom_call(
     Ok(placed)
 }
 
-/// Returns the native kernel providers selected by this build's features. Their drivers initialize on first use.
-pub(crate) fn runtime_providers() -> Vec<Arc<dyn RuntimeProvider>> {
-    [
-        #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-        cuda::runtime_provider(),
-        #[cfg(feature = "rocm")]
-        rocm::runtime_provider(),
-    ]
-    .into()
-}
-
-/// Validates the native memref ABI and fixes complete row-major operand and result layouts, including default types.
-pub(crate) fn dense_memory_layouts(
+/// Validates that `inputs` and `outputs` are dense row-major device buffers of static shape, which is what a native
+/// kernel that addresses its buffers with strides fixed at compilation requires, and returns their complete row-major
+/// operand and result layouts. `owner` names the integration in the error message. An embedding calls this function
+/// on the parameter types of its kernel, and binding the embedded call then requires every input to have the memory
+/// and layout of its parameter.
+pub fn dense_memory_layouts(
     inputs: &[ArrayType],
     outputs: &[ArrayType],
     owner: &str,
@@ -1128,21 +1090,22 @@ pub(crate) mod tests {
         let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
         let scalar = ArrayType::new_static(DataType::F32, []);
         let layouts =
-            dense_memory_layouts(&[matrix.clone(), scalar.clone()], std::slice::from_ref(&matrix), "mosaic GPU")
+            dense_memory_layouts(&[matrix.clone(), scalar.clone()], std::slice::from_ref(&matrix), "fixture kernel")
                 .unwrap();
         assert_eq!(layouts.operands, vec![vec![1, 0], vec![]]);
         assert_eq!(layouts.results, vec![vec![1, 0]]);
         let explicit = matrix.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
-        assert_eq!(dense_memory_layouts(&[explicit], &[], "mosaic GPU").unwrap().operands, vec![vec![1, 0]]);
+        assert_eq!(dense_memory_layouts(&[explicit], &[], "fixture kernel").unwrap().operands, vec![vec![1, 0]]);
         let column_major = matrix.with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
-        assert!(
-            matches!(dense_memory_layouts(&[column_major], &[], "mosaic GPU"), Err(KernelEmbeddingError::Invalid { message })
-            if message == "mosaic GPU requires untiled dense row-major array layouts")
-        );
         assert!(matches!(
-            dense_memory_layouts(&[scalar.with_memory(Memory::Host { pinned: false })], &[], "cuda kernel"),
+            dense_memory_layouts(&[column_major], &[], "fixture kernel"),
             Err(KernelEmbeddingError::Invalid { message })
-                if message == "cuda kernel requires static device array buffers",
+                if message == "fixture kernel requires untiled dense row-major array layouts",
+        ));
+        assert!(matches!(
+            dense_memory_layouts(&[scalar.with_memory(Memory::Host { pinned: false })], &[], "fixture kernel"),
+            Err(KernelEmbeddingError::Invalid { message })
+                if message == "fixture kernel requires static device array buffers",
         ));
     }
 

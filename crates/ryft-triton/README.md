@@ -1,7 +1,8 @@
 # ryft-triton
 
 Direct Triton compilation of verified Ryft kernels. The adapter constructs typed TTIR through `ryft-mlir` and invokes
-the linked `ryft-xla-sys` C ABI. It has no dependency on `ryft-xla`, Python, or JAX Pallas lowering.
+the linked `ryft-xla-sys` C ABI. It has no dependency on Python or JAX Pallas lowering, and it depends on `ryft-xla`
+only through its optional `xla` feature.
 NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the concrete `ryft-rocm` HIP launcher.
 
 ## Supported contract
@@ -41,11 +42,11 @@ admission; selecting Triton does not add a new transform policy or silently sele
 
 ## Native compiler and selection
 
-On Linux, combine `triton` with `cuda-12`, `cuda-13`, or `rocm-10` in `ryft-xla` to select the matching precompiled
-`ryft-xla-sys` archive. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply another compatible build. See the
-[`ryft-xla-sys` README](../ryft-xla-sys/README.md#native-triton-compiler) for selection and platform support. CPU-only
-archives report compilation unavailable. GPU archives retain CPU PJRT support. `Compiler::new()` requires no
-executable path and does not initialize a GPU runtime.
+On Linux, combine this crate with the `cuda-12`, `cuda-13`, or `rocm-10` feature of `ryft-xla-sys` (e.g., through
+`ryft-xla`) to select the matching precompiled `ryft-xla-sys` archive. An explicit `RYFT_XLA_SYS_ARCHIVE` can supply
+another compatible build. See the [`ryft-xla-sys` README](../ryft-xla-sys/README.md#native-triton-compiler) for
+selection and platform support. CPU-only archives report compilation unavailable. GPU archives retain CPU PJRT support.
+`Compiler::new()` requires no executable path and does not initialize a GPU runtime.
 
 Compilation borrows the typed MLIR module under its context's exclusive guard and lowers a native clone, preserving
 the caller's module. Owned native outputs are released after success, failure or cancellation. Artifact and diagnostic
@@ -66,10 +67,12 @@ let verified = VerifiedKernel::new(&definition, 1024)?;
 let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 
-For XLA, enable the `triton` feature and pass these choices with `TritonEmbedding` to
-`KernelCompilerBinding::new`, then select the binding through `Options::with_kernel_compiler`. The root `ryft`
-crate forwards this feature. Compiler and target selection are explicit. `ryft_kernels` has no Triton or AMD
-operation family, and the macro-authored portable definition is unchanged.
+For XLA, enable this crate's `xla` feature and pass these choices with `ryft_triton::xla::TritonEmbedding` to
+`KernelCompilerBinding::new`, then select the binding through `Options::with_kernel_compiler`. CUDA artifacts execute
+through the CUDA kernel runtime of `ryft-cuda` and ROCm artifacts through the ROCm kernel runtime of `ryft-rocm`.
+Sessions install neither, so add `ryft_cuda::xla::runtime_provider()` or `ryft_rocm::xla::runtime_provider()` to the
+session's `RuntimeExtensions`. Compiler and target selection are explicit.
+`ryft_kernels` has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
 
 ## Persistence and deployment
 

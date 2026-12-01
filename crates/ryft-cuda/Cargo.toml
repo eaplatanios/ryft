@@ -42,10 +42,15 @@ exactly = 1
 default = []
 cutile = ["dep:ryft-core", "dep:ryft-kernels", "dep:serde", "dep:serde_json"]
 cutile-compiler = ["cutile", "dep:tempfile"]
+xla = ["dep:ryft-core", "dep:ryft-kernels", "dep:ryft-pjrt", "dep:ryft-xla", "dep:serde", "dep:serde_json"]
+cuda-12 = ["xla", "ryft-xla/cuda-12"]
+cuda-13 = ["xla", "ryft-xla/cuda-13"]
 
 [dependencies]
 ryft-core = { workspace = true, optional = true }
 ryft-kernels = { workspace = true, optional = true }
+ryft-pjrt = { workspace = true, optional = true }
+ryft-xla = { workspace = true, optional = true }
 hex.workspace = true
 libloading.workspace = true
 serde = { workspace = true, optional = true }

@@ -4,6 +4,10 @@
 //! their primary contexts until synchronized eviction or shutdown. It creates neither streams nor outer buffers.
 //! [`RocmDeviceReader`] copies device bytes to the host through a borrowed stream, for host callbacks that receive
 //! device pointers. Native execution is available only on 64-bit Linux and has not yet been qualified on AMD hardware.
+//!
+//! By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds the XLA integration in the
+//! `xla` module, which embeds HSACO artifacts in XLA programs and provides their session runtime. The `rocm-10`
+//! feature includes `xla` and selects the ROCm PJRT plugin.
 
 use std::sync::Mutex;
 
@@ -36,6 +40,8 @@ mod drivers;
 mod ffi;
 mod launchers;
 mod launches;
+#[cfg(feature = "xla")]
+pub mod xla;
 
 pub use artifacts::{RocmKernelArtifact, RocmKernelLaunchDimensions};
 pub use drivers::RocmDeviceReader;

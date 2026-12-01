@@ -10,8 +10,20 @@ repository.workspace = true
 categories.workspace = true
 license.workspace = true
 
+[features]
+default = []
+xla = ["dep:hex", "dep:ryft-core", "dep:ryft-kernels", "dep:ryft-pjrt", "dep:ryft-xla", "dep:serde", "dep:serde_json"]
+rocm-10 = ["xla", "ryft-xla/rocm-10"]
+
 [dependencies]
+ryft-core = { workspace = true, optional = true }
+ryft-kernels = { workspace = true, optional = true }
+ryft-pjrt = { workspace = true, optional = true }
+ryft-xla = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
 libloading.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 thiserror.workspace = true
 

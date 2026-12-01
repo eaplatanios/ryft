@@ -1,10 +1,12 @@
 //! Producer-neutral CUDA cubin/PTX artifact loading and kernel launch support.
 //!
-//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. It does not
-//! depend on PJRT or XLA. Default features require neither a CUDA toolkit nor compiler dependencies. Enable `cutile`
-//! for cuTile artifact validation and `cutile-compiler` for optional ahead-of-time compilation through the pinned
-//! Python tool. Those APIs live in the optional cuTile module under [`kernels`]; the shared launcher remains
-//! producer-independent.
+//! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
+//! does not depend on PJRT or XLA. Default features require neither a CUDA toolkit nor compiler dependencies. Enable
+//! `cutile` for cuTile artifact validation and `cutile-compiler` for optional ahead-of-time compilation through the
+//! pinned Python tool. Those APIs live in the optional cuTile module under [`kernels`]; the shared launcher remains
+//! producer-independent. The optional `xla` feature adds the XLA integration in the `xla` module, which embeds CUDA
+//! artifacts in XLA programs, provides their session runtime, and adapts PJRT clients and XLA FFI resources to the
+//! launcher. The `cuda-12` and `cuda-13` features include `xla` and select the corresponding PJRT plugin.
 //!
 //! # Type and Ownership Model
 //!
@@ -22,6 +24,9 @@
 //!   external CUDA contexts, streams, or device allocations.
 //! - Internally, `CudaDriverApi` separates cache/lifecycle policy from CUDA calls so tests can use a deterministic
 //!   mock. `CudaDriver` adapts the raw, version-aware Foreign Function Interface (FFI) table.
+//! - [`CudaDeviceReader`] copies device bytes to the host through a borrowed [`CudaStream`] and waits for the copies,
+//!   for host callbacks of an external runtime that receive [`CudaDevicePointer`] values. It is independent of the
+//!   launcher and owns only its loaded driver API.
 //!
 //! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` or `nvcuda.dll`), not
 //! toolkit-versioned driver libraries. Each launcher retains its required CUDA version and rejects an older driver.
@@ -89,11 +94,14 @@ pub mod kernels;
 mod launchers;
 mod launches;
 mod versions;
+#[cfg(feature = "xla")]
+pub mod xla;
 
 pub use artifacts::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     CudaScalarType,
 };
+pub use drivers::CudaDeviceReader;
 pub use errors::Error;
 pub use launchers::{CudaKernelCacheLimits, CudaKernelCacheStatistics, CudaKernelLauncher};
 pub use launches::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream};
@@ -181,6 +189,14 @@ pub(crate) mod ffi {
     /// Signature of `cuStreamIsCapturing` at the selected CUDA ABI version.
     pub type CuStreamIsCapturing = unsafe extern "C" fn(stream: *mut c_void, status: *mut i32) -> i32;
 
+    /// Signature of `cuStreamSynchronize` at the selected CUDA ABI version.
+    pub type CuStreamSynchronize = unsafe extern "C" fn(stream: *mut c_void) -> i32;
+
+    /// Signature of `cuMemcpyDtoHAsync` at the selected CUDA ABI version, at which a device address is 64 bits wide
+    /// (i.e., the exported symbol is `cuMemcpyDtoHAsync_v2`).
+    pub type CuMemcpyDtoHAsync =
+        unsafe extern "C" fn(destination: *mut c_void, source: u64, byte_count: usize, stream: *mut c_void) -> i32;
+
     /// Signature of `cuFuncGetAttribute` at the selected CUDA ABI version.
     pub type CuFuncGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, function: *mut c_void) -> i32;
 
@@ -244,6 +260,10 @@ pub(crate) mod ffi {
         pub stream_get_context: CuStreamGetCtx,
         /// Inspects stream capture without changing its state.
         pub stream_is_capturing: CuStreamIsCapturing,
+        /// Waits for all work that was enqueued on a stream.
+        pub stream_synchronize: CuStreamSynchronize,
+        /// Enqueues a device-to-host copy on a stream.
+        pub memory_copy_to_host_async: CuMemcpyDtoHAsync,
         /// Queries a loaded function's resource requirements.
         pub function_get_attribute: CuFuncGetAttribute,
         /// Configures a loaded function's resource allowance.
@@ -299,6 +319,8 @@ pub(crate) mod ffi {
                 context_synchronize: unsafe { bootstrap.resolve("cuCtxSynchronize")? },
                 stream_get_context: unsafe { bootstrap.resolve("cuStreamGetCtx")? },
                 stream_is_capturing: unsafe { bootstrap.resolve("cuStreamIsCapturing")? },
+                stream_synchronize: unsafe { bootstrap.resolve("cuStreamSynchronize")? },
+                memory_copy_to_host_async: unsafe { bootstrap.resolve("cuMemcpyDtoHAsync")? },
                 function_get_attribute: unsafe { bootstrap.resolve("cuFuncGetAttribute")? },
                 function_set_attribute: unsafe { bootstrap.resolve("cuFuncSetAttribute")? },
                 module_load_data_ex: unsafe { bootstrap.resolve("cuModuleLoadDataEx")? },

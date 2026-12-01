@@ -30,16 +30,13 @@ pre-release-replacements = [
 [dependencies]
 ryft-core.workspace = true
 ryft-kernels.workspace = true
-ryft-cuda.workspace = true
 ryft-macros.workspace = true
 ryft-mlir.workspace = true
-ryft-mosaic = { workspace = true, optional = true }
 ryft-pjrt.workspace = true
-ryft-triton = { workspace = true, optional = true }
-ryft-rocm = { workspace = true, optional = true }
 ryft-xla-sys.workspace = true
 half.workspace = true
 hex.workspace = true
+libloading.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -59,16 +56,11 @@ differential-testing = []
 performance-benchmarking = []
 cuda-12 = ["ryft-pjrt/cuda-12"]
 cuda-13 = ["ryft-pjrt/cuda-13"]
-cutile = ["ryft-cuda/cutile"]
-cutile-compiler = ["cutile", "ryft-cuda/cutile-compiler"]
-rocm = ["dep:ryft-rocm"]
-rocm-10 = ["ryft-pjrt/rocm-10", "rocm"]
+rocm-10 = ["ryft-pjrt/rocm-10"]
 tpu = ["ryft-pjrt/tpu"]
 neuron = ["ryft-pjrt/neuron"]
 metal = ["ryft-pjrt/metal"]
 mps = ["ryft-pjrt/mps"]
-mosaic-gpu = ["dep:ryft-mosaic"]
-triton = ["dep:ryft-triton", "rocm"]
 
 [[bin]]
 name = "program_statistics"

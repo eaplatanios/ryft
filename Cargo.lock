@@ -1899,6 +1899,8 @@ dependencies = [
  "pretty_assertions",
  "ryft-core",
  "ryft-kernels",
+ "ryft-pjrt",
+ "ryft-xla",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2020,6 +2022,8 @@ dependencies = [
  "ryft-core",
  "ryft-kernels",
  "ryft-mlir",
+ "ryft-pjrt",
+ "ryft-xla",
  "ryft-xla-sys",
  "sha2 0.11.0",
  "thiserror 2.0.18",
@@ -2047,7 +2051,6 @@ dependencies = [
  "paste",
  "pretty_assertions",
  "prost",
- "ryft-cuda",
  "ryft-xla-sys",
  "thiserror 2.0.18",
 ]
@@ -2056,8 +2059,15 @@ dependencies = [
 name = "ryft-rocm"
 version = "0.0.1"
 dependencies = [
+ "hex",
  "libloading 0.9.0",
  "pretty_assertions",
+ "ryft-core",
+ "ryft-kernels",
+ "ryft-pjrt",
+ "ryft-xla",
+ "serde",
+ "serde_json",
  "sha2 0.11.0",
  "thiserror 2.0.18",
 ]
@@ -2066,17 +2076,21 @@ dependencies = [
 name = "ryft-triton"
 version = "0.0.1"
 dependencies = [
+ "hex",
  "indoc",
  "pretty_assertions",
  "ryft-core",
  "ryft-cuda",
  "ryft-kernels",
  "ryft-mlir",
+ "ryft-pjrt",
  "ryft-rocm",
+ "ryft-xla",
  "ryft-xla-sys",
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 
@@ -2087,18 +2101,15 @@ dependencies = [
  "half",
  "hex",
  "indoc",
+ "libloading 0.9.0",
  "num-complex",
  "pretty_assertions",
  "prost",
  "ryft-core",
- "ryft-cuda",
  "ryft-kernels",
  "ryft-macros",
  "ryft-mlir",
- "ryft-mosaic",
  "ryft-pjrt",
- "ryft-rocm",
- "ryft-triton",
  "ryft-xla-sys",
  "serde",
  "serde_json",

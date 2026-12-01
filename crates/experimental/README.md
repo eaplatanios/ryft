@@ -4,9 +4,9 @@ This unpublished crate contains test-only integration seam probes. It does not e
 
 The cuTile CUDA probe exports a cubin and a JSON metadata record with `tools/cutile/export_vector_add.py`. The test
 consumes both `RYFT_CUTILE_CUBIN` and `RYFT_CUTILE_METADATA`, validates the artifact checksum, ELF architecture, and
-launch contract, launches it through `ryft-cuda` using the production `ryft-pjrt` XLA FFI adapter, and re-executes it
-after serializing and reloading the enclosing executable. It runs when `RYFT_PJRT_RUN_CUTILE_SEAM_PROBE=1` and the
-`cuda-13` feature are set.
+launch contract, launches it through `ryft-cuda` using its production XLA FFI adapter in `ryft_cuda::xla`, and
+re-executes it after serializing and reloading the enclosing executable. It runs when
+`RYFT_PJRT_RUN_CUTILE_SEAM_PROBE=1` and the `cuda-13` feature are set.
 
 The Mosaic GPU probes (`src/jax/mosaic_gpu.rs`) build a vector-add and a tiled-matmul kernel through typed `ryft-mlir`
 constructors following the pinned JAX host ABI, serialize them with the `mosaic_gpu-serde` pass, and embed the

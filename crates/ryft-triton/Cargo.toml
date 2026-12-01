@@ -14,8 +14,11 @@ ryft-core.workspace = true
 ryft-kernels.workspace = true
 ryft-cuda.workspace = true
 ryft-mlir.workspace = true
+ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm.workspace = true
+ryft-xla = { workspace = true, optional = true }
 ryft-xla-sys = { workspace = true, features = ["triton"] }
+hex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -24,3 +27,9 @@ thiserror.workspace = true
 [dev-dependencies]
 indoc.workspace = true
 pretty_assertions.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+xla = ["dep:hex", "dep:ryft-pjrt", "dep:ryft-xla", "ryft-cuda/xla", "ryft-rocm/xla"]
+cuda-13 = ["xla", "ryft-cuda/cuda-13"]

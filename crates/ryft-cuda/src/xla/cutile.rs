@@ -5,19 +5,19 @@
 //! CUDA embedding. Neither loading an executable nor executing it requires the Python compiler.
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_cuda::kernels::cutile::{
-    Argument, COMPILER_SCHEMA_VERSION, CUDA_TILE_VERSION, CompiledKernel, TILEIRAS_VERSION, Target,
-};
 use ryft_kernels::VerifiedKernel;
+use ryft_xla::{KernelEmbeddingError, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::cuda::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
-use crate::kernels::staging::{KernelExecutionFacts, KernelTarget};
-use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding};
+use crate::kernels::cutile::{
+    Argument, COMPILER_SCHEMA_VERSION, CUDA_TILE_VERSION, CompiledKernel, TILEIRAS_VERSION, Target,
+};
+use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
 
 // TODO(eaplatanios): Review this module.
 
-/// Embeds a validated cuTile artifact using the existing CUDA launcher owned by the session.
+/// Embeds a validated cuTile artifact using the existing CUDA launcher owned by the session, which requires the CUDA
+/// kernel runtime of [`runtime_provider`](crate::xla::runtime_provider).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CuTileEmbedding;
 
@@ -103,27 +103,15 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     #[cfg(feature = "cutile-compiler")]
-    use ryft_core::{DataType, Device, DeviceMesh, LogicalMesh};
-    #[cfg(feature = "cutile-compiler")]
-    use ryft_cuda::kernels::cutile::{Compiler, Error, NVCC_VERSION, NVVM_VERSION, Options};
-    #[cfg(feature = "cutile-compiler")]
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    #[cfg(feature = "cutile-compiler")]
+    use ryft_xla::KernelCompilerBinding;
+    use ryft_xla::KernelDeviceFacts;
     #[cfg(feature = "cutile-compiler")]
     use serde::Serialize;
 
     #[cfg(feature = "cutile-compiler")]
-    use crate::FromPjrt;
-    #[cfg(feature = "cutile-compiler")]
-    use crate::Session;
-    #[cfg(feature = "cutile-compiler")]
-    use crate::kernels::aot::tests::{executable_bundle, refresh_checksum};
-    #[cfg(feature = "cutile-compiler")]
-    use crate::kernels::aot::{KernelAotBundle, KernelAotError};
-    #[cfg(feature = "cutile-compiler")]
-    use crate::kernels::staging::KernelCompilerBinding;
-    use crate::kernels::staging::KernelDeviceFacts;
-    #[cfg(feature = "cutile-compiler")]
-    use crate::tests::execution_client;
+    use crate::kernels::cutile::{Compiler, Error, NVCC_VERSION, NVVM_VERSION, Options};
 
     use super::*;
 
@@ -156,9 +144,12 @@ mod tests {
         );
     }
 
+    // The loader of `ryft_xla::KernelAotBundle` rejects a bundle whose recorded binding configuration differs from
+    // that of the binding it loads with, which `ryft-xla` covers. This test covers the cuTile part, which is that a
+    // binding of the current compiler differs from one of an earlier lowering of the same exporter.
     #[cfg(feature = "cutile-compiler")]
     #[test]
-    fn test_kernel_aot_bundle_load_cu_tile_historical_lowering() {
+    fn test_kernel_compiler_binding_configuration_cu_tile_historical_lowering() {
         /// Configuration record of earlier revisions, in their field order, which identifies the bundled exporter
         /// but not the Rust lowering that generated the cuTile source.
         #[derive(Serialize)]
@@ -218,13 +209,6 @@ mod tests {
             }
         }
 
-        let client = execution_client();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let target = Target::new(12, 1).unwrap();
         let python = PathBuf::from("/explicit/python");
         let compiler = Compiler::new(python.clone());
@@ -253,6 +237,9 @@ mod tests {
         let mut expected = historical[..historical.len() - 1].to_vec();
         expected.extend_from_slice(format!(",\"lowering_sha256\":{lowering}}}").as_bytes());
         assert_eq!(current, expected);
+
+        // A binding of the historical producer therefore has another configuration than one of the current compiler,
+        // so a bundle of the historical producer does not load with the current binding.
         let historical = KernelCompilerBinding::new(
             RecordedProducer(historical),
             target.clone(),
@@ -271,30 +258,7 @@ mod tests {
             1,
         )
         .unwrap();
-
-        // A bundle of the historical producer is well formed and loads with the historical binding.
-        let bundle = executable_bundle(&session, &mesh, DataType::I32, false, &historical);
-        let mut bytes = bundle.to_bytes().unwrap();
-        KernelAotBundle::from_bytes(&bytes, 1).unwrap().load(&session, &historical, &mesh).unwrap();
-
-        // The current binding rejects that bundle before it deserializes the executable, which is replaced here by
-        // bytes that no executable decoder accepts. The executable is the last section of the envelope.
-        let length = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
-        bytes.truncate(bytes.len() - length);
-        bytes.extend_from_slice(b"transport-only executable bytes");
-        bytes[24..32].copy_from_slice(&(b"transport-only executable bytes".len() as u64).to_le_bytes());
-        refresh_checksum(&mut bytes);
-        assert!(matches!(
-            KernelAotBundle::from_bytes(&bytes, 1).unwrap().load(&session, &fresh, &mesh),
-            Err(KernelAotError::Invalid { message }) if message == "compiler binding configuration mismatch",
-        ));
-
-        // A bundle of the current producer loads with the current binding.
-        let bundle = executable_bundle(&session, &mesh, DataType::I32, false, &fresh);
-        KernelAotBundle::from_bytes(&bundle.to_bytes().unwrap(), 1)
-            .unwrap()
-            .load(&session, &fresh, &mesh)
-            .unwrap();
+        assert_ne!(historical.configuration(), fresh.configuration());
     }
 
     #[test]

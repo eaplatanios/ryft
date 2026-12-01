@@ -1,32 +1,57 @@
-//! CUDA array and scalar ABI embedding and validated payload reconstruction.
+//! XLA integration of CUDA artifacts, including their custom call embedding, payload reconstruction, and runtime.
+//!
+//! [`CudaKernelEmbedding`] embeds a ready [`CudaKernelArtifact`] into an XLA custom call whose versioned payload
+//! records the artifact together with its array and scalar Application Binary Interface (ABI), and
+//! [`CudaKernelEmbedding::from_custom_call`] reconstructs and validates that payload before any native loading.
+//! Embedding and payload validation are available on hosts without CUDA. The optional `cutile` feature adds
+//! [`CuTileEmbedding`], which delegates artifact persistence and launch to the same embedding.
+//!
+//! Calls with the [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require the CUDA kernel runtime, which loads the system
+//! CUDA driver, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
+//! stream. Sessions do not install it by default. Add [`runtime_provider`] to the session's runtime extensions:
+//!
+//! ```ignore
+//! use ryft_xla::{RuntimeExtensions, Session};
+//!
+//! let extensions = RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider())?;
+//! let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+//! ```
+//!
+//! The lower-level [`ClientExtension`], [`FfiBufferExtension`], and [`FfiExecutionContextExtension`] adapt PJRT clients
+//! and XLA FFI resources to this crate's [`CudaKernelLauncher`] for handlers that launch artifacts themselves.
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use std::sync::Arc;
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use ryft_core::DeviceMesh;
-use ryft_core::{CustomCallAttribute, CustomCallOperation, DataType, EffectClass, Memory, Operation, Typed};
-use ryft_cuda::{
-    CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
-    CudaScalarType,
+use ryft_core::{
+    CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory, Operation, Typed,
 };
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use ryft_cuda::{CudaKernelArgument, CudaKernelLauncher, CudaScalarValue};
 use ryft_kernels::{KernelParameterAccess, VerifiedKernel};
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use ryft_pjrt::Client;
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 use ryft_pjrt::extensions::ffi::{
     FfiAttribute, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
     FfiOutput, FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
+use ryft_xla::kernels::dense_memory_layouts;
+use ryft_xla::kernels::distributed::validate_kernel_participants;
+use ryft_xla::{
+    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelEmbeddingError, KernelOutputEmbedding,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding, dense_memory_layouts};
-use crate::{CustomCallOperationExtension, Error, RuntimeRequirement, ToPjrt, Type};
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use crate::{ExecutionResources, RuntimeExtension, RuntimeProvider};
+use crate::{
+    CudaArtifactFormat, CudaKernelAbi, CudaKernelArgument, CudaKernelArtifact, CudaKernelLaunchDimensions,
+    CudaKernelLauncher, CudaKernelParameterType, CudaScalarType, CudaScalarValue, Error,
+};
+
+#[cfg(feature = "cutile")]
+mod cutile;
+mod pjrt;
+
+#[cfg(feature = "cutile")]
+pub use cutile::CuTileEmbedding;
+pub use pjrt::{ClientExtension, FfiBufferExtension, FfiExecutionContextExtension};
 
 // TODO(eaplatanios): Review this module.
 
@@ -34,15 +59,20 @@ use crate::{ExecutionResources, RuntimeExtension, RuntimeProvider};
 pub const CUDA_KERNEL_CUSTOM_CALL_TARGET: &str = "ryft.kernel.cuda";
 
 /// Name of the native type through which the built-in CUDA artifact handler recovers its session runtime.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 const CUDA_RUNTIME_TYPE_NAME: &str = "ryft.kernel.cuda.runtime";
 
 /// Explicit native type ID registered under [`CUDA_RUNTIME_TYPE_NAME`] and used to look up the session runtime.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 const CUDA_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(CUDA_RUNTIME_TYPE_NAME);
 
-impl From<ryft_cuda::Error> for Error {
-    fn from(error: ryft_cuda::Error) -> Self {
+// CUDA errors are platform errors of kernel embedding, which retain the concrete error.
+impl From<Error> for KernelEmbeddingError {
+    fn from(error: Error) -> Self {
+        Self::Platform(Box::new(error))
+    }
+}
+
+impl From<Error> for XlaError {
+    fn from(error: Error) -> Self {
         Self::custom(error)
     }
 }
@@ -86,11 +116,11 @@ impl CudaKernelParameterBinding {
 /// operands, writable arrays use results, and read-write arrays retain their canonical alias between an operand and a
 /// result. Static scalars expand a compiler-owned ABI without adding logical array parameters or a second launch path.
 ///
-/// Embedding and payload validation are available on CPU hosts. Select [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] and enable
-/// `cuda-12` or `cuda-13` to use the built-in native handler. The session initializes its launcher during compilation
-/// or reload, supplies execution context user data at submission, and retains fences over whole executions through
-/// session cleanup. Other target names select explicitly registered handlers with the same payload contract.
-/// Artifact construction and embedding alone do not establish the safety of executable code.
+/// Embedding and payload validation are available on CPU hosts. Select [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] and add
+/// [`runtime_provider`] to the session's runtime extensions to use the built-in native handler. The session initializes
+/// its launcher during compilation or reload, supplies execution context user data at submission, and retains fences
+/// over whole executions through session cleanup. Other target names select explicitly registered handlers with the
+/// same payload contract. Artifact construction and embedding alone do not establish the safety of executable code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CudaKernelEmbedding {
     /// Registered XLA FFI target that decodes this envelope.
@@ -378,9 +408,16 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<CudaKernelArtifact
     }
 }
 
-/// Returns the built-in CUDA provider without loading a driver or a PJRT plugin.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-pub(super) fn runtime_provider() -> Arc<dyn RuntimeProvider> {
+/// Returns the [`RuntimeProvider`] of the CUDA kernel runtime (i.e., `ryft.kernel.cuda`), which calls with the
+/// [`CUDA_KERNEL_CUSTOM_CALL_TARGET`] target require. Creating it loads neither a driver nor a PJRT plugin.
+///
+/// Sessions do not install this provider by default. Add it to their runtime extensions with
+/// [`RuntimeExtensions::with_provider`](ryft_xla::RuntimeExtensions::with_provider), starting from
+/// [`RuntimeExtensions::new`](ryft_xla::RuntimeExtensions::new) to keep the built-in providers, and pass those to
+/// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the
+/// runtime only when a program requires it, at which point the provider rejects a client whose platform is not CUDA,
+/// loads the system CUDA driver, and registers the shared native handler with the PJRT plugin.
+pub fn runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(CudaRuntimeProvider)
 }
 
@@ -444,7 +481,6 @@ struct CudaEnvelope {
 
 impl CudaEnvelope {
     /// Checks physical FFI counts and trailing assertion tokens before accessing the execution context.
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     fn validate_frame(&self, frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         if frame.input_count() != self.input_count || frame.output_count() != self.output_count {
             return Err(FfiError::invalid_argument("cuda frame buffer counts differ from the declared signature"));
@@ -510,7 +546,6 @@ impl CudaEnvelope {
 /// Launcher owned by the session and borrowed by native execution contexts. The session waits on its existing
 /// execution fences before dropping this object, so cached modules are released while the externally borrowed PJRT
 /// client is alive.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 struct CudaKernelRuntime {
     /// PJRT client against which this runtime validates invocation meshes.
     client: &'static Client<'static>,
@@ -519,10 +554,9 @@ struct CudaKernelRuntime {
     launcher: CudaKernelLauncher,
 }
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 impl CudaKernelRuntime {
     /// Loads the driver and idempotently registers the shared handler for this CUDA plugin.
-    fn new(client: &'static Client<'static>) -> Result<Self, Error> {
+    fn new(client: &'static Client<'static>) -> Result<Self, XlaError> {
         let launcher = client.cuda_kernel_launcher()?;
         client.register_ffi_type(CUDA_RUNTIME_TYPE_NAME, CUDA_RUNTIME_TYPE_ID, FfiTypeInformation::new(None))?;
         client.register_ffi_handler(
@@ -535,25 +569,23 @@ impl CudaKernelRuntime {
     }
 }
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 impl RuntimeExtension for CudaKernelRuntime {
-    fn validate(&self, mesh: &DeviceMesh) -> Result<(), Error> {
-        crate::kernels::distributed::validate_kernel_participants(self.client, mesh)?;
+    fn validate(&self, mesh: &DeviceMesh) -> Result<(), XlaError> {
+        validate_kernel_participants(self.client, mesh)?;
         Ok(())
     }
 
-    fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), Error> {
-        // The session owns this stable instance and retains its invocation lease until the whole launch completes.
+    fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
+        // SAFETY: The session owns this stable instance and retains its invocation lease until the whole launch
+        // completes, and the handler reads the data only as a `CudaKernelRuntime` under `CUDA_RUNTIME_TYPE_ID`.
         let data = (self as *const Self).cast_mut().cast();
         unsafe { resources.add_ffi_user_data(FfiUserData::new(CUDA_RUNTIME_TYPE_ID, data)) }
     }
 }
 
 /// Lazily initializes CUDA launch support for a selected PJRT client.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 struct CudaRuntimeProvider;
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 impl RuntimeProvider for CudaRuntimeProvider {
     fn identifier(&self) -> &str {
         CUDA_KERNEL_CUSTOM_CALL_TARGET
@@ -563,10 +595,10 @@ impl RuntimeProvider for CudaRuntimeProvider {
         &self,
         client: &'static Client<'static>,
         requirement: &RuntimeRequirement,
-    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+    ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
         if !client.platform_name()?.eq_ignore_ascii_case("cuda") {
-            return Err(Error::custom(KernelEmbeddingError::Invalid {
+            return Err(XlaError::custom(KernelEmbeddingError::Invalid {
                 message: "cuda artifact calls require a cuda platform".to_owned(),
             }));
         }
@@ -575,7 +607,6 @@ impl RuntimeProvider for CudaRuntimeProvider {
 }
 
 /// Decodes one ready artifact and submits it on the invocation's current CUDA stream.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 fn launch_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     let mut payload = None;
     let mut digest = None;
@@ -604,7 +635,7 @@ fn launch_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     if data.is_null() {
         return Err(FfiError::invalid_argument("missing session cuda runtime"));
     }
-    // The only producer is this runtime's preparation hook. The session retains its stable allocation through
+    // SAFETY: The only producer is this runtime's preparation hook. The session retains its stable allocation through
     // every execution of the whole program, including calls whose output handles were dropped.
     let runtime = unsafe { &*data.cast::<CudaKernelRuntime>() };
     let mut buffers = Vec::with_capacity(envelope.argument_bindings.len());
@@ -634,8 +665,9 @@ fn launch_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         }
         buffers.push(buffer);
     }
-    // Each buffer pointer stays valid for the duration of this handler call, because XLA owns the operand and result
-    // buffers of the invocation until the handler returns and the launch below is enqueued on the invocation stream.
+    // SAFETY: Each buffer pointer stays valid for the duration of this handler call, because XLA owns the operand and
+    // result buffers of the invocation until the handler returns and the launch below is enqueued on the invocation
+    // stream.
     let arguments = envelope
         .parameters
         .iter()
@@ -645,7 +677,7 @@ fn launch_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
-    // XLA owns buffer readiness, functional aliasing, and the invocation stream. The CUDA owner checks context,
+    // SAFETY: XLA owns buffer readiness, functional aliasing, and the invocation stream. The CUDA owner checks context,
     // device, graph capture, and canonical launch limits, and session completion retains modules through all queued
     // work.
     let launch =
@@ -654,8 +686,8 @@ fn launch_cuda_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 }
 
 /// Typed XLA FFI entry point for the shared CUDA artifact launcher.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 unsafe extern "C" fn cuda_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+    // SAFETY: XLA passes a valid call frame that outlives this invocation.
     let frame = match unsafe { FfiCallFrame::from_c_api(frame) } {
         Ok(frame) => frame,
         Err(_) => return std::ptr::null_mut(),
@@ -666,6 +698,7 @@ unsafe extern "C" fn cuda_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
     match launch_cuda_kernel(&frame) {
         Ok(()) => std::ptr::null_mut(),
         Err(error) => match frame.api() {
+            // SAFETY: The API belongs to the invocation, which takes ownership of the returned error.
             Ok(api) => unsafe { error.to_c_api(api) },
             Err(_) => std::ptr::null_mut(),
         },
@@ -674,26 +707,58 @@ unsafe extern "C" fn cuda_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cuda-13")]
+    use std::convert::Infallible;
+    #[cfg(feature = "cuda-13")]
+    use std::sync::Arc;
+
     use indoc::formatdoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayIrOperation, ArrayType, Context, DataType, DimensionBounds, DimensionFromScalarOperation,
         DimensionVariable, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite,
     };
-    use ryft_kernels::{KernelCallOperation, KernelDefinition, KernelParameter, VerifiedKernel};
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    use ryft_kernels::{
+        Grid, KernelCallOperation, KernelDefinition, KernelParameter, VerifiedKernel, whole_array_parameter,
+    };
     use ryft_pjrt::extensions::ffi::{
         XLA_FFI_ArgType_BUFFER, XLA_FFI_Buffer, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_RetType_BUFFER,
     };
+    use ryft_xla::{
+        CompiledKernel, Constant, Operation as XlaOperation, Platform, ProgramLoweringExtension,
+        ProgramLoweringOptions, RuntimeError, RuntimeExtensions,
+    };
 
-    use crate::kernels::CompiledKernel;
-    use crate::kernels::tests::definition;
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
-    use crate::{Constant, Operation};
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    use crate::{Platform, RuntimeError};
+    #[cfg(feature = "cuda-13")]
+    use ryft_core::{
+        Add, CompilationCacheDomain, CompilationTracer, Device, LogicalMesh, MeshAxis, MeshAxisType, OneLike,
+        ProjectedValue, StagedFunction,
+    };
+    #[cfg(feature = "cuda-13")]
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    #[cfg(feature = "cuda-13")]
+    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+    #[cfg(feature = "cuda-13")]
+    use ryft_xla::{
+        Array, FromPjrt, KernelCompilerBinding, KernelExecutionFacts, KernelTarget, Options, Session, Value,
+        stage_kernel,
+    };
 
     use super::*;
+
+    /// A scalar identity with a functional read-write alias and no external reference slot.
+    fn definition() -> KernelDefinition {
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite).unwrap()],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap()
+    }
 
     /// Ready artifact fixture constructed solely from the platform runtime's public types.
     fn artifact(parameters: Vec<CudaKernelParameterType>) -> CudaKernelArtifact {
@@ -739,12 +804,25 @@ mod tests {
     }
 
     #[test]
-    fn test_error_from_cuda_error() {
-        let error = Error::from(ryft_cuda::Error::integration("missing CUDA context"));
+    fn test_kernel_embedding_error_from_error() {
+        let error = KernelEmbeddingError::from(Error::integration("missing CUDA context"));
         assert_eq!(error.to_string(), "missing CUDA context");
         assert!(matches!(
-            error.downcast_custom::<ryft_cuda::Error>(),
-            Some(ryft_cuda::Error::Integration { message, .. }) if message == "missing CUDA context",
+            error,
+            KernelEmbeddingError::Platform(error) if matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Integration { message, .. }) if message == "missing CUDA context",
+            ),
+        ));
+    }
+
+    #[test]
+    fn test_xla_error_from_error() {
+        let error = XlaError::from(Error::integration("missing CUDA context"));
+        assert_eq!(error.to_string(), "missing CUDA context");
+        assert!(matches!(
+            error.downcast_custom::<Error>(),
+            Some(Error::Integration { message, .. }) if message == "missing CUDA context",
         ));
     }
 
@@ -938,7 +1016,7 @@ mod tests {
         // The layout contract applies to caller-registered CUDA targets as well as the built-in target.
         let (payload, digest) = printed_payload(&operation);
         let scalar = ArrayType::scalar(DataType::I32);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = ProgramBuilder::<Constant, XlaOperation>::new();
         let input = builder.add_input(scalar.clone().into());
         let output = builder.add_instruction(operation, vec![], vec![input], None).unwrap()[0];
         let program = builder
@@ -1035,7 +1113,7 @@ mod tests {
         let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
         let configuration = "31cb32dbd5d2f6a4a82541f4443af30574ac09c9ef92c26deb583159d519412c";
         let scalar = ArrayType::scalar(DataType::I32);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let mut builder = ProgramBuilder::<Constant, XlaOperation>::new();
         let input = builder.add_input(scalar.clone().into());
         let output = builder.add_instruction(compiled.custom_call().clone(), vec![], vec![input], None).unwrap()[0];
         let program = builder
@@ -1098,7 +1176,226 @@ mod tests {
             if message == "cuda artifact ABI does not match the declared parameter mapping"));
     }
 
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
+    #[test]
+    fn test_runtime_provider() {
+        let provider = runtime_provider();
+        assert_eq!(provider.identifier(), CUDA_KERNEL_CUSTOM_CALL_TARGET);
+        let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
+        assert!(extensions.identifiers().any(|identifier| identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET));
+    }
+
+    #[test]
+    fn test_runtime_provider_initialize() {
+        let client = Platform::Cpu.client(None).unwrap();
+        let provider = runtime_provider();
+        let error = provider
+            .initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error.downcast_custom::<KernelEmbeddingError>(), Some(KernelEmbeddingError::Invalid { message })
+            if message == "cuda artifact calls require a cuda platform")
+        );
+        let requirement = RuntimeRequirement::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
+        assert!(matches!(provider.initialize(client, &requirement),
+            Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
+                if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET));
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_runtime_provider_cuda_kernel_execution_and_persistence() {
+        /// Hand-authored artifact fixture admitted only for the exact verified scalar increment body.
+        struct IncrementCompiler {
+            artifact: CudaKernelArtifact,
+            semantic: String,
+        }
+
+        /// PTX fixture target requiring the actual CUDA platform, FFI ABI, and supported device architecture.
+        struct IncrementTarget;
+
+        impl KernelTarget for IncrementTarget {
+            fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+                let supported_devices = !facts.devices().is_empty()
+                    && facts.devices().iter().all(|device| match device.attributes().get("compute_capability") {
+                        Some(ryft_pjrt::Value::String(capability)) => capability
+                            .split('.')
+                            .next()
+                            .and_then(|major| major.parse::<usize>().ok())
+                            .is_some_and(|major| major >= 8),
+                        _ => false,
+                    });
+                if !facts.platform_name().eq_ignore_ascii_case("cuda")
+                    || !facts.has_ffi_extension()
+                    || facts.pjrt_version().major != ryft_pjrt::VERSION.major
+                    || facts.pjrt_version().minor < ryft_pjrt::VERSION.minor
+                    || !supported_devices
+                {
+                    return Err(KernelEmbeddingError::Invalid {
+                        message:
+                            "increment fixture requires CUDA compute capability 8.0 or newer and compatible PJRT FFI"
+                                .to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        impl KernelCompiler for IncrementCompiler {
+            type Target = IncrementTarget;
+            type Options = ();
+            type Output = CudaKernelArtifact;
+            type Error = Infallible;
+
+            fn admit(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                target: &IncrementTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<(), KernelCompilationError<Infallible>> {
+                let _ = (target, options, schedule);
+                if kernel.definition().semantic_key().unwrap() != self.semantic {
+                    return Err(KernelCompilationError::Incompatible {
+                        message: "increment fixture body changed".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+
+            fn configuration_key(
+                &self,
+                target: &IncrementTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+                let _ = (target, options, schedule);
+                let mut key = b"increment-fixture-v1;compute_80;pointer-abi-v1;grid1;block1;shared0".to_vec();
+                key.extend_from_slice(self.artifact.bytes());
+                Ok(key)
+            }
+
+            fn compile(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                target: &IncrementTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<CudaKernelArtifact, KernelCompilationError<Infallible>> {
+                let _ = (kernel, target, options, schedule);
+                Ok(self.artifact.clone())
+            }
+        }
+
+        let client = Platform::Cuda
+            .client(Some(ClientOptions::GPU(GpuClientOptions {
+                platform: Some(GpuPlatform::CUDA),
+                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })))
+            .unwrap();
+        let devices = client
+            .addressable_devices()
+            .unwrap()
+            .into_iter()
+            .map(|device| Device::from_pjrt(device).unwrap())
+            .collect::<Vec<_>>();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
+            devices[..1].to_vec(),
+        )
+        .unwrap();
+
+        // Sessions execute the embedded calls only when their runtime extensions include the CUDA kernel runtime.
+        let session = || {
+            let extensions = RuntimeExtensions::new().with_provider(runtime_provider()).unwrap();
+            Session::builder().client(client).runtime_extensions(extensions).build().unwrap()
+        };
+        let producer = session();
+        let definition: KernelDefinition =
+            KernelDefinition::trace(definition().operation().clone(), |(references, _)| {
+                let value = ProjectedValue::new(references[0].read()?, ArrayType::scalar(DataType::I32));
+                references[0].write(value.add(&value.one_like()?)?.value())?;
+                Ok(())
+            })
+            .unwrap();
+
+        // The observable scalar increment must execute through the handler. Keeping inputs live verifies that XLA
+        // preserves functional array semantics while supplying an initialized aliased writable result.
+        let artifact = CudaKernelArtifact::new(
+            CudaArtifactFormat::Ptx,
+            b".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry increment(.param .u64 data) {\n\
+              .reg .b64 pointer;\n.reg .b32 value;\nld.param.u64 pointer, [data];\nld.global.u32 value, [pointer];\n\
+              add.u32 value, value, 1;\nst.global.u32 [pointer], value;\nret;\n}\n"
+                .to_vec(),
+            "increment",
+            "compute_80",
+            CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap(),
+            CudaKernelAbi::new("ryft.kernel.pointer", 1, vec![CudaKernelParameterType::DevicePointer]).unwrap(),
+        )
+        .unwrap();
+        let compiler = KernelCompilerBinding::new(
+            IncrementCompiler { artifact, semantic: definition.semantic_key().unwrap() },
+            IncrementTarget,
+            (),
+            KernelSchedule::default(),
+            CudaKernelEmbedding::new(CUDA_KERNEL_CUSTOM_CALL_TARGET.to_owned(), vec![0]),
+            1,
+        )
+        .unwrap();
+        let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                Ok(stage_kernel(inputs[0].context(), &definition, &inputs)?)
+            },
+            vec![],
+            definition.operation().input_types(),
+            Options::new(mesh.clone()).with_kernel_compiler(compiler),
+        )
+        .unwrap();
+        let lowered = staged.lower(&producer).unwrap();
+        let invocation = lowered.lowered_program().invocation();
+        assert!(
+            invocation
+                .runtime_requirements()
+                .iter()
+                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
+        );
+        assert!(!invocation.boundary_mapping().has_effects());
+
+        let compiled = lowered.compile(&producer).unwrap();
+        let input =
+            Array::from_host_buffer(&producer, ArrayType::scalar(DataType::I32), None, None, 42i32.to_ne_bytes())
+                .unwrap();
+        let outputs = compiled.executable().execute(&producer, vec![Value::Array(input.clone())]).unwrap();
+        let bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let restored_session = session();
+        let restored = restored_session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
+        assert!(
+            restored
+                .invocation()
+                .runtime_requirements()
+                .iter()
+                .any(|requirement| requirement.identifier() == "ryft.kernel.cuda")
+        );
+        let restored = compiled.executable().with_compiled_program(Arc::new(restored));
+
+        let restored_outputs = restored.execute(&restored_session, vec![outputs[0].clone()]).unwrap();
+        for (value, expected) in [(&Value::Array(input.clone()), 42), (&outputs[0], 43), (&restored_outputs[0], 44)] {
+            let Value::Array(array) = value else { panic!("expected an array output") };
+            assert_eq!(array.copy_to_host().unwrap().elements::<i32>().unwrap(), vec![expected]);
+        }
+        drop(outputs);
+        drop(restored_outputs);
+
+        // Both sessions retain their native launchers until the final queued execution completes, even though
+        // neither this call's outputs nor the session's public handles are retained by the caller.
+        drop(compiled.executable().execute(&producer, vec![Value::Array(input.clone())]).unwrap());
+        drop(restored.execute(&restored_session, vec![Value::Array(input.clone())]).unwrap());
+        drop(input);
+        drop(restored_session);
+        drop(producer);
+    }
+
     #[test]
     fn test_cuda_envelope_validate_frame() {
         let definition = definition();
@@ -1161,24 +1458,5 @@ mod tests {
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "encountered null buffer pointer for XLA FFI input",
         ));
-    }
-
-    #[test]
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    fn test_cuda_runtime_provider_initialize() {
-        let client = Platform::Cpu.client(None).unwrap();
-        let provider = runtime_provider();
-        let error = provider
-            .initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET))
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error.downcast_custom::<KernelEmbeddingError>(), Some(KernelEmbeddingError::Invalid { message })
-            if message == "cuda artifact calls require a cuda platform")
-        );
-        let requirement = RuntimeRequirement::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
-        assert!(matches!(provider.initialize(client, &requirement),
-            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == CUDA_KERNEL_CUSTOM_CALL_TARGET));
     }
 }

@@ -128,7 +128,7 @@ impl KernelTuningRequest {
     /// Fingerprints a verified definition and finite schedules using side-effect-free configuration queries.
     /// Compiler admission is deliberately deferred to the runner's budgeted preparation, because it may invoke tools.
     /// Target validation must inspect only the supplied immutable execution facts, and configuration queries must not
-    /// launch compiler processes. Existing Mosaic and cuTile configuration queries satisfy this contract.
+    /// launch compiler processes. Existing adapter configuration queries satisfy this contract.
     ///
     /// `environment` must identify workload inputs, driver or runtime settings not covered by `facts`, contention
     /// policy, and any preparation behavior that can affect measurements. Reuse is valid only for identical workloads

@@ -48,7 +48,6 @@ tpu = ["xla", "ryft-xla/tpu"]
 neuron = ["xla", "ryft-xla/neuron"]
 metal = ["xla", "ryft-xla/metal"]
 mps = ["xla", "ryft-xla/mps"]
-triton = ["xla", "ryft-xla/triton"]
 
 [[example]]
 name = "stable_hlo_matmul"

@@ -8,6 +8,8 @@
 - Direct typed Triton lowering and native compiler invocation for portable Ryft kernels.
 - Insert a workgroup barrier when reading a slice after a whole write to the same write-only window in a straight-line
   parallel grid.
+- XLA integration in `ryft_triton::xla` behind the `xla` feature, including `TritonEmbedding`, which moved from
+  `ryft-xla` (whose `triton` feature was removed). It embeds ROCm artifacts through `ryft_rocm::xla`.
 
 ### Changed
 

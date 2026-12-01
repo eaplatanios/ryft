@@ -13,9 +13,9 @@
 //!
 //! [`DistributedKernel`] provides an explicit functional route through host transfers over the existing distributed
 //! runtime. It coordinates per-process local kernels, PJRT downloads and uploads, and bounded KV chunks. It does not
-//! submit a native multi-process mesh. CPU needs no cross-host PJRT extension for this route, and the presence of a
-//! CUDA or ROCm extension does not change its transport or imply native collective qualification. External references
-//! and observable I/O are rejected.
+//! submit a native multi-process mesh. CPU needs no cross-host PJRT extension for this route, and the presence of such
+//! an extension on an accelerator platform does not change its transport or imply native collective qualification.
+//! External references and observable I/O are rejected.
 //!
 //! [`DistributedKernel::call_async`] returns the existing [`StatefulExecution`]. Preflight and host transfers block
 //! before submission, and its completion retains the existing native fence and runtime. Awaiting completes the
@@ -746,7 +746,7 @@ impl Drop for KernelCompletion {
 }
 
 /// Rejects participant sets without a qualified collective completion contract before any native submission.
-pub(crate) fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelEmbeddingError> {
+pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelEmbeddingError> {
     let process = client.process_index()?;
     if mesh.devices().iter().any(|device| device.process_index() != process) {
         return Err(KernelEmbeddingError::Invalid {

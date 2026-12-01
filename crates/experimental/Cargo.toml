@@ -31,9 +31,9 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [features]
-triton = ["dep:ryft-triton", "ryft-xla/triton"]
-cutile = ["dep:ryft-cuda", "ryft-cuda/cutile-compiler", "ryft-xla/cutile-compiler"]
+triton = ["dep:ryft-cuda", "dep:ryft-triton", "ryft-triton/xla"]
+cutile = ["dep:ryft-cuda", "ryft-cuda/cutile-compiler", "ryft-cuda/xla"]
 default = []
-cuda-12 = ["dep:ryft-cuda", "ryft-pjrt/cuda-12", "ryft-xla/cuda-12"]
-cuda-13 = ["dep:ryft-cuda", "ryft-pjrt/cuda-13", "ryft-xla/cuda-13"]
-mosaic-gpu = ["ryft-xla/mosaic-gpu"]
+cuda-12 = ["dep:ryft-cuda", "ryft-pjrt/cuda-12", "ryft-cuda/cuda-12"]
+cuda-13 = ["dep:ryft-cuda", "ryft-pjrt/cuda-13", "ryft-cuda/cuda-13"]
+mosaic-gpu = ["ryft-mosaic/xla"]

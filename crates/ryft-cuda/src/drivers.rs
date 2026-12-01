@@ -1,11 +1,14 @@
-//! CUDA context validation, kernel configuration, and module lifetime operations.
+//! CUDA context validation, kernel configuration, module lifetime operations, and stream-ordered device reads.
 
 // TODO(eaplatanios): Review this.
 
 use std::ffi::{CString, c_void};
 
 use crate::artifacts::CudaComputeCapability;
-use crate::{CudaArtifactFormat, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi};
+use crate::{
+    CudaArtifactFormat, CudaDevicePointer, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaStream, CudaVersion,
+    Error, ffi,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -380,6 +383,79 @@ impl CudaDriverApi for CudaDriver {
     }
 }
 
+/// CUDA reader that copies device memory to host memory through a borrowed stream, for host callbacks of an embedding
+/// runtime (e.g., an XLA FFI handler that prints its operand or checks an assertion) that are handed device pointers
+/// and a stream.
+///
+/// A read is one `cuMemcpyDtoHAsync` on the borrowed stream for every source, followed by one `cuStreamSynchronize` of
+/// that stream, so it observes every device write ordered before it on the stream. The reader requires only a driver
+/// that supports CUDA 12.0, which is the version of every entry point of this crate, because its two calls do not
+/// depend on a newer one. It neither selects nor restores a context. The context that owns the stream must be current
+/// on the calling thread, as it is inside a host callback of the runtime that owns the stream.
+pub struct CudaDeviceReader {
+    /// Loaded driver, whose library stays loaded while this reader exists.
+    driver: CudaDriver,
+}
+
+impl CudaDeviceReader {
+    /// Loads the system CUDA driver and resolves the entry points of this crate at CUDA 12.0.
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self { driver: CudaDriver { api: ffi::Api::load(ffi::ENTRY_POINT_ABI_VERSION)? } })
+    }
+
+    /// Copies each of the `sources` into a new host vector and waits for all of the copies to complete. Each source
+    /// is a device pointer and the number of bytes to read from it, and the result holds one vector for each source,
+    /// in order. A source of zero bytes is not read, and no driver call is made when every source is empty.
+    ///
+    /// If enqueueing one of the copies fails, the remaining ones are not enqueued, but the stream is still
+    /// synchronized so that the earlier ones complete before their destinations are released. If the stream
+    /// synchronization fails, a copy may still be pending and write to its host destination later, so this function
+    /// leaks the destinations instead of releasing them, and returns the synchronization error.
+    ///
+    /// # Safety
+    ///
+    /// Each source must address at least its number of readable bytes in the context of `stream`, that context must
+    /// be current on the calling thread, and all of them must stay valid until this function returns. The caller must
+    /// order the writes of every source before this call on `stream`. The function is unsafe because raw device
+    /// addresses and streams that an embedding runtime owns cannot be checked.
+    pub unsafe fn copy_to_host(
+        &self,
+        stream: CudaStream<'_>,
+        sources: &[(CudaDevicePointer<'_>, usize)],
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut destinations = sources.iter().map(|(_, byte_count)| vec![0u8; *byte_count]).collect::<Vec<_>>();
+        if sources.iter().all(|(_, byte_count)| *byte_count == 0) {
+            return Ok(destinations);
+        }
+        let api = &self.driver.api;
+        let copied = sources.iter().zip(&mut destinations).try_for_each(|((source, byte_count), destination)| {
+            if *byte_count == 0 {
+                return Ok(());
+            }
+            // SAFETY: The host destination holds `byte_count` bytes, the caller guarantees the same for `source`, and
+            // the synchronization below completes the copy before the destination is returned or released.
+            let code = unsafe {
+                (api.memory_copy_to_host_async)(
+                    destination.as_mut_ptr().cast(),
+                    source.as_raw().addr() as u64,
+                    *byte_count,
+                    stream.as_raw(),
+                )
+            };
+            api.check(code, "cuMemcpyDtoHAsync")
+        });
+        // SAFETY: The caller guarantees that `stream` is a valid CUDA stream until this function returns.
+        let synchronization = unsafe { (api.stream_synchronize)(stream.as_raw()) };
+        if let Err(error) = api.check(synchronization, "cuStreamSynchronize") {
+            // An enqueued copy may still write to its destination, so the destinations must never be released.
+            std::mem::forget(destinations);
+            return Err(error);
+        }
+        copied?;
+        Ok(destinations)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -437,6 +513,12 @@ mod tests {
         launch: Option<(usize, [u32; 3], [u32; 3], u32, usize, usize, usize)>,
         /// Module handles passed to unload.
         unloaded_modules: Vec<usize>,
+        /// Device address, byte count, and stream of every enqueued device-to-host copy.
+        copies: Vec<(u64, usize, usize)>,
+        /// Host destination address of every enqueued device-to-host copy.
+        copy_destinations: Vec<usize>,
+        /// Stream handles passed to stream synchronization.
+        synchronized_streams: Vec<usize>,
     }
 
     impl Default for TestDriverState {
@@ -462,6 +544,9 @@ mod tests {
                 function_attributes: Vec::new(),
                 launch: None,
                 unloaded_modules: Vec::new(),
+                copies: Vec::new(),
+                copy_destinations: Vec::new(),
+                synchronized_streams: Vec::new(),
             }
         }
     }
@@ -504,6 +589,8 @@ mod tests {
                 context_synchronize,
                 stream_get_context,
                 stream_is_capturing,
+                stream_synchronize,
+                memory_copy_to_host_async,
                 function_get_attribute,
                 function_set_attribute,
                 module_load_data_ex,
@@ -602,6 +689,32 @@ mod tests {
             state.inspected_streams.push(stream as usize);
             unsafe { *status = state.capture_status };
         });
+        result
+    }
+
+    /// Records the stream whose enqueued work is awaited.
+    unsafe extern "C" fn stream_synchronize(stream: *mut c_void) -> i32 {
+        let result = record("cuStreamSynchronize");
+        STATE.with_borrow_mut(|state| state.synchronized_streams.push(stream as usize));
+        result
+    }
+
+    /// Records an enqueued copy and fills its host destination with the low byte of the device address, without
+    /// accessing device memory.
+    unsafe extern "C" fn memory_copy_to_host_async(
+        destination: *mut c_void,
+        source: u64,
+        byte_count: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        let result = record("cuMemcpyDtoHAsync");
+        if result == ffi::SUCCESS {
+            STATE.with_borrow_mut(|state| {
+                state.copies.push((source, byte_count, stream as usize));
+                state.copy_destinations.push(destination as usize);
+            });
+            unsafe { std::slice::from_raw_parts_mut(destination.cast::<u8>(), byte_count) }.fill(source as u8);
+        }
         result
     }
 
@@ -1198,5 +1311,92 @@ mod tests {
                      `cuCtxSetCurrent` failed with `CUDA_ERROR_TEST` (702): injected test error",
         ));
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+    }
+
+    #[test]
+    fn test_cuda_device_reader_new() {
+        match CudaDeviceReader::new() {
+            Ok(reader) => {
+                // An empty read needs neither a context nor a stream of the loaded driver.
+                let stream = unsafe { CudaStream::from_raw(8usize as *mut c_void) }.unwrap();
+                assert_eq!(unsafe { reader.copy_to_host(stream, &[]) }, Ok(Vec::new()));
+            }
+            Err(error) => assert!(matches!(error, Error::Unavailable { .. } | Error::Driver { .. })),
+        }
+    }
+
+    #[test]
+    fn test_cuda_device_reader_copy_to_host() {
+        let reader = CudaDeviceReader { driver: test_driver() };
+        let stream = unsafe { CudaStream::from_raw(8usize as *mut c_void) }.unwrap();
+        let source = |address: usize| unsafe { CudaDevicePointer::from_raw(address as *mut c_void) }.unwrap();
+        assert_eq!(
+            unsafe { reader.copy_to_host(stream, &[(source(16), 2), (source(32), 0), (source(48), 3)]) },
+            Ok(vec![vec![16, 16], Vec::new(), vec![48, 48, 48]]),
+        );
+
+        // The empty source is not read, and one synchronization covers both copies.
+        assert_eq!(
+            STATE.with_borrow(|state| state.calls.clone()),
+            ["cuMemcpyDtoHAsync", "cuMemcpyDtoHAsync", "cuStreamSynchronize"],
+        );
+        assert_eq!(STATE.with_borrow(|state| state.copies.clone()), [(16, 2, 8), (48, 3, 8)]);
+        assert_eq!(STATE.with_borrow(|state| state.synchronized_streams.clone()), [8]);
+
+        // A read that copies no bytes makes no driver call.
+        let reader = CudaDeviceReader { driver: test_driver() };
+        assert_eq!(unsafe { reader.copy_to_host(stream, &[]) }, Ok(Vec::new()));
+        assert_eq!(unsafe { reader.copy_to_host(stream, &[(source(16), 0)]) }, Ok(vec![Vec::new()]));
+        assert!(STATE.with_borrow(|state| state.calls.is_empty()));
+    }
+
+    #[test]
+    fn test_cuda_device_reader_copy_to_host_copy_failure() {
+        let reader = CudaDeviceReader { driver: test_driver() };
+        let stream = unsafe { CudaStream::from_raw(8usize as *mut c_void) }.unwrap();
+        let source = |address: usize| unsafe { CudaDevicePointer::from_raw(address as *mut c_void) }.unwrap();
+        fail("cuMemcpyDtoHAsync", [ffi::SUCCESS, 701]);
+        assert!(matches!(
+            unsafe { reader.copy_to_host(stream, &[(source(16), 1), (source(32), 1), (source(48), 1)]) },
+            Err(Error::Driver { operation, code: 701, .. }) if operation == "cuMemcpyDtoHAsync",
+        ));
+
+        // The copy after the failed one is not enqueued, and the stream is still synchronized for the first one.
+        assert_eq!(
+            STATE.with_borrow(|state| state.calls.clone()),
+            ["cuMemcpyDtoHAsync", "cuMemcpyDtoHAsync", "cuStreamSynchronize"],
+        );
+        assert_eq!(STATE.with_borrow(|state| state.copies.clone()), [(16, 1, 8)]);
+    }
+
+    #[test]
+    fn test_cuda_device_reader_copy_to_host_synchronize_failure() {
+        let reader = CudaDeviceReader { driver: test_driver() };
+        let stream = unsafe { CudaStream::from_raw(8usize as *mut c_void) }.unwrap();
+        let source = unsafe { CudaDevicePointer::from_raw(16usize as *mut c_void) }.unwrap();
+        fail("cuStreamSynchronize", [702]);
+        assert!(matches!(
+            unsafe { reader.copy_to_host(stream, &[(source, 1)]) },
+            Err(Error::Driver { operation, code: 702, .. }) if operation == "cuStreamSynchronize",
+        ));
+
+        // The failed synchronization leaves the destination alive for a copy that may still be pending.
+        let destination = STATE.with_borrow(|state| state.copy_destinations[0]) as *mut u8;
+        // SAFETY: `destination` is the one-byte host allocation that the reader deliberately leaked when the
+        // synchronization failed, so it stays valid for the rest of the process.
+        let written = unsafe {
+            destination.write(7);
+            destination.read()
+        };
+        assert_eq!(written, 7);
+
+        // The synchronization error is reported even when a copy failed as well.
+        let reader = CudaDeviceReader { driver: test_driver() };
+        fail("cuMemcpyDtoHAsync", [701]);
+        fail("cuStreamSynchronize", [702]);
+        assert!(matches!(
+            unsafe { reader.copy_to_host(stream, &[(source, 1)]) },
+            Err(Error::Driver { operation, code: 702, .. }) if operation == "cuStreamSynchronize",
+        ));
     }
 }

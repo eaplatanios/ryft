@@ -1,14 +1,18 @@
 //! Direct Triton artifacts embedded through the existing concrete platform runtime.
+//!
+//! [`TritonEmbedding`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its concrete
+//! artifact to the CUDA embedding of `ryft_cuda::xla` or to the ROCm embedding of `ryft_rocm::xla`. Executing an
+//! artifact therefore requires the kernel runtime of its platform (i.e., `ryft_cuda::xla::runtime_provider` or
+//! `ryft_rocm::xla::runtime_provider`) in the session's runtime extensions.
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
+use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
 use ryft_kernels::VerifiedKernel;
-use ryft_triton::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
+use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelEmbedding};
+use ryft_xla::{KernelEmbeddingError, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::cuda::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
-use crate::kernels::rocm::RocmKernelEmbedding;
-use crate::kernels::staging::{KernelExecutionFacts, KernelTarget};
-use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding, ROCM_KERNEL_CUSTOM_CALL_TARGET};
+use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 
 // TODO(eaplatanios): Review this module.
 
@@ -119,21 +123,15 @@ mod tests {
     use std::time::Duration;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{
-        ArrayType, CustomCallAttribute, DataType, Device, DeviceMesh, DiskCache, LogicalMesh, StatefulExecution,
-    };
+    use ryft_core::{ArrayType, CustomCallAttribute, DataType, DiskCache, StatefulExecution};
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, kernel};
-    use ryft_triton::kernels::{Compiler, Error, Options, TRITON_VERSION, XLA_VERSION, lowering_sha256};
+    use ryft_xla::{
+        KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
+        KernelTuningRequest, KernelTuningRunner,
+    };
     use serde_json::json;
 
-    use crate::kernels::aot::tests::executable_bundle;
-    use crate::kernels::aot::{KernelAotBundle, KernelAotError};
-    use crate::kernels::staging::{KernelCompilerBinding, KernelDeviceFacts};
-    use crate::kernels::tuning::{
-        KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningRunner,
-    };
-    use crate::tests::execution_client;
-    use crate::{FromPjrt, Session};
+    use crate::kernels::{Compiler, Error, Options, TRITON_VERSION, XLA_VERSION, lowering_sha256};
 
     use super::*;
 
@@ -143,14 +141,19 @@ mod tests {
 
         use pretty_assertions::assert_eq;
 
-        use ryft_core::{ArrayType, CompilationTracer, DataType, StagedFunction};
+        use ryft_core::{
+            ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
+            StagedFunction,
+        };
         use ryft_kernels::{KernelSchedule, kernel};
-        use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
+        use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+        use ryft_xla::{
+            Array, FromPjrt, KernelCompilerBinding, Options, Platform, RuntimeExtensions, Session, Type, Value,
+            stage_kernel,
+        };
 
-        use crate::kernels::{KernelCompilerBinding, TritonEmbedding, stage_kernel};
-        use crate::sessions::tests::domain_mesh;
-        use crate::tests::execution_client;
-        use crate::{Array, Options, Session, Type, Value};
+        use crate::kernels::{Compiler, Options as TritonOptions, Target};
+        use crate::xla::TritonEmbedding;
 
         /// Writes a workgroup tile and copies a slice whose elements are assigned to different lanes.
         #[kernel(crate = "ryft_kernels", requires = input.shape()[0] == 256)]
@@ -170,15 +173,31 @@ mod tests {
             {
                 return;
             }
-            let client = execution_client();
+            let client = Platform::Cuda
+                .client(Some(ClientOptions::GPU(GpuClientOptions {
+                    platform: Some(GpuPlatform::CUDA),
+                    allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                    ..Default::default()
+                })))
+                .unwrap();
             let device = client.addressable_devices().unwrap().remove(0);
             let ryft_pjrt::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
                 panic!("missing CUDA compute capability")
             };
             let (major, minor) = capability.split_once('.').unwrap();
             let target = Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() };
-            let mesh = domain_mesh(client, "device", 1);
-            let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+            let mesh = DeviceMesh::new(
+                LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
+                vec![Device::from_pjrt(&device).unwrap()],
+            )
+            .unwrap();
+            let extensions = RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider()).unwrap();
+            let session = Session::builder()
+                .client(client)
+                .runtime_extensions(extensions)
+                .build()
+                .unwrap()
+                .with_device_mesh(mesh.clone());
             let r#type = ArrayType::new_static(DataType::F32, [256]);
             let definition = read_written_slice::definition(&r#type).unwrap();
             let values = (0..256).map(|value| value as f32).collect::<Vec<_>>();
@@ -216,23 +235,8 @@ mod tests {
                 let [Value::Array(intermediate), Value::Array(output)] = outputs.as_slice() else {
                     panic!("expected two array outputs")
                 };
-                let read_values = |array: &crate::Array| {
-                    let bytes = array
-                        .device_shard(device.id().unwrap())
-                        .unwrap()
-                        .buffer()
-                        .unwrap()
-                        .copy_to_host(None)
-                        .unwrap()
-                        .r#await()
-                        .unwrap();
-                    bytes
-                        .chunks_exact(size_of::<f32>())
-                        .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(read_values(intermediate), values);
-                assert_eq!(read_values(output), values[64..192]);
+                assert_eq!(intermediate.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+                assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), values[64..192]);
             }
         }
     }
@@ -375,15 +379,11 @@ mod tests {
         }
     }
 
+    // The loader of `ryft_xla::KernelAotBundle` rejects a bundle whose recorded binding configuration differs from
+    // that of the binding it loads with, which `ryft-xla` covers. This test covers the Triton part, which is that a
+    // binding of the current compiler differs from one of the historical subprocess compiler.
     #[test]
-    fn test_kernel_aot_bundle_load_triton_historical_schema() {
-        let client = execution_client();
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+    fn test_kernel_compiler_binding_configuration_triton_historical_schema() {
         let target = Target::Cuda { major: 12, minor: 1 };
         assert!(matches!(Compiler::from_configuration(&historical_configuration()),
             Err(Error::Invalid { message }) if message == "invalid recorded compiler configuration"));
@@ -405,21 +405,7 @@ mod tests {
             1,
         )
         .unwrap();
-
-        // A bundle from the historical producer differs only in its compiler configuration, and the current binding
-        // rejects it before the executable is deserialized.
-        let bundle = executable_bundle(&session, &mesh, DataType::I32, false, &historical);
-        let bundle = KernelAotBundle::from_bytes(&bundle.to_bytes().unwrap(), 1).unwrap();
-        bundle.load(&session, &historical, &mesh).unwrap();
-        assert!(matches!(
-            bundle.load(&session, &fresh, &mesh),
-            Err(KernelAotError::Invalid { message }) if message == "compiler binding configuration mismatch",
-        ));
-
-        // A bundle from the current producer loads with the current binding.
-        let bundle = executable_bundle(&session, &mesh, DataType::I32, false, &fresh);
-        let bundle = KernelAotBundle::from_bytes(&bundle.to_bytes().unwrap(), 1).unwrap();
-        bundle.load(&session, &fresh, &mesh).unwrap();
+        assert_ne!(historical.configuration(), fresh.configuration());
     }
 
     #[test]
