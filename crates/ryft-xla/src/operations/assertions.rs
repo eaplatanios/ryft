@@ -15,13 +15,11 @@ use ryft_mlir::{
 };
 use ryft_pjrt::extensions::ffi::{
     FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits,
-    FfiInput, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+    FfiInput, FfiStream, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
 use ryft_pjrt::{Client, Error as PjrtError};
 
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-use ryft_pjrt::extensions::ffi::FfiStream;
-
+use crate::devices::DeviceDriver;
 use crate::lowering::effects::EffectTokens;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::sessions::effects::EffectCallbackGuard;
@@ -102,25 +100,6 @@ pub(crate) const ASSERT_DIV_KIND: &str = "div";
 
 /// Formatting kind used for a nonzero remainder divisor.
 pub(crate) const ASSERT_REM_KIND: &str = "rem";
-
-/// CUDA Driver API success result.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-const CUDA_SUCCESS: i32 = 0;
-
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-#[link(name = "cuda")]
-unsafe extern "C" {
-    /// Enqueues one device-to-host copy on a CUDA stream.
-    fn cuMemcpyDtoHAsync_v2(
-        destination: *mut std::ffi::c_void,
-        source: u64,
-        byte_count: usize,
-        stream: FfiStream,
-    ) -> i32;
-
-    /// Waits for all previously enqueued work on a CUDA stream.
-    fn cuStreamSynchronize(stream: FfiStream) -> i32;
-}
 
 /// Emits one typed assertion callback and advances only the ordered assertion chain.
 pub(crate) fn lower_assertion_custom_call<'b, 'c: 'b, 't: 'c>(
@@ -526,7 +505,6 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
             FfiHandlerTraits::NONE,
         )?);
     }
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     if platform_name.eq_ignore_ascii_case("cuda") {
         return Ok(client.register_ffi_handler(
             ASSERT_CUSTOM_CALL_TARGET,
@@ -544,39 +522,6 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
 /// Returns the built-in assertion provider without loading a PJRT plugin.
 pub(crate) fn assertion_runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(AssertionRuntimeProvider)
-}
-
-/// Copies `byte_count` bytes from one CUDA device allocation into host memory and waits for completion. The copy is
-/// enqueued on the invoking FFI call's `stream`, so it observes every device write ordered before the custom call.
-/// This is shared by the CUDA assertion handler and the CUDA print handler in [`crate::operations::debugging`].
-///
-/// # Safety
-///
-/// `source` must be a CUDA device allocation and `destination` a host allocation, each of at least `byte_count` bytes,
-/// and both must stay valid until this function returns. `stream` must belong to the current FFI invocation.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-pub(crate) unsafe fn copy_cuda_bytes(
-    source: *mut std::ffi::c_void,
-    destination: *mut std::ffi::c_void,
-    byte_count: usize,
-    stream: FfiStream,
-) -> Result<(), FfiError> {
-    // SAFETY: Callers uphold the allocation and stream requirements that this function documents, and the stream
-    // synchronization below completes the copy before `destination` can be observed or released.
-    let copy_result = unsafe { cuMemcpyDtoHAsync_v2(destination, source as usize as u64, byte_count, stream) };
-    if copy_result != CUDA_SUCCESS {
-        return Err(FfiError::internal(format!(
-            "device-to-host CUDA operand copy failed with driver error {copy_result}",
-        )));
-    }
-    // SAFETY: `stream` belongs to the current FFI invocation and remains valid while it runs.
-    let synchronize_result = unsafe { cuStreamSynchronize(stream) };
-    if synchronize_result != CUDA_SUCCESS {
-        return Err(FfiError::internal(format!(
-            "stream synchronization of the CUDA operand copy failed with driver error {synchronize_result}",
-        )));
-    }
-    Ok(())
 }
 
 impl LowerableOperation for AssertOperation<ArrayType> {
@@ -690,8 +635,7 @@ impl RuntimeProvider for AssertionRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
         let platform_name = client.platform_name()?;
-        let supported = platform_name.eq_ignore_ascii_case("cpu")
-            || (cfg!(any(feature = "cuda-12", feature = "cuda-13")) && platform_name.eq_ignore_ascii_case("cuda"));
+        let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
         if !supported {
             return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
         }
@@ -712,7 +656,6 @@ enum AssertionBufferMemory {
     Host,
 
     /// CUDA device buffers read back through the invocation's stream.
-    #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     Cuda(FfiStream),
 }
 
@@ -893,7 +836,6 @@ unsafe extern "C" fn assertion_handler(call_frame: *mut XLA_FFI_CallFrame) -> *m
 }
 
 /// XLA FFI handler for CUDA-resident assertion operands.
-#[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 unsafe extern "C" fn cuda_assertion_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
@@ -1272,63 +1214,12 @@ fn buffer_bytes(
                 }
             })
             .collect::<Vec<_>>()),
-        #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-        AssertionBufferMemory::Cuda(stream) => copy_buffer_group(
-            sources,
-            |source, destination, size| {
-                // SAFETY: Callers validate the device buffer sizes, `copy_buffer_group` passes a host destination of
-                // `size` bytes that it keeps alive until synchronization, and `stream` belongs to this invocation.
-                let status = unsafe { cuMemcpyDtoHAsync_v2(destination, source as usize as u64, size, stream) };
-                if status == CUDA_SUCCESS {
-                    Ok(())
-                } else {
-                    Err(FfiError::internal(format!(
-                        "device-to-host CUDA operand copy failed with driver error {status}",
-                    )))
-                }
-            },
-            || {
-                // SAFETY: `stream` belongs to the current FFI invocation and remains valid while it runs.
-                let status = unsafe { cuStreamSynchronize(stream) };
-                if status == CUDA_SUCCESS {
-                    Ok(())
-                } else {
-                    Err(FfiError::internal(format!(
-                        "stream synchronization of the CUDA operand copy failed with driver error {status}",
-                    )))
-                }
-            },
-        ),
+        AssertionBufferMemory::Cuda(stream) => {
+            // SAFETY: Callers validate the device buffer sizes, XLA keeps the device allocation of every operand and
+            // the stream of this invocation alive while the handler runs, and an empty buffer is never read.
+            unsafe { DeviceDriver::Cuda.copy_to_host(stream, sources) }
+        }
     }
-}
-
-/// Copies a group of buffers, draining queued transfers even when a later enqueue fails.
-///
-/// The destinations remain allocated if synchronization fails because completion of asynchronous writes cannot
-/// then be established. This exceptional leak prevents a driver failure from becoming a host use-after-free.
-#[cfg(any(test, feature = "cuda-12", feature = "cuda-13"))]
-fn copy_buffer_group<E, S>(
-    sources: &[(*mut std::ffi::c_void, usize)],
-    mut enqueue: E,
-    synchronize: S,
-) -> Result<Vec<Vec<u8>>, FfiError>
-where
-    E: FnMut(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) -> Result<(), FfiError>,
-    S: FnOnce() -> Result<(), FfiError>,
-{
-    let mut destinations = sources.iter().map(|(_, size)| vec![0; *size]).collect::<Vec<_>>();
-    if sources.iter().all(|(_, size)| *size == 0) {
-        return Ok(destinations);
-    }
-    let copied = sources.iter().zip(&mut destinations).try_for_each(|((source, size), destination)| {
-        if *size == 0 { Ok(()) } else { enqueue(*source, destination.as_mut_ptr().cast(), *size) }
-    });
-    if let Err(error) = synchronize() {
-        std::mem::forget(destinations);
-        return Err(error);
-    }
-    copied?;
-    Ok(destinations)
 }
 
 /// Returns the byte width of a supported assertion observation.
@@ -1436,7 +1327,6 @@ fn scalar_bytes<const BYTE_COUNT: usize>(
             unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), bytes.as_mut_ptr(), BYTE_COUNT) };
             Ok(bytes)
         }
-        #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
         AssertionBufferMemory::Cuda(_) => buffer_bytes(&[(source, BYTE_COUNT)], memory)?
             .into_iter()
             .next()
@@ -4129,77 +4019,6 @@ mod tests {
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "`ryft.assert` buffer exceeds the maximum slice length",
         ));
-    }
-
-    #[test]
-    fn test_copy_buffer_group() {
-        for failed_enqueue in [None, Some(1)] {
-            let queued = std::cell::RefCell::new(Vec::new());
-            let synchronized = std::cell::Cell::new(0);
-            let source = [4u8, 7];
-            let sources =
-                source.iter().map(|value| (std::ptr::from_ref(value).cast_mut().cast(), 1)).collect::<Vec<_>>();
-            let output = copy_buffer_group(
-                &sources,
-                |source, destination, size| {
-                    if failed_enqueue == Some(queued.borrow().len()) {
-                        return Err(FfiError::internal("mock enqueue failure"));
-                    }
-                    queued.borrow_mut().push((source, destination, size));
-                    Ok(())
-                },
-                || {
-                    synchronized.set(synchronized.get() + 1);
-                    for (source, destination, size) in queued.borrow().iter().copied() {
-                        // SAFETY: Each source is one byte of `source`, which outlives the call, and each destination
-                        // is a distinct host allocation of `size` bytes that `copy_buffer_group` keeps alive until
-                        // synchronization returns.
-                        unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), size) };
-                    }
-                    Ok(())
-                },
-            );
-            assert_eq!(synchronized.get(), 1);
-            if failed_enqueue.is_some() {
-                assert!(matches!(
-                    output,
-                    Err(FfiError::Internal { message, .. }) if message == "mock enqueue failure",
-                ));
-                assert_eq!(queued.borrow().len(), 1);
-            } else {
-                assert_eq!(output, Ok(vec![vec![4], vec![7]]));
-            }
-        }
-        assert_eq!(
-            copy_buffer_group(&[], |_, _, _| panic!("unexpected copy"), || panic!("unexpected synchronization")),
-            Ok(Vec::new()),
-        );
-    }
-
-    #[test]
-    fn test_copy_buffer_group_failed_synchronization() {
-        let destination = std::cell::Cell::new(std::ptr::null_mut::<u8>());
-        let source = 4u8;
-        let output = copy_buffer_group(
-            &[(std::ptr::from_ref(&source).cast_mut().cast(), 1)],
-            |_, buffer, _| {
-                destination.set(buffer.cast());
-                Ok(())
-            },
-            || Err(FfiError::internal("mock synchronization failure")),
-        );
-        assert!(matches!(
-            output,
-            Err(FfiError::Internal { message, .. }) if message == "mock synchronization failure",
-        ));
-        // The failed synchronization leaves the allocation alive for a potentially outstanding asynchronous write.
-        // SAFETY: `destination` points to the one-byte host allocation that `copy_buffer_group` deliberately leaked
-        // when synchronization failed, so it stays valid for the rest of the process.
-        let written = unsafe {
-            destination.get().write(7);
-            destination.get().read()
-        };
-        assert_eq!(written, 7);
     }
 
     #[test]
