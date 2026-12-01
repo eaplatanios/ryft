@@ -73,6 +73,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])],
                 &[],
+                None,
             )?,
             vec![MixedValue::Array(vec![3.0, 2.0, 1.0], vec![3])],
         );
@@ -111,11 +112,23 @@ mod tests {
         )?);
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4])], &[2])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4])],
+                &[2],
+                None
+            )?,
             vec![MixedValue::Array(vec![2.0, 1.0], vec![2]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4])], &[0])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4])],
+                &[0],
+                None
+            )?,
             vec![MixedValue::Array(Vec::new(), vec![0]), MixedValue::Dimension(0)],
         );
         Ok(())

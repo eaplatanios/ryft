@@ -4704,13 +4704,13 @@ mod tests {
     };
     use crate::sessions::tests::{domain_mesh, f32_scalar, two_device_mesh};
     use crate::tests::{
-        cpu_client, peer_devices, replicated_array, session_with_remote_devices, test_compilation_options,
-        values_from_bytes, values_to_bytes,
+        PrintCaptureExecution, cpu_client, peer_devices, replicated_array, session_with_remote_devices,
+        test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt,
-        Operation, Options, PlacementOptions, Session, StagedFunction, ThroughSession, TracedProgram, Tracer, Type,
-        Value, compile, ensure_print_handler_registered, stage, trace, trace_with_context, with_captured_prints,
+        Operation, Options, PlacementOptions, PrintCapture, Session, StagedFunction, ThroughSession, TracedProgram,
+        Tracer, Type, Value, compile, ensure_print_handler_registered, stage, trace, trace_with_context,
     };
 
     use super::*;
@@ -7042,7 +7042,7 @@ mod tests {
                     %0 = stablehlo.broadcast_in_dim %c, dims = [] : (tensor<i1>) -> tensor<3xi1>
                     %1 = stablehlo.after_all  : !stablehlo.token
                     %2 = stablehlo.custom_call @ryft.print(%0, %1) {api_version = 4 : i32, \
-                        backend_config = {label = \"zero\", logical_type = \"zero\"}, has_side_effect = true, \
+                        backend_config = {data_type = \"zero\", label = \"zero\"}, has_side_effect = true, \
                         operand_layouts = [dense<0> : tensor<1xindex>, dense<> : tensor<0xindex>], \
                         result_layouts = [dense<> : tensor<0xindex>]} : (tensor<3xi1>, !stablehlo.token) \
                         -> !stablehlo.token
@@ -7485,22 +7485,23 @@ mod tests {
                 }]
             })
             .collect::<Vec<_>>();
-        let (outputs, mut lines) = with_captured_prints(|| {
-            executable
-                .execute(
-                    inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
-                    Vec::new(),
-                    0,
-                    None,
-                    Some(file!()),
-                    None,
-                    None,
-                    &[],
-                )
-                .unwrap()
-                .block_until_ready()
-                .unwrap()
-        });
+        let prints = PrintCapture::new();
+        let capture = PrintCaptureExecution::new(client, &prints);
+        let outputs = executable
+            .execute(
+                inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
+                Vec::new(),
+                0,
+                Some(capture.context()),
+                Some(file!()),
+                None,
+                None,
+                capture.options(),
+            )
+            .unwrap()
+            .block_until_ready()
+            .unwrap();
+        let mut lines = prints.take_lines();
 
         // Every device returns its own shard and prints it exactly once, although nothing uses the `shard_map` output.
         assert_eq!(outputs.len(), 2);

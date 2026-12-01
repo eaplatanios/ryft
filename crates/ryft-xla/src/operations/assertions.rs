@@ -1700,9 +1700,11 @@ mod tests {
     use ryft_pjrt::{ExecutionDeviceInputs, Program};
 
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
-    use crate::operations::debugging::{ensure_print_handler_registered, with_captured_prints};
+    use crate::operations::debugging::ensure_print_handler_registered;
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
-    use crate::tests::{cpu_client, execution_client, replicated_array, test_compilation_options};
+    use crate::tests::{
+        cpu_client, execution_client, replicated_array, session_with_print_capture, test_compilation_options,
+    };
     use crate::{
         Array, Constant, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session,
         stage,
@@ -2024,10 +2026,10 @@ mod tests {
         ensure_print_handler_registered(client)?;
         let values = MixedValue::Array(vec![1.0, 2.0], vec![2]);
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], None)?,
             vec![values.clone()],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[])
+        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[], None)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2821,7 +2823,8 @@ mod tests {
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let (session, prints) = session_with_print_capture(client);
+        let session = session.with_device_mesh(mesh.clone());
         let input_type = replicated_scalar_type(&mesh, DataType::I64);
         let bounds = DimensionBounds::new(0, Some(10))?;
         let left_type = DimensionType::new("left", bounds);
@@ -2872,7 +2875,8 @@ mod tests {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
         };
 
-        let (output, lines) = with_captured_prints(|| session.execute_program(&compiled, vec![input(3)?, input(4)?]));
+        let output = session.execute_program(&compiled, vec![input(3)?, input(4)?]);
+        let lines = prints.take_lines();
         let output = output?;
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("left: "), "{:?}", lines);
@@ -3263,10 +3267,10 @@ mod tests {
             MixedValue::Array(vec![5.0, 6.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0], vec![8]),
         ];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
             vec![MixedValue::Array(vec![9.0, 12.0], vec![2]), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[2, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=2, actual=3",
@@ -3302,10 +3306,10 @@ mod tests {
             MixedValue::Array(vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], vec![8]),
         ];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[2, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=2, actual=3",
@@ -3418,10 +3422,10 @@ mod tests {
                 MixedValue::Array(vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0], vec![8]),
             ];
             assert_eq!(
-                execute_mixed_program(client, program, &inputs, &[2, 2])?,
+                execute_mixed_program(client, program, &inputs, &[2, 2], None)?,
                 vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
             );
-            let error = execute_mixed_program(client, program, &inputs, &[2, 6]).unwrap_err().to_string();
+            let error = execute_mixed_program(client, program, &inputs, &[2, 6], None).unwrap_err().to_string();
             assert_eq!(
                 error,
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
@@ -3619,7 +3623,7 @@ mod tests {
             assert_eq!(tangent_module, expected_tangent_module);
             let inputs = [inputs[0].clone(), inputs[1].clone(), inputs[0].clone(), inputs[1].clone()];
             assert_eq!(
-                execute_mixed_program(client, &jvp, &inputs, &[2, 2, 2, 2])?,
+                execute_mixed_program(client, &jvp, &inputs, &[2, 2, 2, 2], None)?,
                 vec![
                     MixedValue::Array(vec![4.0, 6.0], vec![2]),
                     MixedValue::Array(vec![4.0, 6.0], vec![2]),
@@ -3627,7 +3631,7 @@ mod tests {
                     MixedValue::Dimension(2),
                 ],
             );
-            let error = execute_mixed_program(client, &jvp, &inputs, &[2, 6, 2, 6]).unwrap_err().to_string();
+            let error = execute_mixed_program(client, &jvp, &inputs, &[2, 6, 2, 6], None).unwrap_err().to_string();
             assert_eq!(
                 error,
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
@@ -3677,7 +3681,7 @@ mod tests {
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 3], vec![Placeholder; 3])?;
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+                execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
                 vec![
                     MixedValue::Array(vec![1.0, 2.0], vec![2]),
                     MixedValue::Array(vec![1.0, 4.0], vec![2]),
@@ -3689,7 +3693,7 @@ mod tests {
                 "{data_type}",
             );
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[2, 3]).unwrap_err().to_string(),
+                execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string(),
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
                  expected=2, actual=3",
                 "{data_type}",

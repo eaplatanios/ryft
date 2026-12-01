@@ -1310,8 +1310,8 @@ mod tests {
 
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
-    use crate::tests::{cpu_client, execution_client, values_to_bytes};
-    use crate::{FromPjrt, Options, ensure_print_handler_registered, stage, with_captured_prints};
+    use crate::tests::{cpu_client, execution_client, session_with_print_capture, values_to_bytes};
+    use crate::{FromPjrt, Options, ensure_print_handler_registered, stage};
 
     use super::*;
 
@@ -1625,7 +1625,7 @@ mod tests {
         let client = cpu_client(1);
         ensure_print_handler_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| {
@@ -1657,7 +1657,8 @@ mod tests {
             values_to_bytes::<f64>(&[1.5, 2.5]).as_slice(),
         )
         .unwrap();
-        let (outputs, lines) = with_captured_prints(|| loaded.execute(&session, vec![input]).unwrap());
+        let outputs = loaded.execute(&session, vec![input]).unwrap();
+        let lines = prints.take_lines();
         assert_eq!(lines, vec!["input: [1.5, 2.5]".to_string(), "doubled: [3.0, 5.0]".to_string()]);
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), vec![3.0, 5.0]);
     }
@@ -2101,7 +2102,7 @@ mod tests {
         let client = cpu_client(4);
         ensure_print_handler_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 4);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.print("input").unwrap(),
@@ -2115,14 +2116,10 @@ mod tests {
         let loaded: ExecutableFunction<ArrayType, ArrayType> =
             session.load_exported_function(&exported, &mesh, &Placeholder, Placeholder).unwrap();
         let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-        let (outputs, lines) = with_captured_prints(|| {
-            let outputs = [
-                compiled.executable().execute(&session, input.clone()).unwrap(),
-                loaded.execute(&session, input).unwrap(),
-            ];
-            session.synchronize().unwrap();
-            outputs
-        });
+        let outputs =
+            [compiled.executable().execute(&session, input.clone()).unwrap(), loaded.execute(&session, input).unwrap()];
+        session.synchronize().unwrap();
+        let lines = prints.take_lines();
         assert_eq!(lines, vec!["input: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]".to_string(); 2]);
         for output in outputs {
             assert_eq!(

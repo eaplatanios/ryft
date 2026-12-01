@@ -138,10 +138,13 @@ pub(crate) mod tests {
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::operations::assertions::ensure_assertion_handler_registered;
-    use crate::tests::{cpu_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::tests::{
+        PrintCaptureExecution, cpu_client, replicated_array, test_compilation_options, values_from_bytes,
+        values_to_bytes,
+    };
     use crate::{
         ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, Error, FromPjrt, Operation, Options,
-        ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
+        PrintCapture, ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
     };
 
     use super::*;
@@ -269,12 +272,14 @@ pub(crate) mod tests {
 
     /// Compiles one array IR program for the mixed executable ABI and executes it once on `client`. Each logical input
     /// receives the matching entry of `inputs` (i.e., array storage sized to the allocation bound, or one dimension),
-    /// and every bounded dynamic input axis then receives its runtime extent from `extents` in boundary order.
+    /// and every bounded dynamic input axis then receives its runtime extent from `extents` in boundary order. With
+    /// `prints`, the program's prints write to it instead of standard error.
     pub(crate) fn execute_mixed_program(
         client: &'static ryft_pjrt::Client<'static>,
         program: &FlatProgram<Session>,
         inputs: &[MixedValue],
         extents: &[i32],
+        prints: Option<&PrintCapture>,
     ) -> Result<Vec<MixedValue>, Error> {
         // First-class dimensions cross the executable boundary as `i64` scalars.
         let boundary_type = |r#type: &Type| match r#type {
@@ -354,16 +359,17 @@ pub(crate) mod tests {
             .map(|buffer| ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             .collect::<Vec<_>>();
 
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
         let outputs = executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                 Vec::new(),
                 0,
-                None,
+                capture.as_ref().map(PrintCaptureExecution::context),
                 Some(file!()),
                 None,
                 None,
-                &[],
+                capture.as_ref().map_or(&[], PrintCaptureExecution::options),
             )?
             .block_until_ready()?
             .remove(0)

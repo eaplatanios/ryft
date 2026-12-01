@@ -687,11 +687,17 @@ mod tests {
         // Saturating subtraction clamps at zero and keeps the largest extent.
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), MixedValue::Dimension(5)], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), MixedValue::Dimension(5)], &[], None)?,
             vec![MixedValue::Dimension(0)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(i64::MAX), MixedValue::Dimension(0)], &[])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Dimension(i64::MAX), MixedValue::Dimension(0)],
+                &[],
+                None
+            )?,
             vec![MixedValue::Dimension(i64::MAX)],
         );
         Ok(())
@@ -1132,7 +1138,7 @@ mod tests {
         let client = execution_client();
         for extent in [0, 2] {
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Array(Vec::new(), vec![0, 3])], &[extent])?,
+                execute_mixed_program(client, &program, &[MixedValue::Array(Vec::new(), vec![0, 3])], &[extent], None)?,
                 vec![MixedValue::Dimension(0), MixedValue::Dimension(i64::from(extent))],
             );
         }

@@ -1622,7 +1622,7 @@ mod tests {
                 vec![ArrayType::new_static(DataType::F64, [2]).into(), witness_type.clone()],
             )?;
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[2])?,
+                execute_mixed_program(client, &program, &inputs, &[2], None)?,
                 vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
                 "{data_type}",
             );

@@ -374,10 +374,10 @@ mod tests {
     use ryft_pjrt::{Buffer, BufferSpecification, BufferType, Client, EventPromise, ExecutionFence};
 
     use crate::sessions::tests::{f64_vector, two_device_mesh};
-    use crate::tests::{cpu_client, values_to_bytes};
+    use crate::tests::{cpu_client, session_with_print_capture, values_to_bytes};
     use crate::{
-        Array, Constant, Error, ExecutionError, FromPjrt, Operation, Options, PRINT_CUSTOM_CALL_TARGET, Session,
-        ensure_print_handler_registered, with_captured_prints,
+        Array, Constant, CustomCallOperationExtension, Error, ExecutionError, FromPjrt, Operation, Options,
+        PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, ensure_print_handler_registered,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -438,7 +438,7 @@ mod tests {
     /// every input event is recorded, so that case checks print order after session synchronization.
     fn assert_session_array_ordered_effects(client: &'static Client<'static>, hold_predecessor: bool) {
         let mesh = single_device_mesh(client);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         let first = f64_vector(&session, &mesh, &[1.0]);
         let second = f64_vector(&session, &mesh, &[2.0]);
 
@@ -458,7 +458,7 @@ mod tests {
             manager
         });
 
-        let (readiness, lines) = with_captured_prints(|| {
+        let readiness = {
             let readiness = thread::scope(|threads| {
                 let (sender, receiver) = channel();
                 let scope = &session.effect_scope;
@@ -485,16 +485,16 @@ mod tests {
             });
             session.synchronize().unwrap();
             readiness
-        });
+        };
 
         assert_eq!(readiness, Ok(hold_predecessor.then_some((false, false))));
-        assert_eq!(lines, vec!["first: [1.0]", "second: [2.0]"]);
+        assert_eq!(prints.take_lines(), vec!["first: [1.0]", "second: [2.0]"]);
     }
 
     /// Checks that an outputless unordered execution registers with the effect scope and preserves the ordered tail.
     fn assert_outputless_unordered_execution(client: &'static Client<'static>) {
         let mesh = single_device_mesh(client);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         let input = f64_vector(&session, &mesh, &[3.0]);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let program_input = builder.add_input(input.r#type().into_owned().into());
@@ -516,19 +516,16 @@ mod tests {
         let ordered = session.reserve_effects(Some(&[mesh.devices()[0].id()])).unwrap();
         let ordered_submission = Arc::clone(&ordered.submission);
         ordered.publish(Ok(None), &ExecutionFence::new(Vec::new()));
-        let ((), lines) = with_captured_prints(|| {
-            let execution = session.execute_compiled_async(&program, vec![input]).unwrap();
-            assert!(execution.output().is_empty());
+        let execution = session.execute_compiled_async(&program, vec![input]).unwrap();
+        assert!(execution.output().is_empty());
 
-            // The execution made the second reservation of the scope and left the ordered tail in place.
-            let scope = &session.effect_scope;
-            assert_eq!(scope.work.snapshot(), 2);
-            assert!(Arc::ptr_eq(scope.state.lock().unwrap().tail.as_ref().unwrap(), &ordered_submission));
+        // The execution made the second reservation of the scope and left the ordered tail in place.
+        let scope = &session.effect_scope;
+        assert_eq!(scope.work.snapshot(), 2);
+        assert!(Arc::ptr_eq(scope.state.lock().unwrap().tail.as_ref().unwrap(), &ordered_submission));
 
-            session.synchronize().unwrap();
-        });
-
-        assert_eq!(lines, vec!["unordered: [3.0]"]);
+        session.synchronize().unwrap();
+        assert_eq!(prints.take_lines(), vec!["unordered: [3.0]"]);
     }
 
     #[test]
@@ -741,7 +738,7 @@ mod tests {
     fn test_effect_reservation_wait_for_predecessor_tokens_preserves_per_device_dependencies() {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         ensure_print_handler_registered(client).unwrap();
         let r#type = ArrayType::new_static(DataType::F64, [2])
             .with_sharding(
@@ -767,9 +764,12 @@ mod tests {
         let input = builder.add_input(local_type.clone().into());
         builder
             .add_instruction(
+                // The requirement makes the session attach its print sink to the execution.
                 CustomCallOperation::new(PRINT_CUSTOM_CALL_TARGET, Vec::new())
                     .with_attribute("label", "effect")
-                    .with_effect_class(EffectClass::DeviceOrderedIo),
+                    .with_effect_class(EffectClass::DeviceOrderedIo)
+                    .with_runtime_requirements([RuntimeRequirement::new(PRINT_CUSTOM_CALL_TARGET, 1).unwrap()])
+                    .unwrap(),
                 Vec::new(),
                 vec![input],
                 None,
@@ -807,7 +807,7 @@ mod tests {
             &ExecutionFence::new(Vec::new()),
         );
         managers[1].transfer_data(0, Arc::new([]), 0, true).unwrap().r#await().unwrap();
-        let (progress, lines) = with_captured_prints(|| {
+        let progress = {
             let progress = thread::scope(|threads| {
                 let (sender, receiver) = channel();
                 let session = &session;
@@ -830,8 +830,9 @@ mod tests {
             });
             session.synchronize().unwrap();
             progress
-        });
+        };
 
+        let lines = prints.take_lines();
         assert_eq!(progress, Ok(()), "the ready device and second dispatch should progress independently");
         assert_eq!(lines.first().map(String::as_str), Some("effect: [1.0]"));
         let first_on_first_device = lines.iter().position(|line| line == "effect: [0.0]").unwrap();

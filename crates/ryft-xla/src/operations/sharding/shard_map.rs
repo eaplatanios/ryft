@@ -396,15 +396,13 @@ mod tests {
         lower_replicated_shard_map_body, shard_map_module, static_sharded_array_type, test_manual_mesh, test_sharding,
         test_vector_type,
     };
-    use crate::operations::debugging::{
-        PRINT_CUSTOM_CALL_TARGET, ensure_print_handler_registered, with_captured_prints,
-    };
+    use crate::operations::debugging::{PRINT_CUSTOM_CALL_TARGET, PrintCapture, ensure_print_handler_registered};
     use crate::operations::tests::{execute_inputs_on_cpu_devices, execute_parallel_reduce_on_cpu, manual_mesh_2x2};
     use crate::operations::{Operation, Operation as ArrayIrOperation};
     use crate::sessions::tests::{read_sharded_f32_array, two_device_mesh};
     use crate::tests::{
-        cpu_client, loopback_address, read_addressable_f32s, test_compilation_options, values_from_bytes,
-        values_to_bytes,
+        PrintCaptureExecution, cpu_client, loopback_address, read_addressable_f32s, test_compilation_options,
+        values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, ArrayConstant, ArrayShard, ArrayTracer, Constant, DistributedRuntime, ExecutionArguments, FromPjrt,
@@ -5092,21 +5090,21 @@ mod tests {
                 }])
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let (outputs, lines) = with_captured_prints(|| -> Result<_, Error> {
-            Ok(executable
-                .execute(
-                    inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
-                    Vec::new(),
-                    0,
-                    None,
-                    Some(file!()),
-                    None,
-                    None,
-                    &[],
-                )?
-                .block_until_ready()?)
-        });
-        let outputs = outputs?;
+        let prints = PrintCapture::new();
+        let capture = PrintCaptureExecution::new(client, &prints);
+        let outputs = executable
+            .execute(
+                inputs.iter().map(|inputs| ExecutionDeviceInputs { inputs, ..Default::default() }).collect(),
+                Vec::new(),
+                0,
+                Some(capture.context()),
+                Some(file!()),
+                None,
+                None,
+                capture.options(),
+            )?
+            .block_until_ready()?;
+        let lines = prints.take_lines();
         assert_eq!(outputs.len(), 2);
         for output in outputs {
             assert_eq!(output.outputs.len(), 1);

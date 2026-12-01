@@ -1701,7 +1701,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let input = MixedValue::Array((1..=8).map(f64::from).collect(), vec![8]);
         assert_eq!(
-            execute_mixed_program(client, &program, &[input], &[3])?,
+            execute_mixed_program(client, &program, &[input], &[3], None)?,
             vec![MixedValue::Array(vec![2.0, 3.0, 4.0], vec![3]), MixedValue::Dimension(3)],
         );
         assert_eq!(OPERAND_LENGTH.load(Ordering::SeqCst), 8);
@@ -2086,12 +2086,13 @@ mod tests {
                 )?;
                 let before = CALLS.load(Ordering::SeqCst);
                 assert_eq!(
-                    execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[])?,
+                    execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)?,
                     vec![MixedValue::Array(vec![7.0; 9], vec![3, 3])],
                 );
                 assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
-                let error =
-                    execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[]).unwrap_err().to_string();
+                let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[], None)
+                    .unwrap_err()
+                    .to_string();
                 assert!(error.contains("input dimension `size` expected 3"), "{error}");
                 assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
             }
@@ -2114,11 +2115,11 @@ mod tests {
         let input = MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0], vec![4]);
         let before = CALLS.load(Ordering::SeqCst);
         assert_eq!(
-            execute_mixed_program(client, &program, &[input.clone(), MixedValue::Dimension(3)], &[])?,
+            execute_mixed_program(client, &program, &[input.clone(), MixedValue::Dimension(3)], &[], None)?,
             vec![MixedValue::Array(vec![7.0; 4], vec![4]), MixedValue::Array(vec![7.0; 9], vec![3, 3])],
         );
         assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
-        let error = execute_mixed_program(client, &program, &[input, MixedValue::Dimension(4)], &[])
+        let error = execute_mixed_program(client, &program, &[input, MixedValue::Dimension(4)], &[], None)
             .unwrap_err()
             .to_string();
         assert!(error.contains("input dimension `size` expected 3"), "{error}");

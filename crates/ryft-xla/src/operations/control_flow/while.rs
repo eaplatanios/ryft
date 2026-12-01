@@ -492,7 +492,7 @@ mod tests {
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
-    use crate::operations::debugging::{ensure_print_handler_registered, with_captured_prints};
+    use crate::operations::debugging::{PrintCapture, ensure_print_handler_registered};
     use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
@@ -859,6 +859,7 @@ mod tests {
                     MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3])
                 ],
                 &[3],
+                None,
             )?,
             vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Array(vec![11.0, 22.0, 33.0], vec![3]),],
         );
@@ -867,6 +868,7 @@ mod tests {
             &program,
             &[MixedValue::Array(vec![1.0, 2.0, 3.0, 0.0], vec![4]), MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3])],
             &[2],
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -931,6 +933,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(first.to_vec(), vec![4, 4]), MixedValue::Array(second.to_vec(), vec![4, 3])],
                 &[2, 3, 2],
+                None,
             )?,
             vec![
                 MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]),
@@ -1085,9 +1088,10 @@ mod tests {
             (&bounded, 1.0, 0.0, vec!["condition: 1.0", "body: 0.0", "condition: 0.0"]),
             (&bounded, 5.0, 3.0, vec!["condition: 5.0", "body: 4.0", "condition: 4.0", "body: 3.0"]),
         ] {
-            let (outputs, lines) = with_captured_prints(|| {
-                execute_mixed_program(client, program, &[MixedValue::Array(vec![input], vec![])], &[])
-            });
+            let prints = PrintCapture::new();
+            let outputs =
+                execute_mixed_program(client, program, &[MixedValue::Array(vec![input], vec![])], &[], Some(&prints));
+            let lines = prints.take_lines();
             assert_eq!(outputs?, vec![MixedValue::Array(vec![expected], vec![])], "input {input}");
             assert_eq!(lines, expected_lines, "input {input}");
         }
@@ -1164,7 +1168,8 @@ mod tests {
                 execution_client(),
                 &program,
                 &[MixedValue::Array(vec![3.0, 1.0, 2.0], vec![3])],
-                &[]
+                &[],
+                None,
             )?,
             vec![MixedValue::Array(vec![0.0, 0.0, 0.0], vec![3])],
         );
@@ -1555,6 +1560,7 @@ mod tests {
                 &mesh,
                 &module,
                 &[(&scalar_type, None, &[0.0]), (&scalar_type, None, &[3.0]), (&vector_type, None, &values)],
+                None,
             )?,
             vec![vec![vec![-1.0, -2.0, -3.0, -4.0]], vec![vec![-5.0, -6.0, -7.0, -8.0]]],
         );
@@ -1631,14 +1637,15 @@ mod tests {
                 .with_exact_output_shardings(vec![Some(vector_sharding)]),
         )?;
         let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-        let (outputs, lines) = with_captured_prints(|| {
-            execute_on_two_devices(
-                client,
-                &mesh,
-                &module,
-                &[(&scalar_type, None, &[0.0]), (&scalar_type, None, &[2.0]), (&vector_type, None, &values)],
-            )
-        });
+        let prints = PrintCapture::new();
+        let outputs = execute_on_two_devices(
+            client,
+            &mesh,
+            &module,
+            &[(&scalar_type, None, &[0.0]), (&scalar_type, None, &[2.0]), (&vector_type, None, &values)],
+            Some(&prints),
+        );
+        let lines = prints.take_lines();
         assert_eq!(outputs?, vec![vec![vec![1.0, 2.0, 3.0, 4.0]], vec![vec![5.0, 6.0, 7.0, 8.0]]]);
         assert_eq!(lines, vec!["condition: 0.0", "body: 1.0", "condition: 1.0", "body: 2.0", "condition: 2.0"]);
         Ok(())

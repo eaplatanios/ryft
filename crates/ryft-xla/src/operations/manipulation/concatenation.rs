@@ -535,7 +535,7 @@ mod tests {
                 };
                 let length = expected.len();
                 assert_eq!(
-                    execute_mixed_program(client, &program, &inputs, &[dynamic_extent])?,
+                    execute_mixed_program(client, &program, &inputs, &[dynamic_extent], None)?,
                     vec![MixedValue::Array(expected, vec![length as u64]), MixedValue::Dimension(length as i64)],
                     "dynamic_first={dynamic_first}, dynamic_extent={dynamic_extent}",
                 );

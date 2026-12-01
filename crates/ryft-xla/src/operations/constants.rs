@@ -1245,7 +1245,7 @@ mod tests {
             "},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[])?,
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Array(vec![0.0, 1.0], vec![2]), MixedValue::Dimension(2)],
         );
         Ok(())
@@ -1387,7 +1387,7 @@ mod tests {
             "},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[])?,
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Array(vec![1.0, 1.0], vec![2]), MixedValue::Dimension(2)],
         );
         Ok(())
@@ -1516,7 +1516,7 @@ mod tests {
             "},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[])?,
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Array(vec![0.0, 0.0], vec![2]), MixedValue::Dimension(2)],
         );
         Ok(())
@@ -1691,6 +1691,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![7.0; 8], vec![4, 2])],
                 &[extent],
+                None,
             )?;
             assert_eq!(
                 outputs,
@@ -1846,6 +1847,7 @@ mod tests {
                 &program,
                 &[MixedValue::Dimension(3), MixedValue::Dimension(3)],
                 &[],
+                None,
             )?,
             vec![MixedValue::Array(vec![0.0; 9], vec![3, 3]), MixedValue::Dimension(3), MixedValue::Dimension(3)],
         );
@@ -1933,7 +1935,7 @@ mod tests {
         );
         // Each dynamic output is followed by its trailing hidden runtime extent.
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(3)], &[])?,
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(3)], &[], None)?,
             vec![
                 MixedValue::Array(vec![0.0, 0.0, 0.0], vec![3]),
                 MixedValue::Array(vec![1.0, 1.0, 1.0], vec![3]),
@@ -1984,7 +1986,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(3)], &[])?,
+            execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(3)], &[], None)?,
             vec![MixedValue::Array(vec![0.0; 9], vec![3, 3]), MixedValue::Dimension(3), MixedValue::Dimension(3)],
         );
         Ok(())
@@ -2018,7 +2020,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[], &[])?,
+            execute_mixed_program(execution_client(), &program, &[], &[], None)?,
             vec![MixedValue::Array(vec![0.0; 9], vec![3, 3])],
         );
         Ok(())
@@ -2092,14 +2094,16 @@ mod tests {
         let client = execution_client();
         ensure_assertion_handler_registered(client)?;
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)?,
             vec![
                 MixedValue::Array(vec![0.0; 9], vec![3, 3]),
                 MixedValue::Array(vec![1.0; 9], vec![3, 3]),
                 MixedValue::Array(vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0], vec![3, 3]),
             ],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[], None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("input dimension `size` expected 3"), "{error}");
         Ok(())
     }
@@ -2150,10 +2154,12 @@ mod tests {
         let client = execution_client();
         ensure_assertion_handler_registered(client)?;
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Array(vec![0.0; 8], vec![2, 2, 2])],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("input dimension `size` expected 2"), "{error}");
         Ok(())
     }
@@ -2524,7 +2530,7 @@ mod tests {
         for extent in [3, 0] {
             let length = extent as usize;
             assert_eq!(
-                execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(extent)], &[])?,
+                execute_mixed_program(execution_client(), &program, &[MixedValue::Dimension(extent)], &[], None)?,
                 vec![
                     MixedValue::Array(vec![0.0; length], vec![length as u64]),
                     MixedValue::Array(vec![1.0; length], vec![length as u64]),

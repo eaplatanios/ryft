@@ -567,6 +567,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(vec![3.0, 1.5, 0.5, 6.0, 0.0, 0.0, 0.0, 0.0], vec![8])],
                     &[4],
+                    None,
                 )?,
                 vec![
                     MixedValue::Array(elements.to_f64s(), vec![4]),

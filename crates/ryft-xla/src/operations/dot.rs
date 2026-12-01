@@ -843,6 +843,7 @@ mod tests {
                 MixedValue::Array(vec![5.0, 6.0, 7.0, 8.0, -99.0, -99.0], vec![3, 2, 1]),
             ],
             &[2, 2],
+            None,
         )?;
         assert_eq!(outputs, [MixedValue::Array(vec![17.0, 53.0], vec![2, 1, 1]), MixedValue::Dimension(2)]);
         Ok(())
@@ -1849,6 +1850,7 @@ mod tests {
                 MixedValue::Integers(vec![1, 2, 2, 1, 5, 7], vec![3, 2]),
             ],
             &[2, 2, 2],
+            None,
         )?;
         assert_eq!(
             outputs,

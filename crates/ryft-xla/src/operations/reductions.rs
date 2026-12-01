@@ -1089,7 +1089,7 @@ mod tests {
             let program =
                 unproject_plain_program(builder.build(outputs, vec![Placeholder], vec![Placeholder; cases.len()])?);
             let input = MixedValue::Array(vec![1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 7.0, 7.0], vec![4, 2]);
-            execute_mixed_program(execution_client(), &program, &[input], &[3])
+            execute_mixed_program(execution_client(), &program, &[input], &[3], None)
         };
 
         // The `f32` carrier of narrow floating-point formats and the `u8` carrier of one-bit integers keep the bounds

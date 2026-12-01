@@ -376,6 +376,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(values, input_dimensions.iter().map(|dimension| *dimension as u64).collect())],
                     &[],
+                    None,
                 )?,
                 vec![MixedValue::Array(
                     expected.to_f64s(),
@@ -490,11 +491,11 @@ mod tests {
         let client = execution_client();
         let storage = vec![1.0, 2.0, 3.0, 4.0];
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![1, 2]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![1, 0]), MixedValue::Dimension(0)],
         );
 
@@ -527,11 +528,11 @@ mod tests {
         );
         let storage = (1..=12).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 3])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 3])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 1, 3]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 3])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 3])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0, 1, 3]), MixedValue::Dimension(0)],
         );
         Ok(())
@@ -574,11 +575,11 @@ mod tests {
         let client = execution_client();
         let storage = (1..=24).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 2, 3])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 2, 3])], &[2], None)?,
             vec![MixedValue::Array((1..=12).map(f64::from).collect(), vec![2, 6]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 2, 3])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 2, 3])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0, 6]), MixedValue::Dimension(0)],
         );
 
@@ -589,7 +590,13 @@ mod tests {
         )?;
         let wide_storage = (1..=96).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(wide_storage, vec![2, 3, 4, 2, 2])], &[2])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Array(wide_storage, vec![2, 3, 4, 2, 2])],
+                &[2],
+                None
+            )?,
             vec![
                 MixedValue::Array(
                     (0..6).flat_map(|group| (1..=8).map(move |element| f64::from(16 * group + element))).collect(),
@@ -603,7 +610,7 @@ mod tests {
         let program =
             reshape_program(Shape::new(vec![6.into(), rows.clone()]), Shape::new(vec![2.into(), 3.into(), rows]))?;
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![6, 4])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![6, 4])], &[2], None)?,
             vec![
                 MixedValue::Array(
                     (0..6).flat_map(|row| [f64::from(4 * row + 1), f64::from(4 * row + 2)]).collect(),
@@ -642,11 +649,11 @@ mod tests {
         let client = execution_client();
         let storage = vec![1.0, 2.0, 3.0, 4.0];
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![1, 4])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![1, 4])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![1, 4])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![1, 4])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0]), MixedValue::Dimension(0)],
         );
 
@@ -677,11 +684,11 @@ mod tests {
         );
         let storage = (1..=12).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 1, 3])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 1, 3])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], vec![2, 3]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 1, 3])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 1, 3])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0, 3]), MixedValue::Dimension(0)],
         );
         Ok(())
@@ -738,11 +745,11 @@ mod tests {
         let client = execution_client();
         let storage = (1..=12).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 3])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 3])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], vec![3, 1, 2]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 3])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 3])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![3, 1, 0]), MixedValue::Dimension(0)],
         );
 
@@ -788,11 +795,11 @@ mod tests {
         );
         let storage = (1..=12).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![1, 4, 3])], &[2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![1, 4, 3])], &[2], None)?,
             vec![MixedValue::Array(vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], vec![3, 2]), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![1, 4, 3])], &[0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![1, 4, 3])], &[0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![3, 0]), MixedValue::Dimension(0)],
         );
         Ok(())
@@ -840,7 +847,7 @@ mod tests {
         let client = execution_client();
         let storage = (1..=16).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 4])], &[2, 2])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 4])], &[2, 2], None)?,
             vec![
                 MixedValue::Array(vec![1.0, 2.0, 5.0, 6.0], vec![2, 1, 2]),
                 MixedValue::Dimension(2),
@@ -848,7 +855,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 4])], &[0, 0])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(storage, vec![4, 4])], &[0, 0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0, 1, 0]), MixedValue::Dimension(0), MixedValue::Dimension(0),],
         );
         Ok(())
@@ -875,7 +882,13 @@ mod tests {
             "#},
         );
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Array(Vec::new(), vec![4, 0])], &[2])?,
+            execute_mixed_program(
+                execution_client(),
+                &program,
+                &[MixedValue::Array(Vec::new(), vec![4, 0])],
+                &[2],
+                None
+            )?,
             vec![MixedValue::Array(Vec::new(), vec![0, 7])],
         );
         Ok(())
@@ -1129,6 +1142,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(storage.clone(), vec![2, 4]), MixedValue::Dimension(6)],
                 &[3],
+                None,
             )?,
             vec![MixedValue::Array(vec![1., 2., 3., 5., 6., 7.], vec![6]), MixedValue::Dimension(6)],
         );
@@ -1137,7 +1151,8 @@ mod tests {
                 client,
                 &program,
                 &[MixedValue::Array(storage, vec![2, 4]), MixedValue::Dimension(0)],
-                &[0]
+                &[0],
+                None,
             )?,
             vec![MixedValue::Array(Vec::new(), vec![0]), MixedValue::Dimension(0)],
         );
@@ -1357,6 +1372,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(values.clone(), vec![6]), MixedValue::Dimension(6)],
                 &[],
+                None,
             )?,
             vec![MixedValue::Array(values.clone(), vec![6]), MixedValue::Dimension(6)],
         );
@@ -1365,6 +1381,7 @@ mod tests {
             &program,
             &[MixedValue::Array(values, vec![6]), MixedValue::Dimension(3)],
             &[],
+            None,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "`reshape` changes the number of elements from 6 to 3");
@@ -1405,6 +1422,7 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(tangents.clone(), vec![6]), MixedValue::Dimension(6)],
                 &[6],
+                None,
             )?,
             vec![MixedValue::Array(tangents.clone(), vec![6])],
         );
@@ -1413,6 +1431,7 @@ mod tests {
             &pullback,
             &[MixedValue::Array(tangents, vec![6]), MixedValue::Dimension(3)],
             &[3],
+            None,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "`reshape` changes the number of elements from 3 to 6");
@@ -1556,6 +1575,7 @@ mod tests {
                     MixedValue::Array(tangents.clone(), vec![3, 6]),
                 ],
                 &[2, 2],
+                None,
             )?,
             vec![
                 MixedValue::Dimension(2),
@@ -1578,6 +1598,7 @@ mod tests {
                     MixedValue::Array(tangents, vec![3, 6]),
                 ],
                 &[0, 0],
+                None,
             )?,
             vec![
                 MixedValue::Dimension(0),
@@ -1634,7 +1655,13 @@ mod tests {
         );
         let values = (1..=12).map(f64::from).collect::<Vec<_>>();
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[MixedValue::Array(values.clone(), vec![2, 6])], &[])?,
+            execute_mixed_program(
+                execution_client(),
+                &program,
+                &[MixedValue::Array(values.clone(), vec![2, 6])],
+                &[],
+                None
+            )?,
             vec![MixedValue::Array(values, vec![2, 2, 3])],
         );
         Ok(())
@@ -1711,6 +1738,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(values.clone(), vec![2, 4]), MixedValue::Dimension(2)],
                 &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![1.0, 2.0, 5.0, 6.0], vec![2, 2]), MixedValue::Dimension(2)],
         );
@@ -1719,6 +1747,7 @@ mod tests {
             &program,
             &[MixedValue::Array(values, vec![2, 4]), MixedValue::Dimension(3)],
             &[2],
+            None,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "`reshape` changes the number of elements from 4 to 6");

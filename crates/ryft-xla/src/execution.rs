@@ -37,6 +37,7 @@ use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
+use crate::sessions::runtimes::execution_context_options;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
@@ -1533,11 +1534,14 @@ impl Session {
             )));
         }
         let (context, retained_resources) = resources.take().unwrap().into_parts();
+        // Native handlers look up user data only in executions that are marked as carrying a context.
+        let custom_options = context.as_ref().map(|_| execution_context_options());
+        let custom_options = custom_options.as_ref().map_or(&[][..], |options| &options[..]);
         // These leases stay in this stack frame on every error path. PJRT destroys the context before returning an
         // error, and if submission succeeded it first waits for every device, so the leases outlive all native use.
         let (mut device_outputs, fence) = program
             .executable()
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &[])?
+            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, custom_options)?
             .into_parts();
         work.track_fence(fence.clone());
         // The fence releases the context before it reports readiness, and the session releases these leases only after
@@ -2303,12 +2307,13 @@ mod tests {
         replicated_scalar_type, replicated_vector_type, two_device_mesh,
     };
     use crate::tests::{
-        cpu_client, execution_client, other_cpu_client, test_compilation_options, values_from_bytes, values_to_bytes,
+        cpu_client, execution_client, other_cpu_client, session_with_print_capture, test_compilation_options,
+        values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, CompileTracer, Constant, Error, ExecutionError, Operation, Options, PRINT_CUSTOM_CALL_TARGET, Platform,
         Reference, RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, Session,
-        StatefulCompiledFunction, Type, Value, compile_statefully, stage, with_captured_prints,
+        StatefulCompiledFunction, Type, Value, compile_statefully, stage,
     };
 
     use super::*;
@@ -4564,7 +4569,7 @@ mod tests {
     fn test_session_execute_pjrt_buffers_withholds_effects_from_failed_inputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, prints) = session_with_print_capture(client);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(replicated_scalar_type(&mesh, DataType::F32).into());
         builder
@@ -4584,7 +4589,7 @@ mod tests {
             promise.set(Some(ryft_pjrt::Error::failed_precondition("values differ"))).unwrap();
             f32_scalar(session, &mesh, 41.0).with_execution_fence(ExecutionFence::new(vec![event]))
         };
-        let (results, lines) = with_captured_prints(|| {
+        let results = {
             let entry_points: [&dyn Fn(&Session) -> Result<(), String>; 4] = [
                 &|scope| {
                     let outputs = scope.execute_program(&compiled, vec![failed_input(scope)]);
@@ -4608,7 +4613,8 @@ mod tests {
                     (result, scope.effects_barrier().map_err(|error| error.to_string()))
                 })
                 .collect::<Vec<_>>()
-        });
+        };
+        let lines = prints.take_lines();
         let barrier_failure = "submission 0: values differ; call `effects_barrier()` again if more work was submitted, \
                                then `acknowledge_effect_errors()` to recover once affected work is complete";
         assert_eq!(lines, Vec::<String>::new());

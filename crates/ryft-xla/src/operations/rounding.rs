@@ -346,7 +346,7 @@ mod tests {
             MixedValue::Array(vec![f64::NAN, f64::INFINITY, 1.0, 42.0], vec![4]),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &derivative, &inputs, &[3, 3])?,
+            execute_mixed_program(execution_client(), &derivative, &inputs, &[3, 3], None)?,
             [
                 MixedValue::Array(vec![1.0, -0.0, 3.0], vec![3]),
                 MixedValue::Array(vec![0.0, -1.0, 2.0], vec![3]),

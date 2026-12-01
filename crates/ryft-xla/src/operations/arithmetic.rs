@@ -1154,7 +1154,7 @@ mod tests {
             MixedValue::Array(vec![1.0], Vec::new()),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &derivative, &inputs, &[2])?,
+            execute_mixed_program(execution_client(), &derivative, &inputs, &[2], None)?,
             [
                 MixedValue::Array(vec![f64::INFINITY, f64::NEG_INFINITY], vec![2]),
                 MixedValue::Array(vec![f64::INFINITY, f64::NEG_INFINITY], vec![2]),
@@ -1345,7 +1345,7 @@ mod tests {
         // Both formats return their rounded values across the live prefix of a partially filled allocation.
         let input = MixedValue::Array(vec![2.0, 4.0, 7.0, 1.0, 1.0, 1.0], vec![2, 3]);
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[input], &[1, 2])?,
+            execute_mixed_program(execution_client(), &program, &[input], &[1, 2], None)?,
             vec![
                 MixedValue::Array(vec![1.375, 2.0], vec![1, 2]),
                 MixedValue::Array(vec![1.0, 2.0], vec![1, 2]),
@@ -1419,7 +1419,7 @@ mod tests {
         // The saturation bounds have the logical shape of the matrix, including when its live prefix is empty.
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
             [
                 MixedValue::Integers(vec![i32::MIN, i32::MAX - 1, -1, 0], vec![2, 2]),
                 MixedValue::Dimension(2),
@@ -1427,7 +1427,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[0, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[0, 2], None)?,
             [MixedValue::Integers(Vec::new(), vec![0, 2]), MixedValue::Dimension(0), MixedValue::Dimension(2)],
         );
         Ok(())
@@ -1445,7 +1445,7 @@ mod tests {
         let tiny = f64::from_bits(1);
         let inputs = [MixedValue::Array(vec![tiny, 4.0, 0.0, 9.0], vec![4])];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[3])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[3], None)?,
             [MixedValue::Array(vec![tiny.sqrt(), 2.0, 0.0], vec![3]), MixedValue::Dimension(3)],
         );
         Ok(())
@@ -1586,7 +1586,7 @@ mod tests {
         let midpoint = lower + (1 << 21);
         let input = MixedValue::Integers(vec![-midpoint - 1, midpoint, midpoint + 1, 0, 0, 0, 0, 0], vec![2, 4]);
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &[input], &[1, 3])?,
+            execute_mixed_program(execution_client(), &program, &[input], &[1, 3], None)?,
             vec![
                 MixedValue::Integers(vec![-upper, lower, upper], vec![1, 3]),
                 MixedValue::Dimension(1),

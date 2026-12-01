@@ -80,7 +80,7 @@ pub use lowering::{
 };
 pub use operations::{
     EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE,
-    ensure_print_handler_registered, with_captured_prints,
+    PrintCapture, PrintSink, ensure_print_handler_registered,
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
@@ -101,7 +101,7 @@ pub(crate) mod tests {
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::mem::MaybeUninit;
     use std::net::TcpListener;
-    use std::sync::{Mutex, Once, OnceLock, PoisonError};
+    use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
     use ryft_core::{
         ArrayType, DataType, Device, DeviceMesh, Dimension, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
@@ -109,17 +109,19 @@ pub(crate) mod tests {
     };
     use ryft_pjrt::extensions::ffi::{
         FfiAttribute, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
-        FfiOutput, FfiScalar, FfiTypeId, XLA_FFI_Handler,
+        FfiOutput, FfiScalar, FfiTypeId, FfiUserData, XLA_FFI_Handler,
     };
     use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
-    use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
+    use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, ExecutionContext, NamedValue, load_cpu_plugin};
 
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
     use crate::compilation::options::resolve_shardy_debug_options;
+    use crate::operations::debugging::PRINT_SINK_TYPE_ID;
+    use crate::sessions::runtimes::execution_context_options;
     use crate::sessions::tests::DeclareRemoteDevices;
-    use crate::{Array, FromPjrt, Session};
+    use crate::{Array, FromPjrt, PrintCapture, PrintSink, Session, ensure_print_handler_registered};
 
     #[cfg(any(feature = "cuda-13", feature = "mps"))]
     use crate::Platform;
@@ -221,6 +223,57 @@ pub(crate) mod tests {
     /// of the other clients (refer to [`peer_devices`]).
     pub(crate) fn sessions_of_processes<const N: usize>(clients: [&'static Client<'static>; N]) -> [Session; N] {
         clients.map(|client| session_with_remote_devices(client, peer_devices(client, &clients)))
+    }
+
+    /// Returns a session of `client` that writes the lines of its `print` operations to the returned [`PrintCapture`]
+    /// instead of standard error. Sessions capture independently, so tests that capture this way can run in parallel.
+    /// Read the lines after the executions that print complete (e.g., after `session.synchronize()`).
+    pub(crate) fn session_with_print_capture(client: &'static Client<'static>) -> (Session, PrintCapture) {
+        let prints = PrintCapture::new();
+        let session = Session::builder().client(client).print_sink(prints.clone()).build().unwrap();
+        (session, prints)
+    }
+
+    /// Execution contexts and custom options that make the executables that PJRT runs directly on a client (i.e.,
+    /// outside of any session) write the lines of their `print` custom calls to a [`PrintCapture`] instead of standard
+    /// error. Pass [`Self::context`] and [`Self::options`] to
+    /// [`LoadedExecutable::execute`](ryft_pjrt::LoadedExecutable::execute), with a new context for each execution (the
+    /// handler ignores a context without the options). The contexts point to the sink that this value owns, so keep it
+    /// alive until those executions complete (e.g., until `block_until_ready` returns).
+    pub(crate) struct PrintCaptureExecution {
+        /// Client that creates the execution contexts.
+        client: &'static Client<'static>,
+
+        /// Sink that the execution contexts point to, boxed so that its address stays fixed when this value moves.
+        sink: Box<Arc<dyn PrintSink>>,
+
+        /// Custom options that mark an execution as carrying an execution context.
+        options: [NamedValue; 1],
+    }
+
+    impl PrintCaptureExecution {
+        /// Registers the print handler with `client` and prepares execution contexts that write to `prints`.
+        pub(crate) fn new(client: &'static Client<'static>, prints: &PrintCapture) -> Self {
+            ensure_print_handler_registered(client).unwrap();
+            let sink: Arc<dyn PrintSink> = Arc::new(prints.clone());
+            Self { client, sink: Box::new(sink), options: execution_context_options() }
+        }
+
+        /// Returns a new execution context for one execution, which carries the sink.
+        pub(crate) fn context(&self) -> ExecutionContext {
+            let context = self.client.execution_context().unwrap();
+            let data = std::ptr::from_ref(&*self.sink).cast_mut().cast();
+            // SAFETY: `data` points to the `Arc<dyn PrintSink>` that the print handler expects under
+            // `PRINT_SINK_TYPE_ID`. The box keeps its address fixed, and the caller keeps this value alive until every
+            // execution that uses the context completes.
+            unsafe { context.add_ffi_user_data(FfiUserData::new(PRINT_SINK_TYPE_ID, data)) }.unwrap();
+            context
+        }
+
+        /// Returns the custom options to pass to each execution that uses a context of [`Self::context`].
+        pub(crate) fn options(&self) -> &[NamedValue] {
+            &self.options
+        }
     }
 
     /// Returns the process-wide CUDA client for tests that explicitly exercise the CUDA plugin.

@@ -1667,8 +1667,8 @@ mod tests {
         domain_mesh, f32_scalar, f64_vector, program_array, read_first_shard, replicated_scalar_type,
         replicated_vector_type,
     };
-    use crate::tests::{cpu_client, values_to_bytes};
-    use crate::{Array, Constant, Error, FromPjrt, Operation, Session, ToPjrt, Type, Value, with_captured_prints};
+    use crate::tests::{cpu_client, session_with_print_capture, values_to_bytes};
+    use crate::{Array, Constant, Error, FromPjrt, Operation, Session, ToPjrt, Type, Value};
 
     use super::*;
 
@@ -2808,7 +2808,7 @@ mod tests {
     fn test_session_restore_compiled_program_validates_ordered_io_signature() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let (session, captured) = session_with_print_capture(client);
         let input = f64_vector(&session, &mesh, &[3.0]);
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input_atom = builder.add_input(input.r#type().into_owned().into());
@@ -2823,11 +2823,9 @@ mod tests {
 
         let restored = session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().boundary_mapping(), compiled.invocation().boundary_mapping());
-        let (outputs, prints) = with_captured_prints(|| {
-            let outputs = session.execute_program(&restored, vec![input]).unwrap();
-            session.synchronize().unwrap();
-            outputs
-        });
+        let outputs = session.execute_program(&restored, vec![input]).unwrap();
+        session.synchronize().unwrap();
+        let prints = captured.take_lines();
         assert!(outputs.is_empty());
         assert_eq!(prints, vec!["ordered: [3.0]"]);
 

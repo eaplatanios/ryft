@@ -168,9 +168,11 @@ mod tests {
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
-    use crate::operations::debugging::{ensure_print_handler_registered, with_captured_prints};
+    use crate::operations::debugging::{PrintCapture, ensure_print_handler_registered};
     use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
-    use crate::tests::{execution_client, replicated_array, test_compilation_options, values_to_bytes};
+    use crate::tests::{
+        PrintCaptureExecution, execution_client, replicated_array, test_compilation_options, values_to_bytes,
+    };
     use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
 
     use super::*;
@@ -198,24 +200,23 @@ mod tests {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let (outputs, lines) = with_captured_prints(|| -> Result<_, Error> {
-            Ok(executable
-                .execute(
-                    vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
-                    Vec::new(),
-                    0,
-                    None,
-                    Some(file!()),
-                    None,
-                    None,
-                    &[],
-                )?
-                .block_until_ready()?)
-        });
-        let outputs = outputs?;
+        let prints = PrintCapture::new();
+        let capture = PrintCaptureExecution::new(client, &prints);
+        let outputs = executable
+            .execute(
+                vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
+                Vec::new(),
+                0,
+                Some(capture.context()),
+                Some(file!()),
+                None,
+                None,
+                capture.options(),
+            )?
+            .block_until_ready()?;
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].outputs.len(), 0);
-        Ok(lines)
+        Ok(prints.take_lines())
     }
 
     #[test]
@@ -963,6 +964,7 @@ mod tests {
                     MixedValue::Array(vec![10.0, 20.0, 30.0], vec![3]),
                 ],
                 &[3],
+                None,
             )?,
             vec![MixedValue::Array(vec![11.0, 22.0, 33.0], vec![3])],
         );
@@ -1011,6 +1013,7 @@ mod tests {
                     &program,
                     &[MixedValue::Dimension(3), MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])],
                     &[],
+                    None,
                 )?,
                 vec![MixedValue::Array(expected, vec![3])],
             );
@@ -1022,6 +1025,7 @@ mod tests {
                 &program,
                 &[MixedValue::Dimension(4), MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3])],
                 &[],
+                None,
             )
             .unwrap_err()
             .to_string();
@@ -1151,6 +1155,7 @@ mod tests {
                             MixedValue::Array(vec![7.0], vec![]),
                         ],
                         &[],
+                        None,
                     )?,
                     vec![
                         MixedValue::Array(vec![value; extent as usize], vec![extent as u64]),
@@ -1269,6 +1274,7 @@ mod tests {
                         MixedValue::Array(vec![7.0], vec![]),
                     ],
                     &[],
+                    None,
                 )?,
                 vec![
                     MixedValue::Array(vec![value; extent as usize], vec![extent as u64]),
@@ -1361,10 +1367,10 @@ mod tests {
         );
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[], None)?,
             vec![MixedValue::Array(vec![2.0], vec![])],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![-2.0], vec![])], &[])
+        let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![-2.0], vec![])], &[], None)
             .unwrap_err()
             .to_string();
         // The runtime appends its own context to the assertion message.
@@ -1493,14 +1499,15 @@ mod tests {
         );
         let client = execution_client();
         ensure_print_handler_registered(client)?;
-        let (outputs, lines) = with_captured_prints(|| {
-            execute_mixed_program(
-                client,
-                &program,
-                &[MixedValue::Array(vec![0.0], vec![]), MixedValue::Array(vec![3.0], vec![])],
-                &[],
-            )
-        });
+        let prints = PrintCapture::new();
+        let outputs = execute_mixed_program(
+            client,
+            &program,
+            &[MixedValue::Array(vec![0.0], vec![]), MixedValue::Array(vec![3.0], vec![])],
+            &[],
+            Some(&prints),
+        );
+        let lines = prints.take_lines();
         assert_eq!(outputs?, vec![MixedValue::Array(vec![3.0], vec![])]);
         assert_eq!(lines, vec!["first: 0.0", "later: 1.0", "later: 2.0"]);
         Ok(())
@@ -1623,14 +1630,15 @@ mod tests {
         );
         let client = execution_client();
         ensure_print_handler_registered(client)?;
-        let (outputs, lines) = with_captured_prints(|| {
-            execute_mixed_program(
-                client,
-                &program,
-                &[MixedValue::Array(vec![0.0], vec![]), MixedValue::Array(vec![1.0, -2.0, 3.0], vec![3])],
-                &[],
-            )
-        });
+        let prints = PrintCapture::new();
+        let outputs = execute_mixed_program(
+            client,
+            &program,
+            &[MixedValue::Array(vec![0.0], vec![]), MixedValue::Array(vec![1.0, -2.0, 3.0], vec![3])],
+            &[],
+            Some(&prints),
+        );
+        let lines = prints.take_lines();
         assert_eq!(
             outputs?,
             vec![MixedValue::Array(vec![6.0], vec![]), MixedValue::Array(vec![1.0, 3.0, 6.0], vec![3])],
@@ -1711,6 +1719,7 @@ mod tests {
                         MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                     ],
                     &[],
+                    None,
                 )?,
                 vec![MixedValue::Dimension(3), MixedValue::Array(expected, vec![3])],
             );
@@ -1751,6 +1760,7 @@ mod tests {
                     MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]),
                 ],
                 &[],
+                None,
             )?,
             vec![MixedValue::Dimension(3), MixedValue::Array(vec![-1.0, 4.0, -3.0], vec![3])],
         );
@@ -1994,6 +2004,7 @@ mod tests {
                         MixedValue::Array(vec![1.0, 1.0, 1.0, 0.0], vec![4]),
                     ],
                     &[3, 3],
+                    None,
                 )?,
                 vec![
                     MixedValue::Array(expected_value, vec![3]),
@@ -2090,6 +2101,7 @@ mod tests {
                     &mesh,
                     &module,
                     &[(&selector_type, None, &[selector]), (&vector_type, None, &values)],
+                    None,
                 )?,
                 expected,
                 "selector {selector}",
@@ -2146,14 +2158,15 @@ mod tests {
             (1.0, vec![vec![vec![-1.0, -2.0]], vec![vec![-3.0, -4.0]]], vec!["taken: [1.0, 2.0, 3.0, 4.0]"]),
             (-1.0, vec![vec![vec![1.0, 2.0]], vec![vec![3.0, 4.0]]], Vec::new()),
         ] {
-            let (outputs, lines) = with_captured_prints(|| {
-                execute_on_two_devices(
-                    client,
-                    &mesh,
-                    &module,
-                    &[(&selector_type, None, &[selector]), (&vector_type, None, &values)],
-                )
-            });
+            let prints = PrintCapture::new();
+            let outputs = execute_on_two_devices(
+                client,
+                &mesh,
+                &module,
+                &[(&selector_type, None, &[selector]), (&vector_type, None, &values)],
+                Some(&prints),
+            );
+            let lines = prints.take_lines();
             assert_eq!(outputs?, expected_outputs, "selector {selector}");
             assert_eq!(lines, expected_lines, "selector {selector}");
         }
@@ -2293,7 +2306,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            execute_on_two_devices(client, &mesh, &module, &[(&vector_type, None, &[3.0, -2.0])])?,
+            execute_on_two_devices(client, &mesh, &module, &[(&vector_type, None, &[3.0, -2.0])], None)?,
             vec![vec![vec![-3.0]], vec![vec![-4.0]]],
         );
         Ok(())

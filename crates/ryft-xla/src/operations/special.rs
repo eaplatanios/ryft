@@ -238,7 +238,7 @@ mod tests {
 
         // The last Gaussian underflows in F64, so its tangent is zero.
         assert_eq!(
-            execute_mixed_program(execution_client(), &derivative, &inputs, &[4, 4])?,
+            execute_mixed_program(execution_client(), &derivative, &inputs, &[4, 4], None)?,
             [
                 MixedValue::Array(vec![0.0, -1.0, f64::from_bits(5), 1.0], vec![4]),
                 MixedValue::Array(vec![2.0 * FRAC_2_SQRT_PI, 0.0, -FRAC_2_SQRT_PI, 0.0], vec![4]),

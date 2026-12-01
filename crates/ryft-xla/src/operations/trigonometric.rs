@@ -732,7 +732,7 @@ mod tests {
             MixedValue::Array(vec![2.0 * minimum], Vec::new()),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2], None)?,
             [MixedValue::Array(vec![0.5, 1.0], vec![1, 2]), MixedValue::Dimension(1), MixedValue::Dimension(2)],
         );
         Ok(())
@@ -896,7 +896,7 @@ mod tests {
             MixedValue::Array(vec![1e-30, -1e-30, 50.0, 50.0, 50.0, 50.0], vec![2, 3]),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2], None)?,
             [
                 MixedValue::Array(vec![1e-30, -1e-30], vec![1, 2]),
                 MixedValue::Array(vec![1.0, 1.0], vec![1, 2]),

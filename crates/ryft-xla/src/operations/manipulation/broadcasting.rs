@@ -451,6 +451,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(values, input_dimensions.iter().map(|dimension| *dimension as u64).collect())],
                     &[],
+                    None,
                 )?,
                 vec![MixedValue::Array(
                     expected.to_f64s(),
@@ -610,7 +611,13 @@ mod tests {
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Array(storage.clone(), vec![4, 3])], &extents)?,
+                execute_mixed_program(
+                    client,
+                    &program,
+                    &[MixedValue::Array(storage.clone(), vec![4, 3])],
+                    &extents,
+                    None
+                )?,
                 expected,
             );
         }
@@ -639,7 +646,13 @@ mod tests {
         let pullback = unproject_plain_program(program.transpose_with_respect_to(&[0], &[])?);
         let program = unproject_plain_program(program);
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2., 5., 7., 9.], vec![2, 2])], &[2])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Array(vec![2., 5., 7., 9.], vec![2, 2])],
+                &[2],
+                None
+            )?,
             vec![
                 MixedValue::Array(vec![2., 5., 7., 9.], vec![2, 2]),
                 MixedValue::Dimension(2),
@@ -647,7 +660,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &pullback, &[MixedValue::Array(vec![1., 2., 3., 4.], vec![2, 2])], &[2, 2])?,
+            execute_mixed_program(
+                client,
+                &pullback,
+                &[MixedValue::Array(vec![1., 2., 3., 4.], vec![2, 2])],
+                &[2, 2],
+                None
+            )?,
             vec![MixedValue::Array(vec![1., 2., 3., 4.], vec![2, 2]), MixedValue::Dimension(2)],
         );
 
@@ -669,7 +688,13 @@ mod tests {
         let pullback = unproject_plain_program(program.transpose_with_respect_to(&[0], &[])?);
         let program = unproject_plain_program(program);
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2., 5., 0., 0.], vec![4, 1])], &[2])?,
+            execute_mixed_program(
+                client,
+                &program,
+                &[MixedValue::Array(vec![2., 5., 0., 0.], vec![4, 1])],
+                &[2],
+                None
+            )?,
             vec![MixedValue::Array(vec![2., 2., 2., 5., 5., 5.], vec![2, 3]), MixedValue::Dimension(2)],
         );
         assert_eq!(
@@ -678,6 +703,7 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![1., 2., 3., 4., 5., 6., 0., 0., 0., 0., 0., 0.], vec![4, 3])],
                 &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![6., 15.], vec![2, 1]), MixedValue::Dimension(2)],
         );
@@ -741,7 +767,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Array(vec![2., 3.], vec![1, 2])], &[1, 2])?,
+                execute_mixed_program(client, &program, &[MixedValue::Array(vec![2., 3.], vec![1, 2])], &[1, 2], None)?,
                 vec![MixedValue::Array(vec![2., 3., 2., 3., 2., 3.], vec![3, 2])],
             );
         }
@@ -1525,6 +1551,7 @@ mod tests {
                     MixedValue::Array(vec![7.0; 8], vec![4, 2]),
                 ],
                 &[extent, extent],
+                None,
             )?;
             assert_eq!(
                 outputs,
@@ -1629,6 +1656,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array((1..=12).map(f64::from).collect(), vec![4, 3]), MixedValue::Dimension(2)],
                 &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![1., 4., 2., 5., 3., 6.], vec![3, 2]), MixedValue::Dimension(2)],
         );
@@ -2047,6 +2075,7 @@ mod tests {
                     MixedValue::Dimension(2),
                 ],
                 &[2, 2, 2],
+                None,
             )?,
             vec![
                 MixedValue::Array(vec![1., -2., 0.5, 7.5, 1., -2., 0.5, 7.5], vec![2, 2, 2]),

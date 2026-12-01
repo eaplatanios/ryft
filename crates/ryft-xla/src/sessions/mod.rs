@@ -132,14 +132,15 @@ use crate::lowering::programs::{
 };
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::operations::calls::{CallEagerExtension, EagerCallDecision};
+use crate::operations::debugging::print_runtime_provider;
 use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
 use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
     Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompositeReplacement, Constant, Dimension,
-    DistributedRuntime, Error, FromPjrt, LiveArray, Operation, Options, ProgramLoweringOperation, RetainedArray, Type,
-    Value,
+    DistributedRuntime, Error, FromPjrt, LiveArray, Operation, Options, PRINT_CUSTOM_CALL_TARGET, PrintSink,
+    ProgramLoweringOperation, RetainedArray, Type, Value,
 };
 
 pub mod effects;
@@ -313,6 +314,7 @@ impl Session {
             eager_dispatch_cache_capacity: DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY,
             live_array_tracking: false,
             runtime_extensions: RuntimeExtensions::new(),
+            print_sink: None,
             lowering_rules: LoweringRules::default(),
             value_comparison: true,
             remote_devices: Vec::new(),
@@ -2726,6 +2728,9 @@ pub struct SessionBuilder {
     /// [`RuntimeExtensions`] of the session.
     runtime_extensions: RuntimeExtensions,
 
+    /// [`PrintSink`] of the session, if the caller supplied one. Refer to [`Self::print_sink`] for more information.
+    print_sink: Option<Arc<dyn PrintSink>>,
+
     /// [`LoweringRule`]s of the session. Refer to [`Self::named_composite_lowering_rule`] for more information.
     lowering_rules: LoweringRules,
 
@@ -2918,6 +2923,38 @@ impl SessionBuilder {
         self
     }
 
+    /// Sets the [`PrintSink`] that receives the lines of the `print` operations that the session executes, in place
+    /// of standard error, which is the default. Each session writes only to its own sink, so sessions that share a
+    /// client, a configuration of [`Self::runtime_extensions`], or compiled programs never see each other's lines.
+    ///
+    /// The sink takes the place of the provider for `ryft.print` (i.e., [`PRINT_CUSTOM_CALL_TARGET`]) of the session's
+    /// [`RuntimeExtensions`], whether this function is called before or after [`Self::runtime_extensions`], and it is
+    /// added to a configuration that has no such provider. The session keeps the sink alive until its executions that
+    /// print have completed, even if the caller drops their outputs. A session without a sink attaches nothing to its
+    /// executions, so the default costs nothing.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use ryft_xla::{Error, PrintCapture, Session};
+    /// # fn run() -> Result<(), Error> {
+    /// let prints = PrintCapture::new();
+    /// let session = Session::builder().print_sink(prints.clone()).build()?;
+    ///
+    /// // Execute programs that print through `session`, and wait for them to complete.
+    /// session.synchronize()?;
+    /// for line in prints.take_lines() {
+    ///     println!("{line}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[inline]
+    pub fn print_sink<S: 'static + PrintSink>(mut self, sink: S) -> Self {
+        self.print_sink = Some(Arc::new(sink));
+        self
+    }
+
     /// Registers `rule` as the [`LoweringRule`] that replaces the calls of the named composite whose definition
     /// is named `name` (i.e., [`CompositeKey::name`](ryft_core::CompositeKey::name)) in everything that the session
     /// lowers, in place of any rule that the session held for that named composite, including a built-in one. The rule
@@ -3045,6 +3082,19 @@ impl SessionBuilder {
             }
         }
 
+        // The print runtime that carries the sink replaces the one of the configuration, which this builder owns, so
+        // other sessions built from the same configuration keep theirs.
+        let mut runtime_extensions = self.runtime_extensions;
+        if let Some(sink) = self.print_sink {
+            let provider = print_runtime_provider(Some(sink));
+            runtime_extensions =
+                if runtime_extensions.identifiers().any(|identifier| identifier == PRINT_CUSTOM_CALL_TARGET) {
+                    runtime_extensions.with_replaced_provider(provider)?
+                } else {
+                    runtime_extensions.with_provider(provider)?
+                };
+        }
+
         Ok(Session {
             state: Arc::new(SessionState {
                 client,
@@ -3052,7 +3102,7 @@ impl SessionBuilder {
                 compilation_options: self.compilation_options,
                 compilation_cache,
                 eager_dispatch_cache: SpecializationCache::new(self.eager_dispatch_cache_capacity),
-                runtimes: RuntimeRegistry::new(client, self.runtime_extensions),
+                runtimes: RuntimeRegistry::new(client, runtime_extensions),
                 work: SessionWorkTracker::default(),
                 array_tracker: Arc::new(ArrayTracker::new(self.live_array_tracking)),
                 host_upload_workers: HostUploadWorkers::default(),
@@ -3271,6 +3321,7 @@ enum DiskCacheSource {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
+    use std::thread;
     use std::time::Instant;
 
     #[cfg(feature = "cuda-13")]
@@ -3292,7 +3343,7 @@ pub(crate) mod tests {
         DimensionToScalarOperation, DimensionValue, DimensionVariable, DivOperation, DomainTracer,
         DynamicBroadcastOperation, DynamicReshapeOperation, Error as CoreError, Exp, Fill, Layout, LinearizationTracer,
         Memory, MeshAxisType, Mul, MulOperation, NamedComposite, Neg, NegOperation, NothingSavable, OneOperation,
-        ParallelReduceOperation, Place, PlaceDispatch, PlaceOperation, Placeholder, Placement, PlacementRequest,
+        ParallelReduceOperation, Place, PlaceDispatch, PlaceOperation, Placeholder, Placement, PlacementRequest, Print,
         ProjectedContext, ProjectedValue, Reduce, ReductionKind, ReferenceNewOperation, ReferenceReadOperation,
         ReferenceType, RematerializeOperation, Reshape, ResidualPolicyReference, Round, ScanOperation, ScanOptions,
         SelectOperation, Shape, ShardMapBoundary, ShardMapError, ShardMapOperation, ShardMapOptions, Sharding,
@@ -3326,7 +3377,7 @@ pub(crate) mod tests {
     };
     use crate::{
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
-        LoweringError, LoweringRuleContext, PlacementOptions, Reference, compile, jit, stage,
+        LoweringError, LoweringRuleContext, PlacementOptions, PrintCapture, Reference, compile, jit, stage,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -9632,6 +9683,64 @@ pub(crate) mod tests {
             session.runtimes().ensure(&[requirement]),
             Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == "ryft.ordered-io",
         ));
+    }
+
+    #[test]
+    fn test_session_builder_print_sink() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
+
+        // The sink applies whether it is set before or after the runtime extensions, and sessions that are built from
+        // one configuration keep their own sinks.
+        let extensions = RuntimeExtensions::new();
+        let (first_prints, second_prints) = (PrintCapture::new(), PrintCapture::new());
+        let first = Session::builder()
+            .client(client)
+            .print_sink(first_prints.clone())
+            .runtime_extensions(extensions.clone())
+            .build()
+            .unwrap();
+        let second = Session::builder()
+            .client(client)
+            .runtime_extensions(extensions.clone())
+            .print_sink(second_prints.clone())
+            .build()
+            .unwrap();
+
+        // Two sessions that print concurrently on one client receive only their own lines, in their own order.
+        thread::scope(|threads| {
+            for (session, label) in [(&first, "first"), (&second, "second")] {
+                let mesh = &mesh;
+                threads.spawn(move || {
+                    for index in 0..8 {
+                        f64_vector(session, mesh, &[f64::from(index)]).print(label).unwrap();
+                    }
+                    session.synchronize().unwrap();
+                });
+            }
+        });
+        let expected = |label| (0..8).map(|index| format!("{label}: [{index}.0]")).collect::<Vec<_>>();
+        assert_eq!(first_prints.take_lines(), expected("first"));
+        assert_eq!(second_prints.take_lines(), expected("second"));
+
+        // A session without a sink attaches nothing to its executions, while a session with one attaches its sink.
+        let default = Session::builder().client(client).runtime_extensions(extensions).build().unwrap();
+        let (context, retained) = default.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+        assert!(context.is_none());
+        assert!(retained.is_none());
+        let (context, _) = first.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+        assert!(context.is_some());
+
+        // A configuration without a print provider gains one that carries the sink.
+        let session = Session::builder()
+            .client(client)
+            .runtime_extensions(RuntimeExtensions::empty())
+            .print_sink(PrintCapture::new())
+            .build()
+            .unwrap();
+        let (context, _) = session.runtimes().prepare(&requirements, &mesh).unwrap().into_parts();
+        assert!(context.is_some());
     }
 
     #[test]

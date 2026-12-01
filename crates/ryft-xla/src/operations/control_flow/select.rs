@@ -135,7 +135,7 @@ mod tests {
         // Scalar branches inherit both logical extents from a matrix condition, and a scalar condition inherits
         // them from a matrix branch. Capacity padding must not appear in either selected output.
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
             vec![
                 MixedValue::Array(vec![5., -7., -7., 5.], vec![2, 2]),
                 MixedValue::Array(vec![1., -8., -9., 4.], vec![2, 2]),
@@ -146,7 +146,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[0, 2])?,
+            execute_mixed_program(client, &program, &inputs, &[0, 2], None)?,
             vec![
                 MixedValue::Array(Vec::new(), vec![0, 2]),
                 MixedValue::Array(Vec::new(), vec![0, 2]),
@@ -191,7 +191,7 @@ mod tests {
         // No input has the output shape. The row extent comes from the condition and the column extent from
         // the true branch. Both stretched inputs must broadcast their bounded storage before restoring sizes.
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 3])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 3], None)?,
             vec![
                 MixedValue::Array(vec![10., 20., 30., -7., -7., -7.], vec![2, 3]),
                 MixedValue::Dimension(2),
@@ -199,7 +199,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 0])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![2, 0]), MixedValue::Dimension(2), MixedValue::Dimension(0)],
         );
         Ok(())

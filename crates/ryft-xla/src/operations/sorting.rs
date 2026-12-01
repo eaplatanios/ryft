@@ -561,6 +561,7 @@ mod tests {
                 &unproject_plain_program(program),
                 &[MixedValue::Array(vec![3.0, 1.0, 2.0, -100.0], vec![4])],
                 &[3],
+                None,
             )?,
             [MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)],
         );

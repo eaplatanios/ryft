@@ -1040,10 +1040,10 @@ mod tests {
         unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::operations::debugging::with_captured_prints;
     use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
     use crate::tests::{
-        cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
+        cpu_client, execution_client, replicated_array, session_with_print_capture, test_compilation_options,
+        values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, ArrayConstant, ArrayTracer, Constant, FromPjrt, Options, ProgramLoweringExtension,
@@ -1300,7 +1300,7 @@ mod tests {
                 let restored = value.convert_element_type(DataType::F64)?;
                 let piece_count = 6 / pieces_type.bit_width() as u64;
                 assert_eq!(
-                    execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2])?,
+                    execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2], None)?,
                     vec![
                         MixedValue::Array(pieces.to_f64s(), vec![2, piece_count]),
                         MixedValue::Array(restored.to_f64s(), vec![2]),
@@ -1629,7 +1629,7 @@ mod tests {
                 expected = expected.convert_element_type(data_type)?;
             }
             assert_eq!(
-                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 1])?,
+                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 1], None)?,
                 vec![
                     MixedValue::Array(expected.to_f64s(), vec![2, 1]),
                     MixedValue::Dimension(2),
@@ -1638,7 +1638,7 @@ mod tests {
                 "{path:?}",
             );
             assert_eq!(
-                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 2])?,
+                execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 2], None)?,
                 vec![MixedValue::Array(Vec::new(), vec![0, 2]), MixedValue::Dimension(0), MixedValue::Dimension(2)],
                 "{path:?}",
             );
@@ -1788,10 +1788,10 @@ mod tests {
                 vec![symbolic.clone()],
             )?;
             assert_eq!(
-                execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[2])?,
+                execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[2], None)?,
                 vec![MixedValue::Array(vec![1.0, 2.0], vec![2])],
             );
-            let result = execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[3]);
+            let result = execute_mixed_program(client, &program, std::slice::from_ref(&symbolic_input), &[3], None);
             if checked {
                 let error = result.unwrap_err().to_string();
                 assert_eq!(
@@ -1813,10 +1813,10 @@ mod tests {
         )?;
         let inputs = [MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 5.0, 0.0], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2])?,
+            execute_mixed_program(client, &program, &inputs, &[2], None)?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[3], None).unwrap_err().to_string();
         assert_eq!(error, "assertion failed: input dimension `n` must have one extent in `cast`; expected=2, actual=3");
         Ok(())
     }
@@ -1836,10 +1836,12 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
@@ -1860,7 +1862,8 @@ mod tests {
                 execution_client(),
                 &program.to_flat_program(),
                 &[MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4]),],
-                &[2]
+                &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
         );
@@ -2123,6 +2126,7 @@ mod tests {
                         &program,
                         &[MixedValue::Array(vec![1.0, 2.0, 3.0, 0.0], vec![4])],
                         &[extent],
+                        None,
                     );
                     if entered && extent == 3 {
                         let error = result.unwrap_err().to_string();
@@ -2183,10 +2187,10 @@ mod tests {
         )?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![2.0], vec![])], &[], None)?,
             vec![MixedValue::Array(vec![2.0], vec![])],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![3.0], vec![])], &[])
+        let error = execute_mixed_program(client, &program, &[MixedValue::Array(vec![3.0], vec![])], &[], None)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2239,11 +2243,12 @@ mod tests {
         let primal = MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4]);
         let tangent = MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4]);
         assert_eq!(
-            execute_mixed_program(client, &jvp, &[primal, tangent], &[2, 2])?,
+            execute_mixed_program(client, &jvp, &[primal, tangent], &[2, 2], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0], vec![2])],
         );
         let wrong = MixedValue::Array(vec![1.0, 2.0, 3.0, 0.0], vec![4]);
-        let error = execute_mixed_program(client, &jvp, &[wrong.clone(), wrong], &[3, 3]).unwrap_err().to_string();
+        let error =
+            execute_mixed_program(client, &jvp, &[wrong.clone(), wrong], &[3, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
@@ -2266,6 +2271,7 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![5.0, 6.0], vec![2]), MixedValue::Dimension(2)],
                 &[],
+                None,
             )?,
             vec![MixedValue::Array(vec![5.0, 6.0], vec![2]), MixedValue::Dimension(2)],
         );
@@ -2295,10 +2301,10 @@ mod tests {
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Array(vec![3.0, 4.0, 0.0, 0.0], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2])?,
+            execute_mixed_program(client, &program, &inputs, &[2], None)?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2])],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=2, actual=3",
@@ -2329,6 +2335,7 @@ mod tests {
                 &jvp,
                 &[inputs[0].clone(), inputs[1].clone(), tangents[0].clone(), tangents[1].clone()],
                 &[2, 2],
+                None,
             )?,
             vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Array(vec![11.0, 21.0], vec![2])],
         );
@@ -2349,6 +2356,7 @@ mod tests {
                 &pullback,
                 &[MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
                 &[],
+                None,
             )?,
             vec![
                 MixedValue::Array(vec![1.0, 2.0], vec![2]),
@@ -2391,21 +2399,21 @@ mod tests {
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2], None)?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2]), MixedValue::Dimension(2), MixedValue::Dimension(2)],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 0])?,
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 0], None)?,
             vec![MixedValue::Array(Vec::new(), vec![0, 0]), MixedValue::Dimension(0), MixedValue::Dimension(0)],
         );
-        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3])
+        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3], None)
             .unwrap_err()
             .to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
         );
-        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 3])
+        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[0, 3], None)
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -2429,7 +2437,7 @@ mod tests {
         );
         let inputs = [input.clone(), input];
         assert_eq!(
-            execute_mixed_program(client, &differentiated, &inputs, &[2, 2, 2, 2])?,
+            execute_mixed_program(client, &differentiated, &inputs, &[2, 2, 2, 2], None)?,
             vec![
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
@@ -2439,7 +2447,9 @@ mod tests {
                 MixedValue::Dimension(2),
             ],
         );
-        let error = execute_mixed_program(client, &differentiated, &inputs, &[2, 3, 2, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &differentiated, &inputs, &[2, 3, 2, 3], None)
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
@@ -2458,7 +2468,7 @@ mod tests {
             .0;
         let inputs = [MixedValue::Dimension(2), MixedValue::Array(vec![1f64; 48], vec![3, 4, 4])];
         assert_eq!(
-            execute_mixed_program(client, &batched, &inputs, &[2, 2, 2])?,
+            execute_mixed_program(client, &batched, &inputs, &[2, 2, 2], None)?,
             vec![
                 MixedValue::Dimension(2),
                 MixedValue::Array(vec![1f64; 8], vec![2, 2, 2]),
@@ -2467,13 +2477,13 @@ mod tests {
                 MixedValue::Dimension(2),
             ],
         );
-        let error = execute_mixed_program(client, &batched, &inputs, &[2, 2, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &batched, &inputs, &[2, 2, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
         );
         let inputs = [MixedValue::Dimension(0), inputs[1].clone()];
-        let error = execute_mixed_program(client, &batched, &inputs, &[0, 2, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &batched, &inputs, &[0, 2, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
@@ -2500,8 +2510,8 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?;
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
-        assert_eq!(execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?, Vec::new());
-        let error = execute_mixed_program(client, &program, &[input], &[2, 3]).unwrap_err().to_string();
+        assert_eq!(execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2], None)?, Vec::new());
+        let error = execute_mixed_program(client, &program, &[input], &[2, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `p` must have one extent at the entry of `square`; expected=2, actual=3",
@@ -2894,10 +2904,10 @@ mod tests {
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2], None)?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2])],
         );
-        let error = execute_mixed_program(client, &program, &[input], &[3, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &[input], &[3, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `n` must have the declared extent in `cast`; expected=2, actual=3",
@@ -3045,11 +3055,11 @@ mod tests {
             assert_eq!(module, expected_module);
             let input = MixedValue::Array(vec![1.0; 16], vec![4, 4]);
             assert_eq!(
-                execute_mixed_program(client, &program, &[MixedValue::Dimension(2), input.clone()], &[2, 2])?,
+                execute_mixed_program(client, &program, &[MixedValue::Dimension(2), input.clone()], &[2, 2], None)?,
                 vec![MixedValue::Array(vec![1.0; 4], vec![2, 2]), MixedValue::Dimension(2)],
             );
             if witness_type != b {
-                let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3), input], &[2, 2])
+                let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(3), input], &[2, 2], None)
                     .unwrap_err()
                     .to_string();
                 assert_eq!(
@@ -3081,10 +3091,10 @@ mod tests {
         let client = execution_client();
         let input = MixedValue::Array(vec![1f64; 16], vec![4, 4]);
         assert_eq!(
-            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2])?,
+            execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 2], None)?,
             vec![MixedValue::Array(vec![1f64; 4], vec![2, 2]), MixedValue::Dimension(2), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3])
+        let error = execute_mixed_program(client, &program, std::slice::from_ref(&input), &[2, 3], None)
             .unwrap_err()
             .to_string();
         assert_eq!(error, "assertion failed: input dimension `a` must have one extent in `cast`; expected=3, actual=2");
@@ -3101,7 +3111,7 @@ mod tests {
                 in (%2, %3)"},
         );
         assert_eq!(
-            execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 2, 2, 2])?,
+            execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 2, 2, 2], None)?,
             vec![
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
                 MixedValue::Array(vec![1f64; 4], vec![2, 2]),
@@ -3111,9 +3121,10 @@ mod tests {
                 MixedValue::Dimension(2),
             ],
         );
-        let error = execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 3, 2, 3])
-            .unwrap_err()
-            .to_string();
+        let error =
+            execute_mixed_program(client, &differentiated, &[input.clone(), input.clone()], &[2, 3, 2, 3], None)
+                .unwrap_err()
+                .to_string();
         assert_eq!(error, "assertion failed: input dimension `a` must have one extent in `cast`; expected=3, actual=2");
 
         // Keeping the original source and output types accepts rectangular shapes.
@@ -3128,7 +3139,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            execute_mixed_program(client, &program, &[input], &[2, 3])?,
+            execute_mixed_program(client, &program, &[input], &[2, 3], None)?,
             vec![MixedValue::Array(vec![1f64; 6], vec![2, 3]), MixedValue::Dimension(2), MixedValue::Dimension(3)],
         );
         Ok(())
@@ -3157,15 +3168,15 @@ mod tests {
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1f64; 12], vec![4, 3]), MixedValue::Array(vec![1f64; 4], vec![4])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[3, 3])?,
+            execute_mixed_program(client, &program, &inputs, &[3, 3], None)?,
             vec![MixedValue::Array(vec![1f64; 9], vec![3, 3]), MixedValue::Dimension(3)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[4, 3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[4, 3], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `b` must have the declared extent in `cast`; expected=3, actual=4",
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[3, 2]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[3, 2], None).unwrap_err().to_string();
         assert_eq!(error, "assertion failed: input dimension `a` must have one extent in `cast`; expected=3, actual=2");
 
         // The tangent cast is witnessed by the extent of `b`, which its output type no longer carries, read from the
@@ -3241,10 +3252,10 @@ mod tests {
         let client = execution_client();
         let inputs = [MixedValue::Array(vec![1f64; 12], vec![4, 3]), MixedValue::Array(vec![1f64; 3], vec![3])];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[3])?,
+            execute_mixed_program(client, &program, &inputs, &[3], None)?,
             vec![MixedValue::Array(vec![1f64; 9], vec![3, 3])],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[4]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[4], None).unwrap_err().to_string();
         assert_eq!(
             error,
             "assertion failed: input dimension `b` must have the declared extent in `cast`; expected=3, actual=4",
@@ -3390,10 +3401,10 @@ mod tests {
             MixedValue::Array(vec![0.0; 12], vec![4, 3]),
         ];
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2])?,
+            execute_mixed_program(client, &program, &inputs, &[2], None)?,
             vec![MixedValue::Array((1..=6).map(f64::from).collect(), vec![2, 3]), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[3]).unwrap_err().to_string();
+        let error = execute_mixed_program(client, &program, &inputs, &[3], None).unwrap_err().to_string();
         assert_eq!(error, "assertion failed: input dimension `n` must have one extent in `cast`; expected=2, actual=3");
         Ok(())
     }
@@ -3508,6 +3519,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], vec![4, 3])],
                 &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0], vec![6])],
         );
@@ -3696,7 +3708,8 @@ mod tests {
     fn test_cast_operation_lower_preserves_dynamic_row_major_layout_with_ordered_io() -> Result<(), Error> {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
+        let (session, captured) = session_with_print_capture(client);
+        let session = session.with_device_mesh(mesh.clone());
         let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5))?);
         let source_type = ArrayType::new(DataType::F64, Shape::new(vec![extent.into(), 3.into()]));
         let layout = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
@@ -3734,7 +3747,8 @@ mod tests {
                 None,
                 values_to_bytes(&[1f64]),
             )?;
-            let (outputs, prints) = with_captured_prints(|| session.execute_program(&compiled, vec![input, scalar]));
+            let outputs = session.execute_program(&compiled, vec![input, scalar]);
+            let prints = captured.take_lines();
             let outputs = outputs?;
             assert_eq!(outputs[0].shape().as_slice(), &[rows, 3]);
             // A single-device array has one addressable shard, whose buffer is local.
@@ -3850,7 +3864,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0], vec![2])], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Array(vec![1.0, 2.0], vec![2])], &[], None)?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2])],
         );
         Ok(())
@@ -4299,6 +4313,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4])],
                 &[2],
+                None,
             )?,
             vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
         );
@@ -4366,7 +4381,8 @@ mod tests {
                     client,
                     &program,
                     &[MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4]), MixedValue::Array(vec![0.0; 7], vec![7]),],
-                    &[2, 2]
+                    &[2, 2],
+                    None,
                 )?,
                 vec![MixedValue::Array(vec![1.0, 2.0], vec![2]), MixedValue::Dimension(2)],
             );
@@ -4376,6 +4392,7 @@ mod tests {
                     &program,
                     &[MixedValue::Array(vec![1.0; 4], vec![4]), MixedValue::Array(vec![0.0; 7], vec![7])],
                     &[2, 3],
+                    None,
                 )
                 .unwrap_err()
                 .to_string();
@@ -4451,10 +4468,10 @@ mod tests {
                 MixedValue::Array(vec![0.0; 4], vec![4]),
             ];
             assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[3, 3])?,
+                execute_mixed_program(client, &program, &inputs, &[3, 3], None)?,
                 vec![MixedValue::Array(vec![1.0, 2.0, 3.0], vec![3]), MixedValue::Dimension(3)],
             );
-            let result = execute_mixed_program(client, &program, &inputs, &[3, 2]);
+            let result = execute_mixed_program(client, &program, &inputs, &[3, 2], None);
             if checked {
                 let error = result.unwrap_err().to_string();
                 assert_eq!(

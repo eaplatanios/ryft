@@ -448,11 +448,11 @@ mod tests {
             1447157908.0,
         ];
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[])?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)?,
             vec![MixedValue::Array(bits.clone(), vec![3, 3]), MixedValue::Array(bits, vec![3, 3])],
         );
         assert!(matches!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[]),
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(4)], &[], None),
             Err(error) if error.to_string().contains("input dimension `size` expected 3"),
         ));
 
@@ -893,6 +893,7 @@ mod tests {
                 &program,
                 &[MixedValue::Array(values, vec![4, 8]), MixedValue::Array(odd_values, vec![3, 5])],
                 &[],
+                None,
             )?,
             vec![
                 MixedValue::Array(output.to_f64s(), vec![4, 8]),

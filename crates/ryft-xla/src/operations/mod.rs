@@ -95,7 +95,7 @@ pub mod trigonometric;
 pub use calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 pub use comparisons::ComparisonDirectionLoweringExtension;
 pub use debugging::{
-    PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, ensure_print_handler_registered, with_captured_prints,
+    PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, ensure_print_handler_registered,
 };
 
 /// Ordinary universe of staged operations that the XLA backend owns.
@@ -3331,7 +3331,7 @@ mod tests {
         ];
         let client = execution_client();
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 3])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 3], None)?,
             [
                 MixedValue::Array(vec![12.5, 22.5, 32.5, 9.5, 19.5, 29.5], vec![2, 3]),
                 MixedValue::Dimension(2),
@@ -3339,7 +3339,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 0])?,
+            execute_mixed_program(client, &program, &inputs, &[2, 0], None)?,
             [MixedValue::Array(Vec::new(), vec![2, 0]), MixedValue::Dimension(2), MixedValue::Dimension(0)],
         );
         Ok(())

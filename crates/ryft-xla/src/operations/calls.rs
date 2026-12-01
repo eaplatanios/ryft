@@ -1998,41 +1998,48 @@ mod tests {
         ProgramBuilder, add_call, execute_mixed_program, identity_branch, lower_replicated_shard_map_body, neg_branch,
         test_manual_mesh, test_vector_type, unproject_plain_program,
     };
+    use crate::operations::debugging::PrintCapture;
     use crate::sessions::tests::{
         domain_mesh, f32_scalar, f32_vector, read_first_shard, read_sharded_f32_array, two_device_mesh,
     };
-    use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::tests::{
+        PrintCaptureExecution, cpu_client, execution_client, session_with_print_capture, test_compilation_options,
+        values_from_bytes, values_to_bytes,
+    };
     use crate::{
         CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions, FromPjrt,
         LogicalMeshExtension, Options, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray,
         RuntimeRequirement, StagedFunction, ToPjrt, compile, ensure_print_handler_registered, stage,
-        with_captured_prints,
     };
 
     use super::*;
 
-    /// Compiles and executes an array-only `f32` fixture using its declared unsharded program signature.
+    /// Compiles and executes an array-only `f32` fixture using its declared unsharded program signature. With
+    /// `prints`, the program's prints write to it instead of standard error.
     fn execute_f32_program(
         client: &'static ryft_pjrt::Client<'static>,
         program: &FlatProgram<Session>,
         values: Vec<Vec<f32>>,
+        prints: Option<&PrintCapture>,
     ) -> Result<Vec<Vec<f32>>, Error> {
         for r#type in program.input_types().iter() {
             assert!(matches!(r#type, Type::Array(r#type) if r#type.data_type() == DataType::F32));
         }
         let values = values.iter().map(|values| values_to_bytes(values)).collect();
-        Ok(execute_array_program(client, program, values)?
+        Ok(execute_array_program(client, program, values, prints)?
             .iter()
             .map(|bytes| values_from_bytes::<f32>(bytes))
             .collect())
     }
 
     /// Compiles and executes an array-only fixture using its declared unsharded program signature, with each input
-    /// and output given as the native-endian bytes of its elements.
+    /// and output given as the native-endian bytes of its elements. With `prints`, the program's prints write to it
+    /// instead of standard error.
     fn execute_array_program(
         client: &'static ryft_pjrt::Client<'static>,
         program: &FlatProgram<Session>,
         values: Vec<Vec<u8>>,
+        prints: Option<&PrintCapture>,
     ) -> Result<Vec<Vec<u8>>, Error> {
         let array_type = |r#type: &Type| match r#type {
             Type::Array(r#type) => r#type.clone(),
@@ -2074,16 +2081,17 @@ mod tests {
                 Ok(ExecutionInput { buffer: Arc::new(buffer), donatable: false })
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
         executable
             .execute(
                 vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
                 Vec::new(),
                 0,
-                None,
+                capture.as_ref().map(PrintCaptureExecution::context),
                 Some(file!()),
                 None,
                 None,
-                &[],
+                capture.as_ref().map_or(&[], PrintCaptureExecution::options),
             )?
             .block_until_ready()?
             .remove(0)
@@ -2666,7 +2674,7 @@ mod tests {
             "#},
         );
         assert_eq!(
-            execute_f32_program(execution_client(), &program, vec![vec![1f32, -2.0, 0.5, 3.0]])?,
+            execute_f32_program(execution_client(), &program, vec![vec![1f32, -2.0, 0.5, 3.0]], None)?,
             vec![vec![2f32, -4.0, 1.0, 6.0]],
         );
         Ok(())
@@ -3170,11 +3178,11 @@ mod tests {
 
         let client = execution_client();
         let inputs = vec![values_to_bytes(&[1.1f32]), values_to_bytes(&[1f32])];
-        let mut primal = execute_array_program(client, linearization.primal(), inputs)?;
+        let mut primal = execute_array_program(client, linearization.primal(), inputs, None)?;
         let value = values_from_bytes::<f32>(&primal.remove(0));
         let pullback = linearization.pullback()?;
         let pullback_inputs = std::iter::once(values_to_bytes(&[1f32])).chain(primal).collect();
-        let gradient = execute_array_program(client, pullback.program(), pullback_inputs)?;
+        let gradient = execute_array_program(client, pullback.program(), pullback_inputs, None)?;
         assert_eq!(value, vec![1.2109375f32]);
         assert_eq!(values_from_bytes::<f32>(&gradient[0]), vec![1.2109375f32]);
         Ok(())
@@ -3220,8 +3228,9 @@ mod tests {
 
         let client = execution_client();
         ensure_print_handler_registered(client)?;
-        let (known, lines) =
-            with_captured_prints(|| execute_f32_program(client, warm.known_program(), vec![vec![2.0]]));
+        let prints = PrintCapture::new();
+        let known = execute_f32_program(client, warm.known_program(), vec![vec![2.0]], Some(&prints));
+        let lines = prints.take_lines();
         let known = known?;
         assert_eq!(lines, vec!["known: 4.0"]);
         let known_output_count = warm.outputs().iter().filter(|output| output.is_known()).count();
@@ -3238,8 +3247,8 @@ mod tests {
                     source => panic!("unexpected residual input {source:?}"),
                 })
                 .collect();
-            let (outputs, lines) =
-                with_captured_prints(|| execute_f32_program(client, warm.residual_program(), inputs));
+            let outputs = execute_f32_program(client, warm.residual_program(), inputs, Some(&prints));
+            let lines = prints.take_lines();
             assert_eq!(outputs?, vec![vec![product]]);
             assert_eq!(lines, vec![format!("residual: {product:?}")]);
 
@@ -3252,8 +3261,8 @@ mod tests {
                     source => panic!("unexpected residual input {source:?}"),
                 })
                 .collect();
-            let (outputs, lines) =
-                with_captured_prints(|| execute_f32_program(client, partition.residual_program(), inputs));
+            let outputs = execute_f32_program(client, partition.residual_program(), inputs, Some(&prints));
+            let lines = prints.take_lines();
             assert_eq!(outputs?, vec![vec![product]]);
             assert_eq!(
                 lines,
@@ -3289,8 +3298,9 @@ mod tests {
         let client = execution_client();
         ensure_print_handler_registered(client)?;
         for unknown in [3.0, 5.0] {
-            let (outputs, lines) =
-                with_captured_prints(|| execute_f32_program(client, partition.residual_program(), vec![vec![unknown]]));
+            let prints = PrintCapture::new();
+            let outputs = execute_f32_program(client, partition.residual_program(), vec![vec![unknown]], Some(&prints));
+            let lines = prints.take_lines();
             assert_eq!(outputs?, Vec::<Vec<f32>>::new());
             assert_eq!(lines, vec![format!("residual: {unknown:?}")]);
         }
@@ -3340,7 +3350,9 @@ mod tests {
         let pullback = program.entry_region_ref().transpose(&[0], &[], &[])?.into_program();
         let client = execution_client();
         ensure_print_handler_registered(client)?;
-        let (outputs, lines) = with_captured_prints(|| execute_mixed_program(client, &pullback, &[], &[]));
+        let prints = PrintCapture::new();
+        let outputs = execute_mixed_program(client, &pullback, &[], &[], Some(&prints));
+        let lines = prints.take_lines();
         outputs?;
         assert_eq!(lines, vec!["backward: 0.0"]);
         Ok(())
@@ -4169,7 +4181,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 8])?;
         assert_eq!(planned_function_count(&program)?, 4);
-        let outputs = execute_f32_program(execution_client(), &program, vec![vec![0f32]])?;
+        let outputs = execute_f32_program(execution_client(), &program, vec![vec![0f32]], None)?;
         let bits = outputs.iter().flatten().map(|value| value.to_bits()).collect::<Vec<_>>();
         let [first_bits, second_bits] = [first.to_bits(), second.to_bits()];
         assert_eq!(
@@ -5533,7 +5545,7 @@ mod tests {
         // the call threads the ordered I/O token of the caller through the exported function.
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
-        let session = Session::builder().client(client).build()?;
+        let (session, prints) = session_with_print_capture(client);
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F64, [2]);
         let staged = StagedFunction::<ArrayType, ArrayType>::stage(
@@ -5559,7 +5571,8 @@ mod tests {
         )?;
         let caller = session.compile_staged_function(caller)?;
         let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f64>(&[1.5, 2.5]))?;
-        let (output, lines) = with_captured_prints(|| caller.executable().execute(&session, input));
+        let output = caller.executable().execute(&session, input);
+        let lines = prints.take_lines();
         assert_eq!(
             lines,
             vec![
@@ -5579,7 +5592,7 @@ mod tests {
         // the prints of the caller only when that branch runs.
         let client = cpu_client(1);
         ensure_print_handler_registered(client)?;
-        let session = Session::builder().client(client).build()?;
+        let (session, prints) = session_with_print_capture(client);
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F32, [2]);
         let predicate_type = ArrayType::scalar(DataType::Boolean);
@@ -5615,7 +5628,8 @@ mod tests {
             let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
             let predicate =
                 Array::from_host_buffer(&session, predicate_type.clone(), mesh.clone(), None, [u8::from(predicate)])?;
-            let (output, lines) = with_captured_prints(|| caller.executable().execute(&session, (input, predicate)));
+            let output = caller.executable().execute(&session, (input, predicate));
+            let lines = prints.take_lines();
             assert_eq!(lines, expected_lines);
             assert_eq!(output?.copy_to_host()?.elements::<f32>()?, vec![1f32, 2.0]);
         }

@@ -1493,7 +1493,7 @@ mod tests {
         // Only the first three elements belong to the logical vector.
         let inputs = [MixedValue::Array(vec![f64::NEG_INFINITY, 0.0, f64::INFINITY, f64::NAN], vec![4])];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[3])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[3], None)?,
             [MixedValue::Array(vec![0.0, 0.5, 1.0], vec![3]), MixedValue::Dimension(3)],
         );
         Ok(())
@@ -1815,7 +1815,7 @@ mod tests {
             MixedValue::Array(vec![-tiny, tiny, 2.0, 2.0, 2.0, 2.0], vec![2, 3]),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2], None)?,
             [
                 MixedValue::Array(vec![tiny, -tiny], vec![1, 2]),
                 MixedValue::Array(vec![-tiny, tiny], vec![1, 2]),
@@ -2145,7 +2145,7 @@ mod tests {
             MixedValue::Array(vec![0.0, 0.125, 1.0, 2.0, 3.0, 4.0], vec![2, 3]),
         ];
         assert_eq!(
-            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2])?,
+            execute_mixed_program(execution_client(), &program, &inputs, &[1, 2, 1, 2], None)?,
             [MixedValue::Array(vec![0.0, 0.125], vec![1, 2]), MixedValue::Dimension(1), MixedValue::Dimension(2)],
         );
         Ok(())

@@ -412,7 +412,11 @@ mod tests {
         MixedValue, execute_mixed_program, identity_branch, test_vector_type, unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::operations::debugging::PrintCapture;
+    use crate::tests::{
+        PrintCaptureExecution, cpu_client, execution_client, test_compilation_options, values_from_bytes,
+        values_to_bytes,
+    };
     use crate::{
         Array, ArrayTypeLoweringExtension, ExecutionArguments, FromPjrt, ProgramLoweringExtension,
         ProgramLoweringOptions, RuntimeRequirement, Session, TypeLoweringExtension, lower_index_constant,
@@ -462,12 +466,14 @@ mod tests {
 
     /// Compiles the SPMD `module` for the devices of a [`two_device_mesh`] and executes it on the global `f32`
     /// `inputs`. An input without a runtime sharding uses the placement of its type. Returns the local `f32` values
-    /// in executable device order and then in output order on each device.
+    /// in executable device order and then in output order on each device. With `prints`, the module's prints write to
+    /// it instead of standard error.
     pub(super) fn execute_on_two_devices(
         client: &'static Client<'static>,
         mesh: &DeviceMesh,
         module: &str,
         inputs: &[(&ArrayType, Option<&Sharding>, &[f32])],
+        prints: Option<&PrintCapture>,
     ) -> Result<Vec<Vec<Vec<f32>>>, Error> {
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
@@ -489,8 +495,18 @@ mod tests {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let arguments = ExecutionArguments::from_arrays(inputs, device_ids.as_slice())?;
+        let capture = prints.map(|prints| PrintCaptureExecution::new(client, prints));
         let outputs = executable
-            .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, None, Some(file!()), None, None, &[])?
+            .execute(
+                arguments.as_execution_device_inputs(),
+                Vec::new(),
+                0,
+                capture.as_ref().map(PrintCaptureExecution::context),
+                Some(file!()),
+                None,
+                None,
+                capture.as_ref().map_or(&[], PrintCaptureExecution::options),
+            )?
             .block_until_ready()?;
         outputs
             .iter()
@@ -1370,6 +1386,7 @@ mod tests {
                     MixedValue::Array(vec![0.125, 0.125], vec![2]),
                 ],
                 &[],
+                None,
             )
         };
 
