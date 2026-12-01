@@ -41,8 +41,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ryft_core::{
-    ArrayType, Context, CustomCallAttribute, CustomCallOperation, DataType, EffectClass, Layout, Memory, MeshAxis,
-    MeshAxisType, Operation, ProgramError, ShardingDimension, TypeError, Typed,
+    ArrayType, Context, CustomCallOperation, DataType, EffectClass, Layout, Memory, MeshAxis, MeshAxisType, Operation,
+    ProgramError, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{
     KERNEL_KEY_VERSION, KernelCompiler, KernelDefinition, KernelExtension as PortableKernelExtension, KernelSchedule,
@@ -427,26 +427,6 @@ pub(crate) fn runtime_providers() -> Vec<Arc<dyn RuntimeProvider>> {
         rocm::runtime_provider(),
     ]
     .into()
-}
-
-/// Returns the name of the kernel embedding whose native ABI requires `operation` to receive dense row-major device
-/// buffers (refer to [`dense_memory_layouts`]), which diagnostics use, or [`None`] if `operation` has no such
-/// requirement. The CUDA and ROCm kernel embeddings mark such calls with an attribute, and every call of the Mosaic
-/// GPU target is one.
-pub(crate) fn dense_memory_layouts_owner(operation: &CustomCallOperation) -> Option<&'static str> {
-    #[cfg(feature = "mosaic-gpu")]
-    if operation.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET {
-        return Some("mosaic GPU");
-    }
-
-    operation
-        .attributes()
-        .iter()
-        .any(|(name, value)| {
-            matches!(name.as_str(), "ryft.cuda.row_major" | "ryft.rocm.row_major")
-                && *value == CustomCallAttribute::Boolean(true)
-        })
-        .then_some("kernel")
 }
 
 /// Validates the native memref ABI and fixes complete row-major operand and result layouts, including default types.
@@ -1053,6 +1033,18 @@ pub(crate) mod tests {
         let error = TracingContext::<Constant, Operation>::trace(
             |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
             vec![Type::Array(ArrayType::scalar(DataType::F32))],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature")),
+        );
+
+        // The buffers that a kernel receives are those of its signature, which its embedding validated when it built
+        // the call, so an input in other memory or with another layout is rejected here and never reaches lowering.
+        let error = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
+            vec![Type::Array(ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: true }))],
         )
         .unwrap_err();
         assert_eq!(

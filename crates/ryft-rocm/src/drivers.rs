@@ -1,12 +1,12 @@
-//! Dynamically resolved HIP 7.13 operations and explicit primary-context activation.
+//! Dynamically resolved HIP 7.13 operations, explicit primary-context activation, and stream-ordered device reads.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
 use libloading::Library;
 
-use crate::Error;
 use crate::ffi::{HipDeviceProperties, HipModuleLaunchKernel};
+use crate::{Error, RocmDevicePointer, RocmStream};
 
 // TODO(eaplatanios): Review this module.
 
@@ -59,6 +59,12 @@ pub(crate) struct HipDriver {
 
     /// Submits one explicit pointer-array launch.
     pub(crate) launch: HipModuleLaunchKernel,
+
+    /// Enqueues a device to host copy on a stream (i.e., `hipMemcpyDtoHAsync(dst, src, sizeBytes, stream)`).
+    pub(crate) copy_to_host: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_void) -> i32,
+
+    /// Waits for all work that was enqueued on one stream.
+    pub(crate) stream_synchronize: unsafe extern "C" fn(*mut c_void) -> i32,
 }
 
 impl HipDriver {
@@ -87,6 +93,8 @@ impl HipDriver {
                 module_unload: Self::symbol(&library, b"hipModuleUnload\0")?,
                 function_attribute: Self::symbol(&library, b"hipFuncGetAttribute\0")?,
                 launch: Self::symbol(&library, b"hipModuleLaunchKernel\0")?,
+                copy_to_host: Self::symbol(&library, b"hipMemcpyDtoHAsync\0")?,
+                stream_synchronize: Self::symbol(&library, b"hipStreamSynchronize\0")?,
                 _library: Some(library),
             }))
         }
@@ -186,6 +194,64 @@ impl HipDriver {
     }
 }
 
+/// HIP reader that copies device memory to host memory through a borrowed stream, for host callbacks of an embedding
+/// runtime (e.g., an XLA FFI handler that prints its operand) that are handed device pointers and a stream.
+///
+/// A copy is two HIP calls, `hipMemcpyDtoHAsync` on the borrowed stream followed by `hipStreamSynchronize` of that
+/// stream, so it observes every device write ordered before it on the stream. The reader neither checks the runtime
+/// version nor calls `hipInit`, because the copy uses no versioned structure and the embedding runtime has already
+/// initialized HIP for the device that owns the stream. It also neither retains nor pushes a context, because both
+/// calls act on the device of the stream and not on the current context of the calling thread.
+///
+/// This reader has been type checked and tested against an injected fake driver, but it has never been run on an AMD
+/// GPU. Native execution is available only on 64-bit Linux.
+pub struct RocmDeviceReader {
+    /// Resolved driver, whose library stays loaded while this reader exists.
+    driver: Arc<HipDriver>,
+}
+
+impl RocmDeviceReader {
+    /// Loads `libamdhip64.so` and resolves the entry points of the HIP 7.13 driver contract of this crate.
+    pub fn new() -> Result<Self, Error> {
+        Ok(Self { driver: HipDriver::new()? })
+    }
+
+    /// Copies `byte_count` bytes that start at `source` into a new host vector and waits for the copy to complete.
+    ///
+    /// If the stream synchronization fails after the copy was enqueued, the copy may still be pending and write to its
+    /// host destination later, so this function leaks that destination instead of releasing it, and returns the error.
+    ///
+    /// # Safety
+    ///
+    /// `source` must address at least `byte_count` readable bytes on the device of `stream`, and both must stay valid
+    /// until this function returns. The caller must order the writes of `source` before this call on `stream`. The
+    /// function is unsafe because raw device addresses and streams that an embedding runtime owns cannot be checked.
+    pub unsafe fn copy_to_host(
+        &self,
+        stream: RocmStream<'_>,
+        source: RocmDevicePointer<'_>,
+        byte_count: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut bytes = vec![0u8; byte_count];
+        // SAFETY: The host destination holds `byte_count` bytes, the caller guarantees the same for `source`, and the
+        // synchronization below completes the copy before the destination is returned or released.
+        HipDriver::check(
+            unsafe {
+                (self.driver.copy_to_host)(bytes.as_mut_ptr().cast(), source.as_raw(), byte_count, stream.as_raw())
+            },
+            "hipMemcpyDtoHAsync",
+        )?;
+        // SAFETY: The caller guarantees that `stream` is a valid HIP stream until this function returns.
+        let synchronization = unsafe { (self.driver.stream_synchronize)(stream.as_raw()) };
+        if let Err(error) = HipDriver::check(synchronization, "hipStreamSynchronize") {
+            // The enqueued copy may still write to the destination, so it must never be released.
+            std::mem::forget(bytes);
+            return Err(error);
+        }
+        Ok(bytes)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Mutex, MutexGuard};
@@ -207,6 +273,7 @@ pub(crate) mod tests {
         capture: 0,
         device: 0,
         argument: 0,
+        copy: None,
     });
 
     /// Observable native ownership and explicitly injected failures.
@@ -240,6 +307,9 @@ pub(crate) mod tests {
 
         /// First pointer value copied by the last native launch.
         pub(crate) argument: usize,
+
+        /// Source address, byte count and stream of the last device to host copy.
+        pub(crate) copy: Option<(usize, usize, usize)>,
     }
 
     /// Records a native operation and applies a deterministic failure before mutation.
@@ -270,6 +340,7 @@ pub(crate) mod tests {
             capture: 0,
             device: 0,
             argument: 0,
+            copy: None,
         };
         (
             guard,
@@ -290,6 +361,8 @@ pub(crate) mod tests {
                 module_unload,
                 function_attribute,
                 launch,
+                copy_to_host,
+                stream_synchronize,
             }),
         )
     }
@@ -453,6 +526,30 @@ pub(crate) mod tests {
         status
     }
 
+    /// Records the copy and fills the host destination with its byte offsets, without accessing device memory.
+    unsafe extern "C" fn copy_to_host(
+        destination: *mut c_void,
+        source: *mut c_void,
+        byte_count: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        let status = call("copy");
+        if status == 0 {
+            STATE.lock().unwrap().copy = Some((source as usize, byte_count, stream as usize));
+            for index in 0..byte_count {
+                unsafe {
+                    *destination.cast::<u8>().add(index) = index as u8;
+                }
+            }
+        }
+        status
+    }
+
+    /// Records the completion of all work enqueued on a stream.
+    unsafe extern "C" fn stream_synchronize(_: *mut c_void) -> i32 {
+        call("stream_synchronize")
+    }
+
     #[test]
     fn test_hip_driver_initialize() {
         let (_guard, driver) = driver();
@@ -499,5 +596,58 @@ pub(crate) mod tests {
         assert_eq!(STATE.lock().unwrap().calls, ["retain", "push", "pop", "release"]);
         assert_eq!(STATE.lock().unwrap().retained, 0);
         assert!(STATE.lock().unwrap().contexts.is_empty());
+    }
+
+    #[test]
+    fn test_rocm_device_reader_new() {
+        if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            assert!(matches!(RocmDeviceReader::new(), Err(Error::Unavailable { message })
+                if message == "rocm kernel execution requires 64-bit Linux"));
+        }
+    }
+
+    #[test]
+    fn test_rocm_device_reader_copy_to_host() {
+        let (_guard, driver) = driver();
+        let reader = RocmDeviceReader { driver };
+        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(8)) }.unwrap();
+        let source = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
+        assert_eq!(unsafe { reader.copy_to_host(stream, source, 4) }, Ok(vec![0, 1, 2, 3]));
+        let state = STATE.lock().unwrap();
+        assert_eq!(state.calls, ["copy", "stream_synchronize"]);
+        assert_eq!(state.copy, Some((16, 4, 8)));
+
+        // The copy neither retains nor activates a context of the calling thread.
+        assert_eq!(state.retained, 0);
+        assert!(state.contexts.is_empty());
+    }
+
+    #[test]
+    fn test_rocm_device_reader_copy_to_host_copy_failure() {
+        let (_guard, driver) = driver();
+        let reader = RocmDeviceReader { driver };
+        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(8)) }.unwrap();
+        let source = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
+        STATE.lock().unwrap().failure = Some("copy");
+        assert_eq!(
+            unsafe { reader.copy_to_host(stream, source, 4) },
+            Err(Error::Driver { operation: "hipMemcpyDtoHAsync", code: 700 }),
+        );
+        // A copy that was not enqueued is not waited for.
+        assert_eq!(STATE.lock().unwrap().calls, ["copy"]);
+    }
+
+    #[test]
+    fn test_rocm_device_reader_copy_to_host_synchronize_failure() {
+        let (_guard, driver) = driver();
+        let reader = RocmDeviceReader { driver };
+        let stream = unsafe { RocmStream::from_raw(std::ptr::without_provenance_mut(8)) }.unwrap();
+        let source = unsafe { RocmDevicePointer::from_raw(std::ptr::without_provenance_mut(16)) }.unwrap();
+        STATE.lock().unwrap().failure = Some("stream_synchronize");
+        assert_eq!(
+            unsafe { reader.copy_to_host(stream, source, 4) },
+            Err(Error::Driver { operation: "hipStreamSynchronize", code: 700 }),
+        );
+        assert_eq!(STATE.lock().unwrap().calls, ["copy", "stream_synchronize"]);
     }
 }

@@ -363,9 +363,6 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<CudaKernelArtifact
         )
         .with_attribute("ryft.cuda.sha256", hex::encode(Sha256::digest(payload.as_bytes())))
         .with_attribute("ryft.cuda.payload", payload);
-        if self.row_major_layouts {
-            operation = operation.with_attribute("ryft.cuda.row_major", true);
-        }
         if self.assertions {
             operation = operation.with_effect_class(EffectClass::OrderedAssertion);
         }
@@ -930,10 +927,6 @@ mod tests {
         let original = CudaKernelEmbedding::new("ryft.test.ready".to_owned(), vec![0]);
         let embedding = original.clone().with_row_major_layouts(true);
         let operation = embedding.custom_call(&verified, &artifact).unwrap();
-        assert_eq!(
-            operation.attributes().iter().find(|(name, _)| name == "ryft.cuda.row_major"),
-            Some(&("ryft.cuda.row_major".to_owned(), CustomCallAttribute::Boolean(true))),
-        );
         let (decoded, _) = CudaKernelEmbedding::from_custom_call(&verified, &operation).unwrap();
         assert_eq!(decoded, embedding);
         assert_ne!(
@@ -959,7 +952,7 @@ mod tests {
             formatdoc! {r#"
             module {{
               func.func @main(%arg0: tensor<i32>) -> tensor<i32> {{
-                %0 = stablehlo.custom_call @ryft.test.ready(%arg0) {{api_version = 4 : i32, backend_config = {{ryft.cuda.payload = "{payload}", ryft.cuda.row_major = true, ryft.cuda.sha256 = "{digest}"}}, operand_layouts = [dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<> : tensor<0xindex>]}} : (tensor<i32>) -> tensor<i32>
+                %0 = stablehlo.custom_call @ryft.test.ready(%arg0) {{api_version = 4 : i32, backend_config = {{ryft.cuda.payload = "{payload}", ryft.cuda.sha256 = "{digest}"}}, operand_layouts = [dense<> : tensor<0xindex>], output_operand_aliases = [#stablehlo.output_operand_alias<output_tuple_indices = [], operand_index = 0, operand_tuple_indices = []>], result_layouts = [dense<> : tensor<0xindex>]}} : (tensor<i32>) -> tensor<i32>
                 return %0 : tensor<i32>
               }}
             }}

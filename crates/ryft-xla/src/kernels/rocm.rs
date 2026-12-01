@@ -200,8 +200,7 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
         }
         let operation = CustomCallOperation::new(self.target_name.clone(), outputs)
             .with_attribute("ryft.rocm.sha256", hex::encode(Sha256::digest(payload.as_bytes())))
-            .with_attribute("ryft.rocm.payload", payload)
-            .with_attribute("ryft.rocm.row_major", true);
+            .with_attribute("ryft.rocm.payload", payload);
         if self.target_name == ROCM_KERNEL_CUSTOM_CALL_TARGET {
             return operation
                 .with_runtime_requirements([RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)])
@@ -564,10 +563,6 @@ mod tests {
         );
         assert_eq!(operation.output_types(), &[r#type]);
         assert!(operation.input_output_aliases().is_empty());
-        assert_eq!(
-            operation.attributes().iter().find(|(name, _)| name == "ryft.rocm.row_major"),
-            Some(&("ryft.rocm.row_major".to_owned(), CustomCallAttribute::Boolean(true)))
-        );
     }
 
     #[test]

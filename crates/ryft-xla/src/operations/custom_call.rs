@@ -389,6 +389,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         .collect::<Vec<_>>();
     let input_types = input_types.as_slice();
 
+    // The annotations that lowering consumes are not part of the configuration that the kernel receives.
     let attributes = lower_custom_call_attributes(
         operation.attributes().iter().filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE),
         mlir_context,
@@ -443,21 +444,6 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         results.push(Vec::new());
     }
     let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
-
-    // TODO(eaplatanios): Why does this module need to take a dependency on `crate::kernels`? Can we avoid that?
-    // A native kernel that addresses its buffers with strides fixed at compile time needs dense row-major device
-    // buffers, even when the array types leave their layouts implicit. The kernels module knows which calls those are.
-    let memory_layouts = match crate::kernels::dense_memory_layouts_owner(operation) {
-        Some(owner) => {
-            let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, owner)?;
-            if has_token {
-                layouts.operands.push(Vec::new());
-                layouts.results.push(Vec::new());
-            }
-            Some(layouts)
-        }
-        None => memory_layouts,
-    };
 
     let mut lowered_inputs = input_values.to_vec();
     if let Some(token_class) = token_class {
@@ -622,8 +608,6 @@ fn lower_custom_call_output_memories<'b, 'c: 'b, 't: 'c>(
         .collect()
 }
 
-// TODO(eaplatanios): Review this module.
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -631,6 +615,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         BatchAxis, Composite, CustomCall, CustomCallBatching, CustomCallUnrolling, DataType, Device, DeviceMesh,
         DimensionBounds, DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, DomainTracer,
@@ -657,9 +642,8 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, ExecutionArguments, FromPjrt, KernelEmbeddingError, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, RuntimeRequirement, Session, TracedProgram,
-        Value, trace,
+        Array, ArrayConstant, ArrayTracer, Constant, ExecutionArguments, FromPjrt, Operation, ProgramLoweringExtension,
+        ProgramLoweringOptions, RuntimeError, RuntimeRequirement, Session, TracedProgram, Value, trace,
     };
 
     use super::*;
@@ -1026,54 +1010,14 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_call_operation_lower_preserves_kernel_layout_error() -> Result<(), Error> {
-        let input_type = test_matrix_type(2, 3);
-        let output_type = input_type.clone().with_layout(Some(TiledLayout::new(vec![0, 1], Vec::new()).into()));
-        let cases = [
-            ("ryft.test.row_major", Some("ryft.cuda.row_major"), "kernel"),
-            ("ryft.test.row_major", Some("ryft.rocm.row_major"), "kernel"),
-            #[cfg(feature = "mosaic-gpu")]
-            (ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET, None, "mosaic GPU"),
-        ];
-        for (target, row_major, owner) in cases {
-            let mut builder = ProgramBuilder::new();
-            let input = builder.add_input(input_type.clone());
-            let mut operation = CustomCallOperation::new(target, vec![output_type.clone()]);
-            if let Some(row_major) = row_major {
-                operation = operation.with_attribute(row_major, true);
-            }
-            let output = builder.add_instruction(operation, Vec::new(), vec![input], None)?[0];
-            let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
-                vec![output],
-                vec![Placeholder],
-                vec![Placeholder],
-            )?;
-            let error = (unproject_plain_program(program))
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new())
-                .unwrap_err();
-            assert!(matches!(
-                error.downcast_custom::<KernelEmbeddingError>(),
-                Some(KernelEmbeddingError::Invalid { message })
-                    if message == &format!("{owner} requires untiled dense row-major array layouts"),
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn test_custom_call_operation_lower_threads_assertions() -> Result<(), Error> {
         // An ordered assertion call threads the assertion token, so the second call consumes the token of the first
-        // even though its own result is unused. The Mosaic GPU target lists the same layouts through its own dense
-        // layout path, so this test inspects the calls instead of the target specific rendering.
+        // even though its own result is unused. The token has an empty layout among those of the arrays.
         let scalar = ArrayType::scalar(DataType::I64);
         let mut builder = ProgramBuilder::new();
         let input = builder.add_input(scalar.clone());
-        #[cfg(not(feature = "mosaic-gpu"))]
-        let target = "ryft.test.assertion";
-        #[cfg(feature = "mosaic-gpu")]
-        let target = ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET;
-        let call =
-            CustomCallOperation::new(target, vec![scalar.clone()]).with_effect_class(EffectClass::OrderedAssertion);
+        let call = CustomCallOperation::new("ryft.test.assertion", vec![scalar.clone()])
+            .with_effect_class(EffectClass::OrderedAssertion);
         let first = builder.add_instruction(call.clone(), vec![], vec![input], None)?[0];
         builder.add_instruction(call, vec![], vec![input], None)?;
         let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
@@ -1098,15 +1042,12 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].operand_count(), 2);
         assert_eq!(calls[0].result_count(), 2);
-        #[cfg(feature = "mosaic-gpu")]
-        {
-            let operands = calls[0].array_attribute("operand_layouts")?;
-            let results = calls[0].array_attribute("result_layouts")?;
-            assert_eq!(operands.len(), 2);
-            assert_eq!(results.len(), 2);
-            assert_eq!(operands.element(1)?.to_string(), "dense<> : tensor<0xindex>");
-            assert_eq!(results.element(1)?.to_string(), "dense<> : tensor<0xindex>");
-        }
+        let operands = calls[0].array_attribute("operand_layouts")?;
+        let results = calls[0].array_attribute("result_layouts")?;
+        assert_eq!(operands.len(), 2);
+        assert_eq!(results.len(), 2);
+        assert_eq!(operands.element(1)?.to_string(), "dense<> : tensor<0xindex>");
+        assert_eq!(results.element(1)?.to_string(), "dense<> : tensor<0xindex>");
         assert_eq!(calls[1].operand(1)?.value()?, calls[0].result(1)?.as_ref());
         Ok(())
     }

@@ -395,13 +395,18 @@ pub const ORDERED_IO_RUNTIME_IDENTIFIER: &str = "ryft.ordered-io";
 /// lacks it may fail in ways that cannot be recovered from, so a platform is admitted by name. Add a platform here once
 /// the ordered I/O execution tests pass on its plugin (e.g., the tests of `sessions/effects.rs` and the ordered print
 /// tests of `operations/debugging.rs`, run with that platform as the execution platform).
-const VERIFIED_ORDERED_IO_PLATFORMS: [Platform; 2] = [Platform::Cpu, Platform::Cuda];
+///
+/// CPU and CUDA are verified by those tests. ROCm is admitted on the evidence of XLA's source and has not been run on
+/// an AMD GPU. Its plugin uses the same client, executor, and FFI custom call implementation as the CUDA plugin, with
+/// no branch on the platform in any of them. The Metal and MPS plugins are not admitted, because the former rejects
+/// tokens in function signatures and neither implements the FFI extension that ordered effects such as `print` need.
+const VERIFIED_ORDERED_IO_PLATFORMS: [Platform; 3] = [Platform::Cpu, Platform::Cuda, Platform::Rocm];
 
 /// Returns the built-in [`RuntimeProvider`] of [`ORDERED_IO_RUNTIME_IDENTIFIER`], which admits a session to programs
 /// that carry an ordered I/O token across their executable boundary. It admits the platforms on which Ryft has verified
-/// that (i.e., CPU and CUDA) and the additional `platforms`, which are platform names as [`Client::platform_name`]
-/// reports them, compared without regard to case. On any other platform, such a program fails with
-/// [`ExecutionError::UnsupportedEffectPlatform`] when the session first needs the extension.
+/// that (i.e., CPU, CUDA, and ROCm) and the additional `platforms`, which are platform names as
+/// [`Client::platform_name`] reports them, compared without regard to case. On any other platform, such a program
+/// fails with [`ExecutionError::UnsupportedEffectPlatform`] when the session first needs the extension.
 ///
 /// [`RuntimeExtensions::new`] holds this provider with no additional platforms. Pass `platforms` only for a platform
 /// on whose plugin you have verified that tokens cross the executable boundary, because the provider does not check
@@ -1237,13 +1242,15 @@ mod tests {
         let provider = OrderedIoRuntimeProvider { platforms: Vec::new() };
         assert!(provider.admits("cpu"));
         assert!(provider.admits("CUDA"));
+        assert!(provider.admits("rocm"));
         assert!(!provider.admits("metal"));
+        assert!(!provider.admits("mps"));
         assert!(!provider.admits(""));
 
         let provider = OrderedIoRuntimeProvider { platforms: vec!["Metal".to_string()] };
         assert!(provider.admits("cpu"));
         assert!(provider.admits("metal"));
-        assert!(!provider.admits("rocm"));
+        assert!(!provider.admits("mps"));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 `ryft-rocm` owns concrete HSACO artifacts and the HIP launcher used by Ryft's direct Triton adapter. It does not
 compile kernels, depend on XLA, allocate outer program buffers, or create streams. The embedding runtime supplies a
 primary-context stream and pointer arguments and retains them through its existing asynchronous completion fence.
+`RocmDeviceReader` copies device bytes to the host through a borrowed stream and waits for the copy, for host
+callbacks (e.g., Ryft's XLA `print` handler) that receive device pointers. It has never been run on an AMD GPU.
 
 The driver contract is HIP **7.13** on 64-bit Linux. Runtime major/minor are checked before versioned device properties
 or module APIs are used. Missing libraries, incompatible versions, graph capture, unsupported targets, and invalid

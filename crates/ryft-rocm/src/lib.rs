@@ -2,7 +2,8 @@
 //!
 //! The caller owns device allocations, streams and execution completion. The launcher retains loaded modules and
 //! their primary contexts until synchronized eviction or shutdown. It creates neither streams nor outer buffers.
-//! Native execution is available only on 64-bit Linux and has not yet been qualified on AMD hardware.
+//! [`RocmDeviceReader`] copies device bytes to the host through a borrowed stream, for host callbacks that receive
+//! device pointers. Native execution is available only on 64-bit Linux and has not yet been qualified on AMD hardware.
 
 use std::sync::Mutex;
 
@@ -37,6 +38,7 @@ mod launchers;
 mod launches;
 
 pub use artifacts::{RocmKernelArtifact, RocmKernelLaunchDimensions};
+pub use drivers::RocmDeviceReader;
 pub use launchers::RocmKernelLauncher;
 pub use launches::{RocmDevicePointer, RocmKernelLaunch, RocmStream};
 
