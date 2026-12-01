@@ -41,7 +41,7 @@ fn scaled_add(
     #[input(data_type = F32, rank = 1)] y: &Array,
     #[output(data_type = F32, shape = [x.shape()[0]])] output: &mut Array,
 ) {
-    output.store(x.load() * 2.0 + y.load());
+    output.store(x.load() * 2.0f32 + y.load());
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
