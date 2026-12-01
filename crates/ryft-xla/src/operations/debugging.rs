@@ -296,8 +296,6 @@ pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error>
     .into())
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Returns the built-in print provider without loading a PJRT plugin. Its runtimes attach `sink` to the executions
 /// that print, and with no sink those executions write to standard error.
 #[inline]
@@ -351,8 +349,8 @@ impl RuntimeExtension for PrintRuntime {
         // SAFETY: `data` points to an `Arc<dyn PrintSink>`, which is the type that the print handler reads under
         // `PRINT_SINK_TYPE_ID`, and the handler only reads it. The pointee is a field of this runtime, which the
         // session's runtime registry owns in a stable `Arc` allocation and keeps alive until the execution fence of
-        // every invocation that carries the pointer completes, including invocations whose outputs the caller
-        // dropped. `PrintSink` requires `Sync`, so the handlers of several devices may use the sink concurrently.
+        // every invocation that carries the pointer completes, including invocations whose outputs the caller dropped.
+        // `PrintSink` requires `Sync`, so the handlers of several devices may use the sink concurrently.
         unsafe { resources.add_ffi_user_data(FfiUserData::new(PRINT_SINK_TYPE_ID, data)) }
     }
 }
@@ -372,6 +370,7 @@ impl RuntimeProvider for OrderedIoRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
         let platform_name = client.platform_name()?;
+        // TODO(eaplatanios): Why is this hardcoding specific platform names? Isn't this hurting portability?
         if !["cpu", "cuda"].iter().any(|platform| platform_name.eq_ignore_ascii_case(platform)) {
             return Err(ExecutionError::UnsupportedEffectPlatform { platform: platform_name.into_owned() }.into());
         }
@@ -383,6 +382,8 @@ impl RuntimeProvider for OrderedIoRuntimeProvider {
 struct OrderedIoRuntime;
 
 impl RuntimeExtension for OrderedIoRuntime {}
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Memory location of the value buffer passed to one print callback.
 #[derive(Copy, Clone)]
