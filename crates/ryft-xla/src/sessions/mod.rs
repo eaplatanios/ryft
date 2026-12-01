@@ -153,7 +153,7 @@ pub use platforms::Platform;
 pub use runtimes::{
     CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
     ORDERED_IO_RUNTIME_IDENTIFIER, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension, RuntimeExtensions,
-    RuntimeProvider, RuntimeRequirement, normalize_runtime_requirements,
+    RuntimeProvider, RuntimeRequirement, normalize_runtime_requirements, ordered_io_runtime_provider,
 };
 pub use targets::{Target, TargetDevice};
 

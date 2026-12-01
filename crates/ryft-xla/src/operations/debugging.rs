@@ -253,8 +253,6 @@ impl LowerableOperation for PrintOperation<ArrayType> {
     }
 }
 
-// TODO(eaplatanios): Shouldn't this happen for all sessions at construction time removing the need for a public helper?
-//  Is there any performance cost associated with doing that? Also, should this function be renamed if we keep it?
 /// Registers the [`PRINT_CUSTOM_CALL_TARGET`] XLA FFI handler with the plugin backing the provided [`Client`], making
 /// `stablehlo.custom_call @ryft.print` operations executable by that plugin, together with the native type of the
 /// execution user data through which the handler finds the [`PrintSink`] of the executing session. Registration is

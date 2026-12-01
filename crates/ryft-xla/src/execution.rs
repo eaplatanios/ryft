@@ -99,7 +99,8 @@ pub enum ExecutionError {
     #[error("compiled runtime assertions are not supported on XLA platform `{platform}`")]
     UnsupportedAssertionPlatform { platform: String },
 
-    /// The selected platform has no qualified native token transport for ordered I/O.
+    /// The selected platform has no qualified native token transport for ordered I/O. A caller that has verified it
+    /// on the platform can admit it with [`ordered_io_runtime_provider`](crate::ordered_io_runtime_provider).
     #[error("native ordered I/O transport is not yet verified on platform `{platform}`")]
     UnsupportedEffectPlatform { platform: String },
 

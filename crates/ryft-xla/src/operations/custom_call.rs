@@ -22,8 +22,6 @@ use crate::{
     RUNTIME_REQUIREMENTS_ATTRIBUTE, Type,
 };
 
-// TODO(eaplatanios): Review this module.
-
 impl LowerableOperation for CustomCallOperation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -34,10 +32,13 @@ impl LowerableOperation for CustomCallOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, self.output_types().len(), ProgramError);
+
         for requirement in self.runtime_requirements()? {
             context.add_runtime_requirement(requirement)?;
         }
+
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+
         // XLA rejects custom call operands with dynamic dimensions, so each bounded dynamic input crosses the foreign
         // boundary as its dense buffer at the inclusive bound, as in the mixed form below. Outputs are static here.
         let physical_input_types = input_types
@@ -49,6 +50,7 @@ impl LowerableOperation for CustomCallOperation {
             .zip(input_types)
             .map(|(input, input_type)| input_type.lower_physical_storage(*input, &mut block, mlir_context, location))
             .collect::<Result<Vec<_>, _>>()?;
+
         let results = lower_custom_call(
             self,
             &physical_inputs,
@@ -59,6 +61,7 @@ impl LowerableOperation for CustomCallOperation {
             mlir_context,
             location,
         )?;
+
         lower_custom_call_output_memories(results, output_types, &mut block, mlir_context, location)
     }
 }
@@ -73,13 +76,16 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_types, input_values.len(), ProgramError);
         check_count!("output", output_types, self.output_types().len(), ProgramError);
+
         for requirement in self.runtime_requirements()? {
             context.add_runtime_requirement(requirement)?;
         }
+
         let mlir_context = context.mlir_context();
         let location = context.location();
         let block = &mut context.block();
         let effect_tokens = context.effect_tokens_mut();
+
         let dynamic_output_dimension_count = self
             .output_types()
             .iter()
@@ -93,17 +99,20 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             }
             .into());
         };
+
         let (array_inputs, output_extents) = input_values.split_at(array_input_count);
         let array_input_types = input_types[..array_input_count]
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()?;
+
         // Type inference refines the declared dynamic output axes whose extents are exact (e.g., those of eager
         // dimension values) to static axes, which are allocated at that extent and need no runtime refinement.
         let refined_output_types = output_types
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()?;
+
         // An exact trailing extent input refines every occurrence of its dimension identity. Validate the symbolic
         // extent inputs of refined axes before omitting them, and retain the predicate to gate the foreign invocation
         // itself.
@@ -118,6 +127,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             mlir_context,
             location,
         )?;
+
         let physical_input_types = array_input_types
             .iter()
             .map(|input_type| custom_call_physical_type(input_type, "input"))
@@ -126,6 +136,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             .iter()
             .map(|output_type| custom_call_physical_type(output_type, "output"))
             .collect::<Result<Vec<_>, _>>()?;
+
         for alias in self.input_output_aliases() {
             // The aliased buffer takes the input's physical bounds but retains the output's kernel layout contract.
             let (Some(input_type), Some(output_type)) =
@@ -134,23 +145,26 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
                     reason: format!(
-                        "`{CUSTOM_CALL_OPERATION_NAME}` alias `{alias}` does not connect an array input and an array \
-                         output",
+                        "`{CUSTOM_CALL_OPERATION_NAME}` alias `{alias}` does not connect an array input \
+                         and an array output",
                     ),
                 }));
             };
+
             *output_type = input_type.clone().with_layout(output_type.layout().cloned());
         }
+
         // XLA custom calls accept only static operands, so each bounded dynamic array input crosses the foreign
         // boundary as its dense buffer at the inclusive bound, exactly like the results allocated above. The kernel
-        // therefore sees the whole buffer at the bound, whose elements beyond the runtime extent are unspecified. An
-        // aliased output reuses that static operand buffer, and its logical extent is reattached after the call.
+        // therefore sees the whole buffer at the bound, whose elements beyond the runtime extent are unspecified.
+        // An aliased output reuses that static operand buffer, and its logical extent is reattached after the call.
         // Static inputs pass through unchanged.
         let physical_inputs = array_inputs
             .iter()
             .zip(&array_input_types)
             .map(|(input, input_type)| input_type.lower_physical_storage(*input, block, mlir_context, location))
             .collect::<Result<Vec<_>, _>>()?;
+
         let results = if let Some(predicate) = validation {
             // A separate assertion token cannot gate a pure or nullary foreign ABI. The conditional keeps every
             // foreign effect in the valid branch. Its false results are unreachable because validation reports an
@@ -160,6 +174,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 token_class.map(|class| effect_tokens.get_or_create(class, block, location)).transpose()?;
             let mut true_region = mlir_context.region();
             let true_block = true_region.append_block(mlir_context.block_with_no_arguments())?;
+            // TODO(eaplatanios): I don't like this kind of nested scope. Can we remove the need for it?
             {
                 let mut true_block = true_block.as_ref();
                 let mut true_tokens = *effect_tokens;
@@ -173,14 +188,17 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                     mlir_context,
                     location,
                 )?;
+
                 if let Some(class) = token_class {
                     // The call above has set this token, so this only reads it.
                     outputs.push(true_tokens.get_or_create(class, &mut true_block, location)?);
                 }
+
                 true_block.append_operation(stable_hlo::r#return(&outputs, location)?)?;
             }
             let mut false_region = mlir_context.region();
             let false_block = false_region.append_block(mlir_context.block_with_no_arguments())?;
+            // TODO(eaplatanios): I don't like this kind of nested scope. Can we remove the need for it?
             {
                 let mut false_block = false_block.as_ref();
                 let mut outputs = physical_output_types
@@ -194,25 +212,31 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                         {
                             return Ok(physical_inputs[alias.input_index()]);
                         }
+
                         // XLA aborts on any `FP6` constant, so the placeholder broadcasts the storage padding of its
                         // data type, which is a value that every data type can represent without one.
                         let padding =
                             lower_storage_padding(r#type.data_type(), &mut false_block, mlir_context, location)?;
+
                         if r#type.rank() == 0 {
                             return Ok(padding);
                         }
+
                         let placeholder = false_block.append_operation(stable_hlo::broadcast(
                             padding,
                             r#type.lower(mlir_context, location)?,
                             &[],
                             location,
                         )?)?;
+
                         Ok(placeholder.result(0)?.as_ref())
                     })
                     .collect::<Result<Vec<_>, Error>>()?;
+
                 if let Some(token) = entry_token {
                     outputs.push(token);
                 }
+
                 false_block.append_operation(stable_hlo::r#return(&outputs, location)?)?;
             }
             let guarded = block.append_operation(stable_hlo::r#if(predicate, true_region, false_region, location)?)?;
@@ -234,10 +258,12 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 location,
             )?
         };
+
         // The declared memories apply to the allocations at the bounds, after the conditional that may guard the call.
         let mut results =
             lower_custom_call_output_memories(results, &physical_output_types, block, mlir_context, location)?;
         let i32_scalar_type = mlir_context.tensor_type(mlir_context.signless_integer_type(32), &[], None, location)?;
+
         // The trailing extent inputs are ordered by output and then by axis, with one per declared dynamic axis.
         let mut output_extents = output_extents.iter().copied();
         for (output_index, output_type) in self.output_types().iter().enumerate() {
@@ -249,10 +275,12 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                 .iter()
                 .enumerate()
                 .filter(|(_, dimension)| matches!(dimension, Dimension::Dynamic(_)));
+
             for ((axis, _), extent) in dynamic_axes.zip(&mut output_extents) {
                 let Some(dimension @ Dimension::Dynamic(_)) = refined_dimensions.get(axis).cloned() else {
                     continue;
                 };
+
                 let extent = block.append_operation(stable_hlo::convert(extent, i32_scalar_type, location)?)?;
                 let extent = extent.result(0)?.as_ref();
                 let mut dimensions = refined_type.shape().dimensions().to_vec();
@@ -266,9 +294,11 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
                     axis,
                     location,
                 )?)?;
+
                 results[output_index] = result.result(0)?.as_ref();
             }
         }
+
         Ok(results)
     }
 }
@@ -306,17 +336,36 @@ fn custom_call_physical_type(r#type: &ArrayType, role: &str) -> Result<ArrayType
     Ok(r#type.clone().with_shape(Shape::new(dimensions)))
 }
 
-/// Lowers one custom call to a `stablehlo.custom_call` using the typed FFI calling convention (i.e., `api_version =
-/// 4`). Typed attributes become the `backend_config` dictionary. Array layouts, which are the declared input
-/// layouts or else the input and output types' own layouts, become complete StableHLO operand and result layout
+/// Returns the class of the effect token that a custom call threads for its effect class. That is the ordered assertion
+/// token for [`EffectClass::OrderedAssertion`], the ordered I/O token for both [`EffectClass::OrderedIo`] and
+/// [`EffectClass::DeviceOrderedIo`], and no token for pure and [`EffectClass::UnorderedIo`] calls.
+///
+/// # Errors
+///
+/// Returns [`LoweringError::UnresolvedState`] for [`EffectClass::OrderedState`], whose state must be resolved before
+/// lowering.
+fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<EffectClass>, Error> {
+    match operation.effect_class() {
+        None | Some(EffectClass::UnorderedIo) => Ok(None),
+        Some(EffectClass::OrderedAssertion) => Ok(Some(EffectClass::OrderedAssertion)),
+        Some(EffectClass::OrderedIo | EffectClass::DeviceOrderedIo) => Ok(Some(EffectClass::OrderedIo)),
+        Some(EffectClass::OrderedState) => Err(Error::Lowering(LoweringError::UnresolvedState {
+            construct: format!("{} {}", CUSTOM_CALL_OPERATION_NAME, operation.target_name()),
+        })),
+    }
+}
+
+/// Lowers one custom call to a `stablehlo.custom_call` using the typed FFI calling convention (i.e.,
+/// `api_version = 4`). Typed attributes become the `backend_config` dictionary. Array layouts, which are the declared
+/// input layouts or else the input and output types' own layouts, become complete StableHLO operand and result layout
 /// lists, and flat input and output aliases become StableHLO output operand aliases. A call with an ordered effect
-/// class additionally consumes and produces the current token of its ordering domain, which is the ordered
-/// assertion chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and
-/// [`EffectClass::DeviceOrderedIo`]. Calls in that class therefore remain ordered even when their array results do
-/// not carry a data dependency, and their handlers receive a trailing token argument and result. An
-/// [`EffectClass::UnorderedIo`] call is only marked `has_side_effect = true`, which keeps it alive without ordering
-/// it and gives its handler the same ABI without tokens as a pure call, matching JAX's `has_side_effect=True`. The
-/// XLA runtime resolves handlers through the target name at execution time (e.g., handlers registered with
+/// class additionally consumes and produces the current token of its ordering domain, which is the ordered assertion
+/// chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and [`EffectClass::DeviceOrderedIo`]. Calls in
+/// that class therefore remain ordered even when their array results do not carry a data dependency, and their handlers
+/// receive a trailing token argument and result. An [`EffectClass::UnorderedIo`] call is only marked
+/// `has_side_effect = true`, which keeps it alive without ordering it and gives its handler the same ABI without tokens
+/// as a pure call, matching JAX's `has_side_effect=True`. The XLA runtime resolves handlers through the target name at
+/// execution time (e.g., handlers registered with
 /// [`Client::register_ffi_handler`](ryft_pjrt::Client::register_ffi_handler)).
 #[allow(clippy::too_many_arguments)]
 fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
@@ -331,7 +380,9 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     let token_class = custom_call_token_class(operation)?;
     let has_token = token_class.is_some();
+
     check_count!("input", input_types, input_values.len(), ProgramError);
+
     // Input type layouts describe the incoming values. The kernel receives the call's declared layouts instead,
     // with omitted declarations and `None` entries requesting dense row-major storage.
     let input_types = input_types
@@ -342,29 +393,35 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         })
         .collect::<Vec<_>>();
     let input_types = input_types.as_slice();
+
     let attributes = lower_custom_call_attributes(
         operation.attributes().iter().filter(|(name, _)| name != RUNTIME_REQUIREMENTS_ATTRIBUTE),
         mlir_context,
         location,
     )?;
+
     let backend_config = mlir_context.dictionary_attribute(&attributes);
+
     // Supply complete layouts, with dense row-major storage for unspecified layouts.
     let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
         let Some(layout) = array_type.layout() else {
             return Ok((0..array_type.rank()).rev().collect());
         };
+
         let Layout::Tiled(layout) = layout else {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
                 reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
             }));
         };
+
         if !layout.tiles().is_empty() {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
                 reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
             }));
         }
+
         if layout.rank() != array_type.rank()
             || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
             || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
@@ -372,14 +429,18 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
                 reason: format!(
-                    "`{CUSTOM_CALL_OPERATION_NAME}` with invalid array layout `{layout}` for rank-{} type \
-                     `{array_type}`",
+                    "`{}` with invalid array layout `{}` for rank-{} type `{}`",
+                    CUSTOM_CALL_OPERATION_NAME,
+                    layout,
                     array_type.rank(),
+                    array_type,
                 ),
             }));
         }
+
         Ok(layout.minor_to_major().to_vec())
     };
+
     let mut operands = input_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
     let mut results = output_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
     if has_token {
@@ -387,6 +448,8 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         results.push(Vec::new());
     }
     let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
+
+    // TODO(eaplatanios): Why do we need the special case here? Is there no generic way to handle this?
     #[cfg(feature = "mosaic-gpu")]
     let memory_layouts = if operation.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET
     {
@@ -399,8 +462,10 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     } else {
         memory_layouts
     };
+
     // Compiler-provided static strides require fixed layouts even when the logical array type leaves them implicit.
     let memory_layouts = if operation.attributes().iter().any(|(name, value)| {
+        // TODO(eaplatanios): Why do we need to harcode something about CUDA and ROCm here? Is there no generic way to handle this?
         matches!(name.as_str(), "ryft.cuda.row_major" | "ryft.rocm.row_major")
             && *value == CustomCallAttribute::Boolean(true)
     }) {
@@ -413,10 +478,12 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     } else {
         memory_layouts
     };
+
     let mut lowered_inputs = input_values.to_vec();
     if let Some(token_class) = token_class {
         lowered_inputs.push(effect_tokens.get_or_create(token_class, block, location)?);
     }
+
     let mut lowered_output_types = output_types
         .iter()
         .map(|output_type| output_type.lower(mlir_context, location).map(|r#type| r#type.as_ref()))
@@ -424,6 +491,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     if has_token {
         lowered_output_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
     }
+
     let output_operand_aliases = operation
         .input_output_aliases()
         .iter()
@@ -433,6 +501,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
             mlir_context.stable_hlo_output_operand_alias(output_tuple_indices.as_slice(), alias.input_index(), &[])
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     let lowered = block.append_operation(stable_hlo::custom_call(
         lowered_inputs.as_slice(),
         operation.target_name(),
@@ -446,33 +515,16 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         &lowered_output_types,
         location,
     )?)?;
+
     if let Some(token_class) = token_class {
         effect_tokens.set(token_class, lowered.result(output_types.len())?.as_ref());
     }
+
     (0..output_types.len()).map(|index| Ok(lowered.result(index)?.as_ref())).collect()
 }
 
-/// Returns the class of the effect token that a custom call threads for its effect class. That is the ordered
-/// assertion token for [`EffectClass::OrderedAssertion`], the ordered I/O token for both [`EffectClass::OrderedIo`] and
-/// [`EffectClass::DeviceOrderedIo`], and no token for pure and [`EffectClass::UnorderedIo`] calls.
-///
-/// # Errors
-///
-/// Returns [`LoweringError::UnresolvedState`] for [`EffectClass::OrderedState`], whose state must be resolved before
-/// lowering.
-fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<EffectClass>, Error> {
-    match operation.effect_class() {
-        None | Some(EffectClass::UnorderedIo) => Ok(None),
-        Some(EffectClass::OrderedAssertion) => Ok(Some(EffectClass::OrderedAssertion)),
-        Some(EffectClass::OrderedIo | EffectClass::DeviceOrderedIo) => Ok(Some(EffectClass::OrderedIo)),
-        Some(EffectClass::OrderedState) => Err(Error::Lowering(LoweringError::UnresolvedState {
-            construct: format!("{CUSTOM_CALL_OPERATION_NAME} {}", operation.target_name()),
-        })),
-    }
-}
-
-/// Lowers named custom call attributes to MLIR named attributes, in declaration order. Refer to
-/// [`lower_custom_call_attribute`] for the encoding of each attribute kind.
+/// Lowers named custom call attributes to MLIR named attributes, in declaration order.
+/// Refer to [`lower_custom_call_attribute`] for the encoding of each attribute kind.
 fn lower_custom_call_attributes<'o, 'c, 't: 'c>(
     attributes: impl IntoIterator<Item = &'o (String, CustomCallAttribute)>,
     mlir_context: &'c MlirContext<'t>,
@@ -487,14 +539,14 @@ fn lower_custom_call_attributes<'o, 'c, 't: 'c>(
         .collect()
 }
 
-/// Lowers one typed custom call attribute to the MLIR attribute that XLA's typed FFI decodes into the matching
-/// handler attribute type, as implemented in XLA's
+/// Lowers one typed custom call attribute to the MLIR attribute that XLA's typed FFI decodes into the matching handler
+/// attribute type, as implemented in XLA's
 /// [`xla/ffi/attribute_map.cc`](https://github.com/openxla/xla/blob/main/xla/ffi/attribute_map.cc). Signed integers
 /// become signless integer attributes and unsigned integers become unsigned integer attributes of the same width,
-/// because the FFI decodes integer signedness from the attribute type. Signed integer and floating-point arrays
-/// become dense array attributes, while unsigned arrays become dense elements attributes of a rank-1 unsigned
-/// tensor type, which is the only unsigned array encoding that the FFI decodes. Binary data becomes a string
-/// attribute holding the exact bytes, and dictionaries recurse.
+/// because the FFI decodes integer signedness from the attribute type. Signed integer and floating-point arrays become
+/// dense array attributes, while unsigned arrays become dense elements attributes of a rank-1 unsigned tensor type,
+/// which is the only unsigned array encoding that the FFI decodes. Binary data becomes a string attribute holding the
+/// exact bytes, and dictionaries recurse.
 fn lower_custom_call_attribute<'c, 't: 'c>(
     attribute: &CustomCallAttribute,
     mlir_context: &'c MlirContext<'t>,
@@ -508,6 +560,7 @@ fn lower_custom_call_attribute<'c, 't: 'c>(
             location,
         )
     };
+
     Ok(match attribute {
         CustomCallAttribute::String(string) => mlir_context.string_attribute(string.as_str()).as_ref(),
         CustomCallAttribute::Bytes(bytes) => mlir_context.string_attribute(StringRef::from(bytes.as_slice())).as_ref(),
@@ -533,10 +586,12 @@ fn lower_custom_call_attribute<'c, 't: 'c>(
         CustomCallAttribute::U32(integer) => {
             mlir_context.integer_attribute(mlir_context.unsigned_integer_type(32), i64::from(*integer)).as_ref()
         }
-        // MLIR stores integer attributes as 64-bit words and the unsigned type reinterprets their bits.
-        CustomCallAttribute::U64(integer) => mlir_context
-            .integer_attribute(mlir_context.unsigned_integer_type(64), integer.cast_signed())
-            .as_ref(),
+        CustomCallAttribute::U64(integer) => {
+            // MLIR stores integer attributes as 64-bit words and the unsigned type reinterprets their bits.
+            mlir_context
+                .integer_attribute(mlir_context.unsigned_integer_type(64), integer.cast_signed())
+                .as_ref()
+        }
         CustomCallAttribute::F32(float) => {
             mlir_context.float_attribute(mlir_context.float32_type(), f64::from(*float)).as_ref()
         }
@@ -586,6 +641,8 @@ fn lower_custom_call_output_memories<'b, 'c: 'b, 't: 'c>(
         })
         .collect()
 }
+
+// TODO(eaplatanios): Review this module.
 
 #[cfg(test)]
 mod tests {

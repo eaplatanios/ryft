@@ -10,7 +10,7 @@ use ryft_core::{CustomCallAttribute, CustomCallOperation, DeviceMesh};
 use ryft_pjrt::extensions::ffi::{FfiTypeId, FfiUserData};
 use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
-use crate::{Error, ExecutionError};
+use crate::{Error, ExecutionError, Platform};
 
 /// Represents errors produced while declaring [`RuntimeRequirement`]s, configuring [`RuntimeExtensions`], initializing
 /// a [`RuntimeExtension`], or attaching native user data to [`ExecutionResources`]. Runtime APIs return these errors
@@ -389,8 +389,58 @@ pub trait RuntimeExtension: Send + Sync {
 /// boundary. Lowering records this identifier in their [`RuntimeRequirement`]s.
 pub const ORDERED_IO_RUNTIME_IDENTIFIER: &str = "ryft.ordered-io";
 
+/// Platforms on which Ryft has verified that an ordered I/O token can cross the executable boundary (i.e., that a
+/// program can take a token as an executable input and return one as an executable output, so that the effects of one
+/// execution are ordered after those of the previous one). PJRT has no query for this capability, and a plugin that
+/// lacks it may fail in ways that cannot be recovered from, so a platform is admitted by name. Add a platform here once
+/// the ordered I/O execution tests pass on its plugin (e.g., the tests of `sessions/effects.rs` and the ordered print
+/// tests of `operations/debugging.rs`, run with that platform as the execution platform).
+const VERIFIED_ORDERED_IO_PLATFORMS: [Platform; 2] = [Platform::Cpu, Platform::Cuda];
+
+/// Returns the built-in [`RuntimeProvider`] of [`ORDERED_IO_RUNTIME_IDENTIFIER`], which admits a session to programs
+/// that carry an ordered I/O token across their executable boundary. It admits the platforms on which Ryft has verified
+/// that (i.e., CPU and CUDA) and the additional `platforms`, which are platform names as [`Client::platform_name`]
+/// reports them, compared without regard to case. On any other platform, such a program fails with
+/// [`ExecutionError::UnsupportedEffectPlatform`] when the session first needs the extension.
+///
+/// [`RuntimeExtensions::new`] holds this provider with no additional platforms. Pass `platforms` only for a platform
+/// on whose plugin you have verified that tokens cross the executable boundary, because the provider does not check
+/// it, and install the result with [`RuntimeExtensions::with_replaced_provider`].
+///
+/// # Example
+///
+/// ```no_run
+/// # use ryft_pjrt::Client;
+/// # use ryft_xla::sessions::{RuntimeExtensions, ordered_io_runtime_provider};
+/// # use ryft_xla::{Error, Session};
+/// fn configure(client: &'static Client<'static>) -> Result<Session, Error> {
+///     // The caller has verified ordered I/O on the plugin whose platform name is `metal`.
+///     let extensions = RuntimeExtensions::new().with_replaced_provider(ordered_io_runtime_provider(["metal"]))?;
+///     Session::builder().client(client).runtime_extensions(extensions).build()
+/// }
+/// ```
+#[inline]
+pub fn ordered_io_runtime_provider<P: Into<String>>(
+    platforms: impl IntoIterator<Item = P>,
+) -> Arc<dyn RuntimeProvider> {
+    Arc::new(OrderedIoRuntimeProvider { platforms: platforms.into_iter().map(Into::into).collect() })
+}
+
 /// Built-in provider that checks whether the platform supports ordered I/O token transport.
-struct OrderedIoRuntimeProvider;
+struct OrderedIoRuntimeProvider {
+    /// Names of the platforms that the caller admits in addition to [`VERIFIED_ORDERED_IO_PLATFORMS`].
+    platforms: Vec<String>,
+}
+
+impl OrderedIoRuntimeProvider {
+    /// Returns whether this provider admits the platform that a client reports as `platform_name`.
+    fn admits(&self, platform_name: &str) -> bool {
+        VERIFIED_ORDERED_IO_PLATFORMS
+            .iter()
+            .any(|platform| platform_name.eq_ignore_ascii_case(&platform.to_string()))
+            || self.platforms.iter().any(|platform| platform_name.eq_ignore_ascii_case(platform))
+    }
+}
 
 impl RuntimeProvider for OrderedIoRuntimeProvider {
     fn identifier(&self) -> &str {
@@ -404,8 +454,7 @@ impl RuntimeProvider for OrderedIoRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
         let platform_name = client.platform_name()?;
-        // TODO(eaplatanios): Why is this hardcoding specific platform names? Isn't this hurting portability?
-        if !["cpu", "cuda"].iter().any(|platform| platform_name.eq_ignore_ascii_case(platform)) {
+        if !self.admits(&platform_name) {
             return Err(ExecutionError::UnsupportedEffectPlatform { platform: platform_name.into_owned() }.into());
         }
         Ok(Arc::new(OrderedIoRuntime))
@@ -540,7 +589,7 @@ impl RuntimeExtensions {
     pub fn new() -> Self {
         let mut configuration = Self::empty();
         let mut providers = crate::kernels::runtime_providers();
-        providers.push(Arc::new(OrderedIoRuntimeProvider));
+        providers.push(ordered_io_runtime_provider(std::iter::empty::<String>()));
         providers.push(crate::operations::debugging::print_runtime_provider(None));
         providers.push(crate::operations::assertions::assertion_runtime_provider());
         for provider in providers {
@@ -1164,15 +1213,37 @@ mod tests {
     #[test]
     fn test_ordered_io_runtime_provider() -> Result<(), Error> {
         let client = cpu_client(1);
-        OrderedIoRuntimeProvider.initialize(client, &RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER))?;
+        let provider = ordered_io_runtime_provider(std::iter::empty::<String>());
+        assert_eq!(provider.identifier(), ORDERED_IO_RUNTIME_IDENTIFIER);
+        provider.initialize(client, &RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER))?;
 
         let requirement = RuntimeRequirement::new(ORDERED_IO_RUNTIME_IDENTIFIER, 2)?;
         assert!(matches!(
-            OrderedIoRuntimeProvider.initialize(client, &requirement),
+            provider.initialize(client, &requirement),
             Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
                 if identifier == ORDERED_IO_RUNTIME_IDENTIFIER,
         ));
+
+        // A provider with additional platforms takes the place of the built-in one in a configuration.
+        let extensions = RuntimeExtensions::new().with_replaced_provider(ordered_io_runtime_provider(["metal"]))?;
+        assert!(extensions.identifiers().any(|identifier| identifier == ORDERED_IO_RUNTIME_IDENTIFIER));
         Ok(())
+    }
+
+    #[test]
+    fn test_ordered_io_runtime_provider_admits() {
+        // The verified platforms are admitted under any spelling of their names, and every other platform is admitted
+        // only when the caller names it.
+        let provider = OrderedIoRuntimeProvider { platforms: Vec::new() };
+        assert!(provider.admits("cpu"));
+        assert!(provider.admits("CUDA"));
+        assert!(!provider.admits("metal"));
+        assert!(!provider.admits(""));
+
+        let provider = OrderedIoRuntimeProvider { platforms: vec!["Metal".to_string()] };
+        assert!(provider.admits("cpu"));
+        assert!(provider.admits("metal"));
+        assert!(!provider.admits("rocm"));
     }
 
     #[test]
