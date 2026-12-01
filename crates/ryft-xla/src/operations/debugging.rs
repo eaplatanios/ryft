@@ -24,8 +24,8 @@ use crate::lowering::effects::EffectTokens;
 use crate::sessions::effects::EffectCallbackGuard;
 use crate::{
     ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionError, ExecutionResources, FromPjrt,
-    LowerableOperation, LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider,
-    RuntimeRequirement, ValueRefExtension,
+    LowerableOperation, LoweringContext, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringOperation, RuntimeExtension,
+    RuntimeProvider, RuntimeRequirement, ValueRefExtension,
 };
 
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
@@ -360,7 +360,7 @@ struct OrderedIoRuntimeProvider;
 
 impl RuntimeProvider for OrderedIoRuntimeProvider {
     fn identifier(&self) -> &str {
-        "ryft.ordered-io"
+        ORDERED_IO_RUNTIME_IDENTIFIER
     }
 
     fn initialize(
@@ -383,14 +383,13 @@ struct OrderedIoRuntime;
 
 impl RuntimeExtension for OrderedIoRuntime {}
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Memory location of the value buffer passed to one print callback.
 #[derive(Copy, Clone)]
 enum PrintBufferMemory {
     /// CPU buffer that the callback can read directly.
     Host,
 
+    // TODO(eaplatanios): Why is this hardcoding a specific platform name? Can we generalize it to `Ffi(FfiStream)`?
     /// CUDA device buffer read back through the invocation's stream.
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
     Cuda(FfiStream),
@@ -403,6 +402,7 @@ unsafe extern "C" fn handle_print_for_host(call_frame: *mut XLA_FFI_CallFrame) -
     unsafe { handle_print_for_memory(call_frame, |_| Ok(PrintBufferMemory::Host)) }
 }
 
+// TODO(eaplatanios): Why is this hardcoding a specific platform name? Can we generalize it to `handle_print_for_ffi`?
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in CUDA device memory.
 #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
 unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
@@ -486,6 +486,7 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMem
         }
         _ => std::ptr::null_mut(),
     };
+
     if sink.is_null() {
         eprintln!("{line}");
         return Ok(());
@@ -567,8 +568,8 @@ fn format_print_buffer(
     buffer: &FfiBuffer<'_>,
     memory: PrintBufferMemory,
 ) -> Result<String, FfiError> {
-    /// Formats the sub-byte floats that the FFI carries as `f32`. Converting each element as it is written
-    /// preserves the rounding and scalar spelling of the data type without allocating a second array.
+    /// Formats the sub-byte floats that the Foreign Function Interface (FFI) carries as `f32`. Converting each element
+    /// as it is written preserves the rounding and scalar spelling of the data type without allocating a second array.
     fn format_floats<T: ArrayElement + Display>(
         label: &str,
         addressing: &ArrayAddressing,
@@ -670,8 +671,11 @@ fn read_print_buffer<'a>(
             Cow::Owned(bytes)
         }
     };
+
     Ok((addressing, bytes))
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
@@ -904,13 +908,13 @@ mod tests {
     fn test_ordered_io_runtime_provider() -> Result<(), Error> {
         let client = cpu_client(1);
         let provider = ordered_io_runtime_provider();
-        provider.initialize(client, &RuntimeRequirement::builtin("ryft.ordered-io"))?;
+        provider.initialize(client, &RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER))?;
 
-        let requirement = RuntimeRequirement::new("ryft.ordered-io", 2)?;
+        let requirement = RuntimeRequirement::new(ORDERED_IO_RUNTIME_IDENTIFIER, 2)?;
         assert!(matches!(
             provider.initialize(client, &requirement),
             Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == "ryft.ordered-io",
+                if identifier == ORDERED_IO_RUNTIME_IDENTIFIER,
         ));
         Ok(())
     }
@@ -992,7 +996,7 @@ mod tests {
             assert_eq!(boundary_mapping.has_ordered_io(), ordered);
             let requirements = if ordered {
                 vec![
-                    RuntimeRequirement::builtin("ryft.ordered-io"),
+                    RuntimeRequirement::builtin(ORDERED_IO_RUNTIME_IDENTIFIER),
                     RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET),
                 ]
             } else {
