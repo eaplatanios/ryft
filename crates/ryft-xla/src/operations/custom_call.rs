@@ -172,73 +172,68 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
             let token_class = custom_call_token_class(self)?;
             let entry_token =
                 token_class.map(|class| effect_tokens.get_or_create(class, block, location)).transpose()?;
+
             let mut true_region = mlir_context.region();
             let true_block = true_region.append_block(mlir_context.block_with_no_arguments())?;
-            // TODO(eaplatanios): I don't like this kind of nested scope. Can we remove the need for it?
-            {
-                let mut true_block = true_block.as_ref();
-                let mut true_tokens = *effect_tokens;
-                let mut outputs = lower_custom_call(
-                    self,
-                    &physical_inputs,
-                    &physical_input_types,
-                    &physical_output_types,
-                    &mut true_tokens,
-                    &mut true_block,
-                    mlir_context,
-                    location,
-                )?;
+            let mut true_block = true_block.as_ref();
+            let mut true_tokens = *effect_tokens;
+            let mut true_outputs = lower_custom_call(
+                self,
+                &physical_inputs,
+                &physical_input_types,
+                &physical_output_types,
+                &mut true_tokens,
+                &mut true_block,
+                mlir_context,
+                location,
+            )?;
 
-                if let Some(class) = token_class {
-                    // The call above has set this token, so this only reads it.
-                    outputs.push(true_tokens.get_or_create(class, &mut true_block, location)?);
-                }
-
-                true_block.append_operation(stable_hlo::r#return(&outputs, location)?)?;
+            if let Some(class) = token_class {
+                // The call above has set this token, so this only reads it.
+                true_outputs.push(true_tokens.get_or_create(class, &mut true_block, location)?);
             }
+
+            true_block.append_operation(stable_hlo::r#return(&true_outputs, location)?)?;
+
             let mut false_region = mlir_context.region();
             let false_block = false_region.append_block(mlir_context.block_with_no_arguments())?;
-            // TODO(eaplatanios): I don't like this kind of nested scope. Can we remove the need for it?
-            {
-                let mut false_block = false_block.as_ref();
-                let mut outputs = physical_output_types
-                    .iter()
-                    .enumerate()
-                    .map(|(index, r#type)| {
-                        // Aliased outputs share their input's operand buffer at the bound. Forward that buffer instead
-                        // of constructing a placeholder in this unreachable branch.
-                        if let Some(alias) =
-                            self.input_output_aliases().iter().find(|alias| alias.output_index() == index)
-                        {
-                            return Ok(physical_inputs[alias.input_index()]);
-                        }
+            let mut false_block = false_block.as_ref();
+            let mut false_outputs = physical_output_types
+                .iter()
+                .enumerate()
+                .map(|(index, r#type)| {
+                    // Aliased outputs share their input's operand buffer at the bound. Forward that buffer instead
+                    // of constructing a placeholder in this unreachable branch.
+                    if let Some(alias) = self.input_output_aliases().iter().find(|alias| alias.output_index() == index)
+                    {
+                        return Ok(physical_inputs[alias.input_index()]);
+                    }
 
-                        // XLA aborts on any `FP6` constant, so the placeholder broadcasts the storage padding of its
-                        // data type, which is a value that every data type can represent without one.
-                        let padding =
-                            lower_storage_padding(r#type.data_type(), &mut false_block, mlir_context, location)?;
+                    // XLA aborts on any `FP6` constant, so the placeholder broadcasts the storage padding of its
+                    // data type, which is a value that every data type can represent without one.
+                    let padding = lower_storage_padding(r#type.data_type(), &mut false_block, mlir_context, location)?;
 
-                        if r#type.rank() == 0 {
-                            return Ok(padding);
-                        }
+                    if r#type.rank() == 0 {
+                        return Ok(padding);
+                    }
 
-                        let placeholder = false_block.append_operation(stable_hlo::broadcast(
-                            padding,
-                            r#type.lower(mlir_context, location)?,
-                            &[],
-                            location,
-                        )?)?;
+                    let placeholder = false_block.append_operation(stable_hlo::broadcast(
+                        padding,
+                        r#type.lower(mlir_context, location)?,
+                        &[],
+                        location,
+                    )?)?;
 
-                        Ok(placeholder.result(0)?.as_ref())
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?;
+                    Ok(placeholder.result(0)?.as_ref())
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
 
-                if let Some(token) = entry_token {
-                    outputs.push(token);
-                }
-
-                false_block.append_operation(stable_hlo::r#return(&outputs, location)?)?;
+            if let Some(token) = entry_token {
+                false_outputs.push(token);
             }
+
+            false_block.append_operation(stable_hlo::r#return(&false_outputs, location)?)?;
+
             let guarded = block.append_operation(stable_hlo::r#if(predicate, true_region, false_region, location)?)?;
             if let Some(class) = token_class {
                 effect_tokens.set(class, guarded.result(physical_output_types.len())?.as_ref());
@@ -449,34 +444,19 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
     }
     let memory_layouts = Some(CustomCallMemoryLayouts { operands, results });
 
-    // TODO(eaplatanios): Why do we need the special case here? Is there no generic way to handle this?
-    #[cfg(feature = "mosaic-gpu")]
-    let memory_layouts = if operation.target_name() == ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_FFI_TARGET
-    {
-        let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "mosaic GPU")?;
-        if has_token {
-            layouts.operands.push(Vec::new());
-            layouts.results.push(Vec::new());
+    // TODO(eaplatanios): Why does this module need to take a dependency on `crate::kernels`? Can we avoid that?
+    // A native kernel that addresses its buffers with strides fixed at compile time needs dense row-major device
+    // buffers, even when the array types leave their layouts implicit. The kernels module knows which calls those are.
+    let memory_layouts = match crate::kernels::dense_memory_layouts_owner(operation) {
+        Some(owner) => {
+            let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, owner)?;
+            if has_token {
+                layouts.operands.push(Vec::new());
+                layouts.results.push(Vec::new());
+            }
+            Some(layouts)
         }
-        Some(layouts)
-    } else {
-        memory_layouts
-    };
-
-    // Compiler-provided static strides require fixed layouts even when the logical array type leaves them implicit.
-    let memory_layouts = if operation.attributes().iter().any(|(name, value)| {
-        // TODO(eaplatanios): Why do we need to harcode something about CUDA and ROCm here? Is there no generic way to handle this?
-        matches!(name.as_str(), "ryft.cuda.row_major" | "ryft.rocm.row_major")
-            && *value == CustomCallAttribute::Boolean(true)
-    }) {
-        let mut layouts = crate::kernels::dense_memory_layouts(input_types, output_types, "kernel")?;
-        if has_token {
-            layouts.operands.push(Vec::new());
-            layouts.results.push(Vec::new());
-        }
-        Some(layouts)
-    } else {
-        memory_layouts
+        None => memory_layouts,
     };
 
     let mut lowered_inputs = input_values.to_vec();
