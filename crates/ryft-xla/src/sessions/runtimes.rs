@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use ryft_core::{CustomCallAttribute, CustomCallOperation, DeviceMesh};
 use ryft_pjrt::extensions::ffi::{FfiTypeId, FfiUserData};
-use ryft_pjrt::{Client, ExecutionContext, ExecutionFence};
+use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
 use crate::Error;
 
@@ -49,6 +49,14 @@ pub const RUNTIME_REQUIREMENTS_ATTRIBUTE: &str = "ryft.runtime.requirements";
 
 /// Maximum size of one encoded runtime requirement annotation, in bytes.
 pub const MAX_RUNTIME_REQUIREMENTS_BYTES: usize = 1024 * 1024;
+
+/// Name of the custom execute option through which a native handler learns that its execution carries an
+/// [`ExecutionContext`], and so that it may look up user data (added via [`ExecutionResources::add_ffi_user_data`]).
+/// A session passes this option, with the value `true`, to exactly the executions to which it attaches a context.
+/// A handler that can also run without a context (e.g., in a module that PJRT executes directly) checks for the
+/// option among the custom options of its execution context before it looks up user data, because XLA dereferences
+/// a missing context without checking for it and crashes.
+pub const EXECUTION_CONTEXT_OPTION: &str = "ryft.execution_context";
 
 /// Immutable, portable identity of a runtime extension contract. Identifiers must be non-empty and contain no
 /// NUL characters. Each provider defines the invocation contract of every ABI version it supports. Compiled programs
@@ -414,7 +422,10 @@ impl ExecutionResources {
 
     /// Adds one borrowed native user data binding to this invocation, creating the context lazily. `data` pairs a
     /// native [`FfiTypeId`] with a raw pointer, which the native handlers of this invocation look up by that type ID
-    /// and dereference during execution.
+    /// and dereference during execution. A native handler must not look up user data in an execution that has no
+    /// execution context (e.g., one that PJRT runs directly without one), because XLA dereferences the missing context
+    /// without checking for it and crashes. A handler that can run in such executions first checks for the
+    /// [`EXECUTION_CONTEXT_OPTION`] that the session passes with every context.
     ///
     /// # Safety
     ///
@@ -446,14 +457,16 @@ impl ExecutionResources {
         Ok(())
     }
 
-    /// Returns the optional [`ExecutionContext`] for PJRT submission and the resources the session keeps alive until
-    /// the execution fence is ready. The second value is `Some` when the invocation has a context or additional
-    /// resources. A context can borrow from the session's runtime instance, so even a context with no additional
-    /// resources requires retaining the fence.
-    pub(crate) fn into_parts(self) -> (Option<ExecutionContext>, Option<RetainedExecutionResources>) {
+    /// Returns the optional [`ExecutionContext`] and the custom execute options for PJRT submission, and the resources
+    /// the session keeps alive until the execution fence is ready. The options mark an invocation with a context
+    /// (refer to [`EXECUTION_CONTEXT_OPTION`]) and are empty without one, so that the caller submits them together.
+    /// The third value is `Some` when the invocation has a context or additional resources. A context can borrow from
+    /// the session's runtime instance, so even a context with no additional resources requires retaining the fence.
+    pub(crate) fn into_parts(self) -> (Option<ExecutionContext>, Vec<NamedValue>, Option<RetainedExecutionResources>) {
         let Self { context, retained, .. } = self;
+        let options = if context.is_some() { execution_context_options().into() } else { Vec::new() };
         let resources = (context.is_some() || !retained.is_empty()).then_some(retained);
-        (context, resources)
+        (context, options, resources)
     }
 }
 
@@ -495,7 +508,7 @@ impl RuntimeExtensions {
     pub fn new() -> Self {
         let mut configuration = Self::empty();
         let mut providers = crate::kernels::runtime_providers();
-        providers.push(crate::operations::debugging::print_runtime_provider());
+        providers.push(crate::operations::debugging::print_runtime_provider(None));
         providers.push(crate::operations::debugging::ordered_io_runtime_provider());
         providers.push(crate::operations::assertions::assertion_runtime_provider());
         for provider in providers {
@@ -823,6 +836,13 @@ struct PendingExecution {
 
     /// Borrowed invocation resources retained until the fence is terminal.
     _resources: RetainedExecutionResources,
+}
+
+/// Returns the custom execute options that mark an execution that carries an [`ExecutionContext`].
+/// Refer to [`EXECUTION_CONTEXT_OPTION`] for more information.
+#[inline]
+pub(crate) fn execution_context_options() -> [NamedValue; 1] {
+    [NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]
 }
 
 /// Validates an extension identifier at a public configuration boundary.
@@ -1155,22 +1175,26 @@ mod tests {
     fn test_execution_resources_into_parts() {
         let client = execution_client();
         let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
-        let (context, retained) = prepare_without_requirements(&registry).into_parts();
+        let (context, options, retained) = prepare_without_requirements(&registry).into_parts();
         assert!(context.is_none());
+        assert_eq!(options, Vec::new());
         assert!(retained.is_none());
 
-        // An execution context can borrow from an extension even without an additional resource.
+        // An execution context can borrow from an extension even without an additional resource, and the options
+        // that mark it come with it.
         let mut resources = prepare_without_requirements(&registry);
         resources.context = Some(client.execution_context().unwrap());
-        let (context, retained) = resources.into_parts();
+        let (context, options, retained) = resources.into_parts();
         assert!(context.is_some());
+        assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
         assert!(retained.unwrap().is_empty());
 
         let mut resources = prepare_without_requirements(&registry);
         let drops = Arc::new(AtomicUsize::new(0));
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (context, retained) = resources.into_parts();
+        let (context, options, retained) = resources.into_parts();
         assert!(context.is_none());
+        assert_eq!(options, Vec::new());
         let retained = retained.unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
@@ -1517,7 +1541,7 @@ mod tests {
         let configuration = RuntimeExtensions::empty().with_provider(provider.clone()).unwrap();
         let registry = RuntimeRegistry::new(client, configuration);
         let requirements = [RuntimeRequirement::builtin("test.provider")];
-        let (context, retained) = registry.prepare(&requirements, &mesh).unwrap().into_parts();
+        let (context, _, retained) = registry.prepare(&requirements, &mesh).unwrap().into_parts();
 
         // A registration-only extension still initializes, but its invocation needs no context or retained resources.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -1581,7 +1605,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, retained) = resources.into_parts();
+        let (_, _, retained) = resources.into_parts();
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
 
@@ -1602,7 +1626,7 @@ mod tests {
         // Retaining a new submission releases completed resources, including the new ones if its fence is ready.
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, retained) = resources.into_parts();
+        let (_, _, retained) = resources.into_parts();
         registry.retain(&ExecutionFence::new(vec![]), retained);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(registry.pending.lock().unwrap().is_empty());
@@ -1614,7 +1638,7 @@ mod tests {
         let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
         let mut resources = prepare_without_requirements(&registry);
         resources.context = Some(client.execution_context().unwrap());
-        let (_context, retained) = resources.into_parts();
+        let (_context, _, retained) = resources.into_parts();
 
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
@@ -1632,7 +1656,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, retained) = resources.into_parts();
+        let (_, _, retained) = resources.into_parts();
         let (first, first_promise) = client.event(()).unwrap();
         let (second, second_promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![first, second]);
