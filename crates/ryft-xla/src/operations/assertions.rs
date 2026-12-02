@@ -29,8 +29,6 @@ use crate::{
     TypeLoweringExtension, ValueRefExtension, dimension_extent_to_i64, lower_index_constant,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Name of the typed XLA FFI custom call that reports failed runtime assertions.
 pub(crate) const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
 
@@ -42,8 +40,8 @@ pub(crate) const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
 /// for the device predicate. Their host callback evaluates the check from the observed values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Assertion<'a> {
-    /// General assertion with a literal message. Its scalar predicate is followed by one scalar observation for each
-    /// label.
+    /// General assertion with a literal message. Its scalar predicate is followed by one scalar observation
+    /// for each label.
     Generic {
         /// Literal diagnostic message.
         message: &'a str,
@@ -52,8 +50,8 @@ pub(crate) enum Assertion<'a> {
         labels: Vec<&'a str>,
     },
 
-    /// Elementwise assertion that reports a bounded number of failing elements. Its predicate array is followed by
-    /// one observation for each label and then by one logical extent for each predicate axis.
+    /// Elementwise assertion that reports a bounded number of failing elements. Its predicate array is followed by one
+    /// observation for each label and then by one logical extent for each predicate axis.
     Elements {
         /// Literal diagnostic message.
         message: &'a str,
@@ -78,8 +76,8 @@ pub(crate) enum Assertion<'a> {
         bounds: &'a str,
     },
 
-    /// Check that a `reshape` preserves the number of elements. It observes the input extents followed by the output
-    /// extents.
+    /// Check that a `reshape` preserves the number of elements. It observes the input extents followed
+    /// by the output extents.
     Reshape {
         /// Number of observed extents that belong to the input.
         input_rank: usize,
@@ -100,8 +98,8 @@ pub(crate) enum Assertion<'a> {
         interior: usize,
     },
 
-    /// Check that the explicit output extent of a `concatenate` is the sum of the input extents of its axis. It
-    /// observes the output extent followed by every input extent.
+    /// Check that the explicit output extent of a `concatenate` is the sum of the input extents of its axis.
+    /// It observes the output extent followed by every input extent.
     Concatenate {
         /// Concatenation axis.
         axis: usize,
@@ -128,6 +126,8 @@ pub(crate) enum Assertion<'a> {
         right: &'a str,
     },
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl<'a> Assertion<'a> {
     /// Returns the value of the `kind` attribute that identifies the variant of this assertion in a backend
