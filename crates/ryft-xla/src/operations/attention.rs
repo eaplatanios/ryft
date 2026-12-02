@@ -62,24 +62,22 @@ enum FusedAttention {
     },
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl FusedAttention {
-    /// Returns the implementation that replaces the calls of the named attention definition `key` with the provided
-    /// input and output types when lowering for `target_platform`, or [`None`] when the calls lower their portable body.
-    ///
-    /// Keys that do not name an attention definition, malformed attention keys, and boundaries whose types are not array
-    /// types are declined. [`AttentionImplementation::Portable`] always lowers the body, and so does a call with a dropout
-    /// state, because the fused kernels cannot reproduce the mask of a random state that the caller provides.
-    /// [`AttentionImplementation::Automatic`] selects the fused kernels when [`fused_attention_eligibility`] accepts the
-    /// boundary and its head dimension is within [`fused_attention_portable_head_dimension_limit`], and the body
-    /// otherwise. [`AttentionImplementation::Fused`] selects the fused kernels when they are eligible and returns an error
-    /// that reports why they are not otherwise, so that it never silently changes the requested numerics.
+    /// Returns the [`FusedAttention`] instance that replaces the calls of the named attention definition `key` with
+    /// the provided input and output types when lowering for `target_platform`, or [`None`] when the calls lower their
+    /// portable body. Keys that do not name an attention definition, malformed attention keys, and boundaries whose
+    /// types are not array types are declined. [`AttentionImplementation::Portable`] always lowers the body, and so
+    /// does a call with a dropout state, because the fused kernels cannot reproduce the mask of a random state that
+    /// the caller provides. [`AttentionImplementation::Automatic`] selects the fused kernels when
+    /// [`fused_attention_eligibility`] accepts the boundary and its head dimension is within
+    /// [`fused_attention_portable_head_dimension_limit`], and the body otherwise. [`AttentionImplementation::Fused`]
+    /// selects the fused kernels when they are eligible and returns an error that reports why they are not otherwise,
+    /// so that it never silently changes the requested numerics.
     ///
     /// # Errors
     ///
-    /// Returns [`LoweringError::UnsupportedOperation`] when the call requests the fused kernels and they cannot implement
-    /// it.
+    /// Returns [`LoweringError::UnsupportedOperation`] when the call requests the fused kernels, and they cannot
+    /// implement it.
     fn for_call(
         key: &CompositeKey,
         input_types: &[Type],
@@ -89,25 +87,36 @@ impl FusedAttention {
         let Ok(Some(key)) = AttentionKey::from_composite_key(key) else {
             return Ok(None);
         };
+
         let configuration = key.configuration();
         let input_structure = key.input_structure();
         let implementation = configuration.implementation();
         if implementation == AttentionImplementation::Portable {
             return Ok(None);
         }
-        let array_types = |types: &[Type]| {
-            types.iter().map(|r#type| <&ArrayType>::try_from(r#type).ok().cloned()).collect::<Option<Vec<_>>>()
-        };
-        let Some(input_types) = array_types(input_types) else {
+
+        let Some(input_types) = input_types
+            .iter()
+            .map(|r#type| <&ArrayType>::try_from(r#type).ok().cloned())
+            .collect::<Option<Vec<_>>>()
+        else {
             return Ok(None);
         };
-        if array_types(output_types).is_none() {
+
+        if output_types
+            .iter()
+            .map(|r#type| <&ArrayType>::try_from(r#type).ok().cloned())
+            .collect::<Option<Vec<_>>>()
+            .is_none()
+        {
             return Ok(None);
         }
+
         let name = match key {
             AttentionKey::Forward { .. } => DOT_PRODUCT_ATTENTION_COMPOSITE_NAME,
             AttentionKey::Backward { .. } => DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME,
         };
+
         let unavailable = |reason: String| match implementation {
             AttentionImplementation::Fused => Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: name.to_string(),
@@ -115,23 +124,26 @@ impl FusedAttention {
             })),
             AttentionImplementation::Automatic | AttentionImplementation::Portable => Ok(None),
         };
+
         if input_structure.dropout_state.is_some() {
             return unavailable(
-                "the fused kernels cannot reproduce the dropout mask of a dropout state; omit the dropout state to use \
-                 the fused kernels' own mask"
+                "the fused kernels cannot reproduce the dropout mask of a dropout state; \
+                 omit the dropout state to use the fused kernels' own mask"
                     .to_string(),
             );
         }
+
         let expected_input_count =
             input_structure.parameter_count() + 3 * usize::from(matches!(key, AttentionKey::Backward { .. }));
         if input_types.len() != expected_input_count {
             return Ok(None);
         }
+
         match fused_attention_eligibility(configuration, input_structure, input_types.as_slice(), target_platform) {
             // The largest head dimension that cuDNN supports depends on the GPU architecture, which lowering does not
             // know, so the automatic implementation only selects the fused kernels within the limit that holds for
-            // every architecture. A request for the fused kernels is passed on, and cuDNN reports a head dimension that
-            // the GPU does not support.
+            // every architecture. A request for the fused kernels is passed on, and cuDNN reports a head dimension
+            // that the GPU does not support.
             Ok(FmhaEligibility::Eligible)
                 if implementation == AttentionImplementation::Automatic
                     && attention_dimensions(&input_types[0])
@@ -154,6 +166,8 @@ impl FusedAttention {
             Err(error) => unavailable(error.to_string()),
         }
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns the configuration of the attention definition that this implementation implements.
     fn configuration(&self) -> AttentionConfiguration {
