@@ -452,7 +452,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %11 = stablehlo.compare LT, %6, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %12 = stablehlo.after_all  : !stablehlo.token
-                    %13 = stablehlo.custom_call @ryft.assert(%11, %6, %8, %10, %12) {api_version = 4 : i32, backend_config = {axis = 0, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %13 = stablehlo.custom_call @ryft.assert(%11, %6, %8, %10, %12) {api_version = 4 : i32, backend_config = {axis = 0 : i64, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %14 = stablehlo.concatenate %0, %1, dim = 0 : (tensor<?x2xf32, #stablehlo.bounds<4, ?>>, tensor<?x2xf32, #stablehlo.bounds<4, ?>>) -> tensor<?x2xf32, #stablehlo.bounds<8, ?>>
                     %15 = stablehlo.get_dimension_size %14, dim = 0 : (tensor<?x2xf32, #stablehlo.bounds<8, ?>>) -> tensor<i32>
                     %16 = stablehlo.convert %15 : (tensor<i32>) -> tensor<i64>
@@ -871,7 +871,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %6 = stablehlo.compare LT, %c, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %7 = stablehlo.after_all  : !stablehlo.token
-                    %8 = stablehlo.custom_call @ryft.assert(%6, %c, %3, %5, %7) {api_version = 4 : i32, backend_config = {axis = 1, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %8 = stablehlo.custom_call @ryft.assert(%6, %c, %3, %5, %7) {api_version = 4 : i32, backend_config = {axis = 1 : i64, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %9 = stablehlo.concatenate %0, %1, dim = 1 : (tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 4>>, tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 4>>) -> tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 8>>
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
                     %10 = stablehlo.optimization_barrier %cst : tensor<f32>

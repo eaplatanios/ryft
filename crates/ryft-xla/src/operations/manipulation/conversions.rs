@@ -1966,8 +1966,8 @@ mod tests {
                           (tensor<2x3xf32> {mhlo.layout_mode = \"{0,1}\"}) {
                         %0 = stablehlo.after_all  : !stablehlo.token
                         %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
-                            {kind = \"generic\", label_count = 0, message = \"precondition\"}, has_side_effect = true} \
-                            : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                            {kind = \"generic\", label_count = 0 : i64, message = \"precondition\"}, has_side_effect = \
+                            true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
                         %2:2 = stablehlo.optimization_barrier %arg1, %1 : tensor<2x3xf32>, !stablehlo.token
                         %3 = stablehlo.custom_call @LayoutConstraint(%2#0) {\
                             operand_layouts = [dense<[0, 1]> : tensor<2xindex>], \
@@ -1985,8 +1985,8 @@ mod tests {
                           (tensor<2x3xf32> {mhlo.layout_mode = \"{0,1}\"}) {
                         %0 = stablehlo.after_all  : !stablehlo.token
                         %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
-                            {kind = \"generic\", label_count = 0, message = \"precondition\"}, has_side_effect = true} \
-                            : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                            {kind = \"generic\", label_count = 0 : i64, message = \"precondition\"}, has_side_effect = \
+                            true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
                         %2 = stablehlo.custom_call @LayoutConstraint(%arg1) {\
                             operand_layouts = [dense<[0, 1]> : tensor<2xindex>], \
                             result_layouts = [dense<[0, 1]> : tensor<2xindex>]} : (tensor<2x3xf32>) -> tensor<2x3xf32>
@@ -2617,8 +2617,8 @@ mod tests {
                     %3 = stablehlo.compare EQ, %c, %2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %2, %c, %4) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `a` must have one extent in `cast`\"}, has_side_effect = true} : \
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `a` must have one extent in `cast`\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6:2 = stablehlo.optimization_barrier %0, %5 : tensor<?x3xf32, #stablehlo.bounds<4, ?>>, \
                         !stablehlo.token
@@ -2681,9 +2681,9 @@ mod tests {
                     %4 = stablehlo.compare EQ, %3, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %5 = stablehlo.after_all  : !stablehlo.token
                     %6 = stablehlo.custom_call @ryft.assert(%4, %c, %3, %5) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = \
+                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %7:2 = stablehlo.optimization_barrier %1, %6 : tensor<?x?xf32, #stablehlo.bounds<2, 4>>, \
                         !stablehlo.token
                     %c_0 = stablehlo.constant dense<2> : tensor<i32>
@@ -2734,8 +2734,8 @@ mod tests {
                     %6 = stablehlo.compare EQ, %5, %3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %7 = stablehlo.after_all  : !stablehlo.token
                     %8 = stablehlo.custom_call @ryft.assert(%6, %3, %5, %7) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `a` must have one extent in `cast`\"}, has_side_effect = true} : \
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `a` must have one extent in `cast`\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %9:2 = stablehlo.optimization_barrier %1, %8 : tensor<?x?xf32, #stablehlo.bounds<4, 4>>, \
                         !stablehlo.token
@@ -2807,9 +2807,9 @@ mod tests {
                     %6 = stablehlo.compare EQ, %5, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %7 = stablehlo.after_all  : !stablehlo.token
                     %8 = stablehlo.custom_call @ryft.assert(%6, %c, %5, %7) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = \
+                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %9:3 = stablehlo.optimization_barrier %1, %3, %8 : tensor<?x?xf32, #stablehlo.bounds<4, 4>>, \
                         tensor<?x?xf32, #stablehlo.bounds<4, 4>>, !stablehlo.token
                     %10 = stablehlo.get_dimension_size %9#0, dim = 0 : (tensor<?x?xf32, #stablehlo.bounds<4, 4>>) -> \
@@ -2877,9 +2877,9 @@ mod tests {
                     %4 = stablehlo.compare EQ, %3, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %5 = stablehlo.after_all  : !stablehlo.token
                     %6 = stablehlo.custom_call @ryft.assert(%4, %c, %3, %5) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `n` must have the declared extent in `cast`\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `n` must have the declared extent in `cast`\"}, has_side_effect = \
+                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %7:2 = stablehlo.optimization_barrier %1, %6 : tensor<?x?xf64, #stablehlo.bounds<4, 4>>, \
                         !stablehlo.token
                     %c_0 = stablehlo.constant dense<4> : tensor<i32>
@@ -2939,8 +2939,8 @@ mod tests {
                         %4 = stablehlo.compare EQ, %3, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                         %5 = stablehlo.after_all  : !stablehlo.token
                         %6 = stablehlo.custom_call @ryft.assert(%4, %c, %3, %5) {api_version = 4 : i32, backend_config \
-                            = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, \
-                            message = \"input dimension `b` must have the declared extent in `cast`\"}, \
+                            = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : \
+                            i64, message = \"input dimension `b` must have the declared extent in `cast`\"}, \
                             has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> \
                             !stablehlo.token
                         %7:3 = stablehlo.optimization_barrier %1, %arg0, %6 : \
@@ -2983,8 +2983,8 @@ mod tests {
                         %4 = stablehlo.compare EQ, %3, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                         %5 = stablehlo.after_all  : !stablehlo.token
                         %6 = stablehlo.custom_call @ryft.assert(%4, %c, %3, %5) {api_version = 4 : i32, backend_config \
-                            = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, \
-                            message = \"input dimension `b` must have the declared extent in `cast`\"}, \
+                            = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : \
+                            i64, message = \"input dimension `b` must have the declared extent in `cast`\"}, \
                             has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> \
                             !stablehlo.token
                         %7 = stablehlo.get_dimension_size %1, dim = 1 : (tensor<?x?xf64, #stablehlo.bounds<4, 4>>) -> \
@@ -2993,7 +2993,7 @@ mod tests {
                         %9 = stablehlo.compare EQ, %arg0, %8, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                         %10 = stablehlo.custom_call @ryft.assert(%9, %8, %arg0, %6) {api_version = 4 : i32, \
                             backend_config = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", \
-                            label_count = 2, message = \"input dimension `b` must have one extent in `cast`\"}, \
+                            label_count = 2 : i64, message = \"input dimension `b` must have one extent in `cast`\"}, \
                             has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> \
                             !stablehlo.token
                         %11:3 = stablehlo.optimization_barrier %1, %arg0, %10 : \
@@ -3227,9 +3227,9 @@ mod tests {
                     %3 = stablehlo.compare EQ, %2, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %4) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `b` must have the declared extent in `cast`\"}, has_side_effect = \
+                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6:3 = stablehlo.optimization_barrier %0, %arg1, %5 : tensor<?x3xf64, #stablehlo.bounds<4, ?>>, \
                         tensor<3xf64>, !stablehlo.token
                     %c_0 = stablehlo.constant dense<4> : tensor<i32>
@@ -3357,8 +3357,8 @@ mod tests {
                     %3 = stablehlo.compare EQ, %2, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %4) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2, message = \
-                        \"input dimension `n` must have one extent in `cast`\"}, has_side_effect = true} : \
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `n` must have one extent in `cast`\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6:3 = stablehlo.optimization_barrier %arg0, %0, %5 : tensor<2x3xf64>, \
                         tensor<?x3xf64, #stablehlo.bounds<4, ?>>, !stablehlo.token

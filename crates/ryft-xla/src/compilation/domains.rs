@@ -2880,7 +2880,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %9 = stablehlo.compare LT, %8, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %10 = stablehlo.after_all  : !stablehlo.token
-                    %11 = stablehlo.custom_call @ryft.assert(%9, %8, %3, %10) {api_version = 4 : i32, backend_config = {input_rank = 1, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %11 = stablehlo.custom_call @ryft.assert(%9, %8, %3, %10) {api_version = 4 : i32, backend_config = {input_rank = 1 : i64, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %12 = stablehlo.reshape %3 : (tensor<i64>) -> tensor<1xi64>
                     %13 = stablehlo.convert %12 : (tensor<1xi64>) -> tensor<1xi32>
                     %14 = stablehlo.dynamic_reshape %6, %13 : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<1xi32>) -> tensor<?xf32, #stablehlo.bounds<8>>

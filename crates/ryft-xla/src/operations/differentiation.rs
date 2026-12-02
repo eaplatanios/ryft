@@ -456,8 +456,8 @@ mod tests {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<i1>) -> tensor<f64> {
                     %0 = stablehlo.after_all  : !stablehlo.token
                     %1 = stablehlo.custom_call @ryft.assert(%arg1, %0) {api_version = 4 : i32, backend_config = {kind \
-                        = \"generic\", label_count = 0, message = \"before\"}, has_side_effect = true} : (tensor<i1>, \
-                        !stablehlo.token) -> !stablehlo.token
+                        = \"generic\", label_count = 0 : i64, message = \"before\"}, has_side_effect = true} : \
+                        (tensor<i1>, !stablehlo.token) -> !stablehlo.token
                     %2 = stablehlo.after_all  : !stablehlo.token
                     %3 = stablehlo.custom_call @ryft.print(%arg0, %2) {api_version = 4 : i32, backend_config = {label \
                         = \"before\"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : \
@@ -466,15 +466,15 @@ mod tests {
                     %4:3 = stablehlo.optimization_barrier %arg0, %1, %3 : tensor<f64>, !stablehlo.token, \
                         !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%arg1, %4#1) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_count = 0, message = \"body\"}, has_side_effect = true} : \
+                        {kind = \"generic\", label_count = 0 : i64, message = \"body\"}, has_side_effect = true} : \
                         (tensor<i1>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.custom_call @ryft.print(%4#0, %4#2) {api_version = 4 : i32, backend_config = {label \
                         = \"body\"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : \
                         tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f64>, \
                         !stablehlo.token) -> !stablehlo.token
                     %7 = stablehlo.custom_call @ryft.assert(%arg1, %5) {api_version = 4 : i32, backend_config = {kind \
-                        = \"generic\", label_count = 0, message = \"after\"}, has_side_effect = true} : (tensor<i1>, \
-                        !stablehlo.token) -> !stablehlo.token
+                        = \"generic\", label_count = 0 : i64, message = \"after\"}, has_side_effect = true} : \
+                        (tensor<i1>, !stablehlo.token) -> !stablehlo.token
                     %8 = stablehlo.custom_call @ryft.print(%4#0, %6) {api_version = 4 : i32, backend_config = {label = \
                         \"after\"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : \
                         tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<f64>, \

@@ -1106,7 +1106,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %3 = stablehlo.compare LT, %c, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %arg1, %4) {api_version = 4 : i32, backend_config = {input_rank = 2, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %arg1, %4) {api_version = 4 : i32, backend_config = {input_rank = 2 : i64, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.reshape %arg1 : (tensor<i64>) -> tensor<1xi64>
                     %7 = stablehlo.convert %6 : (tensor<1xi64>) -> tensor<1xi32>
                     %8 = stablehlo.dynamic_reshape %0, %7 : (tensor<2x?xf64, #stablehlo.bounds<?, 4>>, tensor<1xi32>) -> tensor<?xf64, #stablehlo.bounds<8>>
@@ -1392,7 +1392,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %3 = stablehlo.compare LT, %2, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %2, %c, %4) {api_version = 4 : i32, backend_config = {input_rank = 1, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %2, %c, %4) {api_version = 4 : i32, backend_config = {input_rank = 1 : i64, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.reshape %0 : (tensor<?xf64, #stablehlo.bounds<6>>) -> tensor<6xf64>
                     return %6 : tensor<6xf64>
                   }
@@ -1700,7 +1700,7 @@ mod tests {
                     %8 = stablehlo.convert %7 : (tensor<i32>) -> tensor<i64>
                     %c_3 = stablehlo.constant dense<0> : tensor<i64>
                     %9 = stablehlo.compare LT, %c_2, %c_3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %10 = stablehlo.custom_call @ryft.assert(%9, %c_2, %8, %c, %1, %6) {api_version = 4 : i32, backend_config = {input_rank = 2, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %10 = stablehlo.custom_call @ryft.assert(%9, %c_2, %8, %c, %1, %6) {api_version = 4 : i32, backend_config = {input_rank = 2 : i64, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %11 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
                     %12 = stablehlo.reshape %1 : (tensor<i64>) -> tensor<1xi64>
                     %13 = stablehlo.concatenate %11, %12, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>

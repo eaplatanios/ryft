@@ -417,12 +417,12 @@ mod tests {
                     %c_0 = stablehlo.constant dense<3> : tensor<i64>
                     %1 = stablehlo.compare EQ, %arg0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %2 = stablehlo.after_all  : !stablehlo.token
-                    %3 = stablehlo.custom_call @ryft.assert(%1, %arg0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %3 = stablehlo.custom_call @ryft.assert(%1, %arg0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %output_state, %output = stablehlo.rng_bit_generator %0, algorithm = THREE_FRY : (tensor<2xui64>) -> (tensor<2xui64>, tensor<3x3xui32>)
                     %4 = stablehlo.convert %output : (tensor<3x3xui32>) -> tensor<3x3xf64>
                     %c_1 = stablehlo.constant dense<3> : tensor<i64>
                     %5 = stablehlo.compare EQ, %arg0, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %6 = stablehlo.custom_call @ryft.assert(%5, %arg0, %3) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %6 = stablehlo.custom_call @ryft.assert(%5, %arg0, %3) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %output_state_2, %output_3 = stablehlo.rng_bit_generator %0, algorithm = THREE_FRY : (tensor<2xui64>) -> (tensor<2xui64>, tensor<3x3xui32>)
                     %7 = stablehlo.convert %output_3 : (tensor<3x3xui32>) -> tensor<3x3xf64>
                     return %4, %7 : tensor<3x3xf64>, tensor<3x3xf64>

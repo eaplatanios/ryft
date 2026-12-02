@@ -2073,17 +2073,17 @@ mod tests {
                     %c = stablehlo.constant dense<3> : tensor<i64>
                     %0 = stablehlo.compare EQ, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
                     %3 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<3x3xf64>
                     %c_0 = stablehlo.constant dense<3> : tensor<i64>
                     %4 = stablehlo.compare EQ, %arg0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %5 = stablehlo.custom_call @ryft.assert(%4, %arg0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%4, %arg0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %cst_1 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
                     %6 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f64>) -> tensor<3x3xf64>
                     %c_2 = stablehlo.constant dense<3> : tensor<i64>
                     %7 = stablehlo.compare EQ, %arg0, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %8 = stablehlo.custom_call @ryft.assert(%7, %arg0, %5) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %8 = stablehlo.custom_call @ryft.assert(%7, %arg0, %5) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 3"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %9 = stablehlo.iota dim = 0 : tensor<3x3xf64>
                     return %3, %6, %9 : tensor<3x3xf64>, tensor<3x3xf64>, tensor<3x3xf64>
                   }
@@ -2142,7 +2142,7 @@ mod tests {
                     %c = stablehlo.constant dense<2> : tensor<i64>
                     %0 = stablehlo.compare EQ, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1, message = "input dimension `size` expected 2"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "size", label_count = 1 : i64, message = "input dimension `size` expected 2"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f64>
                     %3 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<2x2x2xf64>
                     return %3 : tensor<2x2x2xf64>

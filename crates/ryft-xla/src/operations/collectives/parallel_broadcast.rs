@@ -328,15 +328,15 @@ mod tests {
                       %6 = stablehlo.compare EQ, %4, %5, UNSIGNED : (tensor<ui64>, tensor<ui64>) -> tensor<i1>
                       %7 = stablehlo.custom_call @ryft.assert(%6, %4, %5, %arg4) {api_version = 4 : i32, \
                           backend_config = {kind = \"generic\", label_0 = \"minimum\", label_1 = \"maximum\", \
-                          label_count = 2, message = \"`parallel_broadcast` runtime sources must agree across \
+                          label_count = 2 : i64, message = \"`parallel_broadcast` runtime sources must agree across \
                           participants\"}, has_side_effect = true} : (tensor<i1>, tensor<ui64>, tensor<ui64>, \
                           !stablehlo.token) -> !stablehlo.token
                       %c = stablehlo.constant dense<2> : tensor<ui64>
                       %8 = stablehlo.compare LT, %5, %c, UNSIGNED : (tensor<ui64>, tensor<ui64>) -> tensor<i1>
                       %9 = stablehlo.custom_call @ryft.assert(%8, %3, %7) {api_version = 4 : i32, backend_config = \
-                          {kind = \"generic\", label_0 = \"source\", label_count = 1, message = \"`parallel_broadcast` \
-                          runtime source must be smaller than axis size 2\"}, has_side_effect = true} : (tensor<i1>, \
-                          tensor<ui64>, !stablehlo.token) -> !stablehlo.token
+                          {kind = \"generic\", label_0 = \"source\", label_count = 1 : i64, message = \
+                          \"`parallel_broadcast` runtime source must be smaller than axis size 2\"}, has_side_effect = \
+                          true} : (tensor<i1>, tensor<ui64>, !stablehlo.token) -> !stablehlo.token
                       %10 = stablehlo.broadcast_in_dim %arg2, dims = [1] : (tensor<2xf32>) -> tensor<1x2xf32>
                       %11 = \"stablehlo.all_gather\"(%10) <{all_gather_dim = 0 : i64, channel_handle = \
                           #stablehlo.channel_handle<handle = 3, type = 1>, replica_groups = dense<[[0, 1]]> : \

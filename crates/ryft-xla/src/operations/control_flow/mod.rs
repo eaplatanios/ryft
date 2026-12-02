@@ -851,7 +851,7 @@ mod tests {
                   %c_0 = stablehlo.constant dense<3> : tensor<i64>
                   %1 = stablehlo.compare EQ, %c_0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                   %2 = stablehlo.after_all  : !stablehlo.token
-                  %3 = stablehlo.custom_call @ryft.assert(%1, %c, %c_0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2, message = "input dimension `n` must have one extent at the entry of `while`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                  %3 = stablehlo.custom_call @ryft.assert(%1, %c, %c_0, %2) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2 : i64, message = "input dimension `n` must have one extent at the entry of `while`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                 }
             "#},
         );
