@@ -7,8 +7,7 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::operations::assertions::{
-    ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_PAD_KIND,
-    lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
+    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
@@ -65,33 +64,17 @@ impl LowerableOperation for PadOperation<Type> {
                 let input_extent = input_values[0].widen_dimension_to_i64(axis, block, location)?;
                 let output_extent = input_values[axis + 2];
                 let predicate = lower_deliberately_false_assertion_predicate(output_extent, block, location)?;
-                let detail = format!(
-                    "{}:{}:{}:{}",
+                let assertion = Assertion::Pad {
                     axis,
-                    self.edge_padding_low()[axis],
-                    self.edge_padding_high()[axis],
-                    self.interior_padding()[axis],
-                );
-
-                let backend_configuration = mlir_context.dictionary_attribute(&[
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                        mlir_context.string_attribute("pad"),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                        mlir_context.string_attribute(ASSERT_PAD_KIND),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                        mlir_context.string_attribute(detail.as_str()),
-                    ),
-                ]);
+                    low: self.edge_padding_low()[axis],
+                    high: self.edge_padding_high()[axis],
+                    interior: self.interior_padding()[axis],
+                };
 
                 lower_assertion_custom_call(
                     predicate,
                     &[input_extent, output_extent],
-                    backend_configuration,
+                    &assertion,
                     effect_tokens,
                     block,
                     mlir_context,

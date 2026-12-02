@@ -10,8 +10,7 @@ use ryft_mlir::{
 
 use crate::lowering::types::lower_storage_padding;
 use crate::operations::assertions::{
-    ASSERT_ACTOR_ATTRIBUTE, ASSERT_CONCATENATE_KIND, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE,
-    lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
+    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
@@ -77,26 +76,11 @@ impl LowerableOperation for ConcatenateOperation<Type> {
             // The explicit output extent must equal the sum of the input extents.
             let actual = *output_extent;
             let predicate = lower_deliberately_false_assertion_predicate(actual, block, location)?;
-            let axis = self.axis().to_string();
-            let backend_configuration = mlir_context.dictionary_attribute(&[
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                    mlir_context.string_attribute("concatenate"),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                    mlir_context.string_attribute(ASSERT_CONCATENATE_KIND),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                    mlir_context.string_attribute(axis.as_str()),
-                ),
-            ]);
             let observed = std::iter::once(actual).chain(input_extents.iter().copied()).collect::<Vec<_>>();
             lower_assertion_custom_call(
                 predicate,
                 observed.as_slice(),
-                backend_configuration,
+                &Assertion::Concatenate { axis: self.axis() },
                 effect_tokens,
                 block,
                 mlir_context,
@@ -468,7 +452,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %11 = stablehlo.compare LT, %6, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %12 = stablehlo.after_all  : !stablehlo.token
-                    %13 = stablehlo.custom_call @ryft.assert(%11, %6, %8, %10, %12) {api_version = 4 : i32, backend_config = {actor = "concatenate", detail = "0", kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %13 = stablehlo.custom_call @ryft.assert(%11, %6, %8, %10, %12) {api_version = 4 : i32, backend_config = {axis = 0, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %14 = stablehlo.concatenate %0, %1, dim = 0 : (tensor<?x2xf32, #stablehlo.bounds<4, ?>>, tensor<?x2xf32, #stablehlo.bounds<4, ?>>) -> tensor<?x2xf32, #stablehlo.bounds<8, ?>>
                     %15 = stablehlo.get_dimension_size %14, dim = 0 : (tensor<?x2xf32, #stablehlo.bounds<8, ?>>) -> tensor<i32>
                     %16 = stablehlo.convert %15 : (tensor<i32>) -> tensor<i64>
@@ -887,7 +871,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %6 = stablehlo.compare LT, %c, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %7 = stablehlo.after_all  : !stablehlo.token
-                    %8 = stablehlo.custom_call @ryft.assert(%6, %c, %3, %5, %7) {api_version = 4 : i32, backend_config = {actor = "concatenate", detail = "1", kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %8 = stablehlo.custom_call @ryft.assert(%6, %c, %3, %5, %7) {api_version = 4 : i32, backend_config = {axis = 1, kind = "concatenate"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %9 = stablehlo.concatenate %0, %1, dim = 1 : (tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 4>>, tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 4>>) -> tensor<2x?xf6E2M3FN, #stablehlo.bounds<?, 8>>
                     %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
                     %10 = stablehlo.optimization_barrier %cst : tensor<f32>

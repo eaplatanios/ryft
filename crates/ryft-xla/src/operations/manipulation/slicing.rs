@@ -9,8 +9,7 @@ use ryft_mlir::{
 };
 
 use crate::operations::assertions::{
-    ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_DYNAMIC_SHAPE_SLICE_KIND, ASSERT_KIND_ATTRIBUTE,
-    lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
+    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
     ArrayError, ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext,
@@ -264,25 +263,10 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                     _ => starts[axis],
                 };
 
-                let backend_configuration = mlir_context.dictionary_attribute(&[
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                        mlir_context.string_attribute(DYNAMIC_SLICE_OPERATION_NAME),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                        mlir_context.string_attribute(ASSERT_DYNAMIC_SHAPE_SLICE_KIND),
-                    ),
-                    mlir_context.named_attribute(
-                        mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                        mlir_context.string_attribute(format!("{axis}:{stride}").as_str()),
-                    ),
-                ]);
-
                 lower_assertion_custom_call(
                     predicate,
                     &[input_size, start, size],
-                    backend_configuration,
+                    &Assertion::DynamicSlice { axis, stride },
                     effect_tokens,
                     block,
                     mlir_context,

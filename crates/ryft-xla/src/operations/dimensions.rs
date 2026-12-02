@@ -10,9 +10,7 @@ use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef}
 
 use crate::lowering::values::DimensionValueLoweringExtension;
 use crate::operations::assertions::{
-    ASSERT_ACTOR_ATTRIBUTE, ASSERT_ADD_KIND, ASSERT_BOUNDS_KIND, ASSERT_DETAIL_ATTRIBUTE, ASSERT_DIV_KIND,
-    ASSERT_KIND_ATTRIBUTE, ASSERT_LEFT_ATTRIBUTE, ASSERT_MUL_KIND, ASSERT_POW_KIND, ASSERT_REM_KIND,
-    ASSERT_RIGHT_ATTRIBUTE, ASSERT_SUB_KIND, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
+    Assertion, DimensionArithmetic, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
@@ -118,37 +116,14 @@ impl LowerableOperation for DimensionFromScalarOperation {
             None => at_least_lower,
         };
 
-        let backend_config = mlir_context.dictionary_attribute(&[
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                mlir_context.string_attribute(self.name()),
-            ),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                mlir_context.string_attribute(ASSERT_BOUNDS_KIND),
-            ),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
-                mlir_context.string_attribute(self.output_type().dimension().to_string().as_str()),
-            ),
-            mlir_context.named_attribute(
-                mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                mlir_context.string_attribute(bounds.to_string().as_str()),
-            ),
-        ]);
+        let dimension = self.output_type().dimension().to_string();
+        let rendered_bounds = bounds.to_string();
+        let assertion = Assertion::Bounds { dimension: dimension.as_str(), bounds: rendered_bounds.as_str() };
 
         // A `u64` scalar above the largest `i64` value wraps in the `i64` carrier, which the predicate rejects,
         // so the assertion observes the unsigned scalar itself to report its exact value.
         let observed = if data_type == DataType::U64 { input } else { converted };
-        lower_assertion_custom_call(
-            predicate,
-            &[observed],
-            backend_config,
-            effect_tokens,
-            block,
-            mlir_context,
-            location,
-        )?;
+        lower_assertion_custom_call(predicate, &[observed], &assertion, effect_tokens, block, mlir_context, location)?;
 
         Ok(vec![converted])
     }
@@ -312,43 +287,27 @@ fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     // eager semantics with one diagnostic runtime check on the ordered assertion chain.
     let requires_runtime_assertion = operation.effects().classes().contains(EffectClass::OrderedAssertion);
     if requires_runtime_assertion {
-        let kind = match operation {
-            DimensionOperation::Add(_) => Some(ASSERT_ADD_KIND),
-            DimensionOperation::Sub(_) => Some(ASSERT_SUB_KIND),
-            DimensionOperation::Mul(_) => Some(ASSERT_MUL_KIND),
-            DimensionOperation::Div(_) => Some(ASSERT_DIV_KIND),
-            DimensionOperation::Rem(_) => Some(ASSERT_REM_KIND),
-            DimensionOperation::Pow(_) => Some(ASSERT_POW_KIND),
+        let arithmetic = match operation {
+            DimensionOperation::Add(_) => Some(DimensionArithmetic::Add),
+            DimensionOperation::Sub(_) => Some(DimensionArithmetic::Sub),
+            DimensionOperation::Mul(_) => Some(DimensionArithmetic::Mul),
+            DimensionOperation::Div(_) => Some(DimensionArithmetic::Div),
+            DimensionOperation::Rem(_) => Some(DimensionArithmetic::Rem),
+            DimensionOperation::Pow(_) => Some(DimensionArithmetic::Pow),
             _ => None,
         };
 
-        if let Some(kind) = kind {
+        if let Some(arithmetic) = arithmetic {
             let predicate = lower_deliberately_false_assertion_predicate(*left, block, location)?;
             let left_name = left_type.dimension().to_string();
             let right_name = right_type.dimension().to_string();
-            let backend_config = mlir_context.dictionary_attribute(&[
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                    mlir_context.string_attribute(operation.name()),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                    mlir_context.string_attribute(kind),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_LEFT_ATTRIBUTE),
-                    mlir_context.string_attribute(left_name.as_str()),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_RIGHT_ATTRIBUTE),
-                    mlir_context.string_attribute(right_name.as_str()),
-                ),
-            ]);
+            let assertion =
+                Assertion::Arithmetic { operation: arithmetic, left: left_name.as_str(), right: right_name.as_str() };
 
             lower_assertion_custom_call(
                 predicate,
                 &[*left, *right],
-                backend_config,
+                &assertion,
                 effect_tokens,
                 block,
                 mlir_context,
@@ -474,7 +433,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %0 = stablehlo.compare LT, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {actor = "dimension_sub", kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %3 = stablehlo.subtract %arg0, %arg1 : tensor<i64>
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %4 = stablehlo.maximum %3, %c_0 : tensor<i64>
@@ -495,7 +454,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %0 = stablehlo.compare LT, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {actor = "dimension_div", kind = "div", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "div", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
                     %3 = stablehlo.compare GT, %arg1, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
@@ -555,17 +514,17 @@ mod tests {
                     %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {actor = "dimension_from_scalar", detail = "[1, 9)", kind = "bounds", left = "left"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "left", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.convert %arg1 : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
                     %7 = stablehlo.compare GE, %6, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %c_2 = stablehlo.constant dense<9> : tensor<i64>
                     %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %9 = stablehlo.and %7, %8 : tensor<i1>
-                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = {actor = "dimension_from_scalar", detail = "[1, 9)", kind = "bounds", left = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "right", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_3 = stablehlo.constant dense<0> : tensor<i64>
                     %11 = stablehlo.compare LT, %0, %c_3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %12 = stablehlo.custom_call @ryft.assert(%11, %0, %6, %10) {api_version = 4 : i32, backend_config = {actor = "dimension_sub", kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %12 = stablehlo.custom_call @ryft.assert(%11, %0, %6, %10) {api_version = 4 : i32, backend_config = {kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %13 = stablehlo.subtract %0, %6 : tensor<i64>
                     %c_4 = stablehlo.constant dense<0> : tensor<i64>
                     %14 = stablehlo.maximum %13, %c_4 : tensor<i64>
@@ -798,7 +757,7 @@ mod tests {
                     %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {actor = "dimension_from_scalar", detail = "[1, 9)", kind = "bounds", left = "extent"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "extent", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     return %0 : tensor<i64>
                   }
                 }

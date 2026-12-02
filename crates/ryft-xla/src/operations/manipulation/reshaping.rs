@@ -10,8 +10,7 @@ use ryft_mlir::{
 
 use crate::lowering::sharding::OpenDimensions;
 use crate::operations::assertions::{
-    ASSERT_ACTOR_ATTRIBUTE, ASSERT_DETAIL_ATTRIBUTE, ASSERT_KIND_ATTRIBUTE, ASSERT_RESHAPE_KIND,
-    lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
+    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
 };
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DimensionExtension, Error, LowerableOperation, LoweringContext,
@@ -195,26 +194,10 @@ impl LowerableOperation for DynamicReshapeOperation {
             };
 
             let predicate = lower_deliberately_false_assertion_predicate(seed, block, location)?;
-            let input_rank = input_extents.len().to_string();
-            let backend_configuration = mlir_context.dictionary_attribute(&[
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_ACTOR_ATTRIBUTE),
-                    mlir_context.string_attribute("reshape"),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_KIND_ATTRIBUTE),
-                    mlir_context.string_attribute(ASSERT_RESHAPE_KIND),
-                ),
-                mlir_context.named_attribute(
-                    mlir_context.identifier(ASSERT_DETAIL_ATTRIBUTE),
-                    mlir_context.string_attribute(input_rank.as_str()),
-                ),
-            ]);
-
             lower_assertion_custom_call(
                 predicate,
                 &observed,
-                backend_configuration,
+                &Assertion::Reshape { input_rank: input_extents.len() },
                 context.effect_tokens_mut(),
                 block,
                 mlir_context,
@@ -1123,7 +1106,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %3 = stablehlo.compare LT, %c, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %arg1, %4) {api_version = 4 : i32, backend_config = {actor = "reshape", detail = "2", kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %c, %2, %arg1, %4) {api_version = 4 : i32, backend_config = {input_rank = 2, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.reshape %arg1 : (tensor<i64>) -> tensor<1xi64>
                     %7 = stablehlo.convert %6 : (tensor<1xi64>) -> tensor<1xi32>
                     %8 = stablehlo.dynamic_reshape %0, %7 : (tensor<2x?xf64, #stablehlo.bounds<?, 4>>, tensor<1xi32>) -> tensor<?xf64, #stablehlo.bounds<8>>
@@ -1409,7 +1392,7 @@ mod tests {
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %3 = stablehlo.compare LT, %2, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %2, %c, %4) {api_version = 4 : i32, backend_config = {actor = "reshape", detail = "1", kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %2, %c, %4) {api_version = 4 : i32, backend_config = {input_rank = 1, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.reshape %0 : (tensor<?xf64, #stablehlo.bounds<6>>) -> tensor<6xf64>
                     return %6 : tensor<6xf64>
                   }
@@ -1711,13 +1694,13 @@ mod tests {
                     %3 = stablehlo.compare LT, %1, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.and %2, %3 : tensor<i1>
                     %5 = stablehlo.after_all  : !stablehlo.token
-                    %6 = stablehlo.custom_call @ryft.assert(%4, %1, %5) {api_version = 4 : i32, backend_config = {actor = "dimension_from_scalar", detail = "[0, 5)", kind = "bounds", left = "output"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %6 = stablehlo.custom_call @ryft.assert(%4, %1, %5) {api_version = 4 : i32, backend_config = {bounds = "[0, 5)", dimension = "output", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_2 = stablehlo.constant dense<2> : tensor<i64>
                     %7 = stablehlo.get_dimension_size %0, dim = 1 : (tensor<2x?xf64, #stablehlo.bounds<?, 4>>) -> tensor<i32>
                     %8 = stablehlo.convert %7 : (tensor<i32>) -> tensor<i64>
                     %c_3 = stablehlo.constant dense<0> : tensor<i64>
                     %9 = stablehlo.compare LT, %c_2, %c_3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %10 = stablehlo.custom_call @ryft.assert(%9, %c_2, %8, %c, %1, %6) {api_version = 4 : i32, backend_config = {actor = "reshape", detail = "2", kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %10 = stablehlo.custom_call @ryft.assert(%9, %c_2, %8, %c, %1, %6) {api_version = 4 : i32, backend_config = {input_rank = 2, kind = "reshape"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %11 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
                     %12 = stablehlo.reshape %1 : (tensor<i64>) -> tensor<1xi64>
                     %13 = stablehlo.concatenate %11, %12, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>

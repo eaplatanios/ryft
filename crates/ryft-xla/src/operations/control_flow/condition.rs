@@ -367,14 +367,14 @@ mod tests {
                     %2:3 = "stablehlo.if"(%arg0) ({
                       %c = stablehlo.constant dense<2> : tensor<i64>
                       %4 = stablehlo.compare EQ, %c, %arg1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg1, %c, %0) {api_version = 4 : i32, backend_config = {actor = "guard", kind = "generic", label_0 = "expected", label_1 = "actual", label_count = "2", message = "input dimension `n` must have one extent at the entry of `branch`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg1, %c, %0) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2, message = "input dimension `n` must have one extent at the entry of `branch`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                       %6 = stablehlo.after_all %1, %5 : !stablehlo.token
                       %7:3 = stablehlo.optimization_barrier %arg1, %arg2, %5 : tensor<i64>, tensor<2xf64>, !stablehlo.token
                       stablehlo.return %arg2, %5, %6 : tensor<2xf64>, !stablehlo.token, !stablehlo.token
                     }, {
                       %c = stablehlo.constant dense<2> : tensor<i64>
                       %4 = stablehlo.compare EQ, %c, %arg1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg1, %c, %0) {api_version = 4 : i32, backend_config = {actor = "guard", kind = "generic", label_0 = "expected", label_1 = "actual", label_count = "2", message = "input dimension `n` must have one extent at the entry of `branch`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg1, %c, %0) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2, message = "input dimension `n` must have one extent at the entry of `branch`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                       %6 = stablehlo.after_all %1, %5 : !stablehlo.token
                       %7:3 = stablehlo.optimization_barrier %arg1, %arg2, %5 : tensor<i64>, tensor<2xf64>, !stablehlo.token
                       stablehlo.return %arg2, %5, %6 : tensor<2xf64>, !stablehlo.token, !stablehlo.token
@@ -462,7 +462,7 @@ mod tests {
                       %5 = stablehlo.set_dimension_size %4, %c, dim = 0 : (tensor<7xf64>, tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<7>>
                       %c_0 = stablehlo.constant dense<2> : tensor<i64>
                       %6 = stablehlo.compare EQ, %c_0, %arg1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %7 = stablehlo.custom_call @ryft.assert(%6, %arg1, %c_0, %0) {api_version = 4 : i32, backend_config = {actor = "guard", kind = "generic", label_0 = "expected", label_1 = "actual", label_count = "2", message = "input dimension `n` must have one extent at the entry of `condition`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                      %7 = stablehlo.custom_call @ryft.assert(%6, %arg1, %c_0, %0) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2, message = "input dimension `n` must have one extent at the entry of `condition`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                       %8 = stablehlo.after_all %1, %7 : !stablehlo.token
                       %9 = "stablehlo.if"(%arg0) ({
                         %c_1 = stablehlo.constant dense<7> : tensor<i32>
@@ -483,7 +483,7 @@ mod tests {
                       %5 = stablehlo.set_dimension_size %4, %c, dim = 0 : (tensor<7xf64>, tensor<i32>) -> tensor<?xf64, #stablehlo.bounds<7>>
                       %c_0 = stablehlo.constant dense<2> : tensor<i64>
                       %6 = stablehlo.compare EQ, %c_0, %arg1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %7 = stablehlo.custom_call @ryft.assert(%6, %arg1, %c_0, %0) {api_version = 4 : i32, backend_config = {actor = "guard", kind = "generic", label_0 = "expected", label_1 = "actual", label_count = "2", message = "input dimension `n` must have one extent at the entry of `condition`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                      %7 = stablehlo.custom_call @ryft.assert(%6, %arg1, %c_0, %0) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "expected", label_1 = "actual", label_count = 2, message = "input dimension `n` must have one extent at the entry of `condition`"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                       %8 = stablehlo.after_all %1, %7 : !stablehlo.token
                       %9 = "stablehlo.if"(%arg0) ({
                         %c_1 = stablehlo.constant dense<7> : tensor<i32>
@@ -752,7 +752,7 @@ mod tests {
                     %1 = stablehlo.after_all  : !stablehlo.token
                     %2:3 = "stablehlo.if"(%arg0) ({
                       %3 = stablehlo.compare EQ, %arg1, %arg1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                      %4 = stablehlo.custom_call @ryft.assert(%3, %arg1, %0) {api_version = 4 : i32, backend_config = {actor = "assert", kind = "generic", label_0 = "scalar", label_count = "1", message = "scalar must equal itself"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                      %4 = stablehlo.custom_call @ryft.assert(%3, %arg1, %0) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "scalar", label_count = 1, message = "scalar must equal itself"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                       stablehlo.return %arg1, %4, %1 : tensor<i64>, !stablehlo.token, !stablehlo.token
                     }, {
                       %3 = stablehlo.custom_call @ryft.print(%arg1, %1) {api_version = 4 : i32, backend_config = {label = "false"}, has_side_effect = true, operand_layouts = [dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<i64>, !stablehlo.token) -> !stablehlo.token
@@ -1357,7 +1357,7 @@ mod tests {
                     }, {
                       %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f64>
                       %4 = stablehlo.compare GT, %arg0, %cst_0, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg0, %1) {api_version = 4 : i32, backend_config = {actor = "assert", kind = "generic", label_0 = "selector", label_count = "1", message = "selector must be positive"}, has_side_effect = true} : (tensor<i1>, tensor<f64>, !stablehlo.token) -> !stablehlo.token
+                      %5 = stablehlo.custom_call @ryft.assert(%4, %arg0, %1) {api_version = 4 : i32, backend_config = {kind = "generic", label_0 = "selector", label_count = 1, message = "selector must be positive"}, has_side_effect = true} : (tensor<i1>, tensor<f64>, !stablehlo.token) -> !stablehlo.token
                       stablehlo.return %arg0, %5, %2 : tensor<f64>, !stablehlo.token, !stablehlo.token
                     }) : (tensor<i1>) -> (tensor<f64>, !stablehlo.token, !stablehlo.token)
                     return %3#0 : tensor<f64>
