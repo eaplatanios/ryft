@@ -306,8 +306,6 @@ where
     Kernel(KernelOperation),
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Payload> ReferenceAccessOperation for Operation<Payload>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
@@ -316,13 +314,13 @@ where
 
     fn base_input_count(&self) -> usize {
         match self {
-            Self::Kernel(operation) => operation.operation().base_input_count(),
             Self::ReferenceRead(operation) => operation.base_input_count(),
             Self::ReferenceWrite(operation) => operation.base_input_count(),
             Self::ReferenceSwap(operation) => operation.base_input_count(),
             Self::ReferenceAddUpdate(operation) => operation.base_input_count(),
             Self::ReferenceAtomicAddUpdate(operation) => operation.base_input_count(),
             Self::ReferenceFreeze(_) => 1,
+            Self::Kernel(operation) => operation.operation().base_input_count(),
             _ => 0,
         }
     }
@@ -332,13 +330,13 @@ where
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
         match self {
-            Self::Kernel(operation) => operation.operation().reference_access_descriptor(input_index),
             Self::ReferenceRead(operation) => operation.reference_access_descriptor(input_index),
             Self::ReferenceWrite(operation) => operation.reference_access_descriptor(input_index),
             Self::ReferenceSwap(operation) => operation.reference_access_descriptor(input_index),
             Self::ReferenceAddUpdate(operation) => operation.reference_access_descriptor(input_index),
             Self::ReferenceAtomicAddUpdate(operation) => operation.reference_access_descriptor(input_index),
             Self::ReferenceFreeze(_) if input_index == 0 => Some(ReferenceAccessDescriptor::new(&[], 1..1)),
+            Self::Kernel(operation) => operation.operation().reference_access_descriptor(input_index),
             _ => None,
         }
     }
@@ -349,10 +347,6 @@ where
         transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
         match self {
-            Self::Kernel(operation) => operation
-                .operation()
-                .with_reference_access_transforms(input_index, transforms)
-                .map(|operation| Self::Kernel(operation.into())),
             Self::ReferenceRead(operation) => {
                 operation.with_reference_access_transforms(input_index, transforms).map(Self::ReferenceRead)
             }
@@ -368,13 +362,19 @@ where
             Self::ReferenceAtomicAddUpdate(operation) => operation
                 .with_reference_access_transforms(input_index, transforms)
                 .map(Self::ReferenceAtomicAddUpdate),
+            Self::Kernel(operation) => operation
+                .operation()
+                .with_reference_access_transforms(input_index, transforms)
+                .map(|operation| Self::Kernel(operation.into())),
             _ if self.reference_access_descriptor(input_index).is_some() && transforms.is_empty() => Ok(self.clone()),
             _ => Err(ProgramError::UnsupportedOperation {
-                message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+                message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
             }),
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl<Payload> KernelReferenceOperation for Operation<Payload>
 where
