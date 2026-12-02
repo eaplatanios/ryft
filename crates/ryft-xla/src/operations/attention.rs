@@ -1,11 +1,9 @@
-//! cuDNN fused attention implementations of the named attention definitions.
-//!
-//! The named attention definitions, which [`AttentionKey`](ryft_core::AttentionKey) identifies, carry their portable
-//! bodies, which every backend can lower. On CUDA targets, this module replaces eligible calls with cuDNN's fused
-//! multi-head attention custom calls, which `select_attention_implementation` selects from the decoded key and the
-//! boundary of each call. This module owns only the fused kernels' eligibility, physical bound materialization, ABI
-//! configuration, and output refinement. The attention mathematics (e.g., grouped head expansion, masking, and softmax)
-//! remain exclusively in the core bodies.
+//! cuDNN fused attention implementations of the named attention definitions. The named attention definitions, which
+//! [`AttentionKey`] identifies, carry their portable bodies, which every backend can lower. On CUDA targets, this
+//! module replaces eligible calls with cuDNN's fused multi-head attention custom calls, which
+//! `select_attention_implementation` selects from the decoded key and the boundary of each call. This module owns only
+//! the fused kernels' eligibility, physical bound materialization, ABI configuration, and output refinement. The
+//! attention mathematics (e.g., grouped head expansion, masking, and softmax) remain exclusively in the core bodies.
 
 use std::sync::Arc;
 
@@ -30,16 +28,14 @@ use crate::{
     LoweringRuleContext, PhysicalStoragePadding, Type,
 };
 
-// TODO(eaplatanios): Review this module.
-
 /// Seed of the dropout masks of the fused attention kernels. Calls with dropout but without a dropout state, which
 /// [`AttentionInputs::dropout_state`] holds, have a mask that the implementation defines, and this fixed seed makes the
 /// forward and backward kernels of one boundary apply the same mask.
 const FMHA_DROPOUT_SEED: u64 = 42;
 
-/// The cuDNN fMHA proto JSON dot dimension numbers block of the two forward attention matrix products under the
-/// `BTNH` operand convention, exactly as validated on hardware. `bmm1 = Q·Kᵀ` contracts the head axis and
-/// `bmm2 = P·V` contracts the key/value sequence axis.
+/// The cuDNN fMHA proto JSON dot dimension numbers block of the two forward attention matrix products under the `BTNH`
+/// operand convention, exactly as validated on hardware. `bmm1 = Q·Kᵀ` contracts the head axis and `bmm2 = P·V`
+/// contracts the key/value sequence axis.
 const FMHA_FORWARD_DOT_DIMENSION_NUMBERS: &str = "\"bmm1_dot_dimension_numbers\":\
      {\"lhs_contracting_dimensions\":[\"3\"],\"rhs_contracting_dimensions\":[\"3\"],\
      \"lhs_batch_dimensions\":[\"0\",\"2\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]},\
@@ -88,6 +84,8 @@ pub(crate) enum FusedAttention {
         input_structure: AttentionInputs<Placeholder>,
     },
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the implementation that replaces the calls of the named attention definition `key` with the provided
 /// input and output types when lowering for `target_platform`, or [`None`] when the calls lower their portable body.
