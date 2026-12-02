@@ -742,8 +742,6 @@ impl FusedAttention {
         Ok(PreparedAttentionInputs { inputs: physical_inputs, sequence_lengths, bias, score_type })
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Converts the optional Boolean mask to additive bias and combines it with the optional user bias at the physical
     /// `[batch, heads, query_sequence, key_value_sequence]` score shape expected by cuDNN.
     #[allow(clippy::too_many_arguments)]
@@ -761,7 +759,7 @@ impl FusedAttention {
             .map(|index| {
                 // A broadcast keeps the element type of its input, so a bias with another data type is broadcast at its
                 // own data type and only then converted to the data type of the scores.
-                let bias = Self::broadcast_score_operand(
+                let bias = Self::broadcast_bias_or_mask(
                     physical_inputs[index],
                     &input_types[index].physical_bound_type()?,
                     &score_type.clone().with_data_type(input_types[index].data_type()),
@@ -769,25 +767,28 @@ impl FusedAttention {
                     mlir_context,
                     location,
                 )?;
+
                 let bias_data_type = input_types[index].data_type();
                 if bias_data_type == score_type.data_type() {
                     return Ok::<_, Error>(bias);
                 }
 
-                // A finite bias beyond the range of the data type of the scores would become infinite there, where the
-                // portable body keeps it finite, and a row of such biases would turn its softmax into NaNs. Finite biases
-                // therefore saturate at the largest finite magnitude of that data type before they are converted, while
-                // infinite biases and NaNs convert as they are. The saturation runs in the data type of an `f64` bias
-                // and in `f32` for every other bias data type.
+                // A finite bias beyond the range of the data type of the scores would become infinite there, where
+                // the portable body keeps it finite, and a row of such biases would turn its softmax into NaNs.
+                // Finite biases therefore saturate at the largest finite magnitude of that data type before they are
+                // converted, while infinite biases and NaNs convert as they are. The saturation runs in the data type
+                // of an `f64` bias and in `f32` for every other bias data type.
                 let working_data_type = if bias_data_type == DataType::F64 { DataType::F64 } else { DataType::F32 };
                 let working_tensor_type =
                     score_type.clone().with_data_type(working_data_type).lower(mlir_context, location)?;
+
                 let bias = if bias_data_type == working_data_type {
                     bias
                 } else {
                     let widened = block.append_operation(stable_hlo::convert(bias, working_tensor_type, location)?)?;
                     widened.result(0).unwrap().as_ref()
                 };
+
                 let limit = if score_type.data_type() == DataType::F16 { 65_504.0 } else { 3.389_531_389_251_535_5e38 };
                 let scalar_type = ArrayType::scalar(working_data_type);
                 let lower = scalar_type.lower_f64_splat(-limit, block, location)?;
@@ -798,18 +799,21 @@ impl FusedAttention {
                 let finite = finite.result(0).unwrap().as_ref();
                 let bias = block.append_operation(stable_hlo::select(finite, saturated, bias, location)?)?;
                 let bias = bias.result(0).unwrap().as_ref();
+
                 let converted = block.append_operation(stable_hlo::convert(
                     bias,
                     score_type.lower(mlir_context, location)?,
                     location,
                 )?)?;
+
                 Ok::<_, Error>(converted.result(0).unwrap().as_ref())
             })
             .transpose()?;
+
         let mask = inputs
             .mask
             .map(|index| {
-                let mask = Self::broadcast_score_operand(
+                let mask = Self::broadcast_bias_or_mask(
                     physical_inputs[index],
                     &input_types[index].physical_bound_type()?,
                     &score_type.clone().with_data_type(DataType::Boolean),
@@ -817,17 +821,22 @@ impl FusedAttention {
                     mlir_context,
                     location,
                 )?;
+
                 let zero = score_type.lower_f64_splat(0.0, block, location)?;
+
                 // These are the pinned JAX/cuDNN wrapper's deliberately conservative finite mask sentinels. They avoid
                 // a cuDNN subtraction bug that can surface when two values sit at the element type's extreme finite
                 // magnitude.
                 let masked_value =
                     if score_type.data_type() == DataType::F16 { -32_768.0 } else { -2_199_023_255_552.0 };
                 let masked = score_type.lower_f64_splat(masked_value, block, location)?;
+
                 let selected = block.append_operation(stable_hlo::select(mask, zero, masked, location)?)?;
+
                 Ok::<_, Error>(selected.result(0).unwrap().as_ref())
             })
             .transpose()?;
+
         match (bias, mask) {
             (Some(bias), Some(mask)) => {
                 let combined = block.append_operation(stable_hlo::add(bias, mask, location)?)?;
@@ -840,7 +849,7 @@ impl FusedAttention {
     }
 
     /// Broadcasts one physical bias or mask from its normalized rank-4 shape to the complete fMHA score shape.
-    fn broadcast_score_operand<'b, 'c: 'b, 't: 'c>(
+    fn broadcast_bias_or_mask<'b, 'c: 'b, 't: 'c>(
         value: ValueRef<'b, 'c, 't>,
         r#type: &ArrayType,
         score_type: &ArrayType,
@@ -850,20 +859,25 @@ impl FusedAttention {
     ) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let mut dimensions = vec![1; 4 - r#type.rank()];
         dimensions.extend(r#type.static_dimensions().unwrap());
+
         let value = if r#type.rank() == 4 {
             value
         } else {
             let reshaped = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
             reshaped.result(0)?.as_ref()
         };
+
         let broadcast = block.append_operation(stable_hlo::broadcast(
             value,
             score_type.lower(mlir_context, location)?,
             &[0, 1, 2, 3],
             location,
         )?)?;
+
         Ok(broadcast.result(0)?.as_ref())
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Synthesizes one full sequence length vector, with one entry per batch item, for the sequence axis of `source`.
     #[allow(clippy::too_many_arguments)]
