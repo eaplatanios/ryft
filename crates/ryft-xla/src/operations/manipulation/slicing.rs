@@ -9,7 +9,7 @@ use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::assertions::Assertion;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayError, ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext,
@@ -266,13 +266,11 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                     _ => starts[axis],
                 };
 
-                lower_assertion_custom_call(
+                Assertion::DynamicSlice { axis, stride }.lower(
                     predicate,
                     &[input_size, start, size],
-                    &Assertion::DynamicSlice { axis, stride },
                     effect_tokens,
                     block,
-                    mlir_context,
                     location,
                 )?;
             }

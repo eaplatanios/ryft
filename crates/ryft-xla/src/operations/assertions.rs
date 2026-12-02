@@ -226,6 +226,61 @@ pub(crate) enum Assertion<'a> {
 // TODO(eaplatanios): Review from here onwards.
 
 impl<'a> Assertion<'a> {
+    /// Lowers this assertion to one [`ASSERT_CUSTOM_CALL_TARGET`] custom call appended to `block`, whose inputs are the
+    /// `predicate` followed by the `observed_values` of the kind of this assertion. The call advances only the ordered
+    /// assertion chain of `effect_tokens`.
+    pub(crate) fn lower<'b, 'c: 'b, 't: 'c>(
+        &self,
+        predicate: ValueRef<'b, 'c, 't>,
+        observed_values: &[ValueRef<'b, 'c, 't>],
+        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<(), Error> {
+        let mlir_context = block.context();
+
+        let input_token = effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?;
+        let mut inputs = Vec::with_capacity(2 + observed_values.len());
+        inputs.push(predicate);
+        inputs.extend_from_slice(observed_values);
+        inputs.push(input_token);
+
+        let layouts = inputs
+            .iter()
+            .map(|input| {
+                Ok(input
+                    .r#type()?
+                    .cast::<TensorTypeRef>()
+                    .map(|tensor| (0..tensor.dimensions().count()).rev().collect::<Vec<_>>())
+                    .unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        let layouts = layouts
+            .iter()
+            .any(|layout| !layout.is_empty())
+            .then_some(CustomCallMemoryLayouts { operands: layouts, results: vec![Vec::new()] });
+
+        let backend_config = self.backend_config(mlir_context)?;
+        let operation = block.append_operation(stable_hlo::custom_call(
+            inputs.as_slice(),
+            ASSERT_CUSTOM_CALL_TARGET,
+            true,
+            Some(backend_config.as_ref()),
+            CustomCallApiVersion::TypedFfi,
+            &[],
+            layouts,
+            &[],
+            None,
+            &[mlir_context.stable_hlo_token_type()?],
+            location,
+        )?)?;
+
+        effect_tokens.set(EffectClass::OrderedAssertion, operation.result(0)?.as_ref());
+
+        Ok(())
+    }
+
     /// Returns the value of the `kind` attribute that identifies the variant of this assertion in a backend
     /// configuration.
     fn kind(&self) -> &'static str {
@@ -242,21 +297,27 @@ impl<'a> Assertion<'a> {
         }
     }
 
-    /// Lowers this assertion to the backend configuration of its custom call, which is a dictionary that holds the
+    /// Returns the backend configuration of the custom call of this assertion, which is a dictionary that holds the
     /// `kind` of the assertion and one attribute for each of its fields. Names are string attributes, numbers are
     /// 64-bit integer attributes, and the labels are the attributes `label_0`, `label_1`, and so on, next to their
     /// `label_count`, because a backend configuration has no array of strings.
-    fn lower<'c, 't>(&self, mlir_context: &'c MlirContext<'t>) -> Result<DictionaryAttributeRef<'c, 't>, Error> {
+    fn backend_config<'c, 't>(
+        &self,
+        mlir_context: &'c MlirContext<'t>,
+    ) -> Result<DictionaryAttributeRef<'c, 't>, Error> {
         let string = |name: &str, value: &str| {
             mlir_context.named_attribute(mlir_context.identifier(name), mlir_context.string_attribute(value))
         };
+
         let integer = |name: &str, value: i64| {
             mlir_context.named_attribute(
                 mlir_context.identifier(name),
                 mlir_context.integer_attribute(mlir_context.signless_integer_type(64), value),
             )
         };
+
         let index = |name: &str, value: usize| Ok::<_, Error>(integer(name, dimension_extent_to_i64(value)?));
+
         let mut attributes = vec![string("kind", self.kind())];
         match self {
             Self::Generic { message, labels } | Self::Elements { message, labels, .. } => {
@@ -265,6 +326,7 @@ impl<'a> Assertion<'a> {
                 for (label_index, label) in labels.iter().enumerate() {
                     attributes.push(string(format!("label_{label_index}").as_str(), label));
                 }
+
                 if let Self::Elements { failure_limit, predicate_rank, .. } = self {
                     attributes.push(index("failure_limit", failure_limit.get())?);
                     attributes.push(index("predicate_rank", *predicate_rank)?);
@@ -286,14 +348,16 @@ impl<'a> Assertion<'a> {
             }
             Self::Arithmetic { left, right, .. } => attributes.extend([string("left", left), string("right", right)]),
         }
+
         Ok(mlir_context.dictionary_attribute(&attributes))
     }
 
-    /// Reads the assertion that the custom call of `call_frame` carries, as [`Self::lower`] writes it. Attributes
-    /// that the assertion does not use are ignored.
+    /// Reads the assertion that the custom call of `call_frame` carries, as [`Self::backend_config`] writes it.
+    /// Attributes that the assertion does not use are ignored.
     fn from_call_frame(call_frame: &FfiCallFrame<'a>) -> Result<Self, FfiError> {
         // The attributes are decoded once. Looking each field up in the call frame would decode all of them again.
         let attributes = call_frame.attributes().collect::<Result<Vec<_>, _>>()?;
+
         let attribute = |name: &str| -> Result<FfiAttribute<'a>, FfiError> {
             attributes
                 .iter()
@@ -305,6 +369,7 @@ impl<'a> Assertion<'a> {
                     ))
                 })
         };
+
         let string = |name: &str| -> Result<&'a str, FfiError> {
             match attribute(name)? {
                 FfiAttribute::String { string } => Ok(string),
@@ -313,6 +378,7 @@ impl<'a> Assertion<'a> {
                 ))),
             }
         };
+
         let integer = |name: &str| -> Result<i64, FfiError> {
             match attribute(name)? {
                 FfiAttribute::Scalar { scalar: FfiScalar::I64(value) } => Ok(value),
@@ -321,6 +387,7 @@ impl<'a> Assertion<'a> {
                 ))),
             }
         };
+
         let index = |name: &str| -> Result<usize, FfiError> {
             usize::try_from(integer(name)?).map_err(|_| {
                 FfiError::invalid_argument(format!(
@@ -328,11 +395,13 @@ impl<'a> Assertion<'a> {
                 ))
             })
         };
+
         let labels = || -> Result<Vec<&'a str>, FfiError> {
             (0..index("label_count")?)
                 .map(|label_index| string(format!("label_{label_index}").as_str()))
                 .collect()
         };
+
         Ok(match string("kind")? {
             "generic" => Self::Generic { message: string("message")?, labels: labels()? },
             "elements" => Self::Elements {
@@ -406,6 +475,67 @@ impl DimensionArithmetic {
             .into_iter()
             .find(|operation| operation.name() == name)
     }
+
+    /// Evaluates the check of this operation on the operands `left` and `right`, whose diagnostic names are
+    /// `left_name` and `right_name`, and returns the same diagnostic as eager execution on failure.
+    fn validate(self, left_name: &str, left: i64, right_name: &str, right: i64) -> Result<(), String> {
+        // This deliberately duplicates `ryft-core`'s private `checked_power` rather than widening that helper's
+        // visibility, because the eager helper computes over `usize` extents while this one validates the signed
+        // 64-bit values that cross the FFI boundary. The wording parity between the two paths is pinned by
+        // `test_dimension_arithmetic_validate_matches_eager_checked_diagnostics` below.
+        let checked_power = |mut base: i64, mut exponent: i64| {
+            if base < 0 || exponent < 0 {
+                return None;
+            }
+
+            let mut result = 1i64;
+            while exponent != 0 {
+                if exponent & 1 != 0 {
+                    result = result.checked_mul(base)?;
+                }
+
+                exponent >>= 1;
+                if exponent != 0 {
+                    base = base.checked_mul(base)?;
+                }
+            }
+
+            Some(result)
+        };
+
+        let valid = match self {
+            Self::Add => left.checked_add(right).is_some(),
+            Self::Sub => left >= right,
+            Self::Mul => left.checked_mul(right).is_some(),
+            Self::Div | Self::Rem => right > 0,
+            Self::Pow => checked_power(left, right).is_some(),
+        };
+
+        if valid {
+            return Ok(());
+        }
+
+        // Static types label operands by their literal extents. Report operand roles instead, retaining meaningful
+        // symbolic names as additional context without making the observed values look like numeric self-assignments.
+        let observation = |role: &str, name: &str, value: i64| {
+            if name == role || name.parse::<i64>().is_ok() {
+                format!("{role}={value}")
+            } else {
+                format!("{role} (`{name}`)={value}")
+            }
+        };
+
+        let observations =
+            format!("{}, {}", observation("left", left_name, left), observation("right", right_name, right));
+        let name = self.name();
+        Err(match self {
+            Self::Add | Self::Mul | Self::Pow => {
+                format!("dimension arithmetic overflow in `dimension_{name}`; got {observations}")
+            }
+            Self::Sub => format!("`dimension_sub` requires left >= right; got {observations}"),
+            Self::Div | Self::Rem => format!("`dimension_{name}` requires right > 0; got {observations}"),
+        })
+    }
 }
 
 /// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`. Registration is lazy and
@@ -418,7 +548,7 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
         return Ok(client.register_ffi_handler(
             ASSERT_CUSTOM_CALL_TARGET,
             platform_name,
-            FfiHandler::from(assertion_handler as XLA_FFI_Handler),
+            FfiHandler::from(handle_assertion_for_host as XLA_FFI_Handler),
             FfiHandlerTraits::NONE,
         )?);
     }
@@ -427,7 +557,7 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
         return Ok(client.register_ffi_handler(
             ASSERT_CUSTOM_CALL_TARGET,
             platform_name,
-            FfiHandler::from(cuda_assertion_handler as XLA_FFI_Handler),
+            FfiHandler::from(handle_assertion_for_cuda as XLA_FFI_Handler),
             FfiHandlerTraits::NONE,
         )?);
     }
@@ -458,11 +588,13 @@ impl RuntimeProvider for AssertionRuntimeProvider {
         requirement: &RuntimeRequirement,
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
+
         let platform_name = client.platform_name()?;
         let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
         if !supported {
             return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
         }
+
         ensure_assertion_handler_registered(client)?;
         Ok(Arc::new(AssertionRuntime))
     }
@@ -479,56 +611,8 @@ enum AssertionBufferMemory {
     /// CPU buffers that the callback can read directly.
     Host,
 
-    /// CUDA device buffers read back through the invocation's stream.
-    Cuda(FfiStream),
-}
-
-/// Emits the custom call of one `assertion`, whose inputs are the `predicate` followed by the `observed_values` of
-/// its kind, and advances only the ordered assertion chain.
-pub(crate) fn lower_assertion_custom_call<'b, 'c: 'b, 't: 'c>(
-    predicate: ValueRef<'b, 'c, 't>,
-    observed_values: &[ValueRef<'b, 'c, 't>],
-    assertion: &Assertion<'_>,
-    effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<(), Error> {
-    let input_token = effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?;
-    let mut inputs = Vec::with_capacity(2 + observed_values.len());
-    inputs.push(predicate);
-    inputs.extend_from_slice(observed_values);
-    inputs.push(input_token);
-    let layouts = inputs
-        .iter()
-        .map(|input| {
-            Ok(input
-                .r#type()?
-                .cast::<TensorTypeRef>()
-                .map(|tensor| (0..tensor.dimensions().count()).rev().collect::<Vec<_>>())
-                .unwrap_or_default())
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    let layouts = layouts
-        .iter()
-        .any(|layout| !layout.is_empty())
-        .then_some(CustomCallMemoryLayouts { operands: layouts, results: vec![Vec::new()] });
-    let backend_config = assertion.lower(mlir_context)?;
-    let operation = block.append_operation(stable_hlo::custom_call(
-        inputs.as_slice(),
-        ASSERT_CUSTOM_CALL_TARGET,
-        true,
-        Some(backend_config.as_ref()),
-        CustomCallApiVersion::TypedFfi,
-        &[],
-        layouts,
-        &[],
-        None,
-        &[mlir_context.stable_hlo_token_type()?],
-        location,
-    )?)?;
-    effect_tokens.set(EffectClass::OrderedAssertion, operation.result(0)?.as_ref());
-    Ok(())
+    /// Device buffers read back through the stream of the invocation with the driver of its platform.
+    Device(DeviceDriver, FfiStream),
 }
 
 /// Validates the extent inputs of a complete output signature against the static extents to which type inference
@@ -560,6 +644,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
 ) -> Result<Option<ValueRef<'b, 'c, 't>>, Error> {
     let checks = output_extent_checks(declared_types, input_types, output_types)?;
     check_count!("input", input_values, input_types.len(), ProgramError);
+
     let mut checked = Vec::new();
     let mut validation = None;
     for (index, variable, extent) in checks {
@@ -567,7 +652,9 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
         if checked.contains(&(value, extent)) {
             continue;
         }
+
         checked.push((value, extent));
+
         let expected = lower_index_constant(extent, block, location)?;
         let predicate = ComparisonDirection::Equal.lower_comparison(value, expected, block, location)?;
         lower_assert(
@@ -581,6 +668,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
             mlir_context,
             location,
         )?;
+
         validation = Some(match validation {
             None => predicate,
             Some(previous) => {
@@ -588,6 +676,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
             }
         });
     }
+
     Ok(validation)
 }
 
@@ -613,13 +702,16 @@ pub(crate) fn validates_output_extents(
         .flat_map(|r#type| r#type.shape().dimensions())
         .filter_map(Dimension::variable)
         .count();
+
     let Some(extent_offset) = input_types.len().checked_sub(dynamic_count) else {
         return Ok(false);
     };
+
     let output_types = output_types
         .iter()
         .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
         .collect::<Result<Vec<_>, _>>()?;
+
     Ok(!output_extent_checks(declared_types, &input_types[extent_offset..], &output_types)?.is_empty())
 }
 
@@ -671,6 +763,7 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
     } else {
         effect_tokens.get(EffectClass::OrderedAssertion)
     };
+
     if let Some(assertion) = assertion {
         let joined = match effect_tokens.get(EffectClass::OrderedIo) {
             Some(io) => block.append_operation(stable_hlo::after_all(&[io, assertion], location)?)?.result(0)?.as_ref(),
@@ -678,6 +771,7 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
         };
         effect_tokens.set(EffectClass::OrderedIo, joined);
     }
+
     Ok(())
 }
 
@@ -710,6 +804,7 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
 ) -> Result<bool, Error> {
     check_count!("input", values, declared_types.len(), ProgramError);
     check_count!("input", actual_types, declared_types.len(), ProgramError);
+
     let mut checked = false;
     let mut lower_check = |expected: ValueRef<'b, 'c, 't>,
                            actual: ValueRef<'b, 'c, 't>,
@@ -729,7 +824,9 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
             mlir_context,
             location,
         )?;
+
         checked = true;
+
         Ok(())
     };
 
@@ -757,7 +854,9 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
                             }) {
                                 continue;
                             }
+
                             static_checks.push((*expected, actual, (value, Some(axis))));
+
                             let runtime = value.widen_dimension_to_i64(axis, block, location)?;
                             let expected = lower_index_constant(*expected, block, location)?;
                             let message = format!("input dimension `{actual}` must have the declared extent {site}");
@@ -778,7 +877,9 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
                         }) {
                             continue;
                         }
+
                         static_checks.push((expected, actual.dimension(), (value, None)));
+
                         let expected = lower_index_constant(expected, block, location)?;
                         let message =
                             format!("input dimension `{}` must have the declared extent {site}", actual.dimension());
@@ -802,10 +903,12 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
     let equivalent = |left: usize, right: usize| {
         occurrences[left].2 == occurrences[right].2 || occurrences[left].1.has_equal_extents(occurrences[right].1)
     };
+
     for (index, (variable, dimension, extent)) in occurrences.iter().enumerate() {
         let Some(first_index) = occurrences[..index].iter().position(|(previous, _, _)| previous == variable) else {
             continue;
         };
+
         let first = &occurrences[first_index].2;
         if (first.is_ok() && extent.is_ok())
             || static_checks.iter().any(|(expected, actual, observed)| {
@@ -824,18 +927,22 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
         {
             continue;
         }
+
         let lower_extent = |extent: &Result<usize, (ValueRef<'b, 'c, 't>, Option<usize>)>,
                             block: &mut BlockRef<'b, 'c, 't>| match extent {
             Ok(extent) => lower_index_constant(*extent, block, location),
             Err((value, None)) => Ok::<_, Error>(*value),
             Err((value, Some(axis))) => value.widen_dimension_to_i64(*axis, block, location),
         };
+
         let expected = lower_extent(first, block)?;
         let actual = lower_extent(extent, block)?;
         let message = format!("input dimension `{variable}` must have one extent {site}");
         lower_check(expected, actual, message, effect_tokens, block)?;
+
         comparisons.push((first_index, index));
     }
+
     Ok(checked)
 }
 
@@ -852,8 +959,10 @@ pub(crate) fn lower_dependency_barrier<'b, 'c: 'b, 't: 'c>(
     if values.is_empty() || (values.len() == 1 && assertion_token.is_none()) {
         return Ok(values.to_vec());
     }
+
     let inputs = values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
     let barrier = block.append_operation(stable_hlo::optimization_barrier(&inputs, location)?)?;
+
     (0..values.len()).map(|index| Ok(barrier.result(index)?.as_ref())).collect()
 }
 
@@ -867,12 +976,14 @@ fn output_extent_checks<'o>(
     output_types: &[ArrayType],
 ) -> Result<Vec<(usize, &'o DimensionVariable, usize)>, Error> {
     check_count!("output", output_types, declared_types.len(), ProgramError);
+
     let dynamic_count = declared_types
         .iter()
         .flat_map(|r#type| r#type.shape().dimensions())
         .filter_map(Dimension::variable)
         .count();
     check_count!("input", input_types, dynamic_count, ProgramError);
+
     let mut checks = Vec::new();
     let dimensions = declared_types
         .iter()
@@ -887,6 +998,7 @@ fn output_extent_checks<'o>(
             checks.push((index, variable, extent));
         }
     }
+
     Ok(checks)
 }
 
@@ -907,6 +1019,7 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
 ) -> Result<(), Error> {
     check_count!("input", input_values, labels.len() + 1, ProgramError);
     check_count!("input", input_types, input_values.len(), ProgramError);
+
     let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
     let assertion = match failure_limit {
         Some(failure_limit) => {
@@ -914,6 +1027,7 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
         }
         None => Assertion::Generic { message, labels },
     };
+
     // Observe one-bit and other sub-byte integers through byte-wide carriers. The shared `i1` carrier would otherwise
     // reach the handler as a predicate buffer, and FFI buffers do not describe backend sub-byte packing.
     let mut arguments = input_values.to_vec();
@@ -924,18 +1038,22 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
             DataType::U1 | DataType::U2 | DataType::U4 => DataType::U8,
             _ => continue,
         };
+
         let tensor_type = input_type.clone().with_data_type(carrier).lower(mlir_context, location)?;
         let converted = block.append_operation(stable_hlo::convert(*value, tensor_type, location)?)?;
         *value = converted.result(0)?.as_ref();
+
         if data_type == DataType::I1 {
             let signed = block.append_operation(stable_hlo::negate(*value, location)?)?;
             *value = signed.result(0)?.as_ref();
         }
     }
+
     if failure_limit.is_some() {
         for axis in 0..input_types[0].rank() {
             arguments.push(input_values[0].widen_dimension_to_i64(axis, block, location)?);
         }
+
         // XLA custom calls require static physical carriers, and the separately captured logical extents exclude
         // padding.
         for (value, input_type) in arguments.iter_mut().zip(input_types) {
@@ -944,6 +1062,7 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
                 DataType::U1 | DataType::U2 | DataType::U4 => DataType::U8,
                 data_type => data_type,
             };
+
             *value = input_type.clone().with_data_type(data_type).lower_padded_physical_storage(
                 *value,
                 PhysicalStoragePadding::Constant(0.0),
@@ -953,7 +1072,8 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
             )?;
         }
     }
-    lower_assertion_custom_call(arguments[0], &arguments[1..], &assertion, effect_tokens, block, mlir_context, location)
+
+    assertion.lower(arguments[0], &arguments[1..], effect_tokens, block, location)
 }
 
 /// Lowers a [`GuardOperation`] instruction by emitting its check with [`lower_guard`], making every output depend on
@@ -969,6 +1089,7 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     output_types: &[Type],
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
     check_count!("output", output_types, input_values.len(), ProgramError);
+
     let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
     lower_guard(
         boundary,
@@ -980,8 +1101,10 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         mlir_context,
         location,
     )?;
+
     let values =
         lower_dependency_barrier(input_values, context.effect_tokens().ordered_assertion(), &mut block, location)?;
+
     values
         .iter()
         .zip(input_types)
@@ -992,19 +1115,19 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         .collect()
 }
 
-/// XLA FFI handler for host-resident assertion operands.
-unsafe extern "C" fn assertion_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+/// XLA FFI handler for [`ASSERT_CUSTOM_CALL_TARGET`] custom calls whose operands live in host memory.
+unsafe extern "C" fn handle_assertion_for_host(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation.
-    unsafe { assertion_handler_for_memory(call_frame, |_| Ok(AssertionBufferMemory::Host)) }
+    unsafe { handle_assertion_for_memory(call_frame, |_| Ok(AssertionBufferMemory::Host)) }
 }
 
-/// XLA FFI handler for CUDA-resident assertion operands.
-unsafe extern "C" fn cuda_assertion_handler(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+/// XLA FFI handler for [`ASSERT_CUSTOM_CALL_TARGET`] custom calls whose operands live in CUDA device memory.
+unsafe extern "C" fn handle_assertion_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
     unsafe {
-        assertion_handler_for_memory(call_frame, |call_frame| {
-            Ok(AssertionBufferMemory::Cuda(call_frame.context()?.stream()?))
+        handle_assertion_for_memory(call_frame, |call_frame| {
+            Ok(AssertionBufferMemory::Device(DeviceDriver::Cuda, call_frame.context()?.stream()?))
         })
     }
 }
@@ -1016,11 +1139,12 @@ unsafe extern "C" fn cuda_assertion_handler(call_frame: *mut XLA_FFI_CallFrame) 
 ///
 /// `call_frame` must be the call frame that XLA passed to the invoking handler, and it must remain valid until this
 /// function returns. Its buffers must reside in the memory location that `memory` reports.
-unsafe fn assertion_handler_for_memory(
+unsafe fn handle_assertion_for_memory(
     call_frame: *mut XLA_FFI_CallFrame,
     memory: impl FnOnce(&FfiCallFrame<'_>) -> Result<AssertionBufferMemory, FfiError>,
 ) -> *mut XLA_FFI_Error {
     let _callback_guard = EffectCallbackGuard::enter();
+
     // SAFETY: XLA owns the call frame for this invocation. All access is localized in `FfiCallFrame` and the checked
     // scalar buffer readers below.
     unsafe {
@@ -1050,21 +1174,26 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
             buffers.push(buffer);
         }
     }
+
     if buffers.is_empty() {
         return Err(FfiError::invalid_argument(format!(
             "expected the `{ASSERT_CUSTOM_CALL_TARGET}` custom call to receive a predicate",
         )));
     }
+
     match Assertion::from_call_frame(call_frame)? {
         Assertion::Generic { message, labels } => {
             if buffers.len() - 1 != labels.len() {
                 return Err(FfiError::invalid_argument("assertion diagnostic label count does not match its inputs"));
             }
+
             if scalar_predicate(&buffers[0], memory)? {
                 return Ok(());
             }
+
             let observations =
                 labels.into_iter().map(str::to_owned).zip(scalar_observations(&buffers[1..], memory)?).collect();
+
             Err(FfiError::invalid_argument(
                 AssertionError::Failed { message: message.to_owned(), observations }.to_string(),
             ))
@@ -1076,12 +1205,15 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
             if buffers.len() != 2 {
                 return Err(FfiError::invalid_argument("dimension conversion assertion requires one observed extent"));
             }
+
             if scalar_predicate(&buffers[0], memory)? {
                 return Ok(());
             }
+
             // An unsigned 64-bit scalar arrives as its `u64` value, which can exceed the `i64` range.
             let indices = scalar_indices(&[&buffers[1]], memory)?;
             let [value] = indices[..] else { unreachable!() };
+
             Err(FfiError::invalid_argument(format!(
                 "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `{dimension}` = {value} is outside \
                  its declared bounds {bounds}",
@@ -1092,6 +1224,7 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
             if input_rank > extents.len() {
                 return Err(FfiError::invalid_argument("reshape assertion input rank exceeds the number of extents"));
             }
+
             let (input, output) = extents.split_at(input_rank);
             validate_reshape(input, output).map_err(FfiError::invalid_argument)
         }
@@ -1099,6 +1232,7 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
             if buffers.len() != 3 {
                 return Err(FfiError::invalid_argument("padding assertion requires input and output extents"));
             }
+
             let extents = scalar_extents(&buffers[1..], memory)?;
             validate_pad(axis, extents[0], extents[1], low, high, interior).map_err(FfiError::invalid_argument)
         }
@@ -1111,6 +1245,7 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
                      at least one input extent",
                 )));
             }
+
             let extents = scalar_extents(&buffers[1..], memory)?;
             validate_concatenate(axis, extents[0], &extents[1..]).map_err(FfiError::invalid_argument)
         }
@@ -1121,6 +1256,7 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
                      extent, start, and size",
                 )));
             }
+
             // An unsigned array start arrives as its `u64` value, which can exceed the `i64` extents.
             if buffers[1].element_type() != FfiBufferType::I64 || buffers[3].element_type() != FfiBufferType::I64 {
                 return Err(FfiError::invalid_argument(format!(
@@ -1128,8 +1264,10 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
                      `i64` buffers",
                 )));
             }
+
             let indices = scalar_indices(&[&buffers[1], &buffers[2], &buffers[3]], memory)?;
             let [input_size, start, size] = indices[..] else { unreachable!() };
+
             validate_dynamic_slice_with_dimensions(axis, stride, input_size, start, size)
                 .map_err(FfiError::invalid_argument)
         }
@@ -1139,9 +1277,11 @@ fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionB
                     "expected the `{ASSERT_CUSTOM_CALL_TARGET}` arithmetic assertion to receive two extents",
                 )));
             }
+
             let extents = scalar_extents(&buffers[1..], memory)?;
             let [left_extent, right_extent] = extents[..] else { unreachable!() };
-            validate_arithmetic(operation, left, left_extent, right, right_extent).map_err(FfiError::invalid_argument)
+
+            operation.validate(left, left_extent, right, right_extent).map_err(FfiError::invalid_argument)
         }
     }
 }
@@ -1159,10 +1299,12 @@ fn handle_assertion_elements(
     if count.checked_add(rank).and_then(|count| count.checked_add(1)) != Some(buffers.len()) {
         return Err(FfiError::invalid_argument("assertion element metadata does not match its inputs"));
     }
+
     let predicate = &buffers[0];
     if predicate.element_type() != FfiBufferType::Predicate || predicate.rank() != rank {
         return Err(FfiError::invalid_argument("assertion predicate has an invalid type or rank"));
     }
+
     // SAFETY: Reading the data pointers of buffers in the current call frame does not dereference them, and
     // `buffer_bytes` reads them only with the validated sizes recorded next to them.
     let mut sources = vec![(unsafe { predicate.data() }, buffer_element_count(predicate)?)];
@@ -1170,9 +1312,11 @@ fn handle_assertion_elements(
         if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
             return Err(FfiError::invalid_argument("assertion logical extents must be rank-0 `i64` buffers"));
         }
+
         // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
         sources.push((unsafe { buffer.data() }, size_of::<i64>()));
     }
+
     let bytes = buffer_bytes(&sources, memory)?;
     let extents = bytes[1..]
         .iter()
@@ -1184,11 +1328,13 @@ fn handle_assertion_elements(
                 .map_err(|_| FfiError::invalid_argument("negative assertion logical extent"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     let exceeds =
         |logical: &usize, physical: &i64| usize::try_from(*physical).map_or(true, |physical| *logical > physical);
     if extents.iter().zip(predicate.dimensions()).any(|(logical, physical)| exceeds(logical, physical)) {
         return Err(FfiError::invalid_argument("assertion logical extent exceeds its physical buffer"));
     }
+
     let observations = &buffers[1..1 + count];
     let observation_sources = observations
         .iter()
@@ -1201,17 +1347,21 @@ fn handle_assertion_elements(
                     "assertion observation shape does not contain its logical elements",
                 ));
             }
+
             let size = buffer_element_count(buffer)?
                 .checked_mul(observation_byte_count(buffer.element_type())?)
                 .ok_or_else(|| FfiError::invalid_argument("assertion observation byte count overflows"))?;
+
             // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
             Ok((unsafe { buffer.data() }, size))
         })
         .collect::<Result<Vec<_>, FfiError>>()?;
+
     let element_count = extents
         .iter()
         .try_fold(1usize, |count, extent| count.checked_mul(*extent))
         .ok_or_else(|| FfiError::invalid_argument("assertion logical element count overflows"))?;
+
     let mut failed = Vec::new();
     let mut failure_count = 0;
     let mut index = vec![0; rank];
@@ -1221,6 +1371,7 @@ fn handle_assertion_elements(
             index[axis] = remaining % extents[axis];
             remaining /= extents[axis];
         }
+
         if bytes[0][element_offset(&index, predicate.dimensions())?] == 0 {
             failure_count += 1;
             if failed.len() < limit {
@@ -1228,9 +1379,11 @@ fn handle_assertion_elements(
             }
         }
     }
+
     if failure_count == 0 {
         return Ok(());
     }
+
     let bytes = buffer_bytes(&observation_sources, memory)?;
     let failures = failed
         .into_iter()
@@ -1249,9 +1402,11 @@ fn handle_assertion_elements(
                     ))
                 })
                 .collect::<Result<Vec<_>, FfiError>>()?;
+
             Ok(AssertionFailure { index, observations })
         })
         .collect::<Result<Vec<_>, FfiError>>()?;
+
     let omitted = failure_count - failures.len();
     Err(FfiError::invalid_argument(
         AssertionError::FailedElements { message: message.to_owned(), failures, omitted }.to_string(),
@@ -1268,7 +1423,7 @@ fn buffer_element_count(buffer: &FfiBuffer<'_>) -> Result<usize, FfiError> {
     })
 }
 
-/// Reads validated buffers together, using a single stream synchronization for CUDA memory.
+/// Reads validated buffers together, using a single stream synchronization for device memory.
 fn buffer_bytes(
     sources: &[(*mut std::ffi::c_void, usize)],
     memory: AssertionBufferMemory,
@@ -1278,11 +1433,13 @@ fn buffer_bytes(
             "encountered a null scalar buffer in `{ASSERT_CUSTOM_CALL_TARGET}`",
         )));
     }
+
     if sources.iter().any(|(_, size)| *size > isize::MAX as usize) {
         return Err(FfiError::invalid_argument(format!(
             "`{ASSERT_CUSTOM_CALL_TARGET}` buffer exceeds the maximum slice length",
         )));
     }
+
     match memory {
         AssertionBufferMemory::Host => Ok(sources
             .iter()
@@ -1295,10 +1452,10 @@ fn buffer_bytes(
                 }
             })
             .collect::<Vec<_>>()),
-        AssertionBufferMemory::Cuda(stream) => {
+        AssertionBufferMemory::Device(driver, stream) => {
             // SAFETY: Callers validate the device buffer sizes, XLA keeps the device allocation of every operand and
             // the stream of this invocation alive while the handler runs, and an empty buffer is never read.
-            unsafe { DeviceDriver::Cuda.copy_to_host(stream, sources) }
+            unsafe { driver.copy_to_host(stream, sources) }
         }
     }
 }
@@ -1327,12 +1484,14 @@ fn element_offset(index: &[usize], dimensions: &[i64]) -> Result<usize, FfiError
     if index.len() != dimensions.len() {
         return Err(FfiError::invalid_argument("assertion element index rank does not match its buffer"));
     }
+
     index.iter().zip(dimensions).try_fold(0usize, |offset, (index, extent)| {
         let extent =
             usize::try_from(*extent).map_err(|_| FfiError::invalid_argument("negative assertion buffer extent"))?;
         if *index >= extent {
             return Err(FfiError::invalid_argument("assertion element index exceeds its physical buffer"));
         }
+
         offset
             .checked_mul(extent)
             .and_then(|offset| offset.checked_add(*index))
@@ -1349,12 +1508,14 @@ fn format_observation(r#type: FfiBufferType, bytes: &[u8]) -> Result<String, Ffi
             bytes.len(),
         )));
     }
+
     // Every supported observation fits in eight bytes, whose prefix holds its native-endian representation.
     let mut value = [0u8; 8];
     value[..width].copy_from_slice(bytes);
     let byte = value[0];
     let two_bytes = [value[0], value[1]];
     let four_bytes = [value[0], value[1], value[2], value[3]];
+
     Ok(match r#type {
         FfiBufferType::Predicate => (byte != 0).to_string(),
         FfiBufferType::I1 => ((byte as i8) << 7 >> 7).to_string(),
@@ -1379,21 +1540,15 @@ fn format_observation(r#type: FfiBufferType, bytes: &[u8]) -> Result<String, Ffi
     })
 }
 
-/// Reads one rank-0 predicate buffer.
+/// Reads one rank-0 predicate buffer. The predicate of every assertion is read, so a host predicate is read in place
+/// instead of being copied by [`buffer_bytes`].
 fn scalar_predicate(buffer: &FfiBuffer<'_>, memory: AssertionBufferMemory) -> Result<bool, FfiError> {
     if buffer.element_type() != FfiBufferType::Predicate || buffer.rank() != 0 {
         return Err(FfiError::invalid_argument(format!(
             "expected the `{ASSERT_CUSTOM_CALL_TARGET}` predicate to be a rank-0 predicate buffer",
         )));
     }
-    Ok(scalar_bytes::<1>(buffer, memory)?[0] != 0)
-}
 
-/// Reads `BYTE_COUNT` bytes from a validated scalar assertion buffer.
-fn scalar_bytes<const BYTE_COUNT: usize>(
-    buffer: &FfiBuffer<'_>,
-    memory: AssertionBufferMemory,
-) -> Result<[u8; BYTE_COUNT], FfiError> {
     // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
     let source = unsafe { buffer.data() };
     if source.is_null() {
@@ -1401,20 +1556,16 @@ fn scalar_bytes<const BYTE_COUNT: usize>(
             "encountered a null scalar buffer in `{ASSERT_CUSTOM_CALL_TARGET}`",
         )));
     }
+
     match memory {
-        AssertionBufferMemory::Host => {
-            let mut bytes = [0; BYTE_COUNT];
-            // SAFETY: Scalar readers validate the type and rank before requesting this element's bytes.
-            unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), bytes.as_mut_ptr(), BYTE_COUNT) };
-            Ok(bytes)
-        }
-        AssertionBufferMemory::Cuda(_) => buffer_bytes(&[(source, BYTE_COUNT)], memory)?
-            .into_iter()
-            .next()
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or_else(|| {
-                FfiError::internal(format!("read a scalar of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-            }),
+        // SAFETY: A rank-0 predicate buffer holds one byte, which XLA keeps readable while the handler runs.
+        AssertionBufferMemory::Host => Ok(unsafe { source.cast::<u8>().read() } != 0),
+        AssertionBufferMemory::Device(..) => match buffer_bytes(&[(source, 1)], memory)?.as_slice() {
+            [bytes] if bytes.len() == 1 => Ok(bytes[0] != 0),
+            _ => {
+                Err(FfiError::internal(format!("read a predicate of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`")))
+            }
+        },
     }
 }
 
@@ -1426,10 +1577,12 @@ fn scalar_observations(buffers: &[FfiBuffer<'_>], memory: AssertionBufferMemory)
             if buffer.rank() != 0 {
                 return Err(FfiError::invalid_argument("assertion observations must be rank-0 buffers"));
             }
+
             // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
             Ok((unsafe { buffer.data() }, observation_byte_count(buffer.element_type())?))
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     buffers
         .iter()
         .zip(buffer_bytes(&sources, memory)?)
@@ -1447,10 +1600,12 @@ fn scalar_extents(buffers: &[FfiBuffer<'_>], memory: AssertionBufferMemory) -> R
                     "expected the `{ASSERT_CUSTOM_CALL_TARGET}` observed extent to be a rank-0 `i64` buffer",
                 )));
             }
+
             // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
             Ok((unsafe { buffer.data() }, size_of::<i64>()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     buffer_bytes(&sources, memory)?
         .into_iter()
         .map(|bytes| {
@@ -1461,21 +1616,55 @@ fn scalar_extents(buffers: &[FfiBuffer<'_>], memory: AssertionBufferMemory) -> R
         .collect()
 }
 
+/// Reads rank-0 `i64` and `u64` index buffers together and returns their exact values, including unsigned values
+/// beyond the `i64` range, using a single stream synchronization for device memory.
+fn scalar_indices(buffers: &[&FfiBuffer<'_>], memory: AssertionBufferMemory) -> Result<Vec<i128>, FfiError> {
+    let sources = buffers
+        .iter()
+        .map(|buffer| match (buffer.element_type(), buffer.rank()) {
+            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+            (FfiBufferType::I64 | FfiBufferType::U64, 0) => Ok((unsafe { buffer.data() }, size_of::<i64>())),
+            (r#type, rank) => Err(FfiError::invalid_argument(format!(
+                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` index to be a rank-0 `i64` or `u64` buffer, but got a \
+                 rank-{rank} `{type}` buffer",
+            ))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    buffers
+        .iter()
+        .zip(buffer_bytes(&sources, memory)?)
+        .map(|(buffer, bytes)| {
+            let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| {
+                FfiError::internal(format!("read an index of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
+            })?;
+
+            Ok(match buffer.element_type() {
+                FfiBufferType::U64 => i128::from(u64::from_ne_bytes(bytes)),
+                _ => i128::from(i64::from_ne_bytes(bytes)),
+            })
+        })
+        .collect()
+}
+
 /// Validates equal logical element counts before a native reshape consumes its inputs.
 fn validate_reshape(input: &[i64], output: &[i64]) -> Result<(), String> {
     let product = |extents: &[i64]| {
         if extents.iter().any(|extent| *extent < 0) {
             return Err(format!("`{RESHAPE_OPERATION_NAME}` dimensions must be nonnegative"));
         }
+
         // A zero-sized axis makes the product zero even if other factors would overflow independently.
         if extents.contains(&0) {
             return Ok(0i64);
         }
+
         extents
             .iter()
             .try_fold(1i64, |product, extent| product.checked_mul(*extent))
             .ok_or_else(|| format!("`{RESHAPE_OPERATION_NAME}` element count overflows the portable dimension range"))
     };
+
     let input_count = product(input)?;
     let output_count = product(output)?;
     if input_count == output_count {
@@ -1490,26 +1679,33 @@ fn validate_reshape(input: &[i64], output: &[i64]) -> Result<(), String> {
 /// execution.
 fn validate_pad(axis: usize, input: i64, output: i64, low: i64, high: i64, interior: usize) -> Result<(), String> {
     if input < 0 || output < 0 {
-        return Err(format!("`pad` dimensions must be nonnegative on axis {axis}"));
+        return Err(format!("`{PAD_OPERATION_NAME}` dimensions must be nonnegative on axis {axis}"));
     }
+
     let expected = i128::from(input.saturating_sub(1).max(0))
         .checked_mul(interior as i128)
         .and_then(|value| value.checked_add(i128::from(input)))
         .and_then(|value| value.checked_add(i128::from(low)))
         .and_then(|value| value.checked_add(i128::from(high)))
-        .ok_or_else(|| format!("`pad` result extent arithmetic overflows on axis {axis}"))?;
+        .ok_or_else(|| format!("`{PAD_OPERATION_NAME}` result extent arithmetic overflows on axis {axis}"))?;
+
     if expected < 0 {
         return Err(format!("`{PAD_OPERATION_NAME}` output size is negative ({expected}) on axis {axis}"));
     }
+
     if expected > i128::from(i32::MAX) {
-        return Err(format!("`pad` result extent {expected} is outside the native dimension range on axis {axis}"));
+        return Err(format!(
+            "`{PAD_OPERATION_NAME}` result extent {expected} is outside the native dimension range on axis {axis}",
+        ));
     }
+
     if expected != i128::from(output) {
         return Err(format!(
             "`{PAD_OPERATION_NAME}` output axis {axis} has extent {expected}, but its explicit extent input is \
              {output}",
         ));
     }
+
     Ok(())
 }
 
@@ -1518,6 +1714,7 @@ fn validate_concatenate(axis: usize, actual: i64, input_extents: &[i64]) -> Resu
     let expected = input_extents.iter().try_fold(0i64, |sum, extent| sum.checked_add(*extent)).ok_or_else(|| {
         format!("`{CONCATENATE_OPERATION_NAME}` input axis {axis} extent sum overflows the portable dimension range")
     })?;
+
     if expected == actual {
         Ok(())
     } else {
@@ -1526,35 +1723,6 @@ fn validate_concatenate(axis: usize, actual: i64, input_extents: &[i64]) -> Resu
              {expected} but got {actual}",
         ))
     }
-}
-
-/// Reads rank-0 `i64` and `u64` index buffers together and returns their exact values, including unsigned values
-/// beyond the `i64` range, using a single stream synchronization for CUDA memory.
-fn scalar_indices(buffers: &[&FfiBuffer<'_>], memory: AssertionBufferMemory) -> Result<Vec<i128>, FfiError> {
-    let sources = buffers
-        .iter()
-        .map(|buffer| match (buffer.element_type(), buffer.rank()) {
-            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-            (FfiBufferType::I64 | FfiBufferType::U64, 0) => Ok((unsafe { buffer.data() }, size_of::<i64>())),
-            (r#type, rank) => Err(FfiError::invalid_argument(format!(
-                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` index to be a rank-0 `i64` or `u64` buffer, but got a \
-                 rank-{rank} `{type}` buffer",
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    buffers
-        .iter()
-        .zip(buffer_bytes(&sources, memory)?)
-        .map(|(buffer, bytes)| {
-            let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| {
-                FfiError::internal(format!("read an index of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-            })?;
-            Ok(match buffer.element_type() {
-                FfiBufferType::U64 => i128::from(u64::from_ne_bytes(bytes)),
-                _ => i128::from(i64::from_ne_bytes(bytes)),
-            })
-        })
-        .collect()
 }
 
 /// Validates one runtime dynamic shape slice axis with exactly the checked span, start, and limit calculation of
@@ -1569,6 +1737,7 @@ fn validate_dynamic_slice_with_dimensions(
 ) -> Result<(), String> {
     let size = usize::try_from(size)
         .map_err(|_| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is negative on axis {axis}"))?;
+
     let span = if size == 0 {
         0
     } else {
@@ -1577,81 +1746,25 @@ fn validate_dynamic_slice_with_dimensions(
             .and_then(|span| span.checked_add(1))
             .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` span overflows `usize` on axis {axis}"))?
     };
+
     // Dimension starts are never negative, but array starts can be.
     let start = usize::try_from(start).map_err(|_| {
         format!(
             "`{DYNAMIC_SLICE_OPERATION_NAME}` start {start} is out of bounds for input axis {axis} extent {input_size}",
         )
     })?;
+
     let limit = start
         .checked_add(span)
         .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit overflows `usize` on axis {axis}"))?;
+
     if usize::try_from(input_size).map_or(true, |input_size| limit > input_size) {
         return Err(format!(
             "`{DYNAMIC_SLICE_OPERATION_NAME}` limit {limit} exceeds input axis {axis} extent {input_size}",
         ));
     }
-    Ok(())
-}
 
-/// Evaluates one checked dimension arithmetic predicate and returns the same diagnostic as eager execution on failure.
-fn validate_arithmetic(
-    operation: DimensionArithmetic,
-    left_name: &str,
-    left: i64,
-    right_name: &str,
-    right: i64,
-) -> Result<(), String> {
-    // This deliberately duplicates `ryft-core`'s private `checked_power` rather than widening that helper's
-    // visibility, because the eager helper computes over `usize` extents while this one validates the signed 64-bit
-    // values that cross the FFI boundary. The wording parity between the two paths is pinned by
-    // `test_validate_arithmetic_matches_eager_checked_diagnostics` below.
-    let checked_power = |mut base: i64, mut exponent: i64| {
-        if base < 0 || exponent < 0 {
-            return None;
-        }
-        let mut result = 1i64;
-        while exponent != 0 {
-            if exponent & 1 != 0 {
-                result = result.checked_mul(base)?;
-            }
-            exponent >>= 1;
-            if exponent != 0 {
-                base = base.checked_mul(base)?;
-            }
-        }
-        Some(result)
-    };
-    let valid = match operation {
-        DimensionArithmetic::Add => left.checked_add(right).is_some(),
-        DimensionArithmetic::Sub => left >= right,
-        DimensionArithmetic::Mul => left.checked_mul(right).is_some(),
-        DimensionArithmetic::Div | DimensionArithmetic::Rem => right > 0,
-        DimensionArithmetic::Pow => checked_power(left, right).is_some(),
-    };
-    if valid {
-        return Ok(());
-    }
-    // Static types label operands by their literal extents. Report operand roles instead, retaining meaningful
-    // symbolic names as additional context without making the observed values look like numeric self-assignments.
-    let observation = |role: &str, name: &str, value: i64| {
-        if name == role || name.parse::<i64>().is_ok() {
-            format!("{role}={value}")
-        } else {
-            format!("{role} (`{name}`)={value}")
-        }
-    };
-    let observations = format!("{}, {}", observation("left", left_name, left), observation("right", right_name, right));
-    let name = operation.name();
-    Err(match operation {
-        DimensionArithmetic::Add | DimensionArithmetic::Mul | DimensionArithmetic::Pow => {
-            format!("dimension arithmetic overflow in `dimension_{name}`; got {observations}")
-        }
-        DimensionArithmetic::Sub => format!("`dimension_sub` requires left >= right; got {observations}"),
-        DimensionArithmetic::Div | DimensionArithmetic::Rem => {
-            format!("`dimension_{name}` requires right > 0; got {observations}")
-        }
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1747,660 +1860,6 @@ mod tests {
         let module = mlir_context.module(location)?;
         module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
         Ok(module.to_string())
-    }
-
-    #[test]
-    fn test_assertion_lower() -> Result<(), Error> {
-        let mlir_context = MlirContext::new();
-        for (assertion, expected) in [
-            (
-                Assertion::Generic { message: "m", labels: vec!["a", "b"] },
-                r#"{kind = "generic", label_0 = "a", label_1 = "b", label_count = 2 : i64, message = "m"}"#,
-            ),
-            (
-                Assertion::Elements {
-                    message: "m",
-                    labels: Vec::new(),
-                    failure_limit: NonZeroUsize::MIN,
-                    predicate_rank: 2,
-                },
-                "{failure_limit = 1 : i64, kind = \"elements\", label_count = 0 : i64, message = \"m\", \
-                 predicate_rank = 2 : i64}",
-            ),
-            (
-                Assertion::Bounds { dimension: "n", bounds: "[1, 9)" },
-                r#"{bounds = "[1, 9)", dimension = "n", kind = "bounds"}"#,
-            ),
-            (Assertion::Reshape { input_rank: 2 }, r#"{input_rank = 2 : i64, kind = "reshape"}"#),
-            (
-                Assertion::Pad { axis: 1, low: -2, high: 3, interior: 4 },
-                r#"{axis = 1 : i64, high = 3 : i64, interior = 4 : i64, kind = "pad", low = -2 : i64}"#,
-            ),
-            (Assertion::Concatenate { axis: 1 }, r#"{axis = 1 : i64, kind = "concatenate"}"#),
-            (
-                Assertion::DynamicSlice { axis: 1, stride: 2 },
-                r#"{axis = 1 : i64, kind = "dynamic_shape_slice", stride = 2 : i64}"#,
-            ),
-            (
-                Assertion::Arithmetic { operation: DimensionArithmetic::Pow, left: "n", right: "m" },
-                r#"{kind = "pow", left = "n", right = "m"}"#,
-            ),
-        ] {
-            assert_eq!(assertion.lower(&mlir_context)?.to_string(), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_assertion_from_call_frame() -> Result<(), Error> {
-        // Every call frame below carries a false predicate and no observation, so a configuration that is read
-        // successfully fails in the handler with a diagnostic of its own kind.
-        let module = |backend_config: &str| {
-            indoc! {r#"
-                module {
-                  func.func @main() {
-                    %predicate = stablehlo.constant dense<false> : tensor<i1>
-                    %token = stablehlo.create_token : !stablehlo.token
-                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %token)
-                      {api_version = 4 : i32, backend_config = __CONFIG__, has_side_effect = true}
-                      : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
-                    return
-                  }
-                }
-            "#}
-            .replace("__CONFIG__", backend_config)
-        };
-        let failure = |backend_config: &str| match execute_assertion_module(&module(backend_config)) {
-            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => message,
-            result => panic!("unexpected result for `{backend_config}`: {result:?}"),
-        };
-
-        // Every variant that `Assertion::lower` writes is read back, including an empty and a non-ASCII string.
-        let mlir_context = MlirContext::new();
-        for (assertion, expected) in [
-            (Assertion::Generic { message: "λ ≥ 0", labels: Vec::new() }, "assertion failed: λ ≥ 0"),
-            (Assertion::Generic { message: "", labels: Vec::new() }, "assertion failed: "),
-            (
-                Assertion::Elements {
-                    message: "m",
-                    labels: Vec::new(),
-                    failure_limit: NonZeroUsize::MIN,
-                    predicate_rank: 1,
-                },
-                "assertion element metadata does not match its inputs",
-            ),
-            (
-                Assertion::Bounds { dimension: "n", bounds: "[0, 5)" },
-                "dimension conversion assertion requires one observed extent",
-            ),
-            (Assertion::Reshape { input_rank: 1 }, "reshape assertion input rank exceeds the number of extents"),
-            (
-                Assertion::Pad { axis: 0, low: -1, high: 2, interior: 3 },
-                "padding assertion requires input and output extents",
-            ),
-            (
-                Assertion::Concatenate { axis: 0 },
-                "expected the `ryft.assert` concatenate assertion to receive a result extent and at least one input \
-                 extent",
-            ),
-            (
-                Assertion::DynamicSlice { axis: 0, stride: 1 },
-                "expected the `ryft.assert` dynamic-shape-slice assertion to receive the input extent, start, and size",
-            ),
-            (
-                Assertion::Arithmetic { operation: DimensionArithmetic::Rem, left: "n", right: "m" },
-                "expected the `ryft.assert` arithmetic assertion to receive two extents",
-            ),
-        ] {
-            assert_eq!(failure(&assertion.lower(&mlir_context)?.to_string()), expected);
-        }
-
-        // Attributes that the assertion does not use are ignored.
-        assert_eq!(
-            failure(r#"{kind = "generic", label_count = 0, message = "m", other = 1 : i32}"#),
-            "assertion failed: m",
-        );
-
-        for (backend_config, expected) in [
-            (r#"{message = "m"}"#, "missing required `kind` attribute in the `ryft.assert` custom call"),
-            (r#"{kind = 1 : i32}"#, "expected the `kind` attribute of `ryft.assert` to be a string"),
-            (r#"{kind = "other"}"#, "unsupported `kind` value `other` for `ryft.assert`"),
-            (
-                r#"{kind = "generic", label_count = 1, message = "m"}"#,
-                "missing required `label_0` attribute in the `ryft.assert` custom call",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = "1"}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = 1 : i32}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = -1}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be nonnegative",
-            ),
-            (
-                r#"{kind = "elements", failure_limit = 0, label_count = 0, message = "m", predicate_rank = 1}"#,
-                "invalid assertion failure limit",
-            ),
-        ] {
-            assert_eq!(failure(backend_config), expected, "{backend_config}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_dimension_arithmetic_from_name() {
-        for operation in [
-            DimensionArithmetic::Add,
-            DimensionArithmetic::Sub,
-            DimensionArithmetic::Mul,
-            DimensionArithmetic::Div,
-            DimensionArithmetic::Rem,
-            DimensionArithmetic::Pow,
-        ] {
-            assert_eq!(DimensionArithmetic::from_name(operation.name()), Some(operation));
-        }
-        assert_eq!(DimensionArithmetic::Pow.name(), "pow");
-        assert_eq!(DimensionArithmetic::from_name("generic"), None);
-    }
-
-    #[test]
-    fn test_lower_assertion_custom_call() -> Result<(), Error> {
-        // The first assertion starts the ordered assertion chain and the second one continues it, while the ordered
-        // I/O chain stays untouched. Only ranked operands make the call pin row-major layouts.
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [
-            ArrayType::scalar(DataType::Boolean).lower(&mlir_context, location)?,
-            ArrayType::new_static(DataType::F32, [2, 3]).lower(&mlir_context, location)?,
-        ];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let predicate = block.argument(0)?.as_ref();
-        let observation = block.argument(1)?.as_ref();
-        let assertion = Assertion::Reshape { input_rank: 0 };
-        let mut effect_tokens = EffectTokens::default();
-        lower_assertion_custom_call(
-            predicate,
-            &[],
-            &assertion,
-            &mut effect_tokens,
-            &mut block,
-            &mlir_context,
-            location,
-        )?;
-        lower_assertion_custom_call(
-            predicate,
-            &[observation],
-            &assertion,
-            &mut effect_tokens,
-            &mut block,
-            &mlir_context,
-            location,
-        )?;
-        assert!(effect_tokens.get(EffectClass::OrderedIo).is_none());
-        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
-        assert!(effect_tokens.ordered_assertion() == last.map(|token| token.as_ref()));
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<2x3xf32>) {
-                    %0 = stablehlo.after_all  : !stablehlo.token
-                    %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
-                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true} : (tensor<i1>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%arg0, %arg1, %1) {api_version = 4 : i32, backend_config = \
-                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true, operand_layouts = [dense<> \
-                        : tensor<0xindex>, dense<[1, 0]> : tensor<2xindex>, dense<> : tensor<0xindex>], result_layouts \
-                        = [dense<> : tensor<0xindex>]} : (tensor<i1>, tensor<2x3xf32>, !stablehlo.token) -> \
-                        !stablehlo.token
-                    return
-                  }
-                }
-            "},
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_output_extent_validation() -> Result<(), Error> {
-        // Type inference refined both occurrences of `n` to 3. The symbolic extent input is checked once even though it
-        // sizes two axes, and the conjunction of the emitted predicates is the returned validation.
-        let bounds = DimensionBounds::positive(Some(8))?;
-        let n = DimensionType::new("n", bounds);
-        let declared_types = vec![ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()])); 2];
-        let output_types = vec![ArrayType::new_static(DataType::F32, [3]); 2];
-        let symbolic = Type::from(DimensionType::new("m", bounds));
-        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let input = block.argument(0)?.as_ref();
-        let mut effect_tokens = EffectTokens::default();
-        let validation = lower_output_extent_validation(
-            &declared_types,
-            &[input, input],
-            &[symbolic.clone(), symbolic.clone()],
-            &output_types,
-            &mut effect_tokens,
-            &mut block,
-            &mlir_context,
-            location,
-        )?;
-        assert!(validation.is_some());
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i64>) {
-                    %c = stablehlo.constant dense<3> : tensor<i64>
-                    %0 = stablehlo.compare EQ, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"n\", label_count = 1 : i64, message = \"input dimension `n` \
-                        expected 3\"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> \
-                        !stablehlo.token
-                    return
-                  }
-                }
-            "},
-        );
-
-        // An exact extent input already proves the refined extent, so nothing is emitted for it.
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let input = block.argument(0)?.as_ref();
-        let validation = lower_output_extent_validation(
-            &declared_types[..1],
-            &[input],
-            &[exact],
-            &output_types[..1],
-            &mut EffectTokens::default(),
-            &mut block,
-            &mlir_context,
-            location,
-        )?;
-        assert!(validation.is_none());
-        assert!(block.operations()?.next().is_none());
-
-        // Every extent input needs a value.
-        assert_eq!(
-            lower_output_extent_validation(
-                &declared_types,
-                &[input],
-                &[symbolic.clone(), symbolic],
-                &output_types,
-                &mut EffectTokens::default(),
-                &mut block,
-                &mlir_context,
-                location,
-            )
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-            Err("invalid number of inputs; expected 2 but got 1".to_string()),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_validates_output_extents() -> Result<(), Error> {
-        let bounds = DimensionBounds::positive(Some(8))?;
-        let declared_types = vec![ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![DimensionType::new("n", bounds).simplified_dimension()]),
-        )];
-        let symbolic = Type::from(DimensionType::new("m", bounds));
-        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
-        let refined = vec![Type::from(ArrayType::new_static(DataType::F32, [3]))];
-        let unrefined = vec![Type::from(declared_types[0].clone())];
-
-        // A symbolic extent input of an axis that type inference refined to a static extent needs a runtime check, also
-        // when other instruction inputs precede the extent inputs.
-        assert!(validates_output_extents(&declared_types, std::slice::from_ref(&symbolic), &refined)?);
-        assert!(validates_output_extents(&declared_types, &[refined[0].clone(), symbolic.clone()], &refined)?);
-
-        // An exact extent input already proves the refined extent, and axes that remain dynamic need no check.
-        assert!(!validates_output_extents(&declared_types, &[exact], &refined)?);
-        assert!(!validates_output_extents(&declared_types, &[symbolic], &unrefined)?);
-
-        // An instruction without extent inputs does not size its dynamic axes with them.
-        assert!(!validates_output_extents(&declared_types, &[], &refined)?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_guard() -> Result<(), Error> {
-        // `[dimension<n>, f64[n]]` entered with a symbolic `dimension<m>` and an exact `f64[2]` needs one runtime
-        // check.
-        let n = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
-        let m = DimensionType::new("m", DimensionBounds::positive(Some(8))?);
-        let declared: Vec<Type> =
-            vec![n.clone().into(), ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into()];
-        let array_type = ArrayType::new_static(DataType::F64, [2]);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let dimension = builder.add_input(m.into());
-        let array = builder.add_input(array_type.clone().into());
-        builder.add_instruction(GuardOperation::new("region", declared), Vec::new(), vec![dimension, array], None)?;
-        let printed =
-            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![array], None)?[0];
-        let program =
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 2], vec![Placeholder])?;
-        let module = program.to_rendered_mlir(
-            "main",
-            &ProgramLoweringOptions::new()
-                .with_input_types(&[ArrayType::scalar(DataType::I64), array_type.clone()])
-                .with_output_types(&[array_type]),
-        )?;
-        // The print's token is the guard assertion's output token, so the print cannot run before the check.
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<2xf64>) -> tensor<2xf64> {
-                    %c = stablehlo.constant dense<2> : tensor<i64>
-                    %0 = stablehlo.compare EQ, %c, %arg0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %c, %1) {api_version = 4 : i32, backend_config \
-                        = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
-                        message = \"input dimension `n` must have one extent at the entry of `region`\"}, \
-                        has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> \
-                        !stablehlo.token
-                    %3:3 = stablehlo.optimization_barrier %arg0, %arg1, %2 : tensor<i64>, tensor<2xf64>, \
-                        !stablehlo.token
-                    %4 = stablehlo.custom_call @ryft.print(%arg1, %2) {api_version = 4 : i32, backend_config = {label \
-                        = \"value\"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, dense<> : \
-                        tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<2xf64>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    return %arg1 : tensor<2xf64>
-                  }
-                }
-            "},
-        );
-
-        let client = execution_client();
-        ensure_print_handler_registered(client)?;
-        let values = MixedValue::Array(vec![1.0, 2.0], vec![2]);
-        assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], None)?,
-            vec![values.clone()],
-        );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[], None)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=5, actual=2",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_guard_orders_later_io_after_preceding_assertions() -> Result<(), Error> {
-        // A guard whose declarations are proven emits no check of its own, but it still joins the assertions that
-        // precede it into the ordered I/O chain, so a later print of a value that does not consume the guard's output
-        // cannot run before those assertions.
-        let scalar_type = ArrayType::scalar(DataType::I64);
-        let array_type = ArrayType::new_static(DataType::F64, [3]);
-        let left_variable = DimensionVariable::new("left", DimensionBounds::new(1, Some(9))?);
-        let right_variable = DimensionVariable::new("right", DimensionBounds::new(1, Some(9))?);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let left = builder.add_input(scalar_type.clone().into());
-        let right = builder.add_input(scalar_type.clone().into());
-        let value = builder.add_input(array_type.clone().into());
-        let row = builder.add_input(array_type.clone().into());
-        let left_dimension = builder.add_instruction(
-            DimensionFromScalarOperation::new(left_variable.into()),
-            Vec::new(),
-            vec![left],
-            None,
-        )?[0];
-        let right_dimension = builder.add_instruction(
-            DimensionFromScalarOperation::new(right_variable.into()),
-            Vec::new(),
-            vec![right],
-            None,
-        )?[0];
-        let predicate = builder.add_instruction(
-            CompareOperation::<Type>::new(ComparisonDirection::LessThanOrEqual),
-            Vec::new(),
-            vec![left_dimension, right_dimension],
-            None,
-        )?[0];
-        builder.add_instruction(
-            AssertOperation::<Type>::new("`left_dimension` <= `right_dimension`"),
-            Vec::new(),
-            vec![predicate],
-            None,
-        )?;
-        let guarded = builder.add_instruction(
-            GuardOperation::new("region", vec![Type::from(array_type.clone())]),
-            Vec::new(),
-            vec![value],
-            None,
-        )?[0];
-        let printed = builder.add_instruction(PrintOperation::<ArrayType>::new("row"), Vec::new(), vec![row], None)?[0];
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
-            vec![guarded, printed],
-            vec![Placeholder; 4],
-            vec![Placeholder; 2],
-        )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
-        // The guard emits no assertion of its own, but it joins the token of the preceding requirement into the ordered
-        // I/O chain, so the print consumes that token.
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>, %arg2: tensor<3xf64>, %arg3: tensor<3xf64>) \
-                      -> (tensor<3xf64>, tensor<3xf64>) {
-                    %0 = stablehlo.convert %arg0 : tensor<i64>
-                    %c = stablehlo.constant dense<1> : tensor<i64>
-                    %1 = stablehlo.compare GE, %0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %c_0 = stablehlo.constant dense<9> : tensor<i64>
-                    %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %3 = stablehlo.and %1, %2 : tensor<i1>
-                    %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"bounds\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    %6 = stablehlo.convert %arg1 : tensor<i64>
-                    %c_1 = stablehlo.constant dense<1> : tensor<i64>
-                    %7 = stablehlo.compare GE, %6, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %c_2 = stablehlo.constant dense<9> : tensor<i64>
-                    %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %9 = stablehlo.and %7, %8 : tensor<i1>
-                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"bounds\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    %11 = stablehlo.compare LE, %0, %6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %12 = stablehlo.custom_call @ryft.assert(%11, %10) {api_version = 4 : i32, backend_config = {kind \
-                        = \"generic\", label_count = 0 : i64, message = \"`left_dimension` <= `right_dimension`\"}, \
-                        has_side_effect = true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
-                    %13:2 = stablehlo.optimization_barrier %arg2, %12 : tensor<3xf64>, !stablehlo.token
-                    %14 = stablehlo.custom_call @ryft.print(%arg3, %12) {api_version = 4 : i32, backend_config = \
-                        {label = \"row\"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, \
-                        dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<3xf64>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    return %13#0, %arg3 : tensor<3xf64>, tensor<3xf64>
-                  }
-                }
-            "},
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_type_relationship_checks() -> Result<(), Error> {
-        // `[f64[3, k], f64[m, 2]]` entering `[f64[n, 2], f64[n, 2]]` needs two checks, because `k` must have the
-        // declared extent 2 and `m` must equal the exact first occurrence of `n`. The two static extents of the second
-        // axis were already checked when the instruction was typed.
-        let bounds = DimensionBounds::positive(Some(5))?;
-        let n = DimensionType::new("n", bounds);
-        let declared_type =
-            ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), Dimension::Static(2)]));
-        let first_type =
-            ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3), dynamic_dimension("k", Some(5))]));
-        let second_type =
-            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("m", Some(5)), Dimension::Static(2)]));
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [first_type.lower(&mlir_context, location)?, second_type.lower(&mlir_context, location)?];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
-        assert!(lower_type_relationship_checks(
-            "test",
-            "in `test`",
-            &[declared_type.clone().into(), declared_type.into()],
-            &values,
-            &[first_type.clone().into(), second_type.into()],
-            &mut EffectTokens::default(),
-            &mut block,
-            &mlir_context,
-            location,
-        )?);
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<3x?xf64, #stablehlo.bounds<?, 4>>, %arg1: tensor<?x2xf64, \
-                      #stablehlo.bounds<4, ?>>) {
-                    %0 = stablehlo.get_dimension_size %arg0, dim = 1 : (tensor<3x?xf64, #stablehlo.bounds<?, 4>>) -> \
-                        tensor<i32>
-                    %1 = stablehlo.convert %0 : (tensor<i32>) -> tensor<i64>
-                    %c = stablehlo.constant dense<2> : tensor<i64>
-                    %2 = stablehlo.compare EQ, %1, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %3 = stablehlo.after_all  : !stablehlo.token
-                    %4 = stablehlo.custom_call @ryft.assert(%2, %c, %1, %3) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
-                        message = \"input dimension `k` must have the declared extent in `test`\"}, has_side_effect = \
-                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    %c_0 = stablehlo.constant dense<3> : tensor<i64>
-                    %5 = stablehlo.get_dimension_size %arg1, dim = 0 : (tensor<?x2xf64, #stablehlo.bounds<4, ?>>) -> \
-                        tensor<i32>
-                    %6 = stablehlo.convert %5 : (tensor<i32>) -> tensor<i64>
-                    %7 = stablehlo.compare EQ, %6, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %8 = stablehlo.custom_call @ryft.assert(%7, %c_0, %6, %4) {api_version = 4 : i32, backend_config = \
-                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
-                        message = \"input dimension `n` must have one extent in `test`\"}, has_side_effect = true} : \
-                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    return
-                  }
-                }
-            "},
-        );
-
-        // Values that carry one actual identity prove their declared relationship and need no check.
-        let declared_type =
-            ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), dynamic_dimension("p", Some(5))]));
-        let argument_types = [first_type.lower(&mlir_context, location)?; 2];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
-        assert!(!lower_type_relationship_checks(
-            "test",
-            "in `test`",
-            &[declared_type.clone().into(), declared_type.into()],
-            &values,
-            &[first_type.clone().into(), first_type.clone().into()],
-            &mut EffectTokens::default(),
-            &mut block,
-            &mlir_context,
-            location,
-        )?);
-        assert!(block.operations()?.next().is_none());
-
-        // An actual array cannot be checked against a declared dimension.
-        assert_eq!(
-            lower_type_relationship_checks(
-                "test",
-                "in `test`",
-                &[n.into()],
-                &values[..1],
-                &[first_type.into()],
-                &mut EffectTokens::default(),
-                &mut block,
-                &mlir_context,
-                location,
-            )
-            .map_err(|error| error.to_string()),
-            Err("cannot lower `test`: `test` cannot check actual type `f64[3, k]` against declared type \
-                 `dimension<n ∈ [1, 5)>` in `test`"
-                .to_string()),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_dependency_barrier() -> Result<(), Error> {
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [
-            ArrayType::new_static(DataType::F32, [2]).lower(&mlir_context, location)?,
-            ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?,
-        ];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
-
-        // Nothing and a single value without a token have no dependencies to add.
-        assert!(lower_dependency_barrier(&[], None, &mut block, location)?.is_empty());
-        assert!(lower_dependency_barrier(&values[..1], None, &mut block, location)? == values[..1]);
-        assert!(block.operations()?.next().is_none());
-
-        // Otherwise one barrier carries the values and the token together, and only the values are returned.
-        let token = EffectTokens::default().get_or_create(EffectClass::OrderedAssertion, &mut block, location)?;
-        assert_eq!(lower_dependency_barrier(&values[..1], Some(token), &mut block, location)?.len(), 1);
-        assert_eq!(lower_dependency_barrier(&values, None, &mut block, location)?.len(), 2);
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<i64>) {
-                    %0 = stablehlo.after_all  : !stablehlo.token
-                    %1:2 = stablehlo.optimization_barrier %arg0, %0 : tensor<2xf32>, !stablehlo.token
-                    %2:2 = stablehlo.optimization_barrier %arg0, %arg1 : tensor<2xf32>, tensor<i64>
-                    return
-                  }
-                }
-            "},
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_ensure_assertion_handler_registered() -> Result<(), Error> {
-        // XLA accepts registering the same handler again.
-        let client = cpu_client(1);
-        ensure_assertion_handler_registered(client)?;
-        ensure_assertion_handler_registered(client)?;
-        Ok(())
-    }
-
-    #[test]
-    fn test_assertion_runtime_provider() -> Result<(), Error> {
-        let client = execution_client();
-        let provider = assertion_runtime_provider();
-        assert_eq!(provider.identifier(), ASSERT_CUSTOM_CALL_TARGET);
-
-        // Repeated initialization registers the same handler again, which XLA accepts.
-        let requirement = RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET);
-        provider.initialize(client, &requirement)?;
-        provider.initialize(client, &requirement)?;
-
-        let requirement = RuntimeRequirement::new(ASSERT_CUSTOM_CALL_TARGET, 2)?;
-        assert!(matches!(
-            provider.initialize(client, &requirement),
-            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
-                if identifier == ASSERT_CUSTOM_CALL_TARGET,
-        ));
-        Ok(())
     }
 
     #[test]
@@ -3800,6 +3259,717 @@ mod tests {
     }
 
     #[test]
+    fn test_assertion_lower() -> Result<(), Error> {
+        // The first assertion starts the ordered assertion chain and the second one continues it, while the ordered
+        // I/O chain stays untouched. Only ranked operands make the call pin row-major layouts.
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [
+            ArrayType::scalar(DataType::Boolean).lower(&mlir_context, location)?,
+            ArrayType::new_static(DataType::F32, [2, 3]).lower(&mlir_context, location)?,
+        ];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let predicate = block.argument(0)?.as_ref();
+        let observation = block.argument(1)?.as_ref();
+        let assertion = Assertion::Reshape { input_rank: 0 };
+        let mut effect_tokens = EffectTokens::default();
+        assertion.lower(predicate, &[], &mut effect_tokens, &mut block, location)?;
+        assertion.lower(predicate, &[observation], &mut effect_tokens, &mut block, location)?;
+        assert!(effect_tokens.get(EffectClass::OrderedIo).is_none());
+        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
+        assert!(effect_tokens.ordered_assertion() == last.map(|token| token.as_ref()));
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<2x3xf32>) {
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
+                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true} : (tensor<i1>, \
+                        !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%arg0, %arg1, %1) {api_version = 4 : i32, backend_config = \
+                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true, operand_layouts = [dense<> \
+                        : tensor<0xindex>, dense<[1, 0]> : tensor<2xindex>, dense<> : tensor<0xindex>], result_layouts \
+                        = [dense<> : tensor<0xindex>]} : (tensor<i1>, tensor<2x3xf32>, !stablehlo.token) -> \
+                        !stablehlo.token
+                    return
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_assertion_backend_config() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        for (assertion, expected) in [
+            (
+                Assertion::Generic { message: "m", labels: vec!["a", "b"] },
+                r#"{kind = "generic", label_0 = "a", label_1 = "b", label_count = 2 : i64, message = "m"}"#,
+            ),
+            (
+                Assertion::Elements {
+                    message: "m",
+                    labels: Vec::new(),
+                    failure_limit: NonZeroUsize::MIN,
+                    predicate_rank: 2,
+                },
+                "{failure_limit = 1 : i64, kind = \"elements\", label_count = 0 : i64, message = \"m\", \
+                 predicate_rank = 2 : i64}",
+            ),
+            (
+                Assertion::Bounds { dimension: "n", bounds: "[1, 9)" },
+                r#"{bounds = "[1, 9)", dimension = "n", kind = "bounds"}"#,
+            ),
+            (Assertion::Reshape { input_rank: 2 }, r#"{input_rank = 2 : i64, kind = "reshape"}"#),
+            (
+                Assertion::Pad { axis: 1, low: -2, high: 3, interior: 4 },
+                r#"{axis = 1 : i64, high = 3 : i64, interior = 4 : i64, kind = "pad", low = -2 : i64}"#,
+            ),
+            (Assertion::Concatenate { axis: 1 }, r#"{axis = 1 : i64, kind = "concatenate"}"#),
+            (
+                Assertion::DynamicSlice { axis: 1, stride: 2 },
+                r#"{axis = 1 : i64, kind = "dynamic_shape_slice", stride = 2 : i64}"#,
+            ),
+            (
+                Assertion::Arithmetic { operation: DimensionArithmetic::Pow, left: "n", right: "m" },
+                r#"{kind = "pow", left = "n", right = "m"}"#,
+            ),
+        ] {
+            assert_eq!(assertion.backend_config(&mlir_context)?.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_assertion_from_call_frame() -> Result<(), Error> {
+        // Every call frame below carries a false predicate and no observation, so a configuration that is read
+        // successfully fails in the handler with a diagnostic of its own kind.
+        let module = |backend_config: &str| {
+            indoc! {r#"
+                module {
+                  func.func @main() {
+                    %predicate = stablehlo.constant dense<false> : tensor<i1>
+                    %token = stablehlo.create_token : !stablehlo.token
+                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %token)
+                      {api_version = 4 : i32, backend_config = __CONFIG__, has_side_effect = true}
+                      : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                    return
+                  }
+                }
+            "#}
+            .replace("__CONFIG__", backend_config)
+        };
+        let failure = |backend_config: &str| match execute_assertion_module(&module(backend_config)) {
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => message,
+            result => panic!("unexpected result for `{backend_config}`: {result:?}"),
+        };
+
+        // Every variant that `Assertion::lower` writes is read back, including an empty and a non-ASCII string.
+        let mlir_context = MlirContext::new();
+        for (assertion, expected) in [
+            (Assertion::Generic { message: "λ ≥ 0", labels: Vec::new() }, "assertion failed: λ ≥ 0"),
+            (Assertion::Generic { message: "", labels: Vec::new() }, "assertion failed: "),
+            (
+                Assertion::Elements {
+                    message: "m",
+                    labels: Vec::new(),
+                    failure_limit: NonZeroUsize::MIN,
+                    predicate_rank: 1,
+                },
+                "assertion element metadata does not match its inputs",
+            ),
+            (
+                Assertion::Bounds { dimension: "n", bounds: "[0, 5)" },
+                "dimension conversion assertion requires one observed extent",
+            ),
+            (Assertion::Reshape { input_rank: 1 }, "reshape assertion input rank exceeds the number of extents"),
+            (
+                Assertion::Pad { axis: 0, low: -1, high: 2, interior: 3 },
+                "padding assertion requires input and output extents",
+            ),
+            (
+                Assertion::Concatenate { axis: 0 },
+                "expected the `ryft.assert` concatenate assertion to receive a result extent and at least one input \
+                 extent",
+            ),
+            (
+                Assertion::DynamicSlice { axis: 0, stride: 1 },
+                "expected the `ryft.assert` dynamic-shape-slice assertion to receive the input extent, start, and size",
+            ),
+            (
+                Assertion::Arithmetic { operation: DimensionArithmetic::Rem, left: "n", right: "m" },
+                "expected the `ryft.assert` arithmetic assertion to receive two extents",
+            ),
+        ] {
+            assert_eq!(failure(&assertion.backend_config(&mlir_context)?.to_string()), expected);
+        }
+
+        // Attributes that the assertion does not use are ignored.
+        assert_eq!(
+            failure(r#"{kind = "generic", label_count = 0, message = "m", other = 1 : i32}"#),
+            "assertion failed: m",
+        );
+
+        for (backend_config, expected) in [
+            (r#"{message = "m"}"#, "missing required `kind` attribute in the `ryft.assert` custom call"),
+            (r#"{kind = 1 : i32}"#, "expected the `kind` attribute of `ryft.assert` to be a string"),
+            (r#"{kind = "other"}"#, "unsupported `kind` value `other` for `ryft.assert`"),
+            (
+                r#"{kind = "generic", label_count = 1, message = "m"}"#,
+                "missing required `label_0` attribute in the `ryft.assert` custom call",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = "1"}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = 1 : i32}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = -1}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be nonnegative",
+            ),
+            (
+                r#"{kind = "elements", failure_limit = 0, label_count = 0, message = "m", predicate_rank = 1}"#,
+                "invalid assertion failure limit",
+            ),
+        ] {
+            assert_eq!(failure(backend_config), expected, "{backend_config}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dimension_arithmetic_from_name() {
+        for operation in [
+            DimensionArithmetic::Add,
+            DimensionArithmetic::Sub,
+            DimensionArithmetic::Mul,
+            DimensionArithmetic::Div,
+            DimensionArithmetic::Rem,
+            DimensionArithmetic::Pow,
+        ] {
+            assert_eq!(DimensionArithmetic::from_name(operation.name()), Some(operation));
+        }
+        assert_eq!(DimensionArithmetic::Pow.name(), "pow");
+        assert_eq!(DimensionArithmetic::from_name("generic"), None);
+    }
+
+    #[test]
+    fn test_dimension_arithmetic_validate() {
+        assert_eq!(DimensionArithmetic::Add.validate("left", 2, "right", 3), Ok(()));
+        assert_eq!(DimensionArithmetic::Sub.validate("left", 3, "right", 2), Ok(()));
+        assert_eq!(DimensionArithmetic::Mul.validate("left", 2, "right", 3), Ok(()));
+        assert_eq!(DimensionArithmetic::Pow.validate("left", 2, "right", 3), Ok(()));
+        assert_eq!(DimensionArithmetic::Div.validate("left", 7, "right", 3), Ok(()));
+        assert_eq!(DimensionArithmetic::Rem.validate("left", 7, "right", 3), Ok(()));
+
+        // The signed 64-bit range of the backend bounds the results, so these overflow even where `usize` would not.
+        assert_eq!(
+            DimensionArithmetic::Add.validate("left", i64::MAX, "right", 1),
+            Err("dimension arithmetic overflow in `dimension_add`; got left=9223372036854775807, right=1".to_string()),
+        );
+        assert_eq!(
+            DimensionArithmetic::Mul.validate("left", i64::MAX, "right", 2),
+            Err("dimension arithmetic overflow in `dimension_mul`; got left=9223372036854775807, right=2".to_string()),
+        );
+        assert_eq!(
+            DimensionArithmetic::Pow.validate("left", i64::MAX, "right", 2),
+            Err("dimension arithmetic overflow in `dimension_pow`; got left=9223372036854775807, right=2".to_string()),
+        );
+
+        // Symbolic operand names are reported next to the operand roles.
+        assert_eq!(
+            DimensionArithmetic::Sub.validate("rows", 2, "columns", 3),
+            Err("`dimension_sub` requires left >= right; got left (`rows`)=2, right (`columns`)=3".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_dimension_arithmetic_validate_matches_eager_checked_diagnostics() -> Result<(), ProgramError> {
+        // The host callback recomputes each checked predicate, so its wording must match the eager path exactly for
+        // the same inputs. These pairs fail on both paths and must render identically. Literal type labels from eager
+        // dimensions must be reported as operand roles, just as when a program is traced from eager values. Each eager
+        // dimension value is named like the operand that the callback reports.
+        let eager_dimension = |name: &str, extent: usize| {
+            DimensionValue::new(DimensionType::new(name, DimensionBounds::unbounded()), extent)
+        };
+        let eager_message = |error: ProgramError| match error.downcast_custom::<DimensionError>() {
+            Some(DimensionError::ArithmeticOverflow { message })
+            | Some(DimensionError::RequirementViolation { message }) => message.clone(),
+            other => panic!("unexpected eager dimension error: {other:?}"),
+        };
+        let compiled = |operation: DimensionArithmetic, left: i64, right: i64| {
+            operation.validate(&left.to_string(), left, &right.to_string(), right).unwrap_err()
+        };
+        assert_eq!(
+            compiled(DimensionArithmetic::Sub, 2, 5),
+            eager_message(eager_dimension("left", 2)?.sub(&eager_dimension("right", 5)?).unwrap_err()),
+        );
+        assert_eq!(
+            compiled(DimensionArithmetic::Div, 7, 0),
+            eager_message(eager_dimension("left", 7)?.div(&eager_dimension("right", 0)?).unwrap_err()),
+        );
+        assert_eq!(
+            compiled(DimensionArithmetic::Rem, 7, 0),
+            eager_message(eager_dimension("left", 7)?.rem(&eager_dimension("right", 0)?).unwrap_err()),
+        );
+        assert_eq!(
+            compiled(DimensionArithmetic::Pow, 3, 64),
+            eager_message(eager_dimension("left", 3)?.dimension_pow(&eager_dimension("right", 64)?).unwrap_err()),
+        );
+        assert_eq!(
+            compiled(DimensionArithmetic::Mul, i64::MAX, 3),
+            eager_message(eager_dimension("left", i64::MAX as usize)?.mul(&eager_dimension("right", 3)?).unwrap_err()),
+        );
+
+        // No pair of `i64` extents overflows the eager `usize` addition, whose result fits in 64 unsigned bits, so the
+        // addition overflow has no eager counterpart and only `test_dimension_arithmetic_validate` pins it.
+        Ok(())
+    }
+
+    #[test]
+    fn test_ensure_assertion_handler_registered() -> Result<(), Error> {
+        // XLA accepts registering the same handler again.
+        let client = cpu_client(1);
+        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_registered(client)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_assertion_runtime_provider() -> Result<(), Error> {
+        let client = execution_client();
+        let provider = assertion_runtime_provider();
+        assert_eq!(provider.identifier(), ASSERT_CUSTOM_CALL_TARGET);
+
+        // Repeated initialization registers the same handler again, which XLA accepts.
+        let requirement = RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET);
+        provider.initialize(client, &requirement)?;
+        provider.initialize(client, &requirement)?;
+
+        let requirement = RuntimeRequirement::new(ASSERT_CUSTOM_CALL_TARGET, 2)?;
+        assert!(matches!(
+            provider.initialize(client, &requirement),
+            Err(Error::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))
+                if identifier == ASSERT_CUSTOM_CALL_TARGET,
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_output_extent_validation() -> Result<(), Error> {
+        // Type inference refined both occurrences of `n` to 3. The symbolic extent input is checked once even though it
+        // sizes two axes, and the conjunction of the emitted predicates is the returned validation.
+        let bounds = DimensionBounds::positive(Some(8))?;
+        let n = DimensionType::new("n", bounds);
+        let declared_types = vec![ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()])); 2];
+        let output_types = vec![ArrayType::new_static(DataType::F32, [3]); 2];
+        let symbolic = Type::from(DimensionType::new("m", bounds));
+        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let input = block.argument(0)?.as_ref();
+        let mut effect_tokens = EffectTokens::default();
+        let validation = lower_output_extent_validation(
+            &declared_types,
+            &[input, input],
+            &[symbolic.clone(), symbolic.clone()],
+            &output_types,
+            &mut effect_tokens,
+            &mut block,
+            &mlir_context,
+            location,
+        )?;
+        assert!(validation.is_some());
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<i64>) {
+                    %c = stablehlo.constant dense<3> : tensor<i64>
+                    %0 = stablehlo.compare EQ, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %1 = stablehlo.after_all  : !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_0 = \"n\", label_count = 1 : i64, message = \"input dimension `n` \
+                        expected 3\"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> \
+                        !stablehlo.token
+                    return
+                  }
+                }
+            "},
+        );
+
+        // An exact extent input already proves the refined extent, so nothing is emitted for it.
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let input = block.argument(0)?.as_ref();
+        let validation = lower_output_extent_validation(
+            &declared_types[..1],
+            &[input],
+            &[exact],
+            &output_types[..1],
+            &mut EffectTokens::default(),
+            &mut block,
+            &mlir_context,
+            location,
+        )?;
+        assert!(validation.is_none());
+        assert!(block.operations()?.next().is_none());
+
+        // Every extent input needs a value.
+        assert_eq!(
+            lower_output_extent_validation(
+                &declared_types,
+                &[input],
+                &[symbolic.clone(), symbolic],
+                &output_types,
+                &mut EffectTokens::default(),
+                &mut block,
+                &mlir_context,
+                location,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+            Err("invalid number of inputs; expected 2 but got 1".to_string()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_validates_output_extents() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(8))?;
+        let declared_types = vec![ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![DimensionType::new("n", bounds).simplified_dimension()]),
+        )];
+        let symbolic = Type::from(DimensionType::new("m", bounds));
+        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
+        let refined = vec![Type::from(ArrayType::new_static(DataType::F32, [3]))];
+        let unrefined = vec![Type::from(declared_types[0].clone())];
+
+        // A symbolic extent input of an axis that type inference refined to a static extent needs a runtime check, also
+        // when other instruction inputs precede the extent inputs.
+        assert!(validates_output_extents(&declared_types, std::slice::from_ref(&symbolic), &refined)?);
+        assert!(validates_output_extents(&declared_types, &[refined[0].clone(), symbolic.clone()], &refined)?);
+
+        // An exact extent input already proves the refined extent, and axes that remain dynamic need no check.
+        assert!(!validates_output_extents(&declared_types, &[exact], &refined)?);
+        assert!(!validates_output_extents(&declared_types, &[symbolic], &unrefined)?);
+
+        // An instruction without extent inputs does not size its dynamic axes with them.
+        assert!(!validates_output_extents(&declared_types, &[], &refined)?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_guard() -> Result<(), Error> {
+        // `[dimension<n>, f64[n]]` entered with a symbolic `dimension<m>` and an exact `f64[2]` needs one runtime
+        // check.
+        let n = DimensionType::new("n", DimensionBounds::positive(Some(8))?);
+        let m = DimensionType::new("m", DimensionBounds::positive(Some(8))?);
+        let declared: Vec<Type> =
+            vec![n.clone().into(), ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension()])).into()];
+        let array_type = ArrayType::new_static(DataType::F64, [2]);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let dimension = builder.add_input(m.into());
+        let array = builder.add_input(array_type.clone().into());
+        builder.add_instruction(GuardOperation::new("region", declared), Vec::new(), vec![dimension, array], None)?;
+        let printed =
+            builder.add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![array], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 2], vec![Placeholder])?;
+        let module = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .with_input_types(&[ArrayType::scalar(DataType::I64), array_type.clone()])
+                .with_output_types(&[array_type]),
+        )?;
+        // The print's token is the guard assertion's output token, so the print cannot run before the check.
+        assert_eq!(
+            module,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<2xf64>) -> tensor<2xf64> {
+                    %c = stablehlo.constant dense<2> : tensor<i64>
+                    %0 = stablehlo.compare EQ, %c, %arg0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %1 = stablehlo.after_all  : !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %c, %1) {api_version = 4 : i32, backend_config \
+                        = {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `n` must have one extent at the entry of `region`\"}, \
+                        has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> \
+                        !stablehlo.token
+                    %3:3 = stablehlo.optimization_barrier %arg0, %arg1, %2 : tensor<i64>, tensor<2xf64>, \
+                        !stablehlo.token
+                    %4 = stablehlo.custom_call @ryft.print(%arg1, %2) {api_version = 4 : i32, backend_config = {label \
+                        = \"value\"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, dense<> : \
+                        tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<2xf64>, \
+                        !stablehlo.token) -> !stablehlo.token
+                    return %arg1 : tensor<2xf64>
+                  }
+                }
+            "},
+        );
+
+        let client = execution_client();
+        ensure_print_handler_registered(client)?;
+        let values = MixedValue::Array(vec![1.0, 2.0], vec![2]);
+        assert_eq!(
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], None)?,
+            vec![values.clone()],
+        );
+        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[], None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=5, actual=2",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_guard_orders_later_io_after_preceding_assertions() -> Result<(), Error> {
+        // A guard whose declarations are proven emits no check of its own, but it still joins the assertions that
+        // precede it into the ordered I/O chain, so a later print of a value that does not consume the guard's output
+        // cannot run before those assertions.
+        let scalar_type = ArrayType::scalar(DataType::I64);
+        let array_type = ArrayType::new_static(DataType::F64, [3]);
+        let left_variable = DimensionVariable::new("left", DimensionBounds::new(1, Some(9))?);
+        let right_variable = DimensionVariable::new("right", DimensionBounds::new(1, Some(9))?);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let left = builder.add_input(scalar_type.clone().into());
+        let right = builder.add_input(scalar_type.clone().into());
+        let value = builder.add_input(array_type.clone().into());
+        let row = builder.add_input(array_type.clone().into());
+        let left_dimension = builder.add_instruction(
+            DimensionFromScalarOperation::new(left_variable.into()),
+            Vec::new(),
+            vec![left],
+            None,
+        )?[0];
+        let right_dimension = builder.add_instruction(
+            DimensionFromScalarOperation::new(right_variable.into()),
+            Vec::new(),
+            vec![right],
+            None,
+        )?[0];
+        let predicate = builder.add_instruction(
+            CompareOperation::<Type>::new(ComparisonDirection::LessThanOrEqual),
+            Vec::new(),
+            vec![left_dimension, right_dimension],
+            None,
+        )?[0];
+        builder.add_instruction(
+            AssertOperation::<Type>::new("`left_dimension` <= `right_dimension`"),
+            Vec::new(),
+            vec![predicate],
+            None,
+        )?;
+        let guarded = builder.add_instruction(
+            GuardOperation::new("region", vec![Type::from(array_type.clone())]),
+            Vec::new(),
+            vec![value],
+            None,
+        )?[0];
+        let printed = builder.add_instruction(PrintOperation::<ArrayType>::new("row"), Vec::new(), vec![row], None)?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![guarded, printed],
+            vec![Placeholder; 4],
+            vec![Placeholder; 2],
+        )?;
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        // The guard emits no assertion of its own, but it joins the token of the preceding requirement into the ordered
+        // I/O chain, so the print consumes that token.
+        assert_eq!(
+            module,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>, %arg2: tensor<3xf64>, %arg3: tensor<3xf64>) \
+                      -> (tensor<3xf64>, tensor<3xf64>) {
+                    %0 = stablehlo.convert %arg0 : tensor<i64>
+                    %c = stablehlo.constant dense<1> : tensor<i64>
+                    %1 = stablehlo.compare GE, %0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %c_0 = stablehlo.constant dense<9> : tensor<i64>
+                    %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %3 = stablehlo.and %1, %2 : tensor<i1>
+                    %4 = stablehlo.after_all  : !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = \
+                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"bounds\"}, has_side_effect = true} : \
+                        (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %6 = stablehlo.convert %arg1 : tensor<i64>
+                    %c_1 = stablehlo.constant dense<1> : tensor<i64>
+                    %7 = stablehlo.compare GE, %6, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %c_2 = stablehlo.constant dense<9> : tensor<i64>
+                    %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %9 = stablehlo.and %7, %8 : tensor<i1>
+                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = \
+                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"bounds\"}, has_side_effect = true} : \
+                        (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %11 = stablehlo.compare LE, %0, %6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %12 = stablehlo.custom_call @ryft.assert(%11, %10) {api_version = 4 : i32, backend_config = {kind \
+                        = \"generic\", label_count = 0 : i64, message = \"`left_dimension` <= `right_dimension`\"}, \
+                        has_side_effect = true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                    %13:2 = stablehlo.optimization_barrier %arg2, %12 : tensor<3xf64>, !stablehlo.token
+                    %14 = stablehlo.custom_call @ryft.print(%arg3, %12) {api_version = 4 : i32, backend_config = \
+                        {label = \"row\"}, has_side_effect = true, operand_layouts = [dense<0> : tensor<1xindex>, \
+                        dense<> : tensor<0xindex>], result_layouts = [dense<> : tensor<0xindex>]} : (tensor<3xf64>, \
+                        !stablehlo.token) -> !stablehlo.token
+                    return %13#0, %arg3 : tensor<3xf64>, tensor<3xf64>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_type_relationship_checks() -> Result<(), Error> {
+        // `[f64[3, k], f64[m, 2]]` entering `[f64[n, 2], f64[n, 2]]` needs two checks, because `k` must have the
+        // declared extent 2 and `m` must equal the exact first occurrence of `n`. The two static extents of the second
+        // axis were already checked when the instruction was typed.
+        let bounds = DimensionBounds::positive(Some(5))?;
+        let n = DimensionType::new("n", bounds);
+        let declared_type =
+            ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), Dimension::Static(2)]));
+        let first_type =
+            ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3), dynamic_dimension("k", Some(5))]));
+        let second_type =
+            ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("m", Some(5)), Dimension::Static(2)]));
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [first_type.lower(&mlir_context, location)?, second_type.lower(&mlir_context, location)?];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
+        assert!(lower_type_relationship_checks(
+            "test",
+            "in `test`",
+            &[declared_type.clone().into(), declared_type.into()],
+            &values,
+            &[first_type.clone().into(), second_type.into()],
+            &mut EffectTokens::default(),
+            &mut block,
+            &mlir_context,
+            location,
+        )?);
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3x?xf64, #stablehlo.bounds<?, 4>>, %arg1: tensor<?x2xf64, \
+                      #stablehlo.bounds<4, ?>>) {
+                    %0 = stablehlo.get_dimension_size %arg0, dim = 1 : (tensor<3x?xf64, #stablehlo.bounds<?, 4>>) -> \
+                        tensor<i32>
+                    %1 = stablehlo.convert %0 : (tensor<i32>) -> tensor<i64>
+                    %c = stablehlo.constant dense<2> : tensor<i64>
+                    %2 = stablehlo.compare EQ, %1, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %3 = stablehlo.after_all  : !stablehlo.token
+                    %4 = stablehlo.custom_call @ryft.assert(%2, %c, %1, %3) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `k` must have the declared extent in `test`\"}, has_side_effect = \
+                        true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %c_0 = stablehlo.constant dense<3> : tensor<i64>
+                    %5 = stablehlo.get_dimension_size %arg1, dim = 0 : (tensor<?x2xf64, #stablehlo.bounds<4, ?>>) -> \
+                        tensor<i32>
+                    %6 = stablehlo.convert %5 : (tensor<i32>) -> tensor<i64>
+                    %7 = stablehlo.compare EQ, %6, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %8 = stablehlo.custom_call @ryft.assert(%7, %c_0, %6, %4) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_0 = \"expected\", label_1 = \"actual\", label_count = 2 : i64, \
+                        message = \"input dimension `n` must have one extent in `test`\"}, has_side_effect = true} : \
+                        (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    return
+                  }
+                }
+            "},
+        );
+
+        // Values that carry one actual identity prove their declared relationship and need no check.
+        let declared_type =
+            ArrayType::new(DataType::F64, Shape::new(vec![n.simplified_dimension(), dynamic_dimension("p", Some(5))]));
+        let argument_types = [first_type.lower(&mlir_context, location)?; 2];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
+        assert!(!lower_type_relationship_checks(
+            "test",
+            "in `test`",
+            &[declared_type.clone().into(), declared_type.into()],
+            &values,
+            &[first_type.clone().into(), first_type.clone().into()],
+            &mut EffectTokens::default(),
+            &mut block,
+            &mlir_context,
+            location,
+        )?);
+        assert!(block.operations()?.next().is_none());
+
+        // An actual array cannot be checked against a declared dimension.
+        assert_eq!(
+            lower_type_relationship_checks(
+                "test",
+                "in `test`",
+                &[n.into()],
+                &values[..1],
+                &[first_type.into()],
+                &mut EffectTokens::default(),
+                &mut block,
+                &mlir_context,
+                location,
+            )
+            .map_err(|error| error.to_string()),
+            Err("cannot lower `test`: `test` cannot check actual type `f64[3, k]` against declared type \
+                 `dimension<n ∈ [1, 5)>` in `test`"
+                .to_string()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_dependency_barrier() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [
+            ArrayType::new_static(DataType::F32, [2]).lower(&mlir_context, location)?,
+            ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?,
+        ];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
+
+        // Nothing and a single value without a token have no dependencies to add.
+        assert!(lower_dependency_barrier(&[], None, &mut block, location)?.is_empty());
+        assert!(lower_dependency_barrier(&values[..1], None, &mut block, location)? == values[..1]);
+        assert!(block.operations()?.next().is_none());
+
+        // Otherwise one barrier carries the values and the token together, and only the values are returned.
+        let token = EffectTokens::default().get_or_create(EffectClass::OrderedAssertion, &mut block, location)?;
+        assert_eq!(lower_dependency_barrier(&values[..1], Some(token), &mut block, location)?.len(), 1);
+        assert_eq!(lower_dependency_barrier(&values, None, &mut block, location)?.len(), 2);
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<i64>) {
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1:2 = stablehlo.optimization_barrier %arg0, %0 : tensor<2xf32>, !stablehlo.token
+                    %2:2 = stablehlo.optimization_barrier %arg0, %arg1 : tensor<2xf32>, tensor<i64>
+                    return
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_output_extent_checks() -> Result<(), Error> {
         // Of the three dynamic axes, only `n` needs a check. Its symbolic extent input does not prove the refined
         // extent 3, the exact extent input of `p` proves its refined extent 5, and `q` remains dynamic.
@@ -3832,7 +4002,7 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_assert_to_custom_call() -> Result<(), Error> {
+    fn test_lower_assert() -> Result<(), Error> {
         let mlir_context = MlirContext::new();
         let location = mlir_context.unknown_location().as_ref();
 
@@ -4009,7 +4179,7 @@ mod tests {
                 "padding assertion requires input and output extents",
             ),
         ] {
-            let backend_config = assertion.lower(&mlir_context)?.to_string();
+            let backend_config = assertion.backend_config(&mlir_context)?.to_string();
             assert!(
                 matches!(
                     execute_assertion_module(&module(&backend_config)),
@@ -4020,7 +4190,8 @@ mod tests {
         }
 
         // A true predicate passes.
-        let backend_config = Assertion::Bounds { dimension: "n", bounds: "[0, 5)" }.lower(&mlir_context)?.to_string();
+        let backend_config =
+            Assertion::Bounds { dimension: "n", bounds: "[0, 5)" }.backend_config(&mlir_context)?.to_string();
         execute_assertion_module(&module(&backend_config).replace("dense<false>", "dense<true>"))?;
 
         // A call frame must carry a predicate.
@@ -4256,16 +4427,10 @@ mod tests {
                     if message == "expected the `ryft.assert` predicate to be a rank-0 predicate buffer",
             ));
         }
-        Ok(())
-    }
 
-    #[test]
-    fn test_scalar_bytes() -> Result<(), FfiError> {
-        let buffer = ffi_buffer(FfiBufferType::U32, &[1, 2, 3, 4], &[]);
-        assert_eq!(scalar_bytes::<4>(&ffi_buffer_view(&buffer)?, AssertionBufferMemory::Host), Ok([1, 2, 3, 4]),);
-        let buffer = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U32, &[], &[]) };
+        let buffer = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::Predicate, &[], &[]) };
         assert!(matches!(
-            scalar_bytes::<4>(&ffi_buffer_view(&buffer)?, AssertionBufferMemory::Host),
+            scalar_predicate(&ffi_buffer_view(&buffer)?, AssertionBufferMemory::Host),
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "encountered a null scalar buffer in `ryft.assert`",
         ));
@@ -4310,6 +4475,32 @@ mod tests {
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "expected the `ryft.assert` observed extent to be a rank-0 `i64` buffer",
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_scalar_indices() -> Result<(), FfiError> {
+        // Signed and unsigned indices are read together with their exact values.
+        let signed = (-3i64).to_ne_bytes();
+        let signed = ffi_buffer(FfiBufferType::I64, &signed, &[]);
+        let unsigned = u64::MAX.to_ne_bytes();
+        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
+        assert_eq!(
+            scalar_indices(&[&ffi_buffer_view(&signed)?, &ffi_buffer_view(&unsigned)?], AssertionBufferMemory::Host),
+            Ok(vec![-3, u64::MAX.into()]),
+        );
+        for (r#type, dimensions) in [(FfiBufferType::I32, &[][..]), (FfiBufferType::U64, &[1][..])] {
+            let bytes = 0u64.to_ne_bytes();
+            let buffer = ffi_buffer(r#type, &bytes, dimensions);
+            let rank = dimensions.len();
+            assert!(matches!(
+                scalar_indices(&[&ffi_buffer_view(&buffer)?], AssertionBufferMemory::Host),
+                Err(FfiError::InvalidArgument { message, .. }) if message == format!(
+                    "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a \
+                     rank-{rank} `{type}` buffer",
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -4404,32 +4595,6 @@ mod tests {
             validate_concatenate(1, 0, &[i64::MAX, 1]),
             Err("`concatenate` input axis 1 extent sum overflows the portable dimension range".to_string()),
         );
-    }
-
-    #[test]
-    fn test_scalar_indices() -> Result<(), FfiError> {
-        // Signed and unsigned indices are read together with their exact values.
-        let signed = (-3i64).to_ne_bytes();
-        let signed = ffi_buffer(FfiBufferType::I64, &signed, &[]);
-        let unsigned = u64::MAX.to_ne_bytes();
-        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
-        assert_eq!(
-            scalar_indices(&[&ffi_buffer_view(&signed)?, &ffi_buffer_view(&unsigned)?], AssertionBufferMemory::Host),
-            Ok(vec![-3, u64::MAX.into()]),
-        );
-        for (r#type, dimensions) in [(FfiBufferType::I32, &[][..]), (FfiBufferType::U64, &[1][..])] {
-            let bytes = 0u64.to_ne_bytes();
-            let buffer = ffi_buffer(r#type, &bytes, dimensions);
-            let rank = dimensions.len();
-            assert!(matches!(
-                scalar_indices(&[&ffi_buffer_view(&buffer)?], AssertionBufferMemory::Host),
-                Err(FfiError::InvalidArgument { message, .. }) if message == format!(
-                    "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a \
-                     rank-{rank} `{type}` buffer",
-                ),
-            ));
-        }
-        Ok(())
     }
 
     #[test]
@@ -4535,79 +4700,6 @@ mod tests {
             validate_dynamic_slice_with_dimensions(0, 1, 4, 0, 6),
             Err(eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?),
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_validate_arithmetic() {
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Add, "left", 2, "right", 3), Ok(()));
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Sub, "left", 3, "right", 2), Ok(()));
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Mul, "left", 2, "right", 3), Ok(()));
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Pow, "left", 2, "right", 3), Ok(()));
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Div, "left", 7, "right", 3), Ok(()));
-        assert_eq!(validate_arithmetic(DimensionArithmetic::Rem, "left", 7, "right", 3), Ok(()));
-
-        // The signed 64-bit range of the backend bounds the results, so these overflow even where `usize` would not.
-        assert_eq!(
-            validate_arithmetic(DimensionArithmetic::Add, "left", i64::MAX, "right", 1),
-            Err("dimension arithmetic overflow in `dimension_add`; got left=9223372036854775807, right=1".to_string()),
-        );
-        assert_eq!(
-            validate_arithmetic(DimensionArithmetic::Mul, "left", i64::MAX, "right", 2),
-            Err("dimension arithmetic overflow in `dimension_mul`; got left=9223372036854775807, right=2".to_string()),
-        );
-        assert_eq!(
-            validate_arithmetic(DimensionArithmetic::Pow, "left", i64::MAX, "right", 2),
-            Err("dimension arithmetic overflow in `dimension_pow`; got left=9223372036854775807, right=2".to_string()),
-        );
-
-        // Symbolic operand names are reported next to the operand roles.
-        assert_eq!(
-            validate_arithmetic(DimensionArithmetic::Sub, "rows", 2, "columns", 3),
-            Err("`dimension_sub` requires left >= right; got left (`rows`)=2, right (`columns`)=3".to_string()),
-        );
-    }
-
-    #[test]
-    fn test_validate_arithmetic_matches_eager_checked_diagnostics() -> Result<(), ProgramError> {
-        // The host callback recomputes each checked predicate, so its wording must match the eager path exactly for
-        // the same inputs. These pairs fail on both paths and must render identically. Literal type labels from eager
-        // dimensions must be reported as operand roles, just as when a program is traced from eager values. Each eager
-        // dimension value is named like the operand that the callback reports.
-        let eager_dimension = |name: &str, extent: usize| {
-            DimensionValue::new(DimensionType::new(name, DimensionBounds::unbounded()), extent)
-        };
-        let eager_message = |error: ProgramError| match error.downcast_custom::<DimensionError>() {
-            Some(DimensionError::ArithmeticOverflow { message })
-            | Some(DimensionError::RequirementViolation { message }) => message.clone(),
-            other => panic!("unexpected eager dimension error: {other:?}"),
-        };
-        let compiled = |kind, left: i64, right: i64| {
-            validate_arithmetic(kind, &left.to_string(), left, &right.to_string(), right).unwrap_err()
-        };
-        assert_eq!(
-            compiled(DimensionArithmetic::Sub, 2, 5),
-            eager_message(eager_dimension("left", 2)?.sub(&eager_dimension("right", 5)?).unwrap_err()),
-        );
-        assert_eq!(
-            compiled(DimensionArithmetic::Div, 7, 0),
-            eager_message(eager_dimension("left", 7)?.div(&eager_dimension("right", 0)?).unwrap_err()),
-        );
-        assert_eq!(
-            compiled(DimensionArithmetic::Rem, 7, 0),
-            eager_message(eager_dimension("left", 7)?.rem(&eager_dimension("right", 0)?).unwrap_err()),
-        );
-        assert_eq!(
-            compiled(DimensionArithmetic::Pow, 3, 64),
-            eager_message(eager_dimension("left", 3)?.dimension_pow(&eager_dimension("right", 64)?).unwrap_err()),
-        );
-        assert_eq!(
-            compiled(DimensionArithmetic::Mul, i64::MAX, 3),
-            eager_message(eager_dimension("left", i64::MAX as usize)?.mul(&eager_dimension("right", 3)?).unwrap_err()),
-        );
-
-        // No pair of `i64` extents overflows the eager `usize` addition, whose result fits in 64 unsigned bits, so the
-        // addition overflow has no eager counterpart and only `test_validate_arithmetic` pins it.
         Ok(())
     }
 }

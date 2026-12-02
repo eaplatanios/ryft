@@ -10,7 +10,7 @@ use ryft_mlir::{
 };
 
 use crate::lowering::sharding::OpenDimensions;
-use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::assertions::Assertion;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DimensionExtension, Error, LowerableOperation, LoweringContext,
@@ -197,13 +197,11 @@ impl LowerableOperation for DynamicReshapeOperation {
             let zero = lower_index_constant(0, block, location)?;
             let predicate = ComparisonDirection::LessThan.lower_comparison(seed, zero, block, location)?;
 
-            lower_assertion_custom_call(
+            Assertion::Reshape { input_rank: input_extents.len() }.lower(
                 predicate,
                 &observed,
-                &Assertion::Reshape { input_rank: input_extents.len() },
                 context.effect_tokens_mut(),
                 block,
-                mlir_context,
                 location,
             )?;
         }

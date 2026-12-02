@@ -9,7 +9,7 @@ use ryft_mlir::{
 };
 
 use crate::lowering::types::lower_storage_padding;
-use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::assertions::Assertion;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
@@ -80,13 +80,11 @@ impl LowerableOperation for ConcatenateOperation<Type> {
             let predicate = ComparisonDirection::LessThan.lower_comparison(actual, zero, block, location)?;
 
             let observed = std::iter::once(actual).chain(input_extents.iter().copied()).collect::<Vec<_>>();
-            lower_assertion_custom_call(
+            Assertion::Concatenate { axis: self.axis() }.lower(
                 predicate,
                 observed.as_slice(),
-                &Assertion::Concatenate { axis: self.axis() },
                 effect_tokens,
                 block,
-                mlir_context,
                 location,
             )?;
         }

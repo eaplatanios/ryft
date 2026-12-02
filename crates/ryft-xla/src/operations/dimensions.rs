@@ -9,7 +9,7 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::values::DimensionValueLoweringExtension;
-use crate::operations::assertions::{Assertion, DimensionArithmetic, lower_assertion_custom_call};
+use crate::operations::assertions::{Assertion, DimensionArithmetic};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type,
@@ -121,7 +121,7 @@ impl LowerableOperation for DimensionFromScalarOperation {
         // A `u64` scalar above the largest `i64` value wraps in the `i64` carrier, which the predicate rejects,
         // so the assertion observes the unsigned scalar itself to report its exact value.
         let observed = if data_type == DataType::U64 { input } else { converted };
-        lower_assertion_custom_call(predicate, &[observed], &assertion, effect_tokens, block, mlir_context, location)?;
+        assertion.lower(predicate, &[observed], effect_tokens, block, location)?;
 
         Ok(vec![converted])
     }
@@ -268,7 +268,6 @@ fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[DimensionType],
 ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-    let mlir_context = context.mlir_context();
     let location = context.location();
     let block = &mut context.block();
     let effect_tokens = context.effect_tokens_mut();
@@ -304,15 +303,7 @@ fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
             let assertion =
                 Assertion::Arithmetic { operation: arithmetic, left: left_name.as_str(), right: right_name.as_str() };
 
-            lower_assertion_custom_call(
-                predicate,
-                &[*left, *right],
-                &assertion,
-                effect_tokens,
-                block,
-                mlir_context,
-                location,
-            )?;
+            assertion.lower(predicate, &[*left, *right], effect_tokens, block, location)?;
         }
     }
 

@@ -6,7 +6,7 @@ use ryft_core::{
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::assertions::Assertion;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
@@ -74,15 +74,7 @@ impl LowerableOperation for PadOperation<Type> {
                     interior: self.interior_padding()[axis],
                 };
 
-                lower_assertion_custom_call(
-                    predicate,
-                    &[input_extent, output_extent],
-                    &assertion,
-                    effect_tokens,
-                    block,
-                    mlir_context,
-                    location,
-                )?;
+                assertion.lower(predicate, &[input_extent, output_extent], effect_tokens, block, location)?;
             }
         }
 
