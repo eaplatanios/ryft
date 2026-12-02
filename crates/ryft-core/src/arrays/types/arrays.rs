@@ -110,6 +110,13 @@ impl ArrayType {
         Self::new(data_type, StaticShape::new(dimensions.into()).into())
     }
 
+    /// Constructs a new [`ArrayType`] from static extents or symbolic [`Dimension`]s with the default metadata
+    /// of [`Self::new`].
+    #[inline]
+    pub fn from_dimensions<D: Clone + Into<Dimension>>(data_type: DataType, dimensions: &[D]) -> Self {
+        Self::new(data_type, Shape::new(dimensions.iter().cloned().map(Into::into).collect()))
+    }
+
     /// Returns this [`ArrayType`] with its [`DataType`] replaced by the provided one, keeping its [`Shape`],
     /// [`Layout`], [`Sharding`], and [`Memory`] unchanged.
     #[inline]
@@ -1338,6 +1345,14 @@ mod tests {
         let dimensions = &[2, 3][..];
         assert_eq!(ArrayType::new_static(Boolean, []), ArrayType::new(Boolean, Shape::scalar()));
         assert_eq!(ArrayType::new_static(F32, dimensions), ArrayType::new(F32, StaticShape::new(vec![2, 3]).into()));
+    }
+
+    #[test]
+    fn test_array_type_from_dimensions() {
+        assert_eq!(ArrayType::from_dimensions(F32, &[2, 3]), ArrayType::new_static(F32, [2, 3]));
+        let rows = DimensionVariable::new("rows", DimensionBounds::unbounded());
+        let dimensions = [Dimension::Dynamic(rows), Dimension::Static(3)];
+        assert_eq!(ArrayType::from_dimensions(F32, &dimensions), ArrayType::new(F32, Shape::new(dimensions.to_vec())));
     }
 
     #[test]

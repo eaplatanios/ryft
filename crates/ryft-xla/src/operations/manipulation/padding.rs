@@ -1,17 +1,16 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, DataType, Dimension, EffectClass, Operation, PadOperation, ProgramError, Shape, Type as CoreType,
-    TypeError,
+    ArrayType, ComparisonDirection, DataType, Dimension, EffectClass, Operation, PadOperation, ProgramError, Shape,
+    Type as CoreType, TypeError,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
-use crate::operations::assertions::{
-    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
-};
+use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
-    ProgramLoweringOperation, Type, ValueRefExtension,
+    ProgramLoweringOperation, Type, ValueRefExtension, lower_index_constant,
 };
 
 impl LowerableOperation for PadOperation<ArrayType> {
@@ -63,7 +62,11 @@ impl LowerableOperation for PadOperation<Type> {
             for axis in 0..output_type.rank() {
                 let input_extent = input_values[0].widen_dimension_to_i64(axis, block, location)?;
                 let output_extent = input_values[axis + 2];
-                let predicate = lower_deliberately_false_assertion_predicate(output_extent, block, location)?;
+
+                // Comparing the extent with zero leaves the wide arithmetic to the host.
+                let zero = lower_index_constant(0, block, location)?;
+                let predicate = ComparisonDirection::LessThan.lower_comparison(output_extent, zero, block, location)?;
+
                 let assertion = Assertion::Pad {
                     axis,
                     low: self.edge_padding_low()[axis],

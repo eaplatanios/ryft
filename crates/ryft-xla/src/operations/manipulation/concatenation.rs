@@ -1,7 +1,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, ConcatenateOperation, Dimension, DimensionAddOperation, DimensionSizeOperation, DimensionType,
-    EffectClass, Operation, ProgramError, Shape,
+    ArrayType, ComparisonDirection, ConcatenateOperation, Dimension, DimensionAddOperation, DimensionSizeOperation,
+    DimensionType, EffectClass, Operation, ProgramError, Shape,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
@@ -9,9 +9,8 @@ use ryft_mlir::{
 };
 
 use crate::lowering::types::lower_storage_padding;
-use crate::operations::assertions::{
-    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
-};
+use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, PhysicalStoragePadding,
     ProgramLoweringOperation, Type, ValueRefExtension, dimension_extent_to_i32, dimension_extent_to_i64,
@@ -75,7 +74,11 @@ impl LowerableOperation for ConcatenateOperation<Type> {
 
             // The explicit output extent must equal the sum of the input extents.
             let actual = *output_extent;
-            let predicate = lower_deliberately_false_assertion_predicate(actual, block, location)?;
+
+            // Comparing the extent with zero forces the host to check the sum.
+            let zero = lower_index_constant(0, block, location)?;
+            let predicate = ComparisonDirection::LessThan.lower_comparison(actual, zero, block, location)?;
+
             let observed = std::iter::once(actual).chain(input_extents.iter().copied()).collect::<Vec<_>>();
             lower_assertion_custom_call(
                 predicate,

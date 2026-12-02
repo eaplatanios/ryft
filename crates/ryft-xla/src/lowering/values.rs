@@ -307,7 +307,8 @@ pub fn lower_index_constant<'b, 'c: 'b, 't: 'c, B: Block<'b, 'c, 't>, L: Copy + 
     block: &mut B,
     location: L,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    ArrayType::scalar(DataType::I64).lower_i64_splat(dimension_extent_to_i64(index)?, block, location)
+    let value = dimension_extent_to_i64(index)?;
+    ArrayType::scalar(DataType::I64).lower_i64_splat(value, block, location)
 }
 
 /// Emits `value` as a scalar `tensor<ui64>` StableHLO constant, preserving all 64 bits.

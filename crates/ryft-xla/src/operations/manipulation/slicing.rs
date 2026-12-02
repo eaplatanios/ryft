@@ -1,16 +1,16 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, DYNAMIC_SLICE_OPERATION_NAME, DataType, Dimension, DimensionBounds, DimensionType, DynamicSliceBounds,
-    DynamicSliceOperation, DynamicUpdateSliceOperation, ProgramError, Shape, SliceOperation, UpdateSliceOperation,
+    ArrayType, ComparisonDirection, DYNAMIC_SLICE_OPERATION_NAME, DataType, Dimension, DimensionBounds, DimensionType,
+    DynamicSliceBounds, DynamicSliceOperation, DynamicUpdateSliceOperation, ProgramError, Shape, SliceOperation,
+    UpdateSliceOperation,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{
     Block, BlockRef, Context as MlirContext, LocationRef, Operation as MlirOperation, Value as MlirValue, ValueRef,
 };
 
-use crate::operations::assertions::{
-    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
-};
+use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayError, ArrayTypeExtension, ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext,
     LoweringError, PhysicalStoragePadding, ProgramLoweringOperation, Type, ValueRefExtension, dimension_extent_to_i32,
@@ -254,7 +254,10 @@ impl LowerableOperation for DynamicSliceOperation<Type> {
                 let input_size = input.widen_dimension_to_i64(axis, block, location)?;
                 let size = sizes[axis];
                 let stride = self.strides()[axis];
-                let predicate = lower_deliberately_false_assertion_predicate(starts[axis], block, location)?;
+
+                // The host validates the window directly from the observed extent, start, and size.
+                let zero = lower_index_constant(0, block, location)?;
+                let predicate = ComparisonDirection::LessThan.lower_comparison(starts[axis], zero, block, location)?;
 
                 // A checked unsigned start is reported with its `u64` value rather than the saturated `i64` value that
                 // the slice uses, so that the diagnostic names the true limit. A clamped start is already in bounds.

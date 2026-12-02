@@ -1,6 +1,7 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, Dimension, DynamicReshapeOperation, EffectClass, Operation, ProgramError, ReshapeOperation,
+    ArrayType, ComparisonDirection, Dimension, DynamicReshapeOperation, EffectClass, Operation, ProgramError,
+    ReshapeOperation,
 };
 use ryft_mlir::dialects::{stable_hlo, tensor};
 use ryft_mlir::{
@@ -9,9 +10,8 @@ use ryft_mlir::{
 };
 
 use crate::lowering::sharding::OpenDimensions;
-use crate::operations::assertions::{
-    Assertion, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
-};
+use crate::operations::assertions::{Assertion, lower_assertion_custom_call};
+use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DimensionExtension, Error, LowerableOperation, LoweringContext,
     LoweringError, ProgramLoweringOperation, Type, ValueRefExtension, dimension_extent_to_i32, dimension_extent_to_i64,
@@ -193,7 +193,10 @@ impl LowerableOperation for DynamicReshapeOperation {
                 None => lower_index_constant(1, block, location)?,
             };
 
-            let predicate = lower_deliberately_false_assertion_predicate(seed, block, location)?;
+            // A false predicate leaves the check of both shape products to the host.
+            let zero = lower_index_constant(0, block, location)?;
+            let predicate = ComparisonDirection::LessThan.lower_comparison(seed, zero, block, location)?;
+
             lower_assertion_custom_call(
                 predicate,
                 &observed,
