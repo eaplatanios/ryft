@@ -167,14 +167,14 @@ impl FusedAttention {
         }
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Returns the configuration of the attention definition that this implementation implements.
+    /// Returns the configuration of the attention definition that this implementation uses.
     fn configuration(&self) -> AttentionConfiguration {
         match self {
             Self::Forward { configuration, .. } | Self::Backward { configuration, .. } => *configuration,
         }
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Lowers one call with this implementation, whose boundary has the provided input and output types, to operations
     /// appended to `block`, returning one MLIR value per output.
@@ -209,29 +209,35 @@ impl FusedAttention {
                         ProgramError::InvalidInputCount { expected: input_count, actual: input_values.len() }.into()
                     );
                 }
+
                 let expected_output_count = if return_residual { 2 } else { 1 };
                 check_count!("output", output_types, expected_output_count, ProgramError);
+
                 let indices = attention_input_indices(input_structure);
                 let uses_sequence_lengths = input_structure.query_sequence_lengths.is_some()
                     || input_structure.key_value_sequence_lengths.is_some();
                 let data_type = input_types[0].data_type();
                 let [batch, query_sequence, heads, head_dimension] = attention_dimensions(&input_types[0])?;
                 let [_, key_value_sequence, _, _] = attention_dimensions(&input_types[1])?;
+
                 let heads = heads.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
                         reason: "the heads dimension must be static".to_string(),
                     })
                 })?;
+
                 let head_dimension = head_dimension.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
                         reason: "the head dimension must be static".to_string(),
                     })
                 })?;
+
                 let physical_batch = attention_physical_extent(&batch)?;
                 let physical_query_sequence = attention_physical_extent(&query_sequence)?;
                 let physical_key_value_sequence = attention_physical_extent(&key_value_sequence)?;
+                // TODO(eaplatanios): I don't like nested scopes / blocks. Remove it.
                 {
                     let mut physical_inputs = input_values
                         .iter()
@@ -414,9 +420,11 @@ impl FusedAttention {
                         ProgramError::InvalidInputCount { expected: input_count, actual: input_values.len() }.into()
                     );
                 }
+
                 let indices = attention_input_indices(input_structure);
                 let uses_sequence_lengths = input_structure.query_sequence_lengths.is_some()
                     || input_structure.key_value_sequence_lengths.is_some();
+
                 if output_types.len() < 3 || output_types.len() > 3 + usize::from(input_structure.bias.is_some()) {
                     return Err(ProgramError::InvalidOutputCount {
                         expected: 3 + usize::from(input_structure.bias.is_some()),
@@ -424,31 +432,37 @@ impl FusedAttention {
                     }
                     .into());
                 }
+
                 let data_type = input_types[0].data_type();
                 let [batch, query_sequence, heads, head_dimension] = attention_dimensions(&input_types[0])?;
                 let [_, key_value_sequence, key_value_heads, _] = attention_dimensions(&input_types[1])?;
+
                 let heads = heads.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME.to_string(),
                         reason: "the heads dimension must be static".to_string(),
                     })
                 })?;
+
                 let key_value_heads = key_value_heads.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME.to_string(),
                         reason: "the key/value heads dimension must be static".to_string(),
                     })
                 })?;
+
                 let head_dimension = head_dimension.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
                         operation: DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME.to_string(),
                         reason: "the head dimension must be static".to_string(),
                     })
                 })?;
+
                 let physical_batch = attention_physical_extent(&batch)?;
                 let physical_query_sequence = attention_physical_extent(&query_sequence)?;
                 let physical_key_value_sequence = attention_physical_extent(&key_value_sequence)?;
                 let offset = input_structure.parameter_count();
+                // TODO(eaplatanios): I don't like nested scopes / blocks. Remove it.
                 {
                     let mut physical_inputs = input_values
                         .iter()
@@ -949,7 +963,7 @@ fn normalize_fused_attention_operand<'b, 'c: 'b, 't: 'c>(
     let mut dimensions = vec![1];
     dimensions.extend(r#type.static_dimensions().unwrap());
     let normalized = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
-    Ok(normalized.result(0).unwrap().as_ref())
+    Ok(normalized.result(0)?.as_ref())
 }
 
 /// Broadcasts one physical bias or mask from its normalized rank-4 shape to the complete fMHA score shape.
@@ -967,7 +981,7 @@ fn broadcast_fused_attention_score_operand<'b, 'c: 'b, 't: 'c>(
         value
     } else {
         let reshaped = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
-        reshaped.result(0).unwrap().as_ref()
+        reshaped.result(0)?.as_ref()
     };
     let broadcast = block.append_operation(stable_hlo::broadcast(
         value,
@@ -975,7 +989,7 @@ fn broadcast_fused_attention_score_operand<'b, 'c: 'b, 't: 'c>(
         &[0, 1, 2, 3],
         location,
     )?)?;
-    Ok(broadcast.result(0).unwrap().as_ref())
+    Ok(broadcast.result(0)?.as_ref())
 }
 
 /// Converts the optional Boolean mask to additive bias and combines it with the optional user bias at the physical
@@ -1064,7 +1078,7 @@ fn prepare_fused_attention_bias<'b, 'c: 'b, 't: 'c>(
     match (bias, mask) {
         (Some(bias), Some(mask)) => {
             let combined = block.append_operation(stable_hlo::add(bias, mask, location)?)?;
-            Ok(Some(combined.result(0).unwrap().as_ref()))
+            Ok(Some(combined.result(0)?.as_ref()))
         }
         (Some(bias), None) => Ok(Some(bias)),
         (None, Some(mask)) => Ok(Some(mask)),
@@ -1084,7 +1098,7 @@ fn synthesize_fused_attention_sequence_lengths<'b, 'c: 'b, 't: 'c>(
     location: LocationRef<'c, 't>,
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let size = block.append_operation(stable_hlo::get_dimension_size(source, source_axis, location)?)?;
-    let size = size.result(0).unwrap().as_ref();
+    let size = size.result(0)?.as_ref();
     let physical_type = attention_array_type(DataType::I32, &[physical_batch]);
     let lengths = block.append_operation(stable_hlo::broadcast(
         size,
@@ -1092,10 +1106,10 @@ fn synthesize_fused_attention_sequence_lengths<'b, 'c: 'b, 't: 'c>(
         &[],
         location,
     )?)?;
-    let mut lengths = lengths.result(0).unwrap().as_ref();
+    let mut lengths = lengths.result(0)?.as_ref();
     if matches!(batch, Dimension::Dynamic(_)) {
         let batch_size = block.append_operation(stable_hlo::get_dimension_size(source, 0, location)?)?;
-        let batch_size = batch_size.result(0).unwrap().as_ref();
+        let batch_size = batch_size.result(0)?.as_ref();
         let logical_type = attention_array_type(DataType::I32, std::slice::from_ref(batch));
         let dynamic = block.append_operation(stable_hlo::set_dimension_size(
             lengths,
@@ -1104,7 +1118,7 @@ fn synthesize_fused_attention_sequence_lengths<'b, 'c: 'b, 't: 'c>(
             0,
             location,
         )?)?;
-        lengths = dynamic.result(0).unwrap().as_ref();
+        lengths = dynamic.result(0)?.as_ref();
         lengths = logical_type.lower_padded_physical_storage(
             lengths,
             PhysicalStoragePadding::Constant(0.0),
