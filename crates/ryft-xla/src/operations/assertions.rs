@@ -1145,272 +1145,399 @@ unsafe fn handle_assertion_for_memory(
 ) -> *mut XLA_FFI_Error {
     let _callback_guard = EffectCallbackGuard::enter();
 
-    // SAFETY: XLA owns the call frame for this invocation. All access is localized in `FfiCallFrame` and the checked
-    // scalar buffer readers below.
-    unsafe {
-        match FfiCallFrame::from_c_api(call_frame) {
-            Err(_) => std::ptr::null_mut(),
-            Ok(call_frame) if call_frame.register_metadata(FfiTypeId::default()) => std::ptr::null_mut(),
-            Ok(call_frame) if call_frame.stage() != FfiExecutionStage::Execution => std::ptr::null_mut(),
-            Ok(call_frame) => match call_frame.api() {
-                Err(_) => std::ptr::null_mut(),
-                Ok(api) => {
-                    match memory(&call_frame).and_then(|memory| handle_assertion_call_frame(&call_frame, memory)) {
-                        Ok(()) => std::ptr::null_mut(),
-                        Err(error) => error.to_c_api(api),
+    // SAFETY: XLA owns the call frame and keeps it valid for the duration of the invocation.
+    let Ok(call_frame) = (unsafe { FfiCallFrame::from_c_api(call_frame) }) else {
+        return std::ptr::null_mut();
+    };
+    if call_frame.register_metadata(FfiTypeId::default()) || call_frame.stage() != FfiExecutionStage::Execution {
+        return std::ptr::null_mut();
+    }
+
+    let Ok(api) = call_frame.api() else {
+        return std::ptr::null_mut();
+    };
+    let result = memory(&call_frame).and_then(|memory| {
+        let mut buffers = Vec::new();
+        for input in call_frame.inputs() {
+            let FfiInput::Buffer { buffer } = input?;
+            if buffer.element_type() != FfiBufferType::Token {
+                buffers.push(buffer);
+            }
+        }
+
+        if buffers.is_empty() {
+            return Err(FfiError::invalid_argument(format!(
+                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` custom call to receive a predicate",
+            )));
+        }
+
+        match Assertion::from_call_frame(&call_frame)? {
+            Assertion::Generic { message, labels } => {
+                if buffers.len() - 1 != labels.len() {
+                    return Err(FfiError::invalid_argument(
+                        "assertion diagnostic label count does not match its inputs",
+                    ));
+                }
+
+                if scalar_predicate(&buffers[0], memory)? {
+                    return Ok(());
+                }
+
+                let observations =
+                    labels.into_iter().map(str::to_owned).zip(scalar_observations(&buffers[1..], memory)?).collect();
+
+                Err(FfiError::invalid_argument(
+                    AssertionError::Failed { message: message.to_owned(), observations }.to_string(),
+                ))
+            }
+            Assertion::Elements { message, labels, failure_limit, predicate_rank } => {
+                let (count, rank, limit) = (labels.len(), predicate_rank, failure_limit.get());
+                if count.checked_add(rank).and_then(|count| count.checked_add(1)) != Some(buffers.len()) {
+                    return Err(FfiError::invalid_argument("assertion element metadata does not match its inputs"));
+                }
+
+                let predicate = &buffers[0];
+                if predicate.element_type() != FfiBufferType::Predicate || predicate.rank() != rank {
+                    return Err(FfiError::invalid_argument("assertion predicate has an invalid type or rank"));
+                }
+
+                // SAFETY: Reading the data pointers of buffers in the current call frame does not dereference them, and
+                // `buffer_bytes` reads them only with the validated sizes recorded next to them.
+                let mut sources = vec![(unsafe { predicate.data() }, buffer_element_count(predicate)?)];
+                for buffer in &buffers[1 + count..] {
+                    if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
+                        return Err(FfiError::invalid_argument(
+                            "assertion logical extents must be rank-0 `i64` buffers",
+                        ));
+                    }
+
+                    // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+                    sources.push((unsafe { buffer.data() }, size_of::<i64>()));
+                }
+
+                let bytes = buffer_bytes(&sources, memory)?;
+                let extents = bytes[1..]
+                    .iter()
+                    .map(|bytes| {
+                        let extent = bytes.as_slice().try_into().map_err(|_| {
+                            FfiError::internal(format!(
+                                "read an extent of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`",
+                            ))
+                        })?;
+                        usize::try_from(i64::from_ne_bytes(extent))
+                            .map_err(|_| FfiError::invalid_argument("negative assertion logical extent"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+
+                let exceeds = |logical: &usize, physical: &i64| {
+                    usize::try_from(*physical).map_or(true, |physical| *logical > physical)
+                };
+                if extents.iter().zip(predicate.dimensions()).any(|(logical, physical)| exceeds(logical, physical)) {
+                    return Err(FfiError::invalid_argument("assertion logical extent exceeds its physical buffer"));
+                }
+
+                let observations = &buffers[1..1 + count];
+                let observation_sources = observations
+                    .iter()
+                    .map(|buffer| {
+                        if buffer.rank() != 0
+                            && (buffer.rank() != rank
+                                || extents.iter().zip(buffer.dimensions()).any(|(logical, physical)| {
+                                    exceeds(logical, physical)
+                                }))
+                        {
+                            return Err(FfiError::invalid_argument(
+                                "assertion observation shape does not contain its logical elements",
+                            ));
+                        }
+
+                        let size = buffer_element_count(buffer)?
+                            .checked_mul(observation_byte_count(buffer.element_type())?)
+                            .ok_or_else(|| FfiError::invalid_argument("assertion observation byte count overflows"))?;
+
+                        // SAFETY: Reading the data pointer from the current call frame does not dereference it.
+                        Ok((unsafe { buffer.data() }, size))
+                    })
+                    .collect::<Result<Vec<_>, FfiError>>()?;
+
+                let element_count = extents
+                    .iter()
+                    .try_fold(1usize, |count, extent| count.checked_mul(*extent))
+                    .ok_or_else(|| FfiError::invalid_argument("assertion logical element count overflows"))?;
+
+                let mut failed = Vec::new();
+                let mut failure_count = 0;
+                let mut index = vec![0; rank];
+                for element in 0..element_count {
+                    let mut remaining = element;
+                    for axis in (0..rank).rev() {
+                        index[axis] = remaining % extents[axis];
+                        remaining /= extents[axis];
+                    }
+
+                    if bytes[0][element_offset(&index, predicate.dimensions())?] == 0 {
+                        failure_count += 1;
+                        if failed.len() < limit {
+                            failed.push(index.clone());
+                        }
                     }
                 }
-            },
-        }
-    }
-}
 
-/// Decodes and evaluates one assertion call frame.
-fn handle_assertion_call_frame(call_frame: &FfiCallFrame<'_>, memory: AssertionBufferMemory) -> Result<(), FfiError> {
-    let mut buffers = Vec::new();
-    for input in call_frame.inputs() {
-        let FfiInput::Buffer { buffer } = input?;
-        if buffer.element_type() != FfiBufferType::Token {
-            buffers.push(buffer);
-        }
-    }
+                if failure_count == 0 {
+                    return Ok(());
+                }
 
-    if buffers.is_empty() {
-        return Err(FfiError::invalid_argument(format!(
-            "expected the `{ASSERT_CUSTOM_CALL_TARGET}` custom call to receive a predicate",
-        )));
-    }
+                // Read observations only once the predicate has a failing logical element.
+                let bytes = buffer_bytes(&observation_sources, memory)?;
+                let failures = failed
+                    .into_iter()
+                    .map(|index| {
+                        let observations = labels
+                            .iter()
+                            .zip(observations)
+                            .zip(&bytes)
+                            .map(|((label, buffer), bytes)| {
+                                let width = observation_byte_count(buffer.element_type())?;
+                                let offset = if buffer.rank() == 0 {
+                                    0
+                                } else {
+                                    element_offset(&index, buffer.dimensions())? * width
+                                };
+                                Ok((
+                                    (*label).to_owned(),
+                                    format_observation(buffer.element_type(), &bytes[offset..offset + width])?,
+                                ))
+                            })
+                            .collect::<Result<Vec<_>, FfiError>>()?;
 
-    match Assertion::from_call_frame(call_frame)? {
-        Assertion::Generic { message, labels } => {
-            if buffers.len() - 1 != labels.len() {
-                return Err(FfiError::invalid_argument("assertion diagnostic label count does not match its inputs"));
+                        Ok(AssertionFailure { index, observations })
+                    })
+                    .collect::<Result<Vec<_>, FfiError>>()?;
+
+                let omitted = failure_count - failures.len();
+                Err(FfiError::invalid_argument(
+                    AssertionError::FailedElements { message: message.to_owned(), failures, omitted }.to_string(),
+                ))
             }
+            Assertion::Bounds { dimension, bounds } => {
+                if buffers.len() != 2 {
+                    return Err(FfiError::invalid_argument(
+                        "dimension conversion assertion requires one observed extent",
+                    ));
+                }
 
-            if scalar_predicate(&buffers[0], memory)? {
-                return Ok(());
+                if scalar_predicate(&buffers[0], memory)? {
+                    return Ok(());
+                }
+
+                // An unsigned 64-bit scalar arrives as its `u64` value, which can exceed the `i64` range.
+                let indices = scalar_indices(&[&buffers[1]], memory)?;
+                let [value] = indices[..] else { unreachable!() };
+
+                Err(FfiError::invalid_argument(format!(
+                    "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `{dimension}` = {value} is \
+                     outside its declared bounds {bounds}",
+                )))
             }
+            Assertion::Reshape { input_rank } => {
+                let extents = scalar_extents(&buffers[1..], memory)?;
+                if input_rank > extents.len() {
+                    return Err(FfiError::invalid_argument(
+                        "reshape assertion input rank exceeds the number of extents",
+                    ));
+                }
 
-            let observations =
-                labels.into_iter().map(str::to_owned).zip(scalar_observations(&buffers[1..], memory)?).collect();
+                let (input, output) = extents.split_at(input_rank);
+                let product = |extents: &[i64]| {
+                    if extents.iter().any(|extent| *extent < 0) {
+                        return Err(FfiError::invalid_argument(format!(
+                            "`{RESHAPE_OPERATION_NAME}` dimensions must be nonnegative",
+                        )));
+                    }
 
-            Err(FfiError::invalid_argument(
-                AssertionError::Failed { message: message.to_owned(), observations }.to_string(),
-            ))
-        }
-        Assertion::Elements { message, labels, failure_limit, predicate_rank } => {
-            handle_assertion_elements(message, &labels, failure_limit, predicate_rank, &buffers, memory)
-        }
-        Assertion::Bounds { dimension, bounds } => {
-            if buffers.len() != 2 {
-                return Err(FfiError::invalid_argument("dimension conversion assertion requires one observed extent"));
+                    // A zero-sized axis makes the product zero even if other factors would overflow independently.
+                    if extents.contains(&0) {
+                        return Ok(0i64);
+                    }
+
+                    extents.iter().try_fold(1i64, |product, extent| product.checked_mul(*extent)).ok_or_else(|| {
+                        FfiError::invalid_argument(format!(
+                            "`{RESHAPE_OPERATION_NAME}` element count overflows the portable dimension range",
+                        ))
+                    })
+                };
+
+                let input_count = product(input)?;
+                let output_count = product(output)?;
+                if input_count == output_count {
+                    Ok(())
+                } else {
+                    Err(FfiError::invalid_argument(format!(
+                        "`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_count} to {output_count}",
+                    )))
+                }
             }
+            Assertion::Pad { axis, low, high, interior } => {
+                if buffers.len() != 3 {
+                    return Err(FfiError::invalid_argument("padding assertion requires input and output extents"));
+                }
 
-            if scalar_predicate(&buffers[0], memory)? {
-                return Ok(());
+                let extents = scalar_extents(&buffers[1..], memory)?;
+                let [input, output] = extents[..] else { unreachable!() };
+
+                // Compute the extent in wide signed arithmetic before checking the native dimension range.
+                if input < 0 || output < 0 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "`{PAD_OPERATION_NAME}` dimensions must be nonnegative on axis {axis}",
+                    )));
+                }
+
+                let expected = i128::from(input.saturating_sub(1).max(0))
+                    .checked_mul(interior as i128)
+                    .and_then(|value| value.checked_add(i128::from(input)))
+                    .and_then(|value| value.checked_add(i128::from(low)))
+                    .and_then(|value| value.checked_add(i128::from(high)))
+                    .ok_or_else(|| {
+                        FfiError::invalid_argument(format!(
+                            "`{PAD_OPERATION_NAME}` result extent arithmetic overflows on axis {axis}",
+                        ))
+                    })?;
+
+                if expected < 0 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "`{PAD_OPERATION_NAME}` output size is negative ({expected}) on axis {axis}",
+                    )));
+                }
+
+                if expected > i128::from(i32::MAX) {
+                    return Err(FfiError::invalid_argument(format!(
+                        "`{PAD_OPERATION_NAME}` result extent {expected} is outside the native dimension range on \
+                         axis {axis}",
+                    )));
+                }
+
+                if expected != i128::from(output) {
+                    return Err(FfiError::invalid_argument(format!(
+                        "`{PAD_OPERATION_NAME}` output axis {axis} has extent {expected}, but its explicit extent \
+                         input is {output}",
+                    )));
+                }
+
+                Ok(())
             }
+            Assertion::Concatenate { axis } => {
+                // Concatenation is variadic, so its callback recomputes the checked sum from every input extent instead
+                // of relying on a fixed-arity predicate produced in StableHLO.
+                if buffers.len() < 3 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` concatenate assertion to receive a result extent \
+                         and at least one input extent",
+                    )));
+                }
 
-            // An unsigned 64-bit scalar arrives as its `u64` value, which can exceed the `i64` range.
-            let indices = scalar_indices(&[&buffers[1]], memory)?;
-            let [value] = indices[..] else { unreachable!() };
+                let extents = scalar_extents(&buffers[1..], memory)?;
+                let (actual, input_extents) = (extents[0], &extents[1..]);
+                let expected = input_extents
+                    .iter()
+                    .try_fold(0i64, |sum, extent| sum.checked_add(*extent))
+                    .ok_or_else(|| {
+                        FfiError::invalid_argument(format!(
+                            "`{CONCATENATE_OPERATION_NAME}` input axis {axis} extent sum overflows the portable \
+                             dimension range",
+                        ))
+                    })?;
 
-            Err(FfiError::invalid_argument(format!(
-                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `{dimension}` = {value} is outside \
-                 its declared bounds {bounds}",
-            )))
-        }
-        Assertion::Reshape { input_rank } => {
-            let extents = scalar_extents(&buffers[1..], memory)?;
-            if input_rank > extents.len() {
-                return Err(FfiError::invalid_argument("reshape assertion input rank exceeds the number of extents"));
+                if expected == actual {
+                    Ok(())
+                } else {
+                    Err(FfiError::invalid_argument(format!(
+                        "`{CONCATENATE_OPERATION_NAME}` result extent must equal the sum of input axis {axis} \
+                         extents; expected {expected} but got {actual}",
+                    )))
+                }
             }
+            Assertion::DynamicSlice { axis, stride } => {
+                if buffers.len() != 4 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice assertion to receive the input \
+                         extent, start, and size",
+                    )));
+                }
 
-            let (input, output) = extents.split_at(input_rank);
-            validate_reshape(input, output).map_err(FfiError::invalid_argument)
-        }
-        Assertion::Pad { axis, low, high, interior } => {
-            if buffers.len() != 3 {
-                return Err(FfiError::invalid_argument("padding assertion requires input and output extents"));
-            }
+                // An unsigned array start arrives as its `u64` value, which can exceed the `i64` extents.
+                if buffers[1].element_type() != FfiBufferType::I64 || buffers[3].element_type() != FfiBufferType::I64 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice input extent and size to be \
+                         `i64` buffers",
+                    )));
+                }
 
-            let extents = scalar_extents(&buffers[1..], memory)?;
-            validate_pad(axis, extents[0], extents[1], low, high, interior).map_err(FfiError::invalid_argument)
-        }
-        Assertion::Concatenate { axis } => {
-            // Concatenation is variadic, so its callback recomputes the checked sum from every input extent instead
-            // of relying on a fixed-arity predicate produced in StableHLO.
-            if buffers.len() < 3 {
-                return Err(FfiError::invalid_argument(format!(
-                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` concatenate assertion to receive a result extent and \
-                     at least one input extent",
-                )));
-            }
+                let indices = scalar_indices(&[&buffers[1], &buffers[2], &buffers[3]], memory)?;
+                let [input_size, start, size] = indices[..] else { unreachable!() };
 
-            let extents = scalar_extents(&buffers[1..], memory)?;
-            validate_concatenate(axis, extents[0], &extents[1..]).map_err(FfiError::invalid_argument)
-        }
-        Assertion::DynamicSlice { axis, stride } => {
-            if buffers.len() != 4 {
-                return Err(FfiError::invalid_argument(format!(
-                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice assertion to receive the input \
-                     extent, start, and size",
-                )));
-            }
-
-            // An unsigned array start arrives as its `u64` value, which can exceed the `i64` extents.
-            if buffers[1].element_type() != FfiBufferType::I64 || buffers[3].element_type() != FfiBufferType::I64 {
-                return Err(FfiError::invalid_argument(format!(
-                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice input extent and size to be \
-                     `i64` buffers",
-                )));
-            }
-
-            let indices = scalar_indices(&[&buffers[1], &buffers[2], &buffers[3]], memory)?;
-            let [input_size, start, size] = indices[..] else { unreachable!() };
-
-            validate_dynamic_slice_with_dimensions(axis, stride, input_size, start, size)
-                .map_err(FfiError::invalid_argument)
-        }
-        Assertion::Arithmetic { operation, left, right } => {
-            if buffers.len() != 3 {
-                return Err(FfiError::invalid_argument(format!(
-                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` arithmetic assertion to receive two extents",
-                )));
-            }
-
-            let extents = scalar_extents(&buffers[1..], memory)?;
-            let [left_extent, right_extent] = extents[..] else { unreachable!() };
-
-            operation.validate(left, left_extent, right, right_extent).map_err(FfiError::invalid_argument)
-        }
-    }
-}
-
-/// Reports a bounded set of failing logical elements, reading observations only after a failure is found.
-fn handle_assertion_elements(
-    message: &str,
-    labels: &[&str],
-    failure_limit: NonZeroUsize,
-    predicate_rank: usize,
-    buffers: &[FfiBuffer<'_>],
-    memory: AssertionBufferMemory,
-) -> Result<(), FfiError> {
-    let (count, rank, limit) = (labels.len(), predicate_rank, failure_limit.get());
-    if count.checked_add(rank).and_then(|count| count.checked_add(1)) != Some(buffers.len()) {
-        return Err(FfiError::invalid_argument("assertion element metadata does not match its inputs"));
-    }
-
-    let predicate = &buffers[0];
-    if predicate.element_type() != FfiBufferType::Predicate || predicate.rank() != rank {
-        return Err(FfiError::invalid_argument("assertion predicate has an invalid type or rank"));
-    }
-
-    // SAFETY: Reading the data pointers of buffers in the current call frame does not dereference them, and
-    // `buffer_bytes` reads them only with the validated sizes recorded next to them.
-    let mut sources = vec![(unsafe { predicate.data() }, buffer_element_count(predicate)?)];
-    for buffer in &buffers[1 + count..] {
-        if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
-            return Err(FfiError::invalid_argument("assertion logical extents must be rank-0 `i64` buffers"));
-        }
-
-        // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-        sources.push((unsafe { buffer.data() }, size_of::<i64>()));
-    }
-
-    let bytes = buffer_bytes(&sources, memory)?;
-    let extents = bytes[1..]
-        .iter()
-        .map(|bytes| {
-            let extent = bytes.as_slice().try_into().map_err(|_| {
-                FfiError::internal(format!("read an extent of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-            })?;
-            usize::try_from(i64::from_ne_bytes(extent))
-                .map_err(|_| FfiError::invalid_argument("negative assertion logical extent"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let exceeds =
-        |logical: &usize, physical: &i64| usize::try_from(*physical).map_or(true, |physical| *logical > physical);
-    if extents.iter().zip(predicate.dimensions()).any(|(logical, physical)| exceeds(logical, physical)) {
-        return Err(FfiError::invalid_argument("assertion logical extent exceeds its physical buffer"));
-    }
-
-    let observations = &buffers[1..1 + count];
-    let observation_sources = observations
-        .iter()
-        .map(|buffer| {
-            if buffer.rank() != 0
-                && (buffer.rank() != rank
-                    || extents.iter().zip(buffer.dimensions()).any(|(logical, physical)| exceeds(logical, physical)))
-            {
-                return Err(FfiError::invalid_argument(
-                    "assertion observation shape does not contain its logical elements",
-                ));
-            }
-
-            let size = buffer_element_count(buffer)?
-                .checked_mul(observation_byte_count(buffer.element_type())?)
-                .ok_or_else(|| FfiError::invalid_argument("assertion observation byte count overflows"))?;
-
-            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-            Ok((unsafe { buffer.data() }, size))
-        })
-        .collect::<Result<Vec<_>, FfiError>>()?;
-
-    let element_count = extents
-        .iter()
-        .try_fold(1usize, |count, extent| count.checked_mul(*extent))
-        .ok_or_else(|| FfiError::invalid_argument("assertion logical element count overflows"))?;
-
-    let mut failed = Vec::new();
-    let mut failure_count = 0;
-    let mut index = vec![0; rank];
-    for element in 0..element_count {
-        let mut remaining = element;
-        for axis in (0..rank).rev() {
-            index[axis] = remaining % extents[axis];
-            remaining /= extents[axis];
-        }
-
-        if bytes[0][element_offset(&index, predicate.dimensions())?] == 0 {
-            failure_count += 1;
-            if failed.len() < limit {
-                failed.push(index.clone());
-            }
-        }
-    }
-
-    if failure_count == 0 {
-        return Ok(());
-    }
-
-    let bytes = buffer_bytes(&observation_sources, memory)?;
-    let failures = failed
-        .into_iter()
-        .map(|index| {
-            let observations = labels
-                .iter()
-                .zip(observations)
-                .zip(&bytes)
-                .map(|((label, buffer), bytes)| {
-                    let width = observation_byte_count(buffer.element_type())?;
-                    let offset =
-                        if buffer.rank() == 0 { 0 } else { element_offset(&index, buffer.dimensions())? } * width;
-                    Ok((
-                        (*label).to_owned(),
-                        format_observation(buffer.element_type(), &bytes[offset..offset + width])?,
+                // Match the eager span and limit arithmetic in `usize`. A negative size can only come from a
+                // malformed call frame, since dimension values are nonnegative.
+                let size = usize::try_from(size).map_err(|_| {
+                    FfiError::invalid_argument(format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is negative on axis {axis}",
                     ))
-                })
-                .collect::<Result<Vec<_>, FfiError>>()?;
+                })?;
 
-            Ok(AssertionFailure { index, observations })
-        })
-        .collect::<Result<Vec<_>, FfiError>>()?;
+                let span = if size == 0 {
+                    0
+                } else {
+                    size.checked_sub(1)
+                        .and_then(|size| size.checked_mul(stride))
+                        .and_then(|span| span.checked_add(1))
+                        .ok_or_else(|| {
+                            FfiError::invalid_argument(format!(
+                                "`{DYNAMIC_SLICE_OPERATION_NAME}` span overflows `usize` on axis {axis}",
+                            ))
+                        })?
+                };
 
-    let omitted = failure_count - failures.len();
-    Err(FfiError::invalid_argument(
-        AssertionError::FailedElements { message: message.to_owned(), failures, omitted }.to_string(),
-    ))
+                // Dimension starts are never negative, but array starts can be.
+                let start = usize::try_from(start).map_err(|_| {
+                    FfiError::invalid_argument(format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` start {start} is out of bounds for input axis {axis} \
+                         extent {input_size}",
+                    ))
+                })?;
+
+                let limit = start.checked_add(span).ok_or_else(|| {
+                    FfiError::invalid_argument(format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` limit overflows `usize` on axis {axis}",
+                    ))
+                })?;
+
+                if usize::try_from(input_size).map_or(true, |input_size| limit > input_size) {
+                    return Err(FfiError::invalid_argument(format!(
+                        "`{DYNAMIC_SLICE_OPERATION_NAME}` limit {limit} exceeds input axis {axis} extent {input_size}",
+                    )));
+                }
+
+                Ok(())
+            }
+            Assertion::Arithmetic { operation, left, right } => {
+                if buffers.len() != 3 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` arithmetic assertion to receive two extents",
+                    )));
+                }
+
+                let extents = scalar_extents(&buffers[1..], memory)?;
+                let [left_extent, right_extent] = extents[..] else { unreachable!() };
+
+                operation.validate(left, left_extent, right, right_extent).map_err(FfiError::invalid_argument)
+            }
+        }
+    });
+
+    match result {
+        Ok(()) => std::ptr::null_mut(),
+        // SAFETY: The call frame's API is valid for the invocation. XLA takes ownership of the returned error.
+        Err(error) => unsafe { error.to_c_api(api) },
+    }
 }
 
 /// Returns a checked physical element count for an assertion buffer.
@@ -1647,126 +1774,6 @@ fn scalar_indices(buffers: &[&FfiBuffer<'_>], memory: AssertionBufferMemory) -> 
         .collect()
 }
 
-/// Validates equal logical element counts before a native reshape consumes its inputs.
-fn validate_reshape(input: &[i64], output: &[i64]) -> Result<(), String> {
-    let product = |extents: &[i64]| {
-        if extents.iter().any(|extent| *extent < 0) {
-            return Err(format!("`{RESHAPE_OPERATION_NAME}` dimensions must be nonnegative"));
-        }
-
-        // A zero-sized axis makes the product zero even if other factors would overflow independently.
-        if extents.contains(&0) {
-            return Ok(0i64);
-        }
-
-        extents
-            .iter()
-            .try_fold(1i64, |product, extent| product.checked_mul(*extent))
-            .ok_or_else(|| format!("`{RESHAPE_OPERATION_NAME}` element count overflows the portable dimension range"))
-    };
-
-    let input_count = product(input)?;
-    let output_count = product(output)?;
-    if input_count == output_count {
-        Ok(())
-    } else {
-        Err(format!("`{RESHAPE_OPERATION_NAME}` changes the number of elements from {input_count} to {output_count}"))
-    }
-}
-
-/// Validates one padding output extent using wide signed arithmetic before narrowing to a native size carrier. A
-/// negative extent and an extent that differs from the explicit extent input are reported with the diagnostics of eager
-/// execution.
-fn validate_pad(axis: usize, input: i64, output: i64, low: i64, high: i64, interior: usize) -> Result<(), String> {
-    if input < 0 || output < 0 {
-        return Err(format!("`{PAD_OPERATION_NAME}` dimensions must be nonnegative on axis {axis}"));
-    }
-
-    let expected = i128::from(input.saturating_sub(1).max(0))
-        .checked_mul(interior as i128)
-        .and_then(|value| value.checked_add(i128::from(input)))
-        .and_then(|value| value.checked_add(i128::from(low)))
-        .and_then(|value| value.checked_add(i128::from(high)))
-        .ok_or_else(|| format!("`{PAD_OPERATION_NAME}` result extent arithmetic overflows on axis {axis}"))?;
-
-    if expected < 0 {
-        return Err(format!("`{PAD_OPERATION_NAME}` output size is negative ({expected}) on axis {axis}"));
-    }
-
-    if expected > i128::from(i32::MAX) {
-        return Err(format!(
-            "`{PAD_OPERATION_NAME}` result extent {expected} is outside the native dimension range on axis {axis}",
-        ));
-    }
-
-    if expected != i128::from(output) {
-        return Err(format!(
-            "`{PAD_OPERATION_NAME}` output axis {axis} has extent {expected}, but its explicit extent input is \
-             {output}",
-        ));
-    }
-
-    Ok(())
-}
-
-/// Validates that `actual` equals the checked sum of `input_extents` for one concatenation axis.
-fn validate_concatenate(axis: usize, actual: i64, input_extents: &[i64]) -> Result<(), String> {
-    let expected = input_extents.iter().try_fold(0i64, |sum, extent| sum.checked_add(*extent)).ok_or_else(|| {
-        format!("`{CONCATENATE_OPERATION_NAME}` input axis {axis} extent sum overflows the portable dimension range")
-    })?;
-
-    if expected == actual {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{CONCATENATE_OPERATION_NAME}` result extent must equal the sum of input axis {axis} extents; expected \
-             {expected} but got {actual}",
-        ))
-    }
-}
-
-/// Validates one runtime dynamic shape slice axis with exactly the checked span, start, and limit calculation of
-/// eager execution, which resolves them as `usize` values. Dimension values are never negative, so only a malformed
-/// call frame can send a negative size, which has no eager counterpart.
-fn validate_dynamic_slice_with_dimensions(
-    axis: usize,
-    stride: usize,
-    input_size: i128,
-    start: i128,
-    size: i128,
-) -> Result<(), String> {
-    let size = usize::try_from(size)
-        .map_err(|_| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is negative on axis {axis}"))?;
-
-    let span = if size == 0 {
-        0
-    } else {
-        size.checked_sub(1)
-            .and_then(|size| size.checked_mul(stride))
-            .and_then(|span| span.checked_add(1))
-            .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` span overflows `usize` on axis {axis}"))?
-    };
-
-    // Dimension starts are never negative, but array starts can be.
-    let start = usize::try_from(start).map_err(|_| {
-        format!(
-            "`{DYNAMIC_SLICE_OPERATION_NAME}` start {start} is out of bounds for input axis {axis} extent {input_size}",
-        )
-    })?;
-
-    let limit = start
-        .checked_add(span)
-        .ok_or_else(|| format!("`{DYNAMIC_SLICE_OPERATION_NAME}` limit overflows `usize` on axis {axis}"))?;
-
-    if usize::try_from(input_size).map_or(true, |input_size| limit > input_size) {
-        return Err(format!(
-            "`{DYNAMIC_SLICE_OPERATION_NAME}` limit {limit} exceeds input axis {axis} extent {input_size}",
-        ));
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -1810,6 +1817,48 @@ mod tests {
         let inputs = ExecutionDeviceInputs { inputs: &[], ..Default::default() };
         executable.execute(vec![inputs], Vec::new(), 0, None, None, None, None, &[])?.block_until_ready()?;
         Ok(())
+    }
+
+    /// Runs a shape assertion on scalar observations and returns its invalid-argument diagnostic if it fails.
+    fn execute_shape_assertion(assertion: Assertion<'_>, observations: &[i128]) -> Result<(), String> {
+        let mlir_context = MlirContext::new();
+        let config = assertion.backend_config(&mlir_context).unwrap();
+        let mut constants = String::new();
+        let mut arguments = vec!["%predicate".to_string()];
+        let mut types = vec!["tensor<i1>"];
+        for (index, value) in observations.iter().enumerate() {
+            let r#type = if *value > i128::from(i64::MAX) { "tensor<ui64>" } else { "tensor<i64>" };
+            constants.push_str(&format!("    %value{index} = stablehlo.constant dense<{value}> : {type}\n"));
+            arguments.push(format!("%value{index}"));
+            types.push(r#type);
+        }
+        arguments.push("%token".to_string());
+        types.push("!stablehlo.token");
+        let arguments = arguments.join(", ");
+        let types = types.join(", ");
+        let module = format!(
+            indoc! {r#"
+              module {{
+                func.func @main() {{
+                  %predicate = stablehlo.constant dense<false> : tensor<i1>
+              {constants}    %token = stablehlo.create_token : !stablehlo.token
+                  %0 = stablehlo.custom_call @"__TARGET__"({arguments})
+                    {{api_version = 4 : i32, backend_config = {config}, has_side_effect = true}}
+                    : ({types}) -> !stablehlo.token
+                  return
+                }}
+              }}
+            "#},
+            constants = constants,
+            arguments = arguments,
+            config = config,
+            types = types,
+        );
+        match execute_assertion_module(&module) {
+            Ok(()) => Ok(()),
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => Err(message),
+            Err(error) => panic!("unexpected error while executing `{config}` with {observations:?}: {error}"),
+        }
     }
 
     /// Returns an XLA FFI buffer descriptor of `r#type` and `dimensions` over `bytes`. The descriptor points into
@@ -4144,7 +4193,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_assertion_call_frame() -> Result<(), Error> {
+    fn test_handle_assertion_for_memory() -> Result<(), Error> {
         // Every call frame below carries a false predicate and one observed extent of 7, unless it says otherwise.
         let module = |backend_config: &str| {
             indoc! {r#"
@@ -4256,7 +4305,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_assertion_elements() -> Result<(), Error> {
+    fn test_handle_assertion_for_memory_elements() -> Result<(), Error> {
         // Every call frame below checks the condition `[true, false, false]` with the observation `[1, 2, 3]` and the
         // logical extent `__EXTENT__` of its physical extent 3, and reports at most one failure.
         let module = |extent: i64, predicate_rank: usize| {
@@ -4298,6 +4347,234 @@ mod tests {
 
         // An empty logical extent passes vacuously.
         execute_assertion_module(&module(0, 1))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_reshape() {
+        assert_eq!(execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 2, 2]), Ok(()));
+        assert_eq!(execute_shape_assertion(Assertion::Reshape { input_rank: 0 }, &[1]), Ok(()));
+        assert_eq!(
+            execute_shape_assertion(Assertion::Reshape { input_rank: 3 }, &[0, i64::MAX.into(), 2, 2, 0]),
+            Ok(())
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 3]),
+            Err("`reshape` changes the number of elements from 4 to 3".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 0]),
+            Err("`reshape` changes the number of elements from 4 to 0".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &[i64::MAX.into(), 2, 1]),
+            Err("`reshape` element count overflows the portable dimension range".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &[0, -1, 0]),
+            Err("`reshape` dimensions must be nonnegative".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_reshape_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the element counts of a dynamic reshape, so it must report a mismatch exactly as the
+        // eager dynamic reshape of the same extents does. The negative extent and `i64` overflow diagnostics have no
+        // eager counterpart, because eager extents are `usize` values.
+        let input = ArrayIrValue::Array(CoreArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0])?);
+        for output in [&[3usize][..], &[0, 2][..]] {
+            let extents = [2, 2].into_iter().chain(output.iter().map(|extent| *extent as i128)).collect::<Vec<_>>();
+            assert_eq!(
+                execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &extents),
+                Err(eager_message(input.dynamic_reshape_to_sizes(output).unwrap_err())),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_pad() {
+        assert_eq!(execute_shape_assertion(Assertion::Pad { axis: 0, low: -1, high: 2, interior: 1 }, &[3, 6]), Ok(()));
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize }, &[0, 3]),
+            Ok(())
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize }, &[1, 4]),
+            Ok(())
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 0, low: -1, high: 2, interior: 1 }, &[3, 5]),
+            Err("`pad` output axis 0 has extent 6, but its explicit extent input is 5".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 1, low: -1, high: 0, interior: 0 }, &[0, 0]),
+            Err("`pad` output size is negative (-1) on axis 1".to_string())
+        );
+        assert_eq!(
+            execute_shape_assertion(
+                Assertion::Pad { axis: 0, low: 1, high: 0, interior: 0 },
+                &[i128::from(i32::MAX), 0]
+            ),
+            Err("`pad` result extent 2147483648 is outside the native dimension range on axis 0".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 0, low: 0, high: 0, interior: 0 }, &[-1, 0]),
+            Err("`pad` dimensions must be nonnegative on axis 0".to_string())
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Pad { axis: 0, low: i64::MIN, high: i64::MAX, interior: 0 }, &[2, 0]),
+            Err("`pad` output axis 0 has extent 1, but its explicit extent input is 0".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_pad_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the explicit extents of a dynamic pad, so it must report a mismatch and a negative
+        // output size exactly as the eager dynamic pad of the same extents and padding does. The native `i32` range
+        // is a backend limit with no eager counterpart.
+        let padding = ArrayIrValue::Array(CoreArray::scalar(0.0f32)?);
+        for (input, output, low, high, interior) in
+            [(3usize, 5usize, -1i64, 2i64, 1usize), (2, 3, 1, 1, 0), (0, 2, 1, 2, 3), (2, 0, -3, 0, 0)]
+        {
+            let eager_input = ArrayIrValue::Array(CoreArray::vector(vec![1.0f32; input])?);
+            let eager_output = ArrayIrValue::Dimension(DimensionValue::constant(output)?);
+            assert_eq!(
+                execute_shape_assertion(
+                    Assertion::Pad { axis: 0, low, high, interior },
+                    &[input as i128, output as i128]
+                ),
+                Err(eager_message(
+                    eager_input.dynamic_pad(&padding, &[eager_output], &[low], &[high], &[interior]).unwrap_err(),
+                )),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_concatenate() {
+        assert_eq!(execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[7, 2, 3, 2]), Ok(()));
+        assert_eq!(
+            execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[8, 2, 3, 2]),
+            Err("`concatenate` result extent must equal the sum of input axis 1 extents; expected 7 but got 8"
+                .to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[0, i64::MAX.into(), 1]),
+            Err("`concatenate` input axis 1 extent sum overflows the portable dimension range".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_dynamic_slice() {
+        assert_eq!(execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 1, 3]), Ok(()));
+        assert_eq!(execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 8, 0]), Ok(()));
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 3, 4]),
+            Err("`dynamic_slice` limit 10 exceeds input axis 1 extent 8".to_string()),
+        );
+
+        // The span is computed in `usize`, and a one-element window excludes the stride.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: i64::MAX as usize }, &[8, 3, 1]),
+            Ok(())
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 << 62 }, &[4, 0, 3]),
+            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent 4", (1u64 << 63) + 1)),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 << 62 }, &[8, 0, 5]),
+            Err("`dynamic_slice` span overflows `usize` on axis 1".to_string()),
+        );
+
+        // Only a malformed call frame can send a negative size.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, 0, -1]),
+            Err("`dynamic_slice` size -1 is negative on axis 1".to_string()),
+        );
+
+        // Unsigned array starts can exceed the `i64` range, and their limits are computed exactly as `usize` values.
+        assert_eq!(
+            execute_shape_assertion(
+                Assertion::DynamicSlice { axis: 1, stride: 1 },
+                &[i64::MAX.into(), i64::MAX.into(), 1]
+            ),
+            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent {}", 1u64 << 63, i64::MAX)),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[4, 1 << 63, 2]),
+            Err("`dynamic_slice` limit 9223372036854775810 exceeds input axis 1 extent 4".to_string()),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[4, u64::MAX.into(), 2]),
+            Err("`dynamic_slice` limit overflows `usize` on axis 1".to_string()),
+        );
+
+        // An array start can be negative, which no window admits.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, -1, 2]),
+            Err("`dynamic_slice` start -1 is out of bounds for input axis 1 extent 8".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_dynamic_slice_matches_eager_diagnostics() -> Result<(), ProgramError> {
+        // The host callback checks the window of a dynamic slice, so it must report an invalid window exactly as the
+        // eager dynamic slice does. A negative size can only come from a malformed call frame and has no eager
+        // counterpart.
+        let input = ArrayIrValue::Array(CoreArray::vector(vec![10i32, 20, 30, 40])?);
+        let dimension =
+            |extent: usize| Ok::<_, ProgramError>(ArrayIrValue::Dimension(DimensionValue::constant(extent)?));
+        let eager = |start: ArrayIrValue<CoreArray>, size: usize, stride: usize, bounds: DynamicSliceBounds| {
+            Ok::<_, ProgramError>(eager_message(
+                input.dynamic_slice_with_bounds(&[start], &[dimension(size)?], &[stride], bounds).unwrap_err(),
+            ))
+        };
+
+        // A window that ends past the extent and a negative array start fail under the checked policy.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 3, 2]),
+            Err(eager(dimension(3)?, 2, 1, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 2 }, &[4, 1, 3]),
+            Err(eager(dimension(1)?, 3, 2, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, -1, 2]),
+            Err(eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?),
+        );
+
+        // A large stride reaches the limit check, or overflows the span, as in eager execution.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 3]),
+            Err(eager(dimension(0)?, 3, 1 << 62, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: i64::MAX as usize }, &[4, 4, 1]),
+            Err(eager(dimension(4)?, 1, i64::MAX as usize, DynamicSliceBounds::Checked)?),
+        );
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 5]),
+            Err(eager(dimension(0)?, 5, 1 << 62, DynamicSliceBounds::Checked)?),
+        );
+
+        // Unsigned array starts beyond the `i64` range report their exact limit, or its `usize` overflow.
+        for start in [1u64 << 63, u64::MAX] {
+            assert_eq!(
+                execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, start.into(), 2]),
+                Err(eager(ArrayIrValue::Array(CoreArray::scalar(start)?), 2, 1, DynamicSliceBounds::Checked)?),
+            );
+        }
+
+        // A clamped span that exceeds the extent fails for every start. The lowering clamps the start to zero before
+        // the callback sees it, as the eager path clamps the start 2 to zero.
+        assert_eq!(
+            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 0, 6]),
+            Err(eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?),
+        );
         Ok(())
     }
 
@@ -4501,205 +4778,6 @@ mod tests {
                 ),
             ));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_validate_reshape() {
-        assert_eq!(validate_reshape(&[4], &[2, 2]), Ok(()));
-        assert_eq!(validate_reshape(&[], &[1]), Ok(()));
-        assert_eq!(validate_reshape(&[0, i64::MAX, 2], &[2, 0]), Ok(()));
-        assert_eq!(
-            validate_reshape(&[4], &[3]),
-            Err("`reshape` changes the number of elements from 4 to 3".to_string()),
-        );
-        assert_eq!(
-            validate_reshape(&[4], &[0]),
-            Err("`reshape` changes the number of elements from 4 to 0".to_string()),
-        );
-        assert_eq!(
-            validate_reshape(&[i64::MAX, 2], &[1]),
-            Err("`reshape` element count overflows the portable dimension range".to_string()),
-        );
-        assert_eq!(validate_reshape(&[0, -1], &[0]), Err("`reshape` dimensions must be nonnegative".to_string()),);
-    }
-
-    #[test]
-    fn test_validate_reshape_matches_eager_diagnostics() -> Result<(), ProgramError> {
-        // The host callback checks the element counts of a dynamic reshape, so it must report a mismatch exactly as the
-        // eager dynamic reshape of the same extents does. The negative extent and `i64` overflow diagnostics have no
-        // eager counterpart, because eager extents are `usize` values, so only `test_validate_reshape` pins them.
-        let input = ArrayIrValue::Array(CoreArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0])?);
-        for output in [&[3usize][..], &[0, 2][..]] {
-            let output_extents = output.iter().map(|extent| *extent as i64).collect::<Vec<_>>();
-            assert_eq!(
-                validate_reshape(&[2, 2], &output_extents),
-                Err(eager_message(input.dynamic_reshape_to_sizes(output).unwrap_err())),
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_validate_pad() {
-        assert_eq!(validate_pad(0, 3, 6, -1, 2, 1), Ok(()));
-        assert_eq!(validate_pad(0, 0, 3, 1, 2, usize::MAX), Ok(()));
-        assert_eq!(validate_pad(0, 1, 4, 1, 2, usize::MAX), Ok(()));
-        assert_eq!(
-            validate_pad(0, 3, 5, -1, 2, 1),
-            Err("`pad` output axis 0 has extent 6, but its explicit extent input is 5".to_string()),
-        );
-        assert_eq!(validate_pad(1, 0, 0, -1, 0, 0), Err("`pad` output size is negative (-1) on axis 1".to_string()));
-        assert_eq!(
-            validate_pad(0, i64::from(i32::MAX), 0, 1, 0, 0),
-            Err("`pad` result extent 2147483648 is outside the native dimension range on axis 0".to_string()),
-        );
-        assert_eq!(validate_pad(0, -1, 0, 0, 0, 0), Err("`pad` dimensions must be nonnegative on axis 0".to_string()));
-        assert_eq!(
-            validate_pad(0, 2, 0, i64::MIN, i64::MAX, 0),
-            Err("`pad` output axis 0 has extent 1, but its explicit extent input is 0".to_string()),
-        );
-    }
-
-    #[test]
-    fn test_validate_pad_matches_eager_diagnostics() -> Result<(), ProgramError> {
-        // The host callback checks the explicit extents of a dynamic pad, so it must report a mismatch and a negative
-        // output size exactly as the eager dynamic pad of the same extents and padding does. The native `i32` range and
-        // the `i64` arithmetic overflow are limits of the backend with no eager counterpart, so only
-        // `test_validate_pad` pins them.
-        let padding = ArrayIrValue::Array(CoreArray::scalar(0.0f32)?);
-        for (input, output, low, high, interior) in
-            [(3usize, 5usize, -1i64, 2i64, 1usize), (2, 3, 1, 1, 0), (0, 2, 1, 2, 3), (2, 0, -3, 0, 0)]
-        {
-            let eager_input = ArrayIrValue::Array(CoreArray::vector(vec![1.0f32; input])?);
-            let eager_output = ArrayIrValue::Dimension(DimensionValue::constant(output)?);
-            assert_eq!(
-                validate_pad(0, input as i64, output as i64, low, high, interior),
-                Err(eager_message(
-                    eager_input.dynamic_pad(&padding, &[eager_output], &[low], &[high], &[interior]).unwrap_err(),
-                )),
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_validate_concatenate() {
-        assert_eq!(validate_concatenate(1, 7, &[2, 3, 2]), Ok(()));
-        assert_eq!(
-            validate_concatenate(1, 8, &[2, 3, 2]),
-            Err("`concatenate` result extent must equal the sum of input axis 1 extents; expected 7 but got 8"
-                .to_string()),
-        );
-        assert_eq!(
-            validate_concatenate(1, 0, &[i64::MAX, 1]),
-            Err("`concatenate` input axis 1 extent sum overflows the portable dimension range".to_string()),
-        );
-    }
-
-    #[test]
-    fn test_validate_dynamic_slice_with_dimensions() {
-        assert_eq!(validate_dynamic_slice_with_dimensions(1, 2, 8, 1, 3), Ok(()));
-        assert_eq!(validate_dynamic_slice_with_dimensions(1, 2, 8, 8, 0), Ok(()));
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 2, 8, 3, 4),
-            Err("`dynamic_slice` limit 10 exceeds input axis 1 extent 8".to_string()),
-        );
-
-        // The span is computed in `usize`, so any stride is admitted until the span overflows.
-        assert_eq!(validate_dynamic_slice_with_dimensions(1, usize::MAX, 8, 3, 1), Ok(()));
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1 << 62, 4, 0, 3),
-            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent 4", (1u64 << 63) + 1)),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, usize::MAX, 8, 0, 3),
-            Err("`dynamic_slice` span overflows `usize` on axis 1".to_string()),
-        );
-
-        // Only a malformed call frame can send a negative size.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, 8, 0, -1),
-            Err("`dynamic_slice` size -1 is negative on axis 1".to_string()),
-        );
-
-        // Unsigned array starts can exceed the `i64` range, and their limits are computed exactly as `usize` values.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, i64::MAX.into(), i64::MAX.into(), 1),
-            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent {}", 1u64 << 63, i64::MAX)),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, 4, 1 << 63, 2),
-            Err("`dynamic_slice` limit 9223372036854775810 exceeds input axis 1 extent 4".to_string()),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, 4, u64::MAX.into(), 2),
-            Err("`dynamic_slice` limit overflows `usize` on axis 1".to_string()),
-        );
-
-        // An array start can be negative, which no window admits.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(1, 1, 8, -1, 2),
-            Err("`dynamic_slice` start -1 is out of bounds for input axis 1 extent 8".to_string()),
-        );
-    }
-
-    #[test]
-    fn test_validate_dynamic_slice_with_dimensions_matches_eager_diagnostics() -> Result<(), ProgramError> {
-        // The host callback checks the window of a dynamic slice, so it must report an invalid window exactly as the
-        // eager dynamic slice does. A negative size can only come from a malformed call frame and has no eager
-        // counterpart, so only `test_validate_dynamic_slice_with_dimensions` pins it.
-        let input = ArrayIrValue::Array(CoreArray::vector(vec![10i32, 20, 30, 40])?);
-        let dimension =
-            |extent: usize| Ok::<_, ProgramError>(ArrayIrValue::Dimension(DimensionValue::constant(extent)?));
-        let eager = |start: ArrayIrValue<CoreArray>, size: usize, stride: usize, bounds: DynamicSliceBounds| {
-            Ok::<_, ProgramError>(eager_message(
-                input.dynamic_slice_with_bounds(&[start], &[dimension(size)?], &[stride], bounds).unwrap_err(),
-            ))
-        };
-
-        // A window that ends past the extent and a negative array start fail under the checked policy.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, 1, 4, 3, 2),
-            Err(eager(dimension(3)?, 2, 1, DynamicSliceBounds::Checked)?),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, 2, 4, 1, 3),
-            Err(eager(dimension(1)?, 3, 2, DynamicSliceBounds::Checked)?),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, 1, 4, -1, 2),
-            Err(eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?),
-        );
-
-        // A large stride reaches the limit check, or overflows the span, as in eager execution.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, 1 << 62, 4, 0, 3),
-            Err(eager(dimension(0)?, 3, 1 << 62, DynamicSliceBounds::Checked)?),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, usize::MAX, 4, 4, 1),
-            Err(eager(dimension(4)?, 1, usize::MAX, DynamicSliceBounds::Checked)?),
-        );
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, usize::MAX, 4, 0, 3),
-            Err(eager(dimension(0)?, 3, usize::MAX, DynamicSliceBounds::Checked)?),
-        );
-
-        // Unsigned array starts beyond the `i64` range report their exact limit, or its `usize` overflow.
-        for start in [1u64 << 63, u64::MAX] {
-            assert_eq!(
-                validate_dynamic_slice_with_dimensions(0, 1, 4, start.into(), 2),
-                Err(eager(ArrayIrValue::Array(CoreArray::scalar(start)?), 2, 1, DynamicSliceBounds::Checked)?),
-            );
-        }
-
-        // A clamped span that exceeds the extent fails for every start. The lowering clamps the start to zero before
-        // the callback sees it, as the eager path clamps the start 2 to zero.
-        assert_eq!(
-            validate_dynamic_slice_with_dimensions(0, 1, 4, 0, 6),
-            Err(eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?),
-        );
         Ok(())
     }
 }
