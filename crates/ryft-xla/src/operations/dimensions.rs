@@ -9,9 +9,7 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 
 use crate::lowering::values::DimensionValueLoweringExtension;
-use crate::operations::assertions::{
-    Assertion, DimensionArithmetic, lower_assertion_custom_call, lower_deliberately_false_assertion_predicate,
-};
+use crate::operations::assertions::{Assertion, DimensionArithmetic, lower_assertion_custom_call};
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::{
     ArrayTypeLoweringExtension, Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type,
@@ -298,7 +296,9 @@ fn lower_dimension_arithmetic<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         };
 
         if let Some(arithmetic) = arithmetic {
-            let predicate = lower_deliberately_false_assertion_predicate(*left, block, location)?;
+            // Comparing a nonnegative operand with zero leaves checked arithmetic to the host.
+            let zero = lower_index_constant(0, block, location)?;
+            let predicate = ComparisonDirection::LessThan.lower_comparison(*left, zero, block, location)?;
             let left_name = left_type.dimension().to_string();
             let right_name = right_type.dimension().to_string();
             let assertion =

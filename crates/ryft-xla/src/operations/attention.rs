@@ -11,7 +11,7 @@ use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, AttentionConfiguration, AttentionImplementation, AttentionInputs, AttentionKey, CompositeKey,
     DOT_PRODUCT_ATTENTION_BACKWARD_COMPOSITE_NAME, DOT_PRODUCT_ATTENTION_COMPOSITE_NAME, DataType, Dimension,
-    Parameterized, Placeholder, ProgramError, ReductionKind, Shape,
+    Parameterized, Placeholder, ProgramError, ReductionKind,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
@@ -69,8 +69,8 @@ impl FusedAttention {
     /// types are not array types are declined. [`AttentionImplementation::Portable`] always lowers the body, and so
     /// does a call with a dropout state, because the fused kernels cannot reproduce the mask of a random state that
     /// the caller provides. [`AttentionImplementation::Automatic`] selects the fused kernels when
-    /// [`fused_attention_eligibility`] accepts the boundary and its head dimension is within
-    /// [`fused_attention_portable_head_dimension_limit`], and the body otherwise. [`AttentionImplementation::Fused`]
+    /// [`CudnnFmhaEligibility::for_call`] accepts the boundary and its head dimension is within
+    /// [`Self::head_dimension_limit_for_all_architectures`], and the body otherwise. [`AttentionImplementation::Fused`]
     /// selects the fused kernels when they are eligible and returns an error that reports why they are not otherwise,
     /// so that it never silently changes the requested numerics.
     ///
@@ -139,30 +139,30 @@ impl FusedAttention {
             return Ok(None);
         }
 
-        match fused_attention_eligibility(configuration, input_structure, input_types.as_slice(), target_platform) {
+        match CudnnFmhaEligibility::for_call(configuration, input_structure, input_types.as_slice(), target_platform) {
             // The largest head dimension that cuDNN supports depends on the GPU architecture, which lowering does not
             // know, so the automatic implementation only selects the fused kernels within the limit that holds for
             // every architecture. A request for the fused kernels is passed on, and cuDNN reports a head dimension
             // that the GPU does not support.
-            Ok(FmhaEligibility::Eligible)
+            Ok(CudnnFmhaEligibility::Eligible)
                 if implementation == AttentionImplementation::Automatic
-                    && attention_dimensions(&input_types[0])
+                    && Self::operand_dimensions(&input_types[0])
                         .ok()
                         .and_then(|[_, _, _, head]| head.value())
                         .is_none_or(|head_dimension| {
                             let training = !matches!(key, AttentionKey::Forward { return_residual: false, .. });
-                            head_dimension > fused_attention_portable_head_dimension_limit(training)
+                            head_dimension > Self::head_dimension_limit_for_all_architectures(training)
                         }) =>
             {
                 Ok(None)
             }
-            Ok(FmhaEligibility::Eligible) => Ok(Some(match key {
+            Ok(CudnnFmhaEligibility::Eligible) => Ok(Some(match key {
                 AttentionKey::Forward { return_residual, .. } => {
                     Self::Forward { configuration, input_structure, return_residual }
                 }
                 AttentionKey::Backward { .. } => Self::Backward { configuration, input_structure },
             })),
-            Ok(FmhaEligibility::Ineligible(reason)) => unavailable(reason.to_string()),
+            Ok(CudnnFmhaEligibility::Ineligible(reason)) => unavailable(reason.to_string()),
             Err(error) => unavailable(error.to_string()),
         }
     }
@@ -173,8 +173,6 @@ impl FusedAttention {
             Self::Forward { configuration, .. } | Self::Backward { configuration, .. } => *configuration,
         }
     }
-
-    // TODO(eaplatanios): Review from here onwards.
 
     /// Lowers one call with this implementation, whose boundary has the provided input and output types, to operations
     /// appended to `block`, returning one MLIR value per output.
@@ -187,38 +185,45 @@ impl FusedAttention {
         location: LocationRef<'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let mlir_context = block.context();
-        let array_types = |types: &[Type]| {
-            types
-                .iter()
-                .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ProgramError::from)
+
+        let input_structure = match *self {
+            Self::Forward { input_structure, .. } | Self::Backward { input_structure, .. } => input_structure,
         };
+
+        let attention_input_count = input_structure.parameter_count();
+        let indices = AttentionInputs::from_parameters(input_structure, 0..attention_input_count)?;
+
+        let input_types = &input_types
+            .iter()
+            .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
+        let output_types = &output_types
+            .iter()
+            .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
+
         match self {
-            Self::Forward { configuration, input_structure, return_residual } => {
+            Self::Forward { configuration, return_residual, .. } => {
                 let configuration = *configuration;
-                let input_structure = *input_structure;
                 let return_residual = *return_residual;
-                let input_types = &array_types(input_types)?;
-                let output_types = &array_types(output_types)?;
 
                 // Emit the fused forward call with BNTH inputs and restore output rank and dynamic dimensions.
-                let input_count = input_structure.parameter_count();
-                if input_values.len() != input_count || input_values.len() != input_types.len() {
-                    return Err(
-                        ProgramError::InvalidInputCount { expected: input_count, actual: input_values.len() }.into()
-                    );
+                if input_values.len() != attention_input_count || input_values.len() != input_types.len() {
+                    return Err(ProgramError::InvalidInputCount {
+                        expected: attention_input_count,
+                        actual: input_values.len(),
+                    }
+                    .into());
                 }
 
                 let expected_output_count = if return_residual { 2 } else { 1 };
                 check_count!("output", output_types, expected_output_count, ProgramError);
 
-                let indices = attention_input_indices(input_structure);
-                let uses_sequence_lengths = input_structure.query_sequence_lengths.is_some()
-                    || input_structure.key_value_sequence_lengths.is_some();
                 let data_type = input_types[0].data_type();
-                let [batch, query_sequence, heads, head_dimension] = attention_dimensions(&input_types[0])?;
-                let [_, key_value_sequence, _, _] = attention_dimensions(&input_types[1])?;
+                let [batch, query_sequence, heads, head_dimension] = Self::operand_dimensions(&input_types[0])?;
+                let [_, key_value_sequence, _, _] = Self::operand_dimensions(&input_types[1])?;
 
                 let heads = heads.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
@@ -234,196 +239,154 @@ impl FusedAttention {
                     })
                 })?;
 
-                let physical_batch = attention_physical_extent(&batch)?;
-                let physical_query_sequence = attention_physical_extent(&query_sequence)?;
-                let physical_key_value_sequence = attention_physical_extent(&key_value_sequence)?;
-                // TODO(eaplatanios): I don't like nested scopes / blocks. Remove it.
-                {
-                    let mut physical_inputs = input_values
-                        .iter()
-                        .zip(input_types)
-                        .map(|(value, r#type)| {
-                            r#type.lower_padded_physical_storage(
-                                *value,
-                                PhysicalStoragePadding::Constant(0.0),
-                                block,
-                                mlir_context,
-                                location,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    for index in 0..3 {
-                        let physical_type = input_types[index].physical_bound_type()?;
-                        physical_inputs[index] =
-                            normalize_fused_attention_operand(physical_inputs[index], &physical_type, block, location)?;
-                    }
-                    let score_type = attention_array_type(
-                        data_type,
-                        &[physical_batch, heads, physical_query_sequence, physical_key_value_sequence],
-                    );
-                    let bias = prepare_fused_attention_bias(
-                        &indices,
-                        physical_inputs.as_slice(),
+                let physical_batch = Self::physical_extent(&batch)?;
+                let physical_query_sequence = Self::physical_extent(&query_sequence)?;
+                let physical_key_value_sequence = Self::physical_extent(&key_value_sequence)?;
+                let score_dimensions = [physical_batch, heads, physical_query_sequence, physical_key_value_sequence];
+                let PreparedAttentionInputs { inputs: physical_inputs, sequence_lengths, bias, .. } =
+                    Self::prepare_inputs(
+                        input_values,
                         input_types,
-                        &score_type,
+                        &indices,
+                        &batch,
+                        score_dimensions,
+                        &[0, 1, 2],
                         block,
-                        mlir_context,
                         location,
                     )?;
-                    let sequence_lengths = if uses_sequence_lengths {
-                        let query_lengths = match indices.query_sequence_lengths {
-                            Some(index) => physical_inputs[index],
-                            None => synthesize_fused_attention_sequence_lengths(
-                                input_values[0],
-                                input_types[0].rank() - 3,
-                                &batch,
-                                physical_batch,
-                                block,
-                                mlir_context,
-                                location,
-                            )?,
-                        };
-                        let key_value_lengths = match indices.key_value_sequence_lengths {
-                            Some(index) => physical_inputs[index],
-                            None => synthesize_fused_attention_sequence_lengths(
-                                input_values[1],
-                                input_types[1].rank() - 3,
-                                &batch,
-                                physical_batch,
-                                block,
-                                mlir_context,
-                                location,
-                            )?,
-                        };
-                        Some((query_lengths, key_value_lengths))
-                    } else {
-                        None
-                    };
-                    let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
-                    let backend_config = fused_attention_backend_config(
-                        element_type,
-                        [physical_batch, heads, physical_query_sequence, physical_key_value_sequence],
-                        configuration.scale_for(head_dimension),
-                        fused_attention_mask_type(fused_attention_is_causal(configuration), sequence_lengths.is_some()),
-                        // In BTNH layout, Q·Kᵀ contracts the head axis and P·V contracts the key/value sequence axis.
-                        "\"bmm1_dot_dimension_numbers\":\
-                         {\"lhs_contracting_dimensions\":[\"3\"],\"rhs_contracting_dimensions\":[\"3\"],\
-                         \"lhs_batch_dimensions\":[\"0\",\"2\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]},\
-                         \"bmm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
-                         \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
-                         \"rhs_batch_dimensions\":[\"0\",\"2\"]}",
-                        configuration,
-                    );
-                    // The operand order matches the input order of the boundary exactly, so the bias sits after the value and
-                    // the `i32[batch]` sequence lengths trail. The workspace result is declared at size zero, because the
-                    // compiler resizes it as needed, and the training form inserts the `f32[b, n, t]` log-sum-exp residual
-                    // before it.
-                    let mut operands = physical_inputs[..3].to_vec();
-                    if let Some(bias) = bias {
-                        operands.push(bias);
-                    }
-                    if let Some((query_lengths, key_value_lengths)) = sequence_lengths {
-                        operands.extend([query_lengths, key_value_lengths]);
-                    }
-                    let mut operand_layouts = vec![vec![3, 2, 1, 0]; if bias.is_some() { 4 } else { 3 }];
-                    if sequence_lengths.is_some() {
-                        operand_layouts.extend([vec![0], vec![0]]);
-                    }
-                    let attended_type = attention_array_type(
-                        data_type,
-                        &[physical_batch, heads, physical_query_sequence, head_dimension],
-                    );
-                    let mut custom_call_output_types = vec![attended_type.lower(mlir_context, location)?];
-                    let mut result_layouts = vec![vec![3, 1, 2, 0]];
-                    if return_residual {
-                        let residual_type =
-                            attention_array_type(DataType::F32, &[physical_batch, heads, physical_query_sequence]);
-                        custom_call_output_types.push(residual_type.lower(mlir_context, location)?);
-                        result_layouts.push(vec![2, 1, 0]);
-                    }
-                    custom_call_output_types
-                        .push(attention_array_type(DataType::U8, &[0]).lower(mlir_context, location)?);
-                    result_layouts.push(vec![0]);
-                    let custom_call = block.append_operation(stable_hlo::custom_call(
-                        operands.as_slice(),
-                        fused_attention_target_name(bias.is_some(), configuration.dropout().is_some(), false).as_str(),
-                        false,
-                        Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
-                        CustomCallApiVersion::StatusReturning,
-                        &[],
-                        Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
-                        &[],
-                        None,
-                        &custom_call_output_types,
+
+                let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
+                let backend_config = Self::backend_config(
+                    element_type,
+                    score_dimensions,
+                    configuration.scale_for(head_dimension),
+                    Self::mask_type(Self::is_causal(configuration), sequence_lengths.is_some()),
+                    // In BTNH layout, Q·Kᵀ contracts the head axis and P·V contracts the key/value sequence axis.
+                    "\"bmm1_dot_dimension_numbers\":\
+                     {\"lhs_contracting_dimensions\":[\"3\"],\"rhs_contracting_dimensions\":[\"3\"],\
+                     \"lhs_batch_dimensions\":[\"0\",\"2\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]},\
+                     \"bmm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
+                     \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
+                     \"rhs_batch_dimensions\":[\"0\",\"2\"]}",
+                    configuration,
+                );
+
+                // The operand order matches the input order of the boundary exactly, so the bias sits after the value
+                // and the `i32[batch]` sequence lengths trail. The workspace result is declared at size zero, because
+                // the compiler resizes it as needed, and the training form inserts the `f32[b, n, t]` log-sum-exp
+                // residual before it.
+                let mut operands = physical_inputs[..3].to_vec();
+
+                if let Some(bias) = bias {
+                    operands.push(bias);
+                }
+
+                if let Some((query_lengths, key_value_lengths)) = sequence_lengths {
+                    operands.extend([query_lengths, key_value_lengths]);
+                }
+
+                let mut operand_layouts = vec![vec![3, 2, 1, 0]; if bias.is_some() { 4 } else { 3 }];
+
+                if sequence_lengths.is_some() {
+                    operand_layouts.extend([vec![0], vec![0]]);
+                }
+
+                let attended_type = ArrayType::from_dimensions(
+                    data_type,
+                    &[physical_batch, heads, physical_query_sequence, head_dimension],
+                );
+
+                let mut custom_call_output_types = vec![attended_type.lower(mlir_context, location)?];
+                let mut result_layouts = vec![vec![3, 1, 2, 0]];
+                if return_residual {
+                    let residual_type =
+                        ArrayType::from_dimensions(DataType::F32, &[physical_batch, heads, physical_query_sequence]);
+                    custom_call_output_types.push(residual_type.lower(mlir_context, location)?);
+                    result_layouts.push(vec![2, 1, 0]);
+                }
+
+                custom_call_output_types
+                    .push(ArrayType::from_dimensions(DataType::U8, &[0]).lower(mlir_context, location)?);
+                result_layouts.push(vec![0]);
+
+                let custom_call = block.append_operation(stable_hlo::custom_call(
+                    operands.as_slice(),
+                    Self::custom_call_target(bias.is_some(), configuration.dropout().is_some(), false).as_str(),
+                    false,
+                    Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
+                    CustomCallApiVersion::StatusReturning,
+                    &[],
+                    Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
+                    &[],
+                    None,
+                    &custom_call_output_types,
+                    location,
+                )?)?;
+
+                let attended = custom_call.result(0)?.as_ref();
+                let result = block.append_operation(stable_hlo::transpose(attended, &[0, 2, 1, 3], location)?)?;
+                let mut result = result.result(0)?.as_ref();
+                if input_types[0].rank() == 3 {
+                    let reshaped = block.append_operation(stable_hlo::reshape(
+                        result,
+                        &[physical_query_sequence, heads, head_dimension],
                         location,
                     )?)?;
-                    let attended = custom_call.result(0).unwrap().as_ref();
-                    let result = block.append_operation(stable_hlo::transpose(attended, &[0, 2, 1, 3], location)?)?;
-                    let mut result = result.result(0).unwrap().as_ref();
+                    result = reshaped.result(0)?.as_ref();
+                }
+
+                let output_sources = (0..input_types[0].rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
+                let result = output_types[0].restore_dynamic_dimensions(
+                    result,
+                    output_sources.as_slice(),
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                let mut results = vec![result];
+
+                if return_residual {
+                    let residual = custom_call.result(1)?.as_ref();
+
+                    // The kernels return the residual in `f32`, which is the data type of the residual of the
+                    // definition for every query data type, so it only moves from the `BNT` form of the kernels to the
+                    // `BTN` form. It is never rounded to the query data type, because the backward kernels consume it
+                    // exactly as returned.
+                    let residual = block.append_operation(stable_hlo::transpose(residual, &[0, 2, 1], location)?)?;
+                    let mut residual = residual.result(0)?.as_ref();
                     if input_types[0].rank() == 3 {
                         let reshaped = block.append_operation(stable_hlo::reshape(
-                            result,
-                            &[physical_query_sequence, heads, head_dimension],
+                            residual,
+                            &[physical_query_sequence, heads],
                             location,
                         )?)?;
-                        result = reshaped.result(0).unwrap().as_ref();
+                        residual = reshaped.result(0)?.as_ref();
                     }
-                    let output_sources =
-                        (0..input_types[0].rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
-                    let result = output_types[0].restore_dynamic_dimensions(
-                        result,
-                        output_sources.as_slice(),
+
+                    let residual_sources =
+                        (0..output_types[1].rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
+                    results.push(output_types[1].restore_dynamic_dimensions(
+                        residual,
+                        residual_sources.as_slice(),
                         block,
                         mlir_context,
                         location,
-                    )?;
-                    let mut results = vec![result];
-                    if return_residual {
-                        let residual = custom_call.result(1).unwrap().as_ref();
-                        // The kernels return the residual in `f32`, which is the data type of the residual of the definition
-                        // for every query data type, so it only moves from the `BNT` form of the kernels to the `BTN` form. It
-                        // is never rounded to the query data type, because the backward kernels consume it exactly as returned.
-                        let residual =
-                            block.append_operation(stable_hlo::transpose(residual, &[0, 2, 1], location)?)?;
-                        let mut residual = residual.result(0).unwrap().as_ref();
-                        if input_types[0].rank() == 3 {
-                            let reshaped = block.append_operation(stable_hlo::reshape(
-                                residual,
-                                &[physical_query_sequence, heads],
-                                location,
-                            )?)?;
-                            residual = reshaped.result(0).unwrap().as_ref();
-                        }
-                        let residual_sources =
-                            (0..output_types[1].rank()).map(|axis| (input_values[0], axis)).collect::<Vec<_>>();
-                        results.push(output_types[1].restore_dynamic_dimensions(
-                            residual,
-                            residual_sources.as_slice(),
-                            block,
-                            mlir_context,
-                            location,
-                        )?);
-                    }
-                    Ok(results)
+                    )?);
                 }
+
+                Ok(results)
             }
-            Self::Backward { configuration, input_structure } => {
+            Self::Backward { configuration, .. } => {
                 let configuration = *configuration;
-                let input_structure = *input_structure;
-                let input_types = &array_types(input_types)?;
-                let output_types = &array_types(output_types)?;
 
                 // Assemble cuDNN's backward ABI and restore each cotangent's type and dynamic dimensions.
-                let input_count = input_structure.parameter_count() + 3;
+                let offset = attention_input_count;
+                let input_count = offset + 3;
                 if input_values.len() != input_count || input_values.len() != input_types.len() {
                     return Err(
                         ProgramError::InvalidInputCount { expected: input_count, actual: input_values.len() }.into()
                     );
                 }
-
-                let indices = attention_input_indices(input_structure);
-                let uses_sequence_lengths = input_structure.query_sequence_lengths.is_some()
-                    || input_structure.key_value_sequence_lengths.is_some();
 
                 if output_types.len() < 3 || output_types.len() > 3 + usize::from(input_structure.bias.is_some()) {
                     return Err(ProgramError::InvalidOutputCount {
@@ -434,8 +397,8 @@ impl FusedAttention {
                 }
 
                 let data_type = input_types[0].data_type();
-                let [batch, query_sequence, heads, head_dimension] = attention_dimensions(&input_types[0])?;
-                let [_, key_value_sequence, key_value_heads, _] = attention_dimensions(&input_types[1])?;
+                let [batch, query_sequence, heads, head_dimension] = Self::operand_dimensions(&input_types[0])?;
+                let [_, key_value_sequence, key_value_heads, _] = Self::operand_dimensions(&input_types[1])?;
 
                 let heads = heads.value().ok_or_else(|| {
                     Error::Lowering(LoweringError::UnsupportedOperation {
@@ -458,258 +421,622 @@ impl FusedAttention {
                     })
                 })?;
 
-                let physical_batch = attention_physical_extent(&batch)?;
-                let physical_query_sequence = attention_physical_extent(&query_sequence)?;
-                let physical_key_value_sequence = attention_physical_extent(&key_value_sequence)?;
-                let offset = input_structure.parameter_count();
-                // TODO(eaplatanios): I don't like nested scopes / blocks. Remove it.
-                {
-                    let mut physical_inputs = input_values
-                        .iter()
-                        .zip(input_types)
-                        .map(|(value, r#type)| {
-                            r#type.lower_padded_physical_storage(
-                                *value,
-                                PhysicalStoragePadding::Constant(0.0),
-                                block,
-                                mlir_context,
-                                location,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    for index in [0, 1, 2, offset, offset + 2] {
-                        let physical_type = input_types[index].physical_bound_type()?;
-                        physical_inputs[index] =
-                            normalize_fused_attention_operand(physical_inputs[index], &physical_type, block, location)?;
-                    }
-                    let score_dimensions =
-                        [physical_batch, heads, physical_query_sequence, physical_key_value_sequence];
-                    let score_type = attention_array_type(data_type, &score_dimensions);
-                    let bias = prepare_fused_attention_bias(
-                        &indices,
-                        physical_inputs.as_slice(),
+                let physical_batch = Self::physical_extent(&batch)?;
+                let physical_query_sequence = Self::physical_extent(&query_sequence)?;
+                let physical_key_value_sequence = Self::physical_extent(&key_value_sequence)?;
+                let score_dimensions = [physical_batch, heads, physical_query_sequence, physical_key_value_sequence];
+
+                // The backward call also normalizes its output cotangent and saved forward output/
+                let PreparedAttentionInputs { inputs: physical_inputs, sequence_lengths, bias, score_type } =
+                    Self::prepare_inputs(
+                        input_values,
                         input_types,
-                        &score_type,
+                        &indices,
+                        &batch,
+                        score_dimensions,
+                        &[0, 1, 2, offset, offset + 2],
+                        block,
+                        location,
+                    )?;
+
+                let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
+                let backend_config = Self::backend_config(
+                    element_type,
+                    score_dimensions,
+                    configuration.scale_for(head_dimension),
+                    Self::mask_type(Self::is_causal(configuration), sequence_lengths.is_some()),
+                    // The backward ABI records the dot dimensions for dS·K, dSᵀ·Q, dO·Vᵀ, and Pᵀ·dO.
+                    "\"bmm1_grad_gemm1_dot_dimension_numbers\":\
+                     {\"lhs_contracting_dimensions\":[\"2\"],\"rhs_contracting_dimensions\":[\"1\"],\
+                     \"lhs_batch_dimensions\":[\"0\",\"1\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]},\
+                     \"bmm1_grad_gemm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
+                     \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
+                     \"rhs_batch_dimensions\":[\"0\",\"2\"]},\
+                     \"bmm2_grad_gemm1_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"2\"],\
+                     \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
+                     \"rhs_batch_dimensions\":[\"0\",\"2\"]},\
+                     \"bmm2_grad_gemm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
+                     \"rhs_contracting_dimensions\":[\"3\"],\"lhs_batch_dimensions\":[\"0\",\"2\"],\
+                     \"rhs_batch_dimensions\":[\"0\",\"2\"]}",
+                    configuration,
+                );
+
+                let residual_input = if input_types[0].rank() == 3 {
+                    let reshaped = block.append_operation(stable_hlo::reshape(
+                        physical_inputs[offset + 1],
+                        &[1, physical_query_sequence, heads],
+                        location,
+                    )?)?;
+                    reshaped.result(0)?.as_ref()
+                } else {
+                    physical_inputs[offset + 1]
+                };
+
+                // The residual of the definition has the `f32` data type that the kernels consume, so it only returns
+                // from the `BTN` form to the `BNT` form of the kernels.
+                let residual = block.append_operation(stable_hlo::transpose(residual_input, &[0, 2, 1], location)?)?;
+                let residual = residual.result(0)?.as_ref();
+
+                // The kernel call order `(Q, K, V, residual, dO[, bias], O[, q_seqlen, kv_seqlen])` differs from the
+                // input order of the boundary, and places the bias between the output cotangent and the forward output.
+                let mut operands = vec![
+                    physical_inputs[0],
+                    physical_inputs[1],
+                    physical_inputs[2],
+                    residual,
+                    physical_inputs[offset + 2],
+                ];
+
+                let mut operand_layouts =
+                    vec![vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![2, 1, 0], vec![3, 2, 1, 0]];
+
+                if let Some(bias) = bias {
+                    operands.push(bias);
+                    operand_layouts.push(vec![3, 2, 1, 0]);
+                }
+
+                operands.push(physical_inputs[offset]);
+                operand_layouts.push(vec![3, 2, 1, 0]);
+
+                if let Some((query_lengths, key_value_lengths)) = sequence_lengths {
+                    operands.extend([query_lengths, key_value_lengths]);
+                    operand_layouts.extend([vec![0], vec![0]]);
+                }
+
+                let query_gradient_type = ArrayType::from_dimensions(
+                    data_type,
+                    &[physical_batch, heads, physical_query_sequence, head_dimension],
+                );
+
+                let key_value_gradient_type = ArrayType::from_dimensions(
+                    data_type,
+                    &[physical_batch, key_value_heads, physical_key_value_sequence, head_dimension],
+                );
+
+                let mut custom_call_output_types = vec![
+                    query_gradient_type.lower(mlir_context, location)?,
+                    key_value_gradient_type.lower(mlir_context, location)?,
+                    key_value_gradient_type.lower(mlir_context, location)?,
+                ];
+
+                let mut result_layouts = vec![vec![3, 1, 2, 0], vec![3, 1, 2, 0], vec![3, 1, 2, 0]];
+
+                if bias.is_some() {
+                    custom_call_output_types.push(score_type.lower(mlir_context, location)?);
+                    result_layouts.push(vec![3, 2, 1, 0]);
+                }
+
+                custom_call_output_types
+                    .push(ArrayType::from_dimensions(DataType::U8, &[0]).lower(mlir_context, location)?);
+                result_layouts.push(vec![0]);
+
+                let custom_call = block.append_operation(stable_hlo::custom_call(
+                    operands.as_slice(),
+                    Self::custom_call_target(bias.is_some(), configuration.dropout().is_some(), true).as_str(),
+                    false,
+                    Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
+                    CustomCallApiVersion::StatusReturning,
+                    &[],
+                    Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
+                    &[],
+                    None,
+                    &custom_call_output_types,
+                    location,
+                )?)?;
+
+                // Each gradient comes back in the physical `[b, n, seq, h]` layout and transposes to the logical
+                // `BTNH`/`BSNH` layout, which is a pure bitcast given the declared result layouts. The bias cotangent
+                // keeps its own shape.
+                let mut results = Vec::with_capacity(output_types.len());
+                for index in 0..3 {
+                    let gradient = custom_call.result(index)?;
+                    let transposed =
+                        block.append_operation(stable_hlo::transpose(gradient.as_ref(), &[0, 2, 1, 3], location)?)?;
+                    let transposed = transposed.result(0)?.as_ref();
+                    let mut transposed = transposed;
+                    if input_types[index].rank() == 3 {
+                        let dimensions = output_types[index].physical_bound_type()?.static_dimensions().unwrap();
+                        let reshaped = block.append_operation(stable_hlo::reshape(
+                            transposed,
+                            dimensions.as_slice(),
+                            location,
+                        )?)?;
+                        transposed = reshaped.result(0)?.as_ref();
+                    }
+
+                    let sources =
+                        (0..input_types[index].rank()).map(|axis| (input_values[index], axis)).collect::<Vec<_>>();
+                    results.push(output_types[index].restore_dynamic_dimensions(
+                        transposed,
+                        sources.as_slice(),
                         block,
                         mlir_context,
                         location,
-                    )?;
-                    let sequence_lengths = if uses_sequence_lengths {
-                        let query_lengths = match indices.query_sequence_lengths {
-                            Some(index) => physical_inputs[index],
-                            None => synthesize_fused_attention_sequence_lengths(
-                                input_values[0],
-                                input_types[0].rank() - 3,
-                                &batch,
-                                physical_batch,
-                                block,
-                                mlir_context,
-                                location,
-                            )?,
-                        };
-                        let key_value_lengths = match indices.key_value_sequence_lengths {
-                            Some(index) => physical_inputs[index],
-                            None => synthesize_fused_attention_sequence_lengths(
-                                input_values[1],
-                                input_types[1].rank() - 3,
-                                &batch,
-                                physical_batch,
-                                block,
-                                mlir_context,
-                                location,
-                            )?,
-                        };
-                        Some((query_lengths, key_value_lengths))
-                    } else {
-                        None
-                    };
-                    let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
-                    let backend_config = fused_attention_backend_config(
-                        element_type,
-                        score_dimensions,
-                        configuration.scale_for(head_dimension),
-                        fused_attention_mask_type(fused_attention_is_causal(configuration), sequence_lengths.is_some()),
-                        // The backward ABI records the dot dimensions for dS·K, dSᵀ·Q, dO·Vᵀ, and Pᵀ·dO.
-                        "\"bmm1_grad_gemm1_dot_dimension_numbers\":\
-                         {\"lhs_contracting_dimensions\":[\"2\"],\"rhs_contracting_dimensions\":[\"1\"],\
-                         \"lhs_batch_dimensions\":[\"0\",\"1\"],\"rhs_batch_dimensions\":[\"0\",\"2\"]},\
-                         \"bmm1_grad_gemm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
-                         \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
-                         \"rhs_batch_dimensions\":[\"0\",\"2\"]},\
-                         \"bmm2_grad_gemm1_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"2\"],\
-                         \"rhs_contracting_dimensions\":[\"1\"],\"lhs_batch_dimensions\":[\"0\",\"1\"],\
-                         \"rhs_batch_dimensions\":[\"0\",\"2\"]},\
-                         \"bmm2_grad_gemm2_dot_dimension_numbers\":{\"lhs_contracting_dimensions\":[\"3\"],\
-                         \"rhs_contracting_dimensions\":[\"3\"],\"lhs_batch_dimensions\":[\"0\",\"2\"],\
-                         \"rhs_batch_dimensions\":[\"0\",\"2\"]}",
-                        configuration,
-                    );
-                    let residual_input = if input_types[0].rank() == 3 {
-                        let reshaped = block.append_operation(stable_hlo::reshape(
-                            physical_inputs[offset + 1],
-                            &[1, physical_query_sequence, heads],
-                            location,
-                        )?)?;
-                        reshaped.result(0).unwrap().as_ref()
-                    } else {
-                        physical_inputs[offset + 1]
-                    };
-                    // The residual of the definition has the `f32` data type that the kernels consume, so it only returns from
-                    // the `BTN` form to the `BNT` form of the kernels.
-                    let residual =
-                        block.append_operation(stable_hlo::transpose(residual_input, &[0, 2, 1], location)?)?;
-                    let residual = residual.result(0).unwrap().as_ref();
-                    // The kernel call order `(Q, K, V, residual, dO[, bias], O[, q_seqlen, kv_seqlen])` differs from the
-                    // input order of the boundary, and places the bias between the output cotangent and the forward output.
-                    let mut operands = vec![
-                        physical_inputs[0],
-                        physical_inputs[1],
-                        physical_inputs[2],
-                        residual,
-                        physical_inputs[offset + 2],
-                    ];
-                    let mut operand_layouts =
-                        vec![vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![3, 2, 1, 0], vec![2, 1, 0], vec![3, 2, 1, 0]];
-                    if let Some(bias) = bias {
-                        operands.push(bias);
-                        operand_layouts.push(vec![3, 2, 1, 0]);
-                    }
-                    operands.push(physical_inputs[offset]);
-                    operand_layouts.push(vec![3, 2, 1, 0]);
-                    if let Some((query_lengths, key_value_lengths)) = sequence_lengths {
-                        operands.extend([query_lengths, key_value_lengths]);
-                        operand_layouts.extend([vec![0], vec![0]]);
-                    }
-                    let query_gradient_type = attention_array_type(
-                        data_type,
-                        &[physical_batch, heads, physical_query_sequence, head_dimension],
-                    );
-                    let key_value_gradient_type = attention_array_type(
-                        data_type,
-                        &[physical_batch, key_value_heads, physical_key_value_sequence, head_dimension],
-                    );
-                    let mut custom_call_output_types = vec![
-                        query_gradient_type.lower(mlir_context, location)?,
-                        key_value_gradient_type.lower(mlir_context, location)?,
-                        key_value_gradient_type.lower(mlir_context, location)?,
-                    ];
-                    let mut result_layouts = vec![vec![3, 1, 2, 0], vec![3, 1, 2, 0], vec![3, 1, 2, 0]];
-                    if bias.is_some() {
-                        custom_call_output_types.push(score_type.lower(mlir_context, location)?);
-                        result_layouts.push(vec![3, 2, 1, 0]);
-                    }
-                    custom_call_output_types
-                        .push(attention_array_type(DataType::U8, &[0]).lower(mlir_context, location)?);
-                    result_layouts.push(vec![0]);
-                    let custom_call = block.append_operation(stable_hlo::custom_call(
-                        operands.as_slice(),
-                        fused_attention_target_name(bias.is_some(), configuration.dropout().is_some(), true).as_str(),
-                        false,
-                        Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
-                        CustomCallApiVersion::StatusReturning,
-                        &[],
-                        Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
-                        &[],
-                        None,
-                        &custom_call_output_types,
-                        location,
-                    )?)?;
-                    // Each gradient comes back in the physical `[b, n, seq, h]` layout and transposes to the logical
-                    // `BTNH`/`BSNH` layout, which is a pure bitcast given the declared result layouts. The bias cotangent keeps
-                    // its own shape.
-                    let mut results = Vec::with_capacity(output_types.len());
-                    for index in 0..3 {
-                        let gradient = custom_call.result(index).unwrap();
-                        let transposed = block.append_operation(stable_hlo::transpose(
-                            gradient.as_ref(),
-                            &[0, 2, 1, 3],
-                            location,
-                        )?)?;
-                        let transposed = transposed.result(0).unwrap().as_ref();
-                        let mut transposed = transposed;
-                        if input_types[index].rank() == 3 {
-                            let dimensions = output_types[index].physical_bound_type()?.static_dimensions().unwrap();
-                            let reshaped = block.append_operation(stable_hlo::reshape(
-                                transposed,
-                                dimensions.as_slice(),
-                                location,
-                            )?)?;
-                            transposed = reshaped.result(0).unwrap().as_ref();
-                        }
-                        let sources =
-                            (0..input_types[index].rank()).map(|axis| (input_values[index], axis)).collect::<Vec<_>>();
-                        results.push(output_types[index].restore_dynamic_dimensions(
-                            transposed,
-                            sources.as_slice(),
-                            block,
-                            mlir_context,
-                            location,
-                        )?);
-                    }
-                    if let Some(bias_index) = indices.bias
-                        && output_types.len() == 4
-                    {
-                        let bias_type = &input_types[bias_index];
-                        let physical_bias_type = bias_type.physical_bound_type()?;
-                        let mut normalized_bias_dimensions = physical_bias_type.static_dimensions().unwrap();
-                        normalized_bias_dimensions.splice(0..0, std::iter::repeat_n(1, 4 - bias_type.rank()));
-                        let reduced_axes = normalized_bias_dimensions
-                            .iter()
-                            .zip(&score_dimensions)
-                            .enumerate()
-                            .filter_map(|(axis, (bias, score))| (*bias == 1 && score != bias).then_some(axis))
-                            .collect::<Vec<_>>();
-                        let mut bias_cotangent = custom_call.result(3).unwrap().as_ref();
-                        if !reduced_axes.is_empty() {
-                            let reduced_dimensions = score_dimensions
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(axis, dimension)| (!reduced_axes.contains(&axis)).then_some(*dimension))
-                                .collect::<Vec<_>>();
-                            let reduced_type = attention_array_type(data_type, reduced_dimensions.as_slice());
-                            bias_cotangent = ReductionKind::Sum.lower(
-                                reduced_axes.as_slice(),
-                                bias_cotangent,
-                                &reduced_type,
-                                FloatExtremumForm::TotalOrder,
-                                block,
-                                mlir_context,
-                                location,
-                            )?;
-                        }
-                        // The reduced cotangent returns to the shape of the bias before it is converted to the data type of the
-                        // bias, because a conversion keeps the shape of its input.
-                        bias_cotangent = block
-                            .append_operation(stable_hlo::reshape(
-                                bias_cotangent,
-                                physical_bias_type.static_dimensions().unwrap().as_slice(),
-                                location,
-                            )?)?
-                            .result(0)
-                            .unwrap()
-                            .as_ref();
-                        if bias_type.data_type() != data_type {
-                            let converted = block.append_operation(stable_hlo::convert(
-                                bias_cotangent,
-                                physical_bias_type.lower(mlir_context, location)?,
-                                location,
-                            )?)?;
-                            bias_cotangent = converted.result(0).unwrap().as_ref();
-                        }
-                        let sources =
-                            (0..bias_type.rank()).map(|axis| (input_values[bias_index], axis)).collect::<Vec<_>>();
-                        results.push(output_types.last().unwrap().restore_dynamic_dimensions(
-                            bias_cotangent,
-                            sources.as_slice(),
-                            block,
-                            mlir_context,
-                            location,
-                        )?);
-                    }
-                    Ok(results)
+                    )?);
                 }
+
+                if let Some(bias_index) = indices.bias
+                    && output_types.len() == 4
+                {
+                    let bias_type = &input_types[bias_index];
+                    let physical_bias_type = bias_type.physical_bound_type()?;
+                    let mut normalized_bias_dimensions = physical_bias_type.static_dimensions().unwrap();
+                    normalized_bias_dimensions.splice(0..0, std::iter::repeat_n(1, 4 - bias_type.rank()));
+                    let reduced_axes = normalized_bias_dimensions
+                        .iter()
+                        .zip(&score_dimensions)
+                        .enumerate()
+                        .filter_map(|(axis, (bias, score))| (*bias == 1 && score != bias).then_some(axis))
+                        .collect::<Vec<_>>();
+                    let mut bias_cotangent = custom_call.result(3).unwrap().as_ref();
+                    if !reduced_axes.is_empty() {
+                        let reduced_dimensions = score_dimensions
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(axis, dimension)| (!reduced_axes.contains(&axis)).then_some(*dimension))
+                            .collect::<Vec<_>>();
+                        let reduced_type = ArrayType::from_dimensions(data_type, reduced_dimensions.as_slice());
+                        bias_cotangent = ReductionKind::Sum.lower(
+                            reduced_axes.as_slice(),
+                            bias_cotangent,
+                            &reduced_type,
+                            FloatExtremumForm::TotalOrder,
+                            block,
+                            mlir_context,
+                            location,
+                        )?;
+                    }
+
+                    // The reduced cotangent returns to the shape of the bias before it is converted to the data type
+                    // of the bias, because a conversion keeps the shape of its input.
+                    bias_cotangent = block
+                        .append_operation(stable_hlo::reshape(
+                            bias_cotangent,
+                            physical_bias_type.static_dimensions().unwrap().as_slice(),
+                            location,
+                        )?)?
+                        .result(0)?
+                        .as_ref();
+
+                    if bias_type.data_type() != data_type {
+                        let converted = block.append_operation(stable_hlo::convert(
+                            bias_cotangent,
+                            physical_bias_type.lower(mlir_context, location)?,
+                            location,
+                        )?)?;
+                        bias_cotangent = converted.result(0).unwrap().as_ref();
+                    }
+
+                    let sources =
+                        (0..bias_type.rank()).map(|axis| (input_values[bias_index], axis)).collect::<Vec<_>>();
+                    results.push(output_types.last().unwrap().restore_dynamic_dimensions(
+                        bias_cotangent,
+                        sources.as_slice(),
+                        block,
+                        mlir_context,
+                        location,
+                    )?);
+                }
+
+                Ok(results)
             }
         }
+    }
+
+    /// Lowers the physical operands shared by the forward and backward cuDNN calls. It zero-pads the inputs to their
+    /// physical bounds, gives selected tensor operands an explicit batch axis, combines the mask and bias at the score
+    /// shape, and prepares the pair of sequence length vectors when either length input is present. Callers must first
+    /// validate the input count and the attention ranks. `indices` describes the optional operands in the canonical
+    /// attention input prefix. `batch` is the logical batch dimension, while `score_dimensions` holds the physical
+    /// `[batch, heads, query_sequence, key_value_sequence]` shape. `normalized_indices` lists the tensor operands
+    /// that use the cuDNN `BTNH` layout.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inputs<'b, 'c: 'b, 't: 'c>(
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        indices: &AttentionInputs<usize>,
+        batch: &Dimension,
+        score_dimensions: [usize; 4],
+        normalized_indices: &[usize],
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<PreparedAttentionInputs<'b, 'c, 't>, Error> {
+        let mlir_context = block.context();
+        let physical_batch = score_dimensions[0];
+        let mut physical_inputs = input_values
+            .iter()
+            .zip(input_types)
+            .map(|(value, r#type)| {
+                r#type.lower_padded_physical_storage(
+                    *value,
+                    PhysicalStoragePadding::Constant(0.0),
+                    block,
+                    mlir_context,
+                    location,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // The cuDNN `BTNH` ABI requires an explicit batch axis for rank-3 inputs.
+        for &index in normalized_indices {
+            let physical_type = input_types[index].physical_bound_type()?;
+            if physical_type.rank() == 4 {
+                continue;
+            }
+
+            let mut dimensions = vec![1];
+            dimensions.extend(physical_type.static_dimensions().unwrap());
+            let normalized = block.append_operation(stable_hlo::reshape(
+                physical_inputs[index],
+                dimensions.as_slice(),
+                location,
+            )?)?;
+
+            physical_inputs[index] = normalized.result(0)?.as_ref();
+        }
+
+        let score_type = ArrayType::from_dimensions(input_types[0].data_type(), &score_dimensions);
+        let bias = Self::prepare_bias(
+            indices,
+            physical_inputs.as_slice(),
+            input_types,
+            &score_type,
+            block,
+            mlir_context,
+            location,
+        )?;
+
+        let sequence_lengths =
+            if indices.query_sequence_lengths.is_some() || indices.key_value_sequence_lengths.is_some() {
+                let query_lengths = match indices.query_sequence_lengths {
+                    Some(index) => physical_inputs[index],
+                    None => Self::synthesize_sequence_lengths(
+                        input_values[0],
+                        input_types[0].rank() - 3,
+                        batch,
+                        physical_batch,
+                        block,
+                        mlir_context,
+                        location,
+                    )?,
+                };
+
+                let key_value_lengths = match indices.key_value_sequence_lengths {
+                    Some(index) => physical_inputs[index],
+                    None => Self::synthesize_sequence_lengths(
+                        input_values[1],
+                        input_types[1].rank() - 3,
+                        batch,
+                        physical_batch,
+                        block,
+                        mlir_context,
+                        location,
+                    )?,
+                };
+
+                Some((query_lengths, key_value_lengths))
+            } else {
+                None
+            };
+
+        Ok(PreparedAttentionInputs { inputs: physical_inputs, sequence_lengths, bias, score_type })
+    }
+
+    // TODO(eaplatanios): Review from here onwards.
+
+    /// Converts the optional Boolean mask to additive bias and combines it with the optional user bias at the physical
+    /// `[batch, heads, query_sequence, key_value_sequence]` score shape expected by cuDNN.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bias<'b, 'c: 'b, 't: 'c>(
+        inputs: &AttentionInputs<usize>,
+        physical_inputs: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        score_type: &ArrayType,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<Option<ValueRef<'b, 'c, 't>>, Error> {
+        let bias = inputs
+            .bias
+            .map(|index| {
+                // A broadcast keeps the element type of its input, so a bias with another data type is broadcast at its
+                // own data type and only then converted to the data type of the scores.
+                let bias = Self::broadcast_score_operand(
+                    physical_inputs[index],
+                    &input_types[index].physical_bound_type()?,
+                    &score_type.clone().with_data_type(input_types[index].data_type()),
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                let bias_data_type = input_types[index].data_type();
+                if bias_data_type == score_type.data_type() {
+                    return Ok::<_, Error>(bias);
+                }
+
+                // A finite bias beyond the range of the data type of the scores would become infinite there, where the
+                // portable body keeps it finite, and a row of such biases would turn its softmax into NaNs. Finite biases
+                // therefore saturate at the largest finite magnitude of that data type before they are converted, while
+                // infinite biases and NaNs convert as they are. The saturation runs in the data type of an `f64` bias
+                // and in `f32` for every other bias data type.
+                let working_data_type = if bias_data_type == DataType::F64 { DataType::F64 } else { DataType::F32 };
+                let working_tensor_type =
+                    score_type.clone().with_data_type(working_data_type).lower(mlir_context, location)?;
+                let bias = if bias_data_type == working_data_type {
+                    bias
+                } else {
+                    let widened = block.append_operation(stable_hlo::convert(bias, working_tensor_type, location)?)?;
+                    widened.result(0).unwrap().as_ref()
+                };
+                let limit = if score_type.data_type() == DataType::F16 { 65_504.0 } else { 3.389_531_389_251_535_5e38 };
+                let scalar_type = ArrayType::scalar(working_data_type);
+                let lower = scalar_type.lower_f64_splat(-limit, block, location)?;
+                let upper = scalar_type.lower_f64_splat(limit, block, location)?;
+                let saturated = block.append_operation(stable_hlo::clamp(lower, bias, upper, location)?)?;
+                let saturated = saturated.result(0).unwrap().as_ref();
+                let finite = block.append_operation(stable_hlo::is_finite(bias, location)?)?;
+                let finite = finite.result(0).unwrap().as_ref();
+                let bias = block.append_operation(stable_hlo::select(finite, saturated, bias, location)?)?;
+                let bias = bias.result(0).unwrap().as_ref();
+                let converted = block.append_operation(stable_hlo::convert(
+                    bias,
+                    score_type.lower(mlir_context, location)?,
+                    location,
+                )?)?;
+                Ok::<_, Error>(converted.result(0).unwrap().as_ref())
+            })
+            .transpose()?;
+        let mask = inputs
+            .mask
+            .map(|index| {
+                let mask = Self::broadcast_score_operand(
+                    physical_inputs[index],
+                    &input_types[index].physical_bound_type()?,
+                    &score_type.clone().with_data_type(DataType::Boolean),
+                    block,
+                    mlir_context,
+                    location,
+                )?;
+                let zero = score_type.lower_f64_splat(0.0, block, location)?;
+                // These are the pinned JAX/cuDNN wrapper's deliberately conservative finite mask sentinels. They avoid
+                // a cuDNN subtraction bug that can surface when two values sit at the element type's extreme finite
+                // magnitude.
+                let masked_value =
+                    if score_type.data_type() == DataType::F16 { -32_768.0 } else { -2_199_023_255_552.0 };
+                let masked = score_type.lower_f64_splat(masked_value, block, location)?;
+                let selected = block.append_operation(stable_hlo::select(mask, zero, masked, location)?)?;
+                Ok::<_, Error>(selected.result(0).unwrap().as_ref())
+            })
+            .transpose()?;
+        match (bias, mask) {
+            (Some(bias), Some(mask)) => {
+                let combined = block.append_operation(stable_hlo::add(bias, mask, location)?)?;
+                Ok(Some(combined.result(0)?.as_ref()))
+            }
+            (Some(bias), None) => Ok(Some(bias)),
+            (None, Some(mask)) => Ok(Some(mask)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Broadcasts one physical bias or mask from its normalized rank-4 shape to the complete fMHA score shape.
+    fn broadcast_score_operand<'b, 'c: 'b, 't: 'c>(
+        value: ValueRef<'b, 'c, 't>,
+        r#type: &ArrayType,
+        score_type: &ArrayType,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let mut dimensions = vec![1; 4 - r#type.rank()];
+        dimensions.extend(r#type.static_dimensions().unwrap());
+        let value = if r#type.rank() == 4 {
+            value
+        } else {
+            let reshaped = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
+            reshaped.result(0)?.as_ref()
+        };
+        let broadcast = block.append_operation(stable_hlo::broadcast(
+            value,
+            score_type.lower(mlir_context, location)?,
+            &[0, 1, 2, 3],
+            location,
+        )?)?;
+        Ok(broadcast.result(0)?.as_ref())
+    }
+
+    /// Synthesizes one full sequence length vector, with one entry per batch item, for the sequence axis of `source`.
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_sequence_lengths<'b, 'c: 'b, 't: 'c>(
+        source: ValueRef<'b, 'c, 't>,
+        source_axis: usize,
+        batch: &Dimension,
+        physical_batch: usize,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let size = block.append_operation(stable_hlo::get_dimension_size(source, source_axis, location)?)?;
+        let size = size.result(0)?.as_ref();
+        let physical_type = ArrayType::from_dimensions(DataType::I32, &[physical_batch]);
+        let lengths = block.append_operation(stable_hlo::broadcast(
+            size,
+            physical_type.lower(mlir_context, location)?,
+            &[],
+            location,
+        )?)?;
+        let mut lengths = lengths.result(0)?.as_ref();
+        if matches!(batch, Dimension::Dynamic(_)) {
+            let batch_size = block.append_operation(stable_hlo::get_dimension_size(source, 0, location)?)?;
+            let batch_size = batch_size.result(0)?.as_ref();
+            let logical_type = ArrayType::from_dimensions(DataType::I32, std::slice::from_ref(batch));
+            let dynamic = block.append_operation(stable_hlo::set_dimension_size(
+                lengths,
+                batch_size,
+                logical_type.lower(mlir_context, location)?,
+                0,
+                location,
+            )?)?;
+            lengths = dynamic.result(0)?.as_ref();
+            lengths = logical_type.lower_padded_physical_storage(
+                lengths,
+                PhysicalStoragePadding::Constant(0.0),
+                block,
+                mlir_context,
+                location,
+            )?;
+        }
+        Ok(lengths)
+    }
+
+    /// Canonical `[batch, sequence, heads, head_dimension]` dimensions of one rank-3 or rank-4 attention type.
+    fn operand_dimensions(input_type: &ArrayType) -> Result<[Dimension; 4], Error> {
+        match input_type.shape().dimensions() {
+            [sequence, heads, head_dimension] => {
+                Ok([Dimension::Static(1), sequence.clone(), heads.clone(), head_dimension.clone()])
+            }
+            [batch, sequence, heads, head_dimension] => {
+                Ok([batch.clone(), sequence.clone(), heads.clone(), head_dimension.clone()])
+            }
+            _ => Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
+                reason: format!(
+                    "`{DOT_PRODUCT_ATTENTION_COMPOSITE_NAME}` operand must have rank 3 or 4 but got rank {}",
+                    input_type.rank(),
+                ),
+            })),
+        }
+    }
+
+    /// Returns the physical maximum extent of one attention dimension.
+    fn physical_extent(dimension: &Dimension) -> Result<usize, Error> {
+        match dimension {
+            Dimension::Static(extent) => Ok(*extent),
+            Dimension::Dynamic(variable) => {
+                variable.bounds().upper().and_then(|upper| upper.checked_sub(1)).ok_or_else(|| {
+                    Error::Lowering(LoweringError::UnsupportedOperation {
+                        operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
+                        reason: format!(
+                            "`{DOT_PRODUCT_ATTENTION_COMPOSITE_NAME}` dimension {variable} needs a finite positive \
+                             physical bound",
+                        ),
+                    })
+                })
+            }
+        }
+    }
+
+    /// Renders the `GpuBackendConfig` proto JSON string of one cuDNN fMHA custom call, which is the raw backend
+    /// configuration form that XLA's cuDNN custom call compiler parses rather than a typed FFI dictionary. The string
+    /// carries the score scale, the intermediate `[batch, q_heads, q_seq, kv_seq]` score shape at the operand element
+    /// type, the mask kind, the forward or backward dot dimension numbers, the dropout rate and seed, and the sliding
+    /// window length. The backward path derives the `P` descriptor and residual strides from the score shape.
+    fn backend_config(
+        element_type: &str,
+        intermediate_dimensions: [usize; 4],
+        scale: f64,
+        mask_type: &str,
+        dot_dimension_numbers: &str,
+        configuration: AttentionConfiguration,
+    ) -> String {
+        let [batch, heads, query_sequence, key_value_sequence] = intermediate_dimensions;
+        // The `{:?}` rate formatting keeps the validated `0.0` spelling for the off state while rendering set rates
+        // with their shortest round trip form.
+        let dropout_rate = configuration.dropout().unwrap_or(0.0);
+        // Both directions use the same seed to reproduce the dropout mask. Keep 42 as the default and encode the signed
+        // 64-bit seed as a JSON string so large values survive proto JSON parsing exactly.
+        let seed = configuration.dropout_seed().unwrap_or(42);
+        let sliding_window_length = Self::sliding_window_length(configuration);
+        format!(
+            "{{\"operation_queue_id\":\"0\",\"cudnn_fmha_backend_config\":{{\
+             \"algorithm\":{{\"algo_id\":\"0\",\"math_type\":\"TENSOR_OP_MATH\",\"tuning_knobs\":\
+             {{\"17\":\"1\",\"24\":\"0\"}},\"is_cudnn_frontend\":true,\"workspace_size\":\"0\"}},\
+             \"fmha_scale\":{scale},\"intermediate_tensor_shape\":{{\"element_type\":\"{element_type}\",\
+             \"dimensions\":[\"{batch}\",\"{heads}\",\"{query_sequence}\",\"{key_value_sequence}\"],\
+             \"tuple_shapes\":[],\"layout\":{{\"dim_level_types\":[],\"dim_unique\":[],\"dim_ordered\":[],\
+             \"minor_to_major\":[\"3\",\"2\",\"1\",\"0\"],\"tiles\":[],\"element_size_in_bits\":\"0\",\
+             \"memory_space\":\"0\",\"index_primitive_type\":\"PRIMITIVE_TYPE_INVALID\",\
+             \"pointer_primitive_type\":\"PRIMITIVE_TYPE_INVALID\",\
+             \"dynamic_shape_metadata_prefix_bytes\":\"0\"}},\
+             \"is_dynamic_dimension\":[false,false,false,false]}},\
+             \"is_flash_attention\":true,\"mask_type\":\"{mask_type}\",\
+             {dot_dimension_numbers},\
+             \"dropout_rate\":{dropout_rate:?},\"seed\":\"{seed}\",\"sliding_window_length\":{sliding_window_length},\
+             \"max_seg_per_batch\":1,\"is_paged_attention\":false}}}}",
+        )
+    }
+
+    /// Returns the cuDNN fMHA custom call target name for the provided feature set. The name varies only with the bias
+    /// operand, dropout, and direction, as in `__cudnn$fmha[ScaleBias]Softmax[Dropout][Backward]`, because the backend
+    /// configuration and the operand shapes carry the padding, sliding windows, and grouped query head counts instead.
+    fn custom_call_target(has_bias: bool, has_dropout: bool, backward: bool) -> String {
+        format!(
+            "__cudnn$fmha{}Softmax{}{}",
+            if has_bias { "ScaleBias" } else { "" },
+            if has_dropout { "Dropout" } else { "" },
+            if backward { "Backward" } else { "" },
+        )
+    }
+
+    /// Returns the cuDNN fMHA `mask_type` configuration value for the provided built-in mask and the presence of sequence
+    /// lengths. The padding mask kinds compose the built-in mask with the appended `i32[batch]` sequence length operands.
+    fn mask_type(causal: bool, has_sequence_lengths: bool) -> &'static str {
+        match (causal, has_sequence_lengths) {
+            (false, false) => "NO_MASK",
+            (true, false) => "CAUSAL",
+            (false, true) => "PADDING",
+            (true, true) => "PADDING_CAUSAL",
+        }
+    }
+
+    /// Returns the sliding window length of the cuDNN fMHA configuration, which is the left radius of the local window
+    /// and the position itself, and zero without a window. A window whose length the 32-bit configuration cannot
+    /// represent admits every earlier position of every sequence, so it records no window and is causal masking instead,
+    /// which [`Self::is_causal`] reports.
+    fn sliding_window_length(configuration: AttentionConfiguration) -> usize {
+        configuration
+            .local_window()
+            .and_then(|(left, _)| left.checked_add(1))
+            .filter(|length| *length <= i32::MAX as usize)
+            .unwrap_or(0)
+    }
+
+    /// Returns whether the cuDNN fMHA configuration masks causally, which it does for causal attention and for a local
+    /// window that [`Self::sliding_window_length`] cannot record. Such a window still hides every later
+    /// position, because the fused kernels only take windows whose right radius is zero, and that is exactly causal
+    /// masking.
+    fn is_causal(configuration: AttentionConfiguration) -> bool {
+        configuration.causal()
+            || (configuration.local_window().is_some() && Self::sliding_window_length(configuration) == 0)
+    }
+
+    /// Returns the largest head dimension that cuDNN supports on every GPU architecture, for the fused kernels of
+    /// training when `training` is set (i.e., the forward kernel that returns the residual, and the backward kernel) and
+    /// for the forward kernel of inference otherwise. Its
+    /// [support matrix](https://docs.nvidia.com/cudnn/operations/Attention/#support-matrix) allows `256` for inference on
+    /// every architecture, and `128` for training on every architecture other than Hopper, which allows `256`.
+    fn head_dimension_limit_for_all_architectures(training: bool) -> usize {
+        if training { 128 } else { 256 }
     }
 }
 
@@ -728,6 +1055,7 @@ impl LoweringRule for FusedAttentionLoweringRule {
             }
             None => None,
         };
+
         match implementation {
             Some(implementation) => {
                 let (input_values, location) = (context.input_values().to_vec(), context.location());
@@ -759,375 +1087,82 @@ impl LoweringRule for FusedAttentionLoweringRule {
 
 /// Result of checking one attention boundary against the complete cuDNN fMHA contract.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum FmhaEligibility {
+enum CudnnFmhaEligibility {
     /// The boundary can use the fused custom call without changing its semantics.
     Eligible,
 
-    /// The boundary must use the portable decomposition, with the reason that the diagnostics of explicit requests for
-    /// the fused kernels report.
+    /// The boundary must use the portable decomposition, with the reason that the diagnostics of explicit requests
+    /// for the fused kernels report.
     Ineligible(&'static str),
 }
 
-/// Canonical `[batch, sequence, heads, head_dimension]` dimensions of one rank-3 or rank-4 attention type.
-fn attention_dimensions(input_type: &ArrayType) -> Result<[Dimension; 4], Error> {
-    match input_type.shape().dimensions() {
-        [sequence, heads, head_dimension] => {
-            Ok([Dimension::Static(1), sequence.clone(), heads.clone(), head_dimension.clone()])
+impl CudnnFmhaEligibility {
+    /// Checks one attention boundary against the semantic and physical requirements of the cuDNN fMHA adapter.
+    /// The caller must supply at least the query, key, and value types in canonical order.
+    fn for_call(
+        configuration: AttentionConfiguration,
+        input_structure: AttentionInputs<Placeholder>,
+        input_types: &[ArrayType],
+        target_platform: Option<&str>,
+    ) -> Result<Self, Error> {
+        // The right radius of a configuration with causal masking is always zero.
+        if configuration.local_window().is_some_and(|(_, right)| right != 0) {
+            return Ok(Self::Ineligible("a nonzero right local-window radius requires causal masking"));
         }
-        [batch, sequence, heads, head_dimension] => {
-            Ok([batch.clone(), sequence.clone(), heads.clone(), head_dimension.clone()])
+
+        if target_platform != Some("cuda") {
+            return Ok(Self::Ineligible("the target platform is not CUDA"));
         }
-        _ => Err(Error::Lowering(LoweringError::UnsupportedOperation {
-            operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
-            reason: format!(
-                "`{DOT_PRODUCT_ATTENTION_COMPOSITE_NAME}` operand must have rank 3 or 4 but got rank {}",
-                input_type.rank(),
-            ),
-        })),
-    }
-}
 
-/// Returns the physical maximum extent of one attention dimension.
-fn attention_physical_extent(dimension: &Dimension) -> Result<usize, Error> {
-    match dimension {
-        Dimension::Static(extent) => Ok(*extent),
-        Dimension::Dynamic(variable) => {
-            variable.bounds().upper().and_then(|upper| upper.checked_sub(1)).ok_or_else(|| {
-                Error::Lowering(LoweringError::UnsupportedOperation {
-                    operation: DOT_PRODUCT_ATTENTION_COMPOSITE_NAME.to_string(),
-                    reason: format!(
-                        "`{DOT_PRODUCT_ATTENTION_COMPOSITE_NAME}` dimension {variable} needs a finite positive \
-                         physical bound",
-                    ),
-                })
-            })
+        if !matches!(input_types[0].data_type(), DataType::BF16 | DataType::F16) {
+            return Ok(Self::Ineligible("the operand data type is not `f16` or `bf16`"));
         }
-    }
-}
 
-/// Returns an [`ArrayType`] with the provided data type and dimensions used by the attention lowerings.
-fn attention_array_type<D: Clone + Into<Dimension>>(data_type: DataType, dimensions: &[D]) -> ArrayType {
-    ArrayType::new(data_type, Shape::new(dimensions.iter().cloned().map(Into::into).collect()))
-}
+        let [_, _, _, head_dimension] = FusedAttention::operand_dimensions(&input_types[0])?;
+        let Some(head_dimension) = head_dimension.value() else {
+            return Ok(Self::Ineligible("the head dimension is not static"));
+        };
 
-/// Renders the `GpuBackendConfig` proto JSON string of one cuDNN fMHA custom call, which is the raw backend
-/// configuration form that XLA's cuDNN custom call compiler parses rather than a typed FFI dictionary. The string
-/// carries the score scale, the intermediate `[batch, q_heads, q_seq, kv_seq]` score shape at the operand element
-/// type, the mask kind, the forward or backward dot dimension numbers, the dropout rate and seed, and the sliding
-/// window length. The backward path derives the `P` descriptor and residual strides from the score shape.
-fn fused_attention_backend_config(
-    element_type: &str,
-    intermediate_dimensions: [usize; 4],
-    scale: f64,
-    mask_type: &str,
-    dot_dimension_numbers: &str,
-    configuration: AttentionConfiguration,
-) -> String {
-    let [batch, heads, query_sequence, key_value_sequence] = intermediate_dimensions;
-    // The `{:?}` rate formatting keeps the validated `0.0` spelling for the off state while rendering set rates
-    // with their shortest round trip form.
-    let dropout_rate = configuration.dropout().unwrap_or(0.0);
-    // Both directions use the same seed to reproduce the dropout mask. Keep 42 as the default and encode the signed
-    // 64-bit seed as a JSON string so large values survive proto JSON parsing exactly.
-    let seed = configuration.dropout_seed().unwrap_or(42);
-    let sliding_window_length = fused_attention_sliding_window_length(configuration);
-    format!(
-        "{{\"operation_queue_id\":\"0\",\"cudnn_fmha_backend_config\":{{\
-         \"algorithm\":{{\"algo_id\":\"0\",\"math_type\":\"TENSOR_OP_MATH\",\"tuning_knobs\":\
-         {{\"17\":\"1\",\"24\":\"0\"}},\"is_cudnn_frontend\":true,\"workspace_size\":\"0\"}},\
-         \"fmha_scale\":{scale},\"intermediate_tensor_shape\":{{\"element_type\":\"{element_type}\",\
-         \"dimensions\":[\"{batch}\",\"{heads}\",\"{query_sequence}\",\"{key_value_sequence}\"],\
-         \"tuple_shapes\":[],\"layout\":{{\"dim_level_types\":[],\"dim_unique\":[],\"dim_ordered\":[],\
-         \"minor_to_major\":[\"3\",\"2\",\"1\",\"0\"],\"tiles\":[],\"element_size_in_bits\":\"0\",\
-         \"memory_space\":\"0\",\"index_primitive_type\":\"PRIMITIVE_TYPE_INVALID\",\
-         \"pointer_primitive_type\":\"PRIMITIVE_TYPE_INVALID\",\
-         \"dynamic_shape_metadata_prefix_bytes\":\"0\"}},\
-         \"is_dynamic_dimension\":[false,false,false,false]}},\
-         \"is_flash_attention\":true,\"mask_type\":\"{mask_type}\",\
-         {dot_dimension_numbers},\
-         \"dropout_rate\":{dropout_rate:?},\"seed\":\"{seed}\",\"sliding_window_length\":{sliding_window_length},\
-         \"max_seg_per_batch\":1,\"is_paged_attention\":false}}}}",
-    )
-}
-
-/// Returns the cuDNN fMHA custom call target name for the provided feature set. The name varies only with the bias
-/// operand, dropout, and direction, as in `__cudnn$fmha[ScaleBias]Softmax[Dropout][Backward]`, because the backend
-/// configuration and the operand shapes carry the padding, sliding windows, and grouped query head counts instead.
-fn fused_attention_target_name(has_bias: bool, has_dropout: bool, backward: bool) -> String {
-    format!(
-        "__cudnn$fmha{}Softmax{}{}",
-        if has_bias { "ScaleBias" } else { "" },
-        if has_dropout { "Dropout" } else { "" },
-        if backward { "Backward" } else { "" },
-    )
-}
-
-/// Returns the cuDNN fMHA `mask_type` configuration value for the provided built-in mask and the presence of sequence
-/// lengths. The padding mask kinds compose the built-in mask with the appended `i32[batch]` sequence length operands.
-fn fused_attention_mask_type(causal: bool, has_sequence_lengths: bool) -> &'static str {
-    match (causal, has_sequence_lengths) {
-        (false, false) => "NO_MASK",
-        (true, false) => "CAUSAL",
-        (false, true) => "PADDING",
-        (true, true) => "PADDING_CAUSAL",
-    }
-}
-
-/// Returns the largest head dimension that cuDNN supports on every GPU architecture, for the fused kernels of
-/// training when `training` is set (i.e., the forward kernel that returns the residual, and the backward kernel) and
-/// for the forward kernel of inference otherwise. Its
-/// [support matrix](https://docs.nvidia.com/cudnn/operations/Attention/#support-matrix) allows `256` for inference on
-/// every architecture, and `128` for training on every architecture other than Hopper, which allows `256`.
-fn fused_attention_portable_head_dimension_limit(training: bool) -> usize {
-    if training { 128 } else { 256 }
-}
-
-/// Returns the sliding window length of the cuDNN fMHA configuration, which is the left radius of the local window
-/// and the position itself, and zero without a window. A window whose length the 32-bit configuration cannot
-/// represent admits every earlier position of every sequence, so it records no window and is causal masking instead,
-/// which [`fused_attention_is_causal`] reports.
-fn fused_attention_sliding_window_length(configuration: AttentionConfiguration) -> usize {
-    configuration
-        .local_window()
-        .and_then(|(left, _)| left.checked_add(1))
-        .filter(|length| *length <= i32::MAX as usize)
-        .unwrap_or(0)
-}
-
-/// Returns whether the cuDNN fMHA configuration masks causally, which it does for causal attention and for a local
-/// window that [`fused_attention_sliding_window_length`] cannot record. Such a window still hides every later
-/// position, because the fused kernels only take windows whose right radius is zero, and that is exactly causal
-/// masking.
-fn fused_attention_is_causal(configuration: AttentionConfiguration) -> bool {
-    configuration.causal()
-        || (configuration.local_window().is_some() && fused_attention_sliding_window_length(configuration) == 0)
-}
-
-/// Checks one attention boundary against the semantic and physical requirements of the cuDNN fMHA adapter.
-fn fused_attention_eligibility(
-    configuration: AttentionConfiguration,
-    input_structure: AttentionInputs<Placeholder>,
-    input_types: &[ArrayType],
-    target_platform: Option<&str>,
-) -> Result<FmhaEligibility, Error> {
-    // The right radius of a configuration with causal masking is always zero.
-    if configuration.local_window().is_some_and(|(_, right)| right != 0) {
-        return Ok(FmhaEligibility::Ineligible("a nonzero right local-window radius requires causal masking"));
-    }
-    if target_platform != Some("cuda") {
-        return Ok(FmhaEligibility::Ineligible("the target platform is not CUDA"));
-    }
-    if !matches!(input_types[0].data_type(), DataType::BF16 | DataType::F16) {
-        return Ok(FmhaEligibility::Ineligible("the operand data type is not `f16` or `bf16`"));
-    }
-    let [_, _, _, head_dimension] = attention_dimensions(&input_types[0])?;
-    let Some(head_dimension) = head_dimension.value() else {
-        return Ok(FmhaEligibility::Ineligible("the head dimension is not static"));
-    };
-    // cuDNN rejects an empty head dimension and an empty key/value sequence, for which the portable body returns
-    // empty outputs and uniform attention over nothing, while it accepts an empty batch and an empty query sequence.
-    if head_dimension == 0 {
-        return Ok(FmhaEligibility::Ineligible("the head dimension is empty"));
-    }
-    if head_dimension % 8 != 0 {
-        return Ok(FmhaEligibility::Ineligible("the head dimension is not divisible by eight"));
-    }
-    let [_, key_value_sequence, _, _] = attention_dimensions(&input_types[1])?;
-    if key_value_sequence.value() == Some(0) {
-        return Ok(FmhaEligibility::Ineligible("the key/value sequence is empty"));
-    }
-    if input_types[..3].iter().any(|r#type| r#type.static_shape().is_none())
-        && input_structure.query_sequence_lengths.is_none()
-        && input_structure.key_value_sequence_lengths.is_none()
-    {
-        return Ok(FmhaEligibility::Ineligible("bounded-dynamic operands require query or key/value sequence lengths"));
-    }
-    Ok(FmhaEligibility::Eligible)
-}
-
-/// Canonical input indices of one attention boundary.
-fn attention_input_indices(input_structure: AttentionInputs<Placeholder>) -> AttentionInputs<usize> {
-    AttentionInputs::from_parameters(input_structure, 0..input_structure.parameter_count()).unwrap()
-}
-
-/// Adds the implicit batch dimension required by the cuDNN `BTNH` ABI to one physical rank-3 operand.
-fn normalize_fused_attention_operand<'b, 'c: 'b, 't: 'c>(
-    value: ValueRef<'b, 'c, 't>,
-    r#type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    if r#type.rank() == 4 {
-        return Ok(value);
-    }
-    let mut dimensions = vec![1];
-    dimensions.extend(r#type.static_dimensions().unwrap());
-    let normalized = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
-    Ok(normalized.result(0)?.as_ref())
-}
-
-/// Broadcasts one physical bias or mask from its normalized rank-4 shape to the complete fMHA score shape.
-fn broadcast_fused_attention_score_operand<'b, 'c: 'b, 't: 'c>(
-    value: ValueRef<'b, 'c, 't>,
-    r#type: &ArrayType,
-    score_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let mut dimensions = vec![1; 4 - r#type.rank()];
-    dimensions.extend(r#type.static_dimensions().unwrap());
-    let value = if r#type.rank() == 4 {
-        value
-    } else {
-        let reshaped = block.append_operation(stable_hlo::reshape(value, dimensions.as_slice(), location)?)?;
-        reshaped.result(0)?.as_ref()
-    };
-    let broadcast = block.append_operation(stable_hlo::broadcast(
-        value,
-        score_type.lower(mlir_context, location)?,
-        &[0, 1, 2, 3],
-        location,
-    )?)?;
-    Ok(broadcast.result(0)?.as_ref())
-}
-
-/// Converts the optional Boolean mask to additive bias and combines it with the optional user bias at the physical
-/// `[batch, heads, query_sequence, key_value_sequence]` score shape expected by cuDNN.
-#[allow(clippy::too_many_arguments)]
-fn prepare_fused_attention_bias<'b, 'c: 'b, 't: 'c>(
-    inputs: &AttentionInputs<usize>,
-    physical_inputs: &[ValueRef<'b, 'c, 't>],
-    input_types: &[ArrayType],
-    score_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<Option<ValueRef<'b, 'c, 't>>, Error> {
-    let bias = inputs
-        .bias
-        .map(|index| {
-            // A broadcast keeps the element type of its input, so a bias with another data type is broadcast at its
-            // own data type and only then converted to the data type of the scores.
-            let bias = broadcast_fused_attention_score_operand(
-                physical_inputs[index],
-                &input_types[index].physical_bound_type()?,
-                &score_type.clone().with_data_type(input_types[index].data_type()),
-                block,
-                mlir_context,
-                location,
-            )?;
-            let bias_data_type = input_types[index].data_type();
-            if bias_data_type == score_type.data_type() {
-                return Ok::<_, Error>(bias);
-            }
-
-            // A finite bias beyond the range of the data type of the scores would become infinite there, where the
-            // portable body keeps it finite, and a row of such biases would turn its softmax into NaNs. Finite biases
-            // therefore saturate at the largest finite magnitude of that data type before they are converted, while
-            // infinite biases and NaNs convert as they are. The saturation runs in the data type of an `f64` bias
-            // and in `f32` for every other bias data type.
-            let working_data_type = if bias_data_type == DataType::F64 { DataType::F64 } else { DataType::F32 };
-            let working_tensor_type =
-                score_type.clone().with_data_type(working_data_type).lower(mlir_context, location)?;
-            let bias = if bias_data_type == working_data_type {
-                bias
-            } else {
-                let widened = block.append_operation(stable_hlo::convert(bias, working_tensor_type, location)?)?;
-                widened.result(0).unwrap().as_ref()
-            };
-            let limit = if score_type.data_type() == DataType::F16 { 65_504.0 } else { 3.389_531_389_251_535_5e38 };
-            let scalar_type = ArrayType::scalar(working_data_type);
-            let lower = scalar_type.lower_f64_splat(-limit, block, location)?;
-            let upper = scalar_type.lower_f64_splat(limit, block, location)?;
-            let saturated = block.append_operation(stable_hlo::clamp(lower, bias, upper, location)?)?;
-            let saturated = saturated.result(0).unwrap().as_ref();
-            let finite = block.append_operation(stable_hlo::is_finite(bias, location)?)?;
-            let finite = finite.result(0).unwrap().as_ref();
-            let bias = block.append_operation(stable_hlo::select(finite, saturated, bias, location)?)?;
-            let bias = bias.result(0).unwrap().as_ref();
-            let converted = block.append_operation(stable_hlo::convert(
-                bias,
-                score_type.lower(mlir_context, location)?,
-                location,
-            )?)?;
-            Ok::<_, Error>(converted.result(0).unwrap().as_ref())
-        })
-        .transpose()?;
-    let mask = inputs
-        .mask
-        .map(|index| {
-            let mask = broadcast_fused_attention_score_operand(
-                physical_inputs[index],
-                &input_types[index].physical_bound_type()?,
-                &score_type.clone().with_data_type(DataType::Boolean),
-                block,
-                mlir_context,
-                location,
-            )?;
-            let zero = score_type.lower_f64_splat(0.0, block, location)?;
-            // These are the pinned JAX/cuDNN wrapper's deliberately conservative finite mask sentinels. They avoid
-            // a cuDNN subtraction bug that can surface when two values sit at the element type's extreme finite
-            // magnitude.
-            let masked_value = if score_type.data_type() == DataType::F16 { -32_768.0 } else { -2_199_023_255_552.0 };
-            let masked = score_type.lower_f64_splat(masked_value, block, location)?;
-            let selected = block.append_operation(stable_hlo::select(mask, zero, masked, location)?)?;
-            Ok::<_, Error>(selected.result(0).unwrap().as_ref())
-        })
-        .transpose()?;
-    match (bias, mask) {
-        (Some(bias), Some(mask)) => {
-            let combined = block.append_operation(stable_hlo::add(bias, mask, location)?)?;
-            Ok(Some(combined.result(0)?.as_ref()))
+        // cuDNN rejects an empty head dimension and an empty key/value sequence, for which the portable body returns
+        // empty outputs and uniform attention over nothing, while it accepts an empty batch and an empty query
+        // sequence.
+        if head_dimension == 0 {
+            return Ok(Self::Ineligible("the head dimension is empty"));
         }
-        (Some(bias), None) => Ok(Some(bias)),
-        (None, Some(mask)) => Ok(Some(mask)),
-        (None, None) => Ok(None),
+
+        if head_dimension % 8 != 0 {
+            return Ok(Self::Ineligible("the head dimension is not divisible by eight"));
+        }
+
+        let [_, key_value_sequence, _, _] = FusedAttention::operand_dimensions(&input_types[1])?;
+        if key_value_sequence.value() == Some(0) {
+            return Ok(Self::Ineligible("the key/value sequence is empty"));
+        }
+
+        if input_types[..3].iter().any(|r#type| r#type.static_shape().is_none())
+            && input_structure.query_sequence_lengths.is_none()
+            && input_structure.key_value_sequence_lengths.is_none()
+        {
+            return Ok(Self::Ineligible("bounded-dynamic operands require query or key/value sequence lengths"));
+        }
+
+        Ok(Self::Eligible)
     }
 }
 
-/// Synthesizes one full sequence length vector, with one entry per batch item, for the sequence axis of `source`.
-#[allow(clippy::too_many_arguments)]
-fn synthesize_fused_attention_sequence_lengths<'b, 'c: 'b, 't: 'c>(
-    source: ValueRef<'b, 'c, 't>,
-    source_axis: usize,
-    batch: &Dimension,
-    physical_batch: usize,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let size = block.append_operation(stable_hlo::get_dimension_size(source, source_axis, location)?)?;
-    let size = size.result(0)?.as_ref();
-    let physical_type = attention_array_type(DataType::I32, &[physical_batch]);
-    let lengths = block.append_operation(stable_hlo::broadcast(
-        size,
-        physical_type.lower(mlir_context, location)?,
-        &[],
-        location,
-    )?)?;
-    let mut lengths = lengths.result(0)?.as_ref();
-    if matches!(batch, Dimension::Dynamic(_)) {
-        let batch_size = block.append_operation(stable_hlo::get_dimension_size(source, 0, location)?)?;
-        let batch_size = batch_size.result(0)?.as_ref();
-        let logical_type = attention_array_type(DataType::I32, std::slice::from_ref(batch));
-        let dynamic = block.append_operation(stable_hlo::set_dimension_size(
-            lengths,
-            batch_size,
-            logical_type.lower(mlir_context, location)?,
-            0,
-            location,
-        )?)?;
-        lengths = dynamic.result(0)?.as_ref();
-        lengths = logical_type.lower_padded_physical_storage(
-            lengths,
-            PhysicalStoragePadding::Constant(0.0),
-            block,
-            mlir_context,
-            location,
-        )?;
-    }
-    Ok(lengths)
+/// Padded operands and derived metadata shared by both fused attention calls.
+struct PreparedAttentionInputs<'b, 'c: 'b, 't: 'c> {
+    /// Physical values in the order of the logical boundary, with explicit batch axes where required by cuDNN.
+    inputs: Vec<ValueRef<'b, 'c, 't>>,
+
+    /// Query and key/value sequence lengths in that order, when the custom call uses padding.
+    sequence_lengths: Option<(ValueRef<'b, 'c, 't>, ValueRef<'b, 'c, 't>)>,
+
+    /// Combined additive mask and bias, if either operand was present.
+    bias: Option<ValueRef<'b, 'c, 't>>,
+
+    /// Physical type of the scores, also used by the backward call for the full bias cotangent.
+    score_type: ArrayType,
 }
 
 #[cfg(test)]
@@ -1139,8 +1174,8 @@ mod tests {
         Array as CoreArray, ArrayOperation, DOT_PRODUCT_ATTENTION_COMPOSITE_VERSION,
         DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME, DeviceMesh, Differentiate, DimensionBounds,
         DimensionVariable, DomainTracingContext, EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, Mul,
-        ProjectedContext, Reduce, Sharding, ShardingDimension, Typed, Value, differentiable_dot_product_attention,
-        dot_product_attention,
+        ProjectedContext, Reduce, Shape, Sharding, ShardingDimension, Typed, Value,
+        differentiable_dot_product_attention, dot_product_attention,
     };
     use ryft_mlir::Location;
     #[cfg(feature = "cuda-13")]
@@ -1256,15 +1291,18 @@ mod tests {
         sequence_lengths: bool,
     ) -> (AttentionInputs<Placeholder>, Vec<ArrayType>) {
         let mut input_types = vec![
-            attention_array_type(data_type, &[2, 4, query_heads, 8]),
-            attention_array_type(data_type, &[2, 4, key_value_heads, 8]),
-            attention_array_type(data_type, &[2, 4, key_value_heads, 8]),
+            ArrayType::from_dimensions(data_type, &[2, 4, query_heads, 8]),
+            ArrayType::from_dimensions(data_type, &[2, 4, key_value_heads, 8]),
+            ArrayType::from_dimensions(data_type, &[2, 4, key_value_heads, 8]),
         ];
         if bias {
-            input_types.push(attention_array_type(data_type, &[1, query_heads, 4, 4]));
+            input_types.push(ArrayType::from_dimensions(data_type, &[1, query_heads, 4, 4]));
         }
         if sequence_lengths {
-            input_types.extend([attention_array_type(DataType::I32, &[2]), attention_array_type(DataType::I32, &[2])]);
+            input_types.extend([
+                ArrayType::from_dimensions(DataType::I32, &[2]),
+                ArrayType::from_dimensions(DataType::I32, &[2]),
+            ]);
         }
         let input_structure = AttentionInputs {
             bias: bias.then_some(Placeholder),
@@ -1295,9 +1333,9 @@ mod tests {
 
     #[test]
     fn test_fused_attention_for_call() {
-        let operand_type = Type::from(attention_array_type(DataType::BF16, &[1, 4, 2, 8]));
-        let f32_operand_type = Type::from(attention_array_type(DataType::F32, &[1, 4, 2, 8]));
-        let state_type = Type::from(attention_array_type(DataType::U64, &[2]));
+        let operand_type = Type::from(ArrayType::from_dimensions(DataType::BF16, &[1, 4, 2, 8]));
+        let f32_operand_type = Type::from(ArrayType::from_dimensions(DataType::F32, &[1, 4, 2, 8]));
+        let state_type = Type::from(ArrayType::from_dimensions(DataType::U64, &[2]));
         let forward_types = vec![operand_type.clone(); 3];
         let select = |implementation: AttentionImplementation,
                       configuration: AttentionConfiguration,
@@ -1342,7 +1380,7 @@ mod tests {
             FusedAttention::for_call(
                 &residual_key.to_composite_key(),
                 &forward_types,
-                &[operand_type.clone(), Type::from(attention_array_type(DataType::BF16, &[1, 4, 2]))],
+                &[operand_type.clone(), Type::from(ArrayType::from_dimensions(DataType::BF16, &[1, 4, 2]))],
                 Some("cuda"),
             ),
             Ok(Some(FusedAttention::Forward { return_residual: true, .. })),
@@ -1399,7 +1437,7 @@ mod tests {
             .cloned()
             .chain([
                 operand_type.clone(),
-                Type::from(attention_array_type(DataType::BF16, &[1, 4, 2])),
+                Type::from(ArrayType::from_dimensions(DataType::BF16, &[1, 4, 2])),
                 operand_type.clone(),
             ])
             .collect::<Vec<_>>();
@@ -1446,7 +1484,7 @@ mod tests {
         let fused = automatic.with_implementation(AttentionImplementation::Fused);
         let input_structure = AttentionInputs::new(Placeholder, Placeholder, Placeholder);
         let is_fused = |configuration: AttentionConfiguration, head_dimension: usize, return_residual: bool| {
-            let input_types = vec![attention_array_type(DataType::BF16, &[1, 4, 2, head_dimension]); 3];
+            let input_types = vec![ArrayType::from_dimensions(DataType::BF16, &[1, 4, 2, head_dimension]); 3];
             let program = forward_program(configuration, input_structure, return_residual, input_types, 1);
             lower(&program, Some("cuda")).unwrap().contains("stablehlo.custom_call @__cudnn$fmha")
         };
@@ -1492,7 +1530,7 @@ mod tests {
         ));
 
         let (input_structure, input_types) = extended_input_types(DataType::BF16, 2, 2, false, false);
-        let state_type = attention_array_type(DataType::U64, &[2]);
+        let state_type = ArrayType::from_dimensions(DataType::U64, &[2]);
         let stateful_types = input_types.into_iter().chain([state_type]).collect::<Vec<_>>();
         let stateful = AttentionInputs { dropout_state: Some(Placeholder), ..input_structure };
         let program = forward_program(fused.with_dropout(0.5), stateful, false, stateful_types, 1);
@@ -1509,8 +1547,8 @@ mod tests {
             ([2, 4, 2, 0], [2, 4, 2, 0], "the head dimension is empty"),
             ([2, 4, 2, 8], [2, 0, 2, 8], "the key/value sequence is empty"),
         ] {
-            let query_type = attention_array_type(DataType::BF16, &query_dimensions);
-            let key_value_type = attention_array_type(DataType::BF16, &key_value_dimensions);
+            let query_type = ArrayType::from_dimensions(DataType::BF16, &query_dimensions);
+            let key_value_type = ArrayType::from_dimensions(DataType::BF16, &key_value_dimensions);
             let program = forward_program(
                 fused,
                 AttentionInputs::new(Placeholder, Placeholder, Placeholder),
@@ -1546,7 +1584,7 @@ mod tests {
             [(DataType::BF16, true, "CAUSAL", "BF16"), (DataType::F16, false, "NO_MASK", "F16")]
         {
             let configuration = AttentionConfiguration::new().with_scale(0.125).with_causal(causal);
-            let input_types = vec![attention_array_type(data_type, &[1, 4, 2, 8]); 3];
+            let input_types = vec![ArrayType::from_dimensions(data_type, &[1, 4, 2, 8]); 3];
             let module = lower(
                 &forward_program(
                     configuration,
@@ -1578,7 +1616,7 @@ mod tests {
         // of its input, and it is then converted to the data type of the scores. Its finite elements saturate at the
         // largest finite magnitude of that data type first, so that they stay finite like in the portable body.
         let (input_structure, mut input_types) = extended_input_types(DataType::BF16, 2, 2, true, false);
-        input_types[3] = attention_array_type(DataType::F32, &[1, 2, 4, 4]);
+        input_types[3] = ArrayType::from_dimensions(DataType::F32, &[1, 2, 4, 4]);
         let module =
             lower(&forward_program(configuration, input_structure, false, input_types, 1), Some("cuda")).unwrap();
         assert!(module.contains("(tensor<1x2x4x4xf32>) -> tensor<2x2x4x4xf32>"));
@@ -1595,7 +1633,7 @@ mod tests {
             (DataType::F16, DataType::BF16, "3.38953139E+38"),
         ] {
             let (input_structure, mut input_types) = extended_input_types(query_data_type, 2, 2, true, false);
-            input_types[3] = attention_array_type(bias_data_type, &[1, 2, 4, 4]);
+            input_types[3] = ArrayType::from_dimensions(bias_data_type, &[1, 2, 4, 4]);
             let module =
                 lower(&forward_program(configuration, input_structure, false, input_types, 1), Some("cuda")).unwrap();
             assert!(module.contains(format!("stablehlo.constant dense<{limit}>").as_str()), "{module}");
@@ -1606,7 +1644,7 @@ mod tests {
         // without rounding it to the query data type.
         let (input_structure, input_types) = extended_input_types(DataType::BF16, 2, 2, false, true);
         let program = forward_program(configuration, input_structure, true, input_types.clone(), 1);
-        assert_eq!(program.2, vec![input_types[0].clone(), attention_array_type(DataType::F32, &[2, 4, 2])]);
+        assert_eq!(program.2, vec![input_types[0].clone(), ArrayType::from_dimensions(DataType::F32, &[2, 4, 2])]);
         let module = lower(&program, Some("cuda")).unwrap();
         assert!(module.contains("stablehlo.custom_call @__cudnn$fmhaSoftmax("));
         assert!(module.contains("PADDING_CAUSAL"));
@@ -1752,7 +1790,7 @@ mod tests {
         // The cotangent of a bias with another data type returns to the shape of the bias before it is converted to
         // that data type, because a conversion keeps the shape of its input.
         let mut mixed_input_types = input_types.clone();
-        mixed_input_types[3] = attention_array_type(DataType::F32, &[1, 2, 4, 4]);
+        mixed_input_types[3] = ArrayType::from_dimensions(DataType::F32, &[1, 2, 4, 4]);
         let program = training_program(configuration, input_structure, mixed_input_types.clone());
         assert_eq!(program.2.last(), Some(&mixed_input_types[3]));
         let module = lower(&program, Some("cuda")).unwrap();
@@ -1871,7 +1909,7 @@ mod tests {
 
     #[test]
     fn test_fused_attention_lowering_rule_replacement() {
-        let operand_type = Type::from(attention_array_type(DataType::BF16, &[1, 4, 2, 8]));
+        let operand_type = Type::from(ArrayType::from_dimensions(DataType::BF16, &[1, 4, 2, 8]));
         let input_types = vec![operand_type.clone(); 3];
         let replacement = |implementation: AttentionImplementation, target_platform: Option<&str>| {
             let key = AttentionKey::Forward {
@@ -1924,7 +1962,7 @@ mod tests {
         // Without target information, repeated calls share one function that contains the portable body (i.e., the
         // score dot, causal mask, stable softmax, value dot, and final layout restoration).
         let configuration = AttentionConfiguration::new().with_scale(0.125).with_causal(true);
-        let input_types = vec![attention_array_type(DataType::F32, &[1, 4, 2, 8]); 3];
+        let input_types = vec![ArrayType::from_dimensions(DataType::F32, &[1, 4, 2, 8]); 3];
         let program = forward_program(
             configuration,
             AttentionInputs::new(Placeholder, Placeholder, Placeholder),
@@ -1943,7 +1981,7 @@ mod tests {
         // `f32` inputs, unaligned head dimensions, and `f8` inputs do not qualify for the fused kernels, so even CUDA
         // targets lower the portable body, which converts narrow inputs for its `f32` softmax.
         for (data_type, head_dimension) in [(DataType::F32, 8), (DataType::BF16, 4), (DataType::F8E4M3FN, 8)] {
-            let input_types = vec![attention_array_type(data_type, &[1, 4, 2, head_dimension]); 3];
+            let input_types = vec![ArrayType::from_dimensions(data_type, &[1, 4, 2, head_dimension]); 3];
             let program = forward_program(
                 configuration,
                 AttentionInputs::new(Placeholder, Placeholder, Placeholder),
@@ -1966,7 +2004,10 @@ mod tests {
         assert!(module.contains("stablehlo.log"));
         assert_eq!(
             program.2,
-            vec![attention_array_type(DataType::F32, &[2, 4, 4, 8]), attention_array_type(DataType::F32, &[2, 4, 4])],
+            vec![
+                ArrayType::from_dimensions(DataType::F32, &[2, 4, 4, 8]),
+                ArrayType::from_dimensions(DataType::F32, &[2, 4, 4])
+            ],
         );
 
         // The backward body recomputes the normalized probabilities and reduces the grouped key and value cotangents
@@ -2233,10 +2274,10 @@ mod tests {
     fn test_attention_jax_surface() {
         // Rank-3 attention, an arbitrary Boolean mask, one independently present sequence length input, an
         // asymmetric local window, default scaling, and a residual all lower through the portable body.
-        let query_type = attention_array_type(DataType::F32, &[2, 1, 2]);
-        let key_value_type = attention_array_type(DataType::F32, &[3, 1, 2]);
-        let mask_type = attention_array_type(DataType::Boolean, &[1, 2, 3]);
-        let lengths_type = attention_array_type(DataType::I32, &[1]);
+        let query_type = ArrayType::from_dimensions(DataType::F32, &[2, 1, 2]);
+        let key_value_type = ArrayType::from_dimensions(DataType::F32, &[3, 1, 2]);
+        let mask_type = ArrayType::from_dimensions(DataType::Boolean, &[1, 2, 3]);
+        let lengths_type = ArrayType::from_dimensions(DataType::I32, &[1]);
         let input_structure = AttentionInputs {
             mask: Some(Placeholder),
             query_sequence_lengths: Some(Placeholder),
@@ -2251,19 +2292,19 @@ mod tests {
         assert!(module.contains("stablehlo.and"));
         assert!(module.contains("stablehlo.exponential"));
         assert!(!module.contains("__cudnn$fmha"));
-        assert_eq!(program.2, vec![query_type, attention_array_type(DataType::F32, &[2, 1])]);
+        assert_eq!(program.2, vec![query_type, ArrayType::from_dimensions(DataType::F32, &[2, 1])]);
 
         // The cuDNN adapter normalizes `TNH` inputs, turns an arbitrary Boolean mask into an additive bias, and
         // synthesizes the absent key/value length vector while preserving a supported causal left window. The
         // matching backward discards the cotangent of the synthetic mask bias and returns the three input cotangents.
-        let query_type = attention_array_type(DataType::F16, &[4, 2, 8]);
-        let key_value_type = attention_array_type(DataType::F16, &[4, 2, 8]);
+        let query_type = ArrayType::from_dimensions(DataType::F16, &[4, 2, 8]);
+        let key_value_type = ArrayType::from_dimensions(DataType::F16, &[4, 2, 8]);
         let input_types = vec![
             query_type.clone(),
             key_value_type.clone(),
             key_value_type.clone(),
-            attention_array_type(DataType::Boolean, &[1, 4, 4]),
-            attention_array_type(DataType::I32, &[1]),
+            ArrayType::from_dimensions(DataType::Boolean, &[1, 4, 4]),
+            ArrayType::from_dimensions(DataType::I32, &[1]),
         ];
         let configuration = AttentionConfiguration::new()
             .with_causal(true)
@@ -2276,7 +2317,7 @@ mod tests {
         assert!(forward.contains("stablehlo.select"));
         assert!(forward.contains("stablehlo.get_dimension_size %arg1, dim = 0"));
         assert!(forward.contains("tensor<4x2x8xf16>"));
-        assert_eq!(program.2, vec![query_type.clone(), attention_array_type(DataType::F32, &[4, 2])]);
+        assert_eq!(program.2, vec![query_type.clone(), ArrayType::from_dimensions(DataType::F32, &[4, 2])]);
 
         let program = training_program(configuration, input_structure, input_types);
         let backward = lower(&program, Some("cuda")).unwrap();

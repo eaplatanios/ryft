@@ -34,14 +34,12 @@ use crate::{
 /// Name of the typed XLA FFI custom call that reports failed runtime assertions.
 pub(crate) const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
 
-/// Runtime assertion that a [`ASSERT_CUSTOM_CALL_TARGET`] custom call carries in its backend configuration. Each
-/// variant is one kind of check, and it determines what the call observes after its predicate, how the handler
+/// Runtime assertion that a [`ASSERT_CUSTOM_CALL_TARGET`] custom call carries in its backend configuration.
+/// Each variant is one kind of check, and it determines what the call observes after its predicate, how the handler
 /// evaluates those observations, and which diagnostic a failure reports. [`Self::lower`] writes an assertion as the
-/// backend configuration of its custom call, and [`Self::from_call_frame`] reads it back in the handler.
-///
-/// The predicate is always the first input of the call. The checks that need checked or wide arithmetic are evaluated
-/// on the host from the observed extents, and their predicate is the
-/// [deliberately false one](lower_deliberately_false_assertion_predicate), so that the callback always runs.
+/// backend configuration of its custom call, and [`Self::from_call_frame`] reads it back in the handler. The predicate
+/// is always the first input of the call. Checks that use checked or wide arithmetic compare an operand with zero
+/// for the device predicate. Their host callback evaluates the check from the observed values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Assertion<'a> {
     /// General assertion with a literal message. Its scalar predicate is followed by one scalar observation for each
@@ -360,19 +358,6 @@ pub(crate) fn lower_assertion_custom_call<'b, 'c: 'b, 't: 'c>(
     )?)?;
     effect_tokens.set(EffectClass::OrderedAssertion, operation.result(0)?.as_ref());
     Ok(())
-}
-
-/// Builds the deliberately false `value < 0` predicate attached to diagnostic assertion custom calls whose safety
-/// condition is evaluated on the host with checked operations. A nonnegative dimension value can never satisfy it, so
-/// the callback always inspects the concrete observed operands, and the side effecting call cannot be folded away by a
-/// constant true predicate.
-pub(crate) fn lower_deliberately_false_assertion_predicate<'b, 'c: 'b, 't: 'c>(
-    value: ValueRef<'b, 'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let zero = lower_index_constant(0, block, location)?;
-    ComparisonDirection::LessThan.lower_comparison(value, zero, block, location)
 }
 
 /// Validates the extent inputs of a complete output signature against the static extents to which type inference
@@ -1969,32 +1954,6 @@ mod tests {
                         : tensor<0xindex>, dense<[1, 0]> : tensor<2xindex>, dense<> : tensor<0xindex>], result_layouts \
                         = [dense<> : tensor<0xindex>]} : (tensor<i1>, tensor<2x3xf32>, !stablehlo.token) -> \
                         !stablehlo.token
-                    return
-                  }
-                }
-            "},
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_deliberately_false_assertion_predicate() -> Result<(), Error> {
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let value = block.argument(0)?.as_ref();
-        let predicate = lower_deliberately_false_assertion_predicate(value, &mut block, location)?;
-        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
-        assert!(Some(predicate) == last.map(|result| result.as_ref()));
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i64>) {
-                    %c = stablehlo.constant dense<0> : tensor<i64>
-                    %0 = stablehlo.compare LT, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     return
                   }
                 }
