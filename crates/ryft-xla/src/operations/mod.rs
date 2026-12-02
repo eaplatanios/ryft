@@ -1,11 +1,9 @@
-//! XLA backend operation family and the StableHLO lowering of its operations.
-//!
-//! [`Operation`] is the universe of staged operations that the XLA backend owns. It flattens the core array operation
-//! payloads of [`ArrayIrOperation`], including the call of a staged program (i.e., [`call`](CallOperation)), into one
-//! family, together with backend operations such as portable kernel instructions, so that the regions of higher-order
-//! instructions can contain backend operations. Each submodule implements [`LowerableOperation`] for one group of
-//! operations, and this module also provides the elementwise operand normalization and the result accuracy conversion
-//! that those lowerings share.
+//! XLA backend operation family and the StableHLO lowering of its operations. [`Operation`] is the universe of staged
+//! operations that the XLA backend owns. It flattens the core array operation payloads of [`ArrayIrOperation`],
+//! including the call of a staged program (i.e., [`call`](CallOperation)), into one family, together with backend
+//! operations such as portable kernel instructions, so that the regions of higher-order instructions can contain
+//! backend operations. Each submodule implements [`LowerableOperation`] for one group of operations, and this module
+//! also provides the elementwise operand normalization and the result accuracy conversion that those lowerings share.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -59,8 +57,6 @@ use crate::{
     lower_index_constant,
 };
 
-// TODO(eaplatanios): Review this module.
-
 pub mod arithmetic;
 pub mod assertions;
 pub mod attention;
@@ -98,20 +94,17 @@ pub use debugging::{
     PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, ensure_print_handler_registered,
 };
 
-/// Ordinary universe of staged operations that the XLA backend owns.
-///
-/// This enum flattens the core array operation payloads directly into the operation family that the backend owns.
-/// Higher-order instructions attach their nested computations as regions of the containing XLA program, so those
-/// regions can contain any operation of this family, including the core operations [`call`](CallOperation) and
-/// [`shard_map`](ShardMapOperation), which this crate lowers and applies eagerly.
-///
-/// The [`CoreOperation`](ryft_core::Operation) contract, the interpretation and partial evaluation dispatchers, the
-/// forward mode and transposition dispatchers, the projections onto the member operation families, and the payload
-/// conversions are all derived. The variant classes mirror [`ArrayIrOperation`] exactly for the payloads the two
-/// families share, so both dispatchers report identical semantics for every shared member and mixed payload. Only the
-/// surfaces that the backend owns stay handwritten, namely the normalizing conversions that select between a member
-/// and a mixed carrier, the providers of zeros and residual zeros, the canonical view as a core operation that lowering
-/// uses, and the MLIR lowering dispatch.
+/// Ordinary universe of staged operations that the XLA backend owns. This enum flattens the core array operation
+/// payloads directly into the operation family that the backend owns. Higher-order instructions attach their nested
+/// computations as regions of the containing XLA program, so those regions can contain any operation of this family,
+/// including the core operations [`call`](CallOperation) and [`shard_map`](ShardMapOperation), which this crate lowers
+/// and applies eagerly. The [`CoreOperation`](ryft_core::Operation) contract, the interpretation and partial evaluation
+/// dispatchers, the forward mode and transposition dispatchers, the projections onto the member operation families, and
+/// the payload conversions are all derived. The variant classes mirror [`ArrayIrOperation`] exactly for the payloads
+/// the two families share, so both dispatchers report identical semantics for every shared member and mixed payload.
+/// Only the surfaces that the backend owns stay handwritten, namely the normalizing conversions that select between a
+/// member and a mixed carrier, the providers of zeros and residual zeros, the canonical view as a core operation that
+/// lowering uses, and the MLIR lowering dispatch.
 #[derive(Clone, Debug, ryft_macros::Operation)]
 #[ryft(
     crate = "ryft_core",
@@ -124,12 +117,9 @@ pub enum Operation<Payload = Constant>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
 {
-    /// Portable kernel instruction whose actual body remains attached until explicit XLA compiler selection.
-    Kernel(KernelOperation),
-
-    /// Mixed zero constructor whose explicit first-class dimension inputs provide its dynamic output extents.
-    /// This variant cannot be represented by the homogeneous array member because its signature crosses member
-    /// kinds, since it consumes dimension members and produces an array member.
+    /// Mixed zero constructor whose explicit first-class dimension inputs provide its dynamic output extents. This
+    /// variant cannot be represented by the homogeneous array member because its signature crosses member kinds, since
+    /// it consumes dimension members and produces an array member.
     #[ryft(mixed(structural), skip_from)]
     Zero(ZeroOperation<ArrayType>),
 
@@ -141,8 +131,8 @@ where
     #[ryft(mixed(structural), skip_from)]
     DynamicIota(IotaOperation<ArrayType>),
 
-    /// Homogeneous array operation. Member zero constructors are promoted to their mixed array IR carrier when an
-    /// array operation is lifted into this family.
+    /// Homogeneous array operation. Member zero constructors are promoted to their mixed array IR carrier when an array
+    /// operation is lifted into this family.
     #[ryft(
         projected(ArrayType),
         collective,
@@ -162,8 +152,8 @@ where
     /// Ordered assertion with optional scalar diagnostic inputs.
     Assert(AssertOperation<Type>),
 
-    /// Runtime check of the identity relationships of an entry that the actual input types do not prove, which
-    /// returns its inputs narrowed by the facts that those relationships prove.
+    /// Runtime check of the identity relationships of an entry that the actual input types do not prove, which returns
+    /// its inputs narrowed by the facts that those relationships prove.
     Guard(GuardOperation<Type>),
 
     /// Conversion of a value to a compatible array or first-class dimension type.
@@ -272,8 +262,8 @@ where
     Rematerialize(RematerializeOperation<Type>),
 
     /// Composite call whose retained rules are registered in the [`ArrayOperation`] member family, promoted from its
-    /// member payload. Its derivative rules are specialized by the member definition and converted into this family as
-    /// [`LiftedCustomRules`]. Conversions never produce such a call with attached rules, which follow their
+    /// member payload. Its derivative rules are specialized by the member definition and converted into this family
+    /// as [`LiftedCustomRules`]. Conversions never produce such a call with attached rules, which follow their
     /// call into the [`Composite`](Self::Composite) variant instead.
     #[ryft(collective, composite, lockstep)]
     LiftedComposite(
@@ -311,7 +301,12 @@ where
     /// Core `shard_map` operation, i.e., a [`ShardMapOperation`], which lowering emits as a Shardy
     /// `sdy.manual_computation` through its dedicated path rather than through the core array IR lowering.
     ShardMap(Box<ShardMapOperation>),
+
+    /// Portable kernel instruction whose actual body remains attached until explicit XLA compiler selection.
+    Kernel(KernelOperation),
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl<Payload> ReferenceAccessOperation for Operation<Payload>
 where
