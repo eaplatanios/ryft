@@ -408,6 +408,81 @@ impl DimensionArithmetic {
     }
 }
 
+/// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`. Registration is lazy and
+/// repeated for each session. XLA accepts re-registration of an identical handler, so no process-global bookkeeping is
+/// needed. The CPU handler reads scalar operands directly. The CUDA handler copies them through the invocation's CUDA
+/// stream before applying the same validation and diagnostic logic.
+pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result<(), Error> {
+    let platform_name = client.platform_name()?.into_owned();
+    if platform_name.eq_ignore_ascii_case("cpu") {
+        return Ok(client.register_ffi_handler(
+            ASSERT_CUSTOM_CALL_TARGET,
+            platform_name,
+            FfiHandler::from(assertion_handler as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?);
+    }
+
+    if platform_name.eq_ignore_ascii_case("cuda") {
+        return Ok(client.register_ffi_handler(
+            ASSERT_CUSTOM_CALL_TARGET,
+            platform_name,
+            FfiHandler::from(cuda_assertion_handler as XLA_FFI_Handler),
+            FfiHandlerTraits::NONE,
+        )?);
+    }
+
+    Err(PjrtError::unimplemented(format!(
+        "compiled runtime assertions are not supported on XLA platform `{platform_name}`",
+    ))
+    .into())
+}
+
+/// Returns the built-in assertion provider without loading a PJRT plugin.
+#[inline]
+pub(crate) fn assertion_runtime_provider() -> Arc<dyn RuntimeProvider> {
+    Arc::new(AssertionRuntimeProvider)
+}
+
+/// Built-in platform admission and registration for host runtime assertions.
+struct AssertionRuntimeProvider;
+
+impl RuntimeProvider for AssertionRuntimeProvider {
+    fn identifier(&self) -> &str {
+        ASSERT_CUSTOM_CALL_TARGET
+    }
+
+    fn initialize(
+        &self,
+        client: &'static Client<'static>,
+        requirement: &RuntimeRequirement,
+    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+        requirement.validate_builtin(self.identifier())?;
+        let platform_name = client.platform_name()?;
+        let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
+        if !supported {
+            return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
+        }
+        ensure_assertion_handler_registered(client)?;
+        Ok(Arc::new(AssertionRuntime))
+    }
+}
+
+/// Assertion callbacks require registration but no per invocation user data.
+struct AssertionRuntime;
+
+impl RuntimeExtension for AssertionRuntime {}
+
+/// Memory location of the scalar buffers passed to one assertion callback.
+#[derive(Copy, Clone)]
+enum AssertionBufferMemory {
+    /// CPU buffers that the callback can read directly.
+    Host,
+
+    /// CUDA device buffers read back through the invocation's stream.
+    Cuda(FfiStream),
+}
+
 /// Emits the custom call of one `assertion`, whose inputs are the `predicate` followed by the `observed_values` of
 /// its kind, and advances only the ordered assertion chain.
 pub(crate) fn lower_assertion_custom_call<'b, 'c: 'b, 't: 'c>(
@@ -780,79 +855,6 @@ pub(crate) fn lower_dependency_barrier<'b, 'c: 'b, 't: 'c>(
     let inputs = values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
     let barrier = block.append_operation(stable_hlo::optimization_barrier(&inputs, location)?)?;
     (0..values.len()).map(|index| Ok(barrier.result(index)?.as_ref())).collect()
-}
-
-/// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`.
-///
-/// Registration is lazy and repeated for each session. XLA accepts re-registration of an identical handler, so no
-/// process-global bookkeeping is needed. The CPU handler reads scalar operands directly. The CUDA handler copies them
-/// through the invocation's CUDA stream before applying the same validation and diagnostic logic.
-pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result<(), Error> {
-    let platform_name = client.platform_name()?.into_owned();
-    if platform_name.eq_ignore_ascii_case("cpu") {
-        return Ok(client.register_ffi_handler(
-            ASSERT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(assertion_handler as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
-    if platform_name.eq_ignore_ascii_case("cuda") {
-        return Ok(client.register_ffi_handler(
-            ASSERT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(cuda_assertion_handler as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
-    Err(PjrtError::unimplemented(format!(
-        "compiled runtime assertions are not supported on XLA platform `{platform_name}`",
-    ))
-    .into())
-}
-
-/// Returns the built-in assertion provider without loading a PJRT plugin.
-pub(crate) fn assertion_runtime_provider() -> Arc<dyn RuntimeProvider> {
-    Arc::new(AssertionRuntimeProvider)
-}
-
-/// Built-in platform admission and registration for host runtime assertions.
-struct AssertionRuntimeProvider;
-
-impl RuntimeProvider for AssertionRuntimeProvider {
-    fn identifier(&self) -> &str {
-        ASSERT_CUSTOM_CALL_TARGET
-    }
-
-    fn initialize(
-        &self,
-        client: &'static Client<'static>,
-        requirement: &RuntimeRequirement,
-    ) -> Result<Arc<dyn RuntimeExtension>, Error> {
-        requirement.validate_builtin(self.identifier())?;
-        let platform_name = client.platform_name()?;
-        let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
-        if !supported {
-            return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
-        }
-        ensure_assertion_handler_registered(client)?;
-        Ok(Arc::new(AssertionRuntime))
-    }
-}
-
-/// Assertion callbacks require registration but no per invocation user data.
-struct AssertionRuntime;
-
-impl RuntimeExtension for AssertionRuntime {}
-
-/// Memory location of the scalar buffers passed to one assertion callback.
-#[derive(Copy, Clone)]
-enum AssertionBufferMemory {
-    /// CPU buffers that the callback can read directly.
-    Host,
-
-    /// CUDA device buffers read back through the invocation's stream.
-    Cuda(FfiStream),
 }
 
 /// Returns the checks that [`lower_output_extent_validation`] emits before deduplicating them by input value. Each
