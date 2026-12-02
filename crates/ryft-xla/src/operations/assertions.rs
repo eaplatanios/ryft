@@ -29,6 +29,102 @@ use crate::{
     TypeLoweringExtension, ValueRefExtension, dimension_extent_to_i64, lower_index_constant,
 };
 
+impl LowerableOperation for AssertOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let _ = output_types;
+        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+        lower_assert(
+            self.message(),
+            self.labels(),
+            self.failure_limit(),
+            input_types,
+            input_values,
+            context.effect_tokens_mut(),
+            &mut block,
+            mlir_context,
+            location,
+        )?;
+        Ok(Vec::new())
+    }
+}
+
+impl LowerableOperation for AssertOperation<Type> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let _ = output_types;
+        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
+
+        // First-class dimensions cross the custom call boundary as `i64` scalars. Type inference rejects references.
+        let input_types = input_types
+            .iter()
+            .map(|input_type| match input_type {
+                Type::Dimension(_) => Ok(ArrayType::scalar(DataType::I64)),
+                input_type => <&ArrayType>::try_from(input_type).cloned(),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+        lower_assert(
+            self.message(),
+            self.labels(),
+            self.failure_limit(),
+            &input_types,
+            input_values,
+            context.effect_tokens_mut(),
+            &mut block,
+            mlir_context,
+            location,
+        )?;
+        Ok(Vec::new())
+    }
+}
+
+impl LowerableOperation for GuardOperation<ArrayType> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[ArrayType],
+        output_types: &[ArrayType],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        let declared_types = self.declared_types().iter().cloned().map(Type::from).collect::<Vec<_>>();
+        let input_types = input_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
+        let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
+        lower_guard_with_outputs(context, self.boundary(), &declared_types, input_values, &input_types, &output_types)
+    }
+}
+
+impl LowerableOperation for GuardOperation<Type> {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        lower_guard_with_outputs(
+            context,
+            self.boundary(),
+            self.declared_types(),
+            input_values,
+            input_types,
+            output_types,
+        )
+    }
+}
+
 /// Name of the typed XLA FFI custom call that reports failed runtime assertions.
 pub(crate) const ASSERT_CUSTOM_CALL_TARGET: &str = "ryft.assert";
 
@@ -399,7 +495,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
         checked.push((value, extent));
         let expected = lower_index_constant(extent, block, location)?;
         let predicate = ComparisonDirection::Equal.lower_comparison(value, expected, block, location)?;
-        lower_assert_to_custom_call(
+        lower_assert(
             &format!("input dimension `{variable}` expected {extent}"),
             &[variable.to_string()],
             None,
@@ -547,7 +643,7 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
                            block: &mut BlockRef<'b, 'c, 't>|
      -> Result<(), Error> {
         let predicate = ComparisonDirection::Equal.lower_comparison(actual, expected, block, location)?;
-        lower_assert_to_custom_call(
+        lower_assert(
             &message,
             &["expected".to_string(), "actual".to_string()],
             None,
@@ -720,100 +816,6 @@ pub(crate) fn assertion_runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(AssertionRuntimeProvider)
 }
 
-impl LowerableOperation for AssertOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = output_types;
-        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-        lower_assert_to_custom_call(
-            self.message(),
-            self.labels(),
-            self.failure_limit(),
-            input_types,
-            input_values,
-            context.effect_tokens_mut(),
-            &mut block,
-            mlir_context,
-            location,
-        )?;
-        Ok(Vec::new())
-    }
-}
-
-impl LowerableOperation for AssertOperation<Type> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = output_types;
-        context.add_runtime_requirement(RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET))?;
-        // First-class dimensions cross the custom call boundary as `i64` scalars. Type inference rejects references.
-        let input_types = input_types
-            .iter()
-            .map(|input_type| match input_type {
-                Type::Dimension(_) => Ok(ArrayType::scalar(DataType::I64)),
-                input_type => <&ArrayType>::try_from(input_type).cloned(),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-        lower_assert_to_custom_call(
-            self.message(),
-            self.labels(),
-            self.failure_limit(),
-            &input_types,
-            input_values,
-            context.effect_tokens_mut(),
-            &mut block,
-            mlir_context,
-            location,
-        )?;
-        Ok(Vec::new())
-    }
-}
-
-impl LowerableOperation for GuardOperation<ArrayType> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[ArrayType],
-        output_types: &[ArrayType],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let declared_types = self.declared_types().iter().cloned().map(Type::from).collect::<Vec<_>>();
-        let input_types = input_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-        let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-        lower_guard_with_outputs(context, self.boundary(), &declared_types, input_values, &input_types, &output_types)
-    }
-}
-
-impl LowerableOperation for GuardOperation<Type> {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        lower_guard_with_outputs(
-            context,
-            self.boundary(),
-            self.declared_types(),
-            input_values,
-            input_types,
-            output_types,
-        )
-    }
-}
-
 /// Built-in platform admission and registration for host runtime assertions.
 struct AssertionRuntimeProvider;
 
@@ -890,7 +892,7 @@ fn output_extent_checks<'o>(
 /// extents. Diagnostic buffers retain their element types, except that one-bit and other sub-byte integers widen to
 /// byte-wide integers of the same signedness, so every observation reaches the callback without a lossy conversion.
 #[allow(clippy::too_many_arguments)]
-fn lower_assert_to_custom_call<'b, 'c: 'b, 't: 'c>(
+fn lower_assert<'b, 'c: 'b, 't: 'c>(
     message: &str,
     labels: &[String],
     failure_limit: Option<NonZeroUsize>,
@@ -3854,7 +3856,7 @@ mod tests {
             block.argument(2)?.as_ref(),
             block.argument(3)?.as_ref(),
         ];
-        lower_assert_to_custom_call(
+        lower_assert(
             "scalar check",
             &["signed".to_owned(), "unsigned".to_owned(), "float".to_owned()],
             None,
@@ -3893,7 +3895,7 @@ mod tests {
         let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
         let mut block = detached.as_ref();
         let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
-        lower_assert_to_custom_call(
+        lower_assert(
             "element check",
             &["value".to_owned()],
             NonZeroUsize::new(2),
@@ -3907,7 +3909,7 @@ mod tests {
 
         // Every observation needs a label.
         assert_eq!(
-            lower_assert_to_custom_call(
+            lower_assert(
                 "element check",
                 &[],
                 None,

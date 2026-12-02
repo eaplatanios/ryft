@@ -2278,7 +2278,7 @@ mod tests {
     }
 
     #[test]
-    fn test_attention_jax_surface() {
+    fn test_attention_lowering_with_mask_and_query_sequence_lengths() {
         // Rank-3 attention, an arbitrary Boolean mask, one independently present sequence length input, an
         // asymmetric local window, default scaling, and a residual all lower through the portable body.
         let query_type = ArrayType::from_dimensions(DataType::F32, &[2, 1, 2]);
@@ -2333,7 +2333,7 @@ mod tests {
     }
 
     #[test]
-    fn test_attention_jax_surface_matches_reference_backend() {
+    fn test_dot_product_attention_call_with_residual_matches_reference_backend() {
         // A broadcast rank-0 bias, an arbitrary mask, independent length vectors, the default scale, an asymmetric
         // window, and the residual all agree with the reference backend.
         let client = execution_client();
