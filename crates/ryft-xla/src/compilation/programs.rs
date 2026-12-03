@@ -93,15 +93,6 @@ impl LoweredProgram {
         Ok(self)
     }
 
-    /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module which
-    /// lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
-        self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
-        self
-    }
-
     /// Returns the rendered StableHLO and Shardy module for the underlying [`MlirProgram`].
     #[inline]
     pub fn stable_hlo(&self) -> &str {
@@ -353,24 +344,6 @@ impl CompiledProgram {
         Ok(self)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Returns this program with `kernel_execution_facts` in place of its recorded kernel execution facts, for tests
-    /// of execution admission that need no kernel compiler.
-    #[cfg(test)]
-    pub(crate) fn with_kernel_execution_facts(mut self, kernel_execution_facts: Option<Vec<u8>>) -> Self {
-        self.invocation_metadata.kernel_execution_facts = kernel_execution_facts;
-        self
-    }
-
-    /// Returns this program with `mesh` in place of the mesh that it was compiled for, for tests of execution
-    /// admission against a changed topology.
-    #[cfg(test)]
-    pub(crate) fn with_mesh(mut self, mesh: DeviceMesh) -> Self {
-        self.invocation_metadata.mesh = mesh;
-        self
-    }
-
     /// Returns the loaded PJRT executable.
     #[inline]
     pub fn executable(&self) -> &LoadedExecutable<'static> {
@@ -390,6 +363,8 @@ impl CompiledProgram {
     pub fn output_types(&self) -> &[ArrayType] {
         &self.all_output_types()[..self.invocation_metadata.output_count()]
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns the resolved logical output types, including hidden final reference states.
     #[inline]
@@ -1095,6 +1070,31 @@ mod tests {
     use crate::{Error, Options, Session};
 
     use super::*;
+
+    impl LoweredProgram {
+        /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module
+        /// which lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
+        pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
+            self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
+            self
+        }
+    }
+
+    impl CompiledProgram {
+        /// Returns this program with `kernel_execution_facts` in place of its recorded kernel execution facts, for
+        /// tests of execution admission that need no kernel compiler.
+        pub(crate) fn with_kernel_execution_facts(mut self, kernel_execution_facts: Option<Vec<u8>>) -> Self {
+            self.invocation_metadata.kernel_execution_facts = kernel_execution_facts;
+            self
+        }
+
+        /// Returns this program with `mesh` in place of the mesh that it was compiled for, for tests of execution
+        /// admission against a changed topology.
+        pub(crate) fn with_mesh(mut self, mesh: DeviceMesh) -> Self {
+            self.invocation_metadata.mesh = mesh;
+            self
+        }
+    }
 
     /// Lowers `f(x, z) = (sin(x), x, z)` on a mesh of two devices with an auto axis `x`, whose input override splits
     /// `x` along that axis, which its type does not record, and replicates the bufferless `z` of the zero data type.
