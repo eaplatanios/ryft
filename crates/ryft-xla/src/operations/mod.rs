@@ -1503,12 +1503,11 @@ fn broadcast_scalar_like<'b, 'c: 'b, 't: 'c>(
     Ok(broadcast)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use half::bf16;
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
@@ -1517,28 +1516,27 @@ mod tests {
         ArrayIrOperation, ArrayIrOperations, ArrayIrValue, ArrayOperation, ArrayOperations, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, ArrayType, Assert, AssertOperation, Atan2, Atan2Operation,
         AttentionConfiguration, AttentionImplementation, AttentionInputs, BatchableOperation, BatchingContext,
-        CallOperation, CaptureReference, CapturingContext, Compare, CompareOperation, ComparisonDirection,
-        CompositeJvpRule, CompositeOperation, CompositeTransposeOperation, Concatenate, ConditionOperation, Context,
-        Cos, CumulativeKind, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh,
-        DifferentiableType, Differentiate, Dimension, DimensionBounds, DimensionDivOperation,
+        CaptureReference, CapturingContext, Compare, CompareOperation, ComparisonDirection, CompositeJvpRule,
+        CompositeOperation, CompositeTransposeOperation, Concatenate, ConditionOperation, Context, Cos, CumulativeKind,
+        CustomRuleDefinition, CustomRuleRegistration, DROPOUT_OPERATION_NAME, DataType, Device, DeviceMesh,
+        DifferentiableType, Differentiate, DifferentiationError, Dimension, DimensionBounds, DimensionDivOperation,
         DimensionFromScalarOperation, DimensionOperation, DimensionOperations, DimensionType, DimensionValue,
         DimensionVariable, DivOperation, DomainTracingContext, DotDimensionNumbers, DotsSavable,
-        DotsWithNoBatchDimensionsSavable, DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver,
-        ErasedOperation, EverythingSavable, Exp, ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log,
-        LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, MulOperation, NothingSavable,
-        OffloadDotsWithNoBatchDimensions, Operation as CoreOperation, OperationPayloadProjection, OrOperation,
+        DynamicBroadcastOperation, EffectClass, EffectClasses, EmptyRegionDriver, ErasedOperation, Exp,
+        ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
+        MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation, PRINT_OPERATION_NAME,
         ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation,
-        ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult, ReferenceDischargeTarget,
-        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource,
-        ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem, RematerializationOptimizationBarrier,
-        RematerializeOperation, ResidualPolicy, ResidualPolicyReference, ResidualZeroProvider, Rsqrt,
-        SCATTER_OPERATION_NAME, SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames, ScanOperation,
-        ScatterDimensionNumbers, SelectOperation, Shape, ShardMapOptions, Sign, Sin, SinOperation, SortDirection, Sqrt,
-        StagingContext, StaticShape, TagOperation, Tanh, Tolerance, Tracer as CoreTracer, TracingContext,
-        TransferToMemoryOperation, TransposedProgramCotangent, Typed, TypedProgram, UnreducedKind, ValueProjection,
-        ValueResolution, WhileOperation, XorOperation, ZeroOperation, differentiable_dot_product_attention,
-        rematerialize, shard_map,
+        RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
+        RNG_BIT_GENERATOR_OPERATION_NAME, RaggedDotDimensionNumbers, RandomAlgorithm, ReductionKind,
+        ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult,
+        ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
+        ReferenceSource, ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem,
+        RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicyReference, ResidualZeroProvider,
+        Rsqrt, SCATTER_OPERATION_NAME, ScanOperation, ScatterDimensionNumbers, SelectOperation, Shape, ShardMapOptions,
+        Sign, Sin, SinOperation, SortDirection, Sqrt, StagingContext, StaticShape, TagOperation, Tanh, Tolerance,
+        Tracer as CoreTracer, TracingContext, TransferToMemoryOperation, TypeError, Typed, TypedProgram, UnreducedKind,
+        ValueProjection, ValueResolution, WhileOperation, XorOperation, ZeroOperation,
+        differentiable_dot_product_attention, rematerialize, shard_map,
     };
     use ryft_mlir::Region as MlirRegion;
     use ryft_mlir::dialects::func;
@@ -1691,7 +1689,7 @@ mod tests {
     fn read_bf16s(client: &Client<'_>, array: &Array) -> Vec<f32> {
         read_first_shard::<u16>(client, array)
             .into_iter()
-            .map(|bits| half::bf16::from_bits(bits).to_f32())
+            .map(|bits| bf16::from_bits(bits).to_f32())
             .collect()
     }
 
@@ -1722,7 +1720,8 @@ mod tests {
         compiled
     }
 
-    /// Builds the kind-sensitive bounded-dynamic padding fixture shared by CPU and CUDA execution tests.
+    /// Builds the bounded dynamic padding fixture, whose outputs distinguish the identities of every admitted reduction
+    /// kind, shared by the CPU and CUDA execution tests.
     fn data_derived_padding_fixture(size_type: ArrayType, extent: DimensionVariable) -> FlatProgram<Session> {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
         let index_type = dynamic_type.clone().with_data_type(DataType::U64);
@@ -1805,9 +1804,9 @@ mod tests {
             .unwrap()[0];
 
         // The rank-2 `i + j` matrix carries the data-derived extent on an axis that neither the reduction nor the scan
-        // touches, which is the configuration that those two operations are admitted in. A log-sum-exp `reduce` consumes the
-        // static axis and still produces a dynamically shaped output, and the prefix scan consumes the static axis
-        // while every row it emits keeps the dynamic extent.
+        // touches, which is the configuration that those two operations are admitted in. A log-sum-exp `reduce`
+        // consumes the static axis and still produces a dynamically shaped output, and the prefix scan consumes the
+        // static axis while every row it emits keeps the dynamic extent.
         let rows = builder
             .add_instruction(IotaOperation::new(matrix_type.clone(), 0).unwrap(), Vec::new(), vec![dimension], None)
             .unwrap()[0];
@@ -1976,1644 +1975,6 @@ mod tests {
         program.into_flat_program()
     }
 
-    #[test]
-    fn test_operation_values_satisfy_the_core_capability_bundles() {
-        // Each bundle is satisfied exactly when every one of its member capabilities is, so instantiating these
-        // functions is a compile-time assertion that the XLA value families expose the complete value-level surface
-        // of the operation families they pair with.
-        fn requires_array_operations<V: ArrayOperations>() {}
-        fn requires_array_ir_operations<V: ArrayIrOperations>() {}
-        fn requires_dimension_operations<V: DimensionOperations>() {}
-
-        requires_array_operations::<Array>();
-        requires_array_operations::<ArrayTracer>();
-        requires_array_operations::<crate::Value>();
-        requires_array_ir_operations::<crate::Value>();
-        requires_dimension_operations::<crate::Dimension>();
-        requires_array_operations::<Tracer>();
-        requires_array_ir_operations::<Tracer>();
-        requires_array_ir_operations::<CoreTracer<TracingContext<Constant, Operation>>>();
-    }
-
-    #[test]
-    fn test_operation_payload_projection_and_construction() {
-        // Array payloads are reached through the projected array member in both directions, including tags, while
-        // native payloads construct their own variants.
-        let add = ErasedOperation::new(AddOperation::<ArrayType>::new());
-        let add = Operation::<Constant>::from_payload(add).unwrap();
-        assert!(matches!(add, Operation::Array(ArrayOperation::Add(_))));
-        assert!(add.projected_payload::<AddOperation<ArrayType>>().is_some());
-        let reference = ErasedOperation::new(ReferenceNewOperation::<ArrayType, Type>::new());
-        let reference = Operation::<Constant>::from_payload(reference).unwrap();
-        assert!(matches!(reference, Operation::ReferenceNew(_)));
-        assert!(reference.projected_payload::<ReferenceNewOperation<ArrayType, Type>>().is_some());
-        assert!(reference.projected_payload::<AddOperation<ArrayType>>().is_none());
-        let tag = ErasedOperation::new(TagOperation::<ArrayType>::new("residual"));
-        let tag = Operation::<Constant>::from_payload(tag).unwrap();
-        assert_eq!(TagOperation::<Type>::key_of(&tag), Some("residual"));
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimension_use() {
-        // An operation whose lowering keeps padding unobservable passes, and one that does not is rejected with an
-        // error that names it and the reason. Every reference operation shares one collapsed match arm, so one
-        // representative pins that arm.
-        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_use(), Ok(()));
-        assert_eq!(
-            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_use(),
-            Err(Error::from(ProgramError::UnsupportedOperation {
-                message: format!(
-                    "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
-                     lowering because references must be discharged before bounded-dynamic XLA validation",
-                ),
-            })),
-        );
-
-        for kind in [
-            ReductionKind::Sum,
-            ReductionKind::Product,
-            ReductionKind::LogSumExp,
-            ReductionKind::Max,
-            ReductionKind::Min,
-            ReductionKind::Any,
-            ReductionKind::All,
-        ] {
-            let reduction = Operation::from(ReduceOperation::new(vec![0], kind));
-            assert_eq!(reduction.validate_data_derived_dimension_use(), Ok(()), "{kind:?}");
-        }
-        assert_eq!(
-            Operation::from(ReduceOperation::new(vec![0], ReductionKind::Mean)).validate_data_derived_dimension_use(),
-            Err(Error::from(ProgramError::UnsupportedOperation {
-                message: format!(
-                    "operation `{REDUCE_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
-                     because mean over a dynamically sized reduction axis is not supported by the XLA lowering",
-                ),
-            })),
-        );
-        for operation in [
-            Operation::from(ArgMaxOperation::new(0, DataType::I32)),
-            Operation::from(ArgMinOperation::new(0, DataType::I32)),
-        ] {
-            assert_eq!(operation.validate_data_derived_dimension_use(), Ok(()));
-        }
-        let scatter_dimensions = ScatterDimensionNumbers::new(Vec::new(), vec![0], vec![0]);
-        for (kind, combiner) in [
-            (ScatterReductionKind::Overwrite, "overwrite"),
-            (ScatterReductionKind::Add, "add"),
-            (ScatterReductionKind::Mul, "multiply"),
-            (ScatterReductionKind::Min, "minimum"),
-            (ScatterReductionKind::Max, "maximum"),
-        ] {
-            let scatter = Operation::from(ScatterOperation::new(scatter_dimensions.clone(), kind));
-            assert_eq!(
-                scatter.validate_data_derived_dimension_use(),
-                Err(Error::from(ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "operation `{SCATTER_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
-                         lowering because {combiner}-scatter padding semantics have not been verified for data-derived \
-                         dimensions",
-                    ),
-                })),
-            );
-        }
-
-        assert_eq!(
-            Operation::from(ScaledDotOperation::new(
-                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                DataType::F32,
-                true,
-                true,
-            ))
-            .validate_data_derived_dimension_use(),
-            Ok(()),
-        );
-
-        // The prefix scans own their own arm rather than sharing the collapsed shape-preserving one, because their
-        // admission rests on type inference keeping the scanned axis static.
-        for kind in [
-            CumulativeKind::Sum,
-            CumulativeKind::Product,
-            CumulativeKind::Max,
-            CumulativeKind::Min,
-            CumulativeKind::LogSumExp,
-        ] {
-            assert_eq!(
-                Operation::from(CumulativeOperation::new(0, kind)).validate_data_derived_dimension_use(),
-                Ok(()),
-                "{kind:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding() {
-        // Every output of the fixture is produced by operations that the validation passes. The compiled program
-        // pads each bounded dynamic value to its bound, so an output that equals the eager one byte for byte shows
-        // that the padding is unobservable.
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_padding_fixture(size_type.clone(), extent);
-
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
-
-        let small = execute(2);
-        assert_eq!(small[0].shape(), StaticShape::new(vec![2]));
-        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![-1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[1]), vec![1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(client, &small[2]), vec![1, 0]);
-        assert_eq!(read_first_shard::<u64>(client, &small[3]), vec![1, 0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[4]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[5]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[6]), vec![-1.0]);
-        assert_eq!(read_booleans(client, &small[7]), vec![true]);
-        assert_eq!(read_booleans(client, &small[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(client, &small[9]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[12]), vec![2.0]);
-        assert_eq!(read_first_shard::<i32>(client, &small[13]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(client, &small[14]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(client, &small[15]), vec![3, 3]);
-        assert_eq!(read_first_shard::<i32>(client, &small[16]), vec![1, 1, 1, 1]);
-
-        // Row `i` of the `i + j` matrix reduces to `i + ln(1 + e + e² + e³)`, so exactly the live rows appear and a
-        // physical suffix row would show up as an extra element. The tolerance is here because the expansion runs
-        // `exp` and `log`, not because the masking is approximate, and the byte comparison against the reference
-        // kernel inside `execute` is exact.
-        assert_eq!(small[10].shape(), StaticShape::new(vec![2]));
-        let log_sum_exp = read_first_shard::<f32>(client, &small[10]);
-        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-
-        // The prefix scan runs along the static axis, so row `i` accumulates `[i, 2i + 1, 3i + 3, 4i + 6]` while the
-        // data-derived extent rides through on the rows it never mixes.
-        assert_eq!(small[11].shape(), StaticShape::new(vec![2, 4]));
-        assert_eq!(read_first_shard::<f32>(client, &small[11]), vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0]);
-
-        // With a single live position, every physical suffix position of the data-derived axis is padding, which index
-        // reductions must still never select.
-        let single = execute(1);
-        assert_eq!(read_first_shard::<i32>(client, &single[13]), vec![0]);
-        assert_eq!(read_first_shard::<i32>(client, &single[14]), vec![0]);
-        assert_eq!(read_first_shard::<i32>(client, &single[15]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &single[16]), vec![0, 0, 0, 0]);
-
-        let at_bound = execute(4);
-        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4]));
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(client, &at_bound[2]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<u64>(client, &at_bound[3]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[4]), vec![6.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[5]), vec![3.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[6]), vec![-3.0]);
-        assert_eq!(read_booleans(client, &at_bound[7]), vec![true]);
-        assert_eq!(read_booleans(client, &at_bound[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[9]), vec![14.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[12]), vec![24.0]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[13]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[14]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[15]), vec![3, 3, 3, 3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[16]), vec![3, 3, 3, 3]);
-
-        // At the bound the reduction and the scan grow by exactly the two extra live rows, which is what rules out a
-        // padded row silently participating at the smaller size.
-        assert_eq!(at_bound[10].shape(), StaticShape::new(vec![4]));
-        let log_sum_exp = read_first_shard::<f32>(client, &at_bound[10]);
-        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[2] - 5.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[3] - 6.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert_eq!(at_bound[11].shape(), StaticShape::new(vec![4, 4]));
-        assert_eq!(
-            read_first_shard::<f32>(client, &at_bound[11]),
-            vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0, 2.0, 5.0, 9.0, 14.0, 3.0, 7.0, 12.0, 18.0],
-        );
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_attention_hide_padding() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_scaled_dot_attention_fixture(
-            size_type.clone(),
-            extent,
-            DataType::F32,
-            DataType::F32,
-            AttentionImplementation::Automatic,
-        );
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""));
-        assert!(!lowered.stable_hlo().contains("__cudnn$fmha"));
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
-
-        let small = execute(2);
-        assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
-        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![16.0; 2]);
-        assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
-        assert_eq!(read_bf16s(client, &small[1]), vec![0.0; 32]);
-        assert_eq!(read_bf16s(client, &small[2]), vec![0.0; 32]);
-        assert_eq!(read_bf16s(client, &small[3]), vec![0.0; 32]);
-        assert_eq!(
-            read_bf16s(client, &small[4]),
-            [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-
-        let at_bound = execute(4);
-        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![16.0; 4]);
-        assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
-        assert_eq!(
-            read_bf16s(client, &at_bound[1]),
-            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-        assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
-        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes
-        // `dS[j] = (1 / 3) * 8 * (j - 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)`
-        // and `dV[j] = 3 * (1 / 3) = 1`. The rounded BF16 residual must not rescale these probabilities.
-        assert_eq!(
-            read_bf16s(client, &at_bound[3]),
-            [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            read_bf16s(client, &at_bound[4]),
-            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-
-        let zero =
-            Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
-                .unwrap();
-        let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
-            ),
-            "{error}",
-        );
-
-        // Eager execution replays the attention calls of the bounded-dynamic program at the exact types of their
-        // inputs, so a program that explicitly requests the fused kernels reports that it cannot use them instead of
-        // silently computing the portable result.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let fused = data_derived_scaled_dot_attention_fixture(
-            size_type.clone(),
-            extent,
-            DataType::F32,
-            DataType::F32,
-            AttentionImplementation::Fused,
-        );
-        let input = Array::from_host_buffer(&session, size_type, mesh, None, 2i64.to_ne_bytes().as_slice()).unwrap();
-        let error = fused.interpret_in_context(&session, vec![crate::Value::Array(input)]).unwrap_err();
-        assert!(matches!(
-            error,
-            ProgramError::UnsupportedOperation { message }
-                if message == "cannot lower `ryft.dot_product_attention`: the fused attention implementation is \
-                    unavailable because the target platform is not CUDA",
-        ));
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_padding_fixture(size_type.clone(), extent);
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| {
-            let input =
-                Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size.to_ne_bytes().as_slice())
-                    .unwrap();
-            session.execute_program(&compiled, vec![input]).unwrap()
-        };
-
-        let small = execute(2);
-        assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![-1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[1]), vec![1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[2]), vec![1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[3]), vec![1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[4]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[5]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[6]), vec![-1.0]);
-        assert_eq!(read_booleans(&client, &small[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &small[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[9]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[12]), vec![2.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[13]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[14]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[15]), vec![3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[16]), vec![1, 1, 1, 1]);
-
-        let at_bound = execute(4);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[2]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[3]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[4]), vec![6.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[5]), vec![3.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[6]), vec![-3.0]);
-        assert_eq!(read_booleans(&client, &at_bound[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &at_bound[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[9]), vec![14.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[12]), vec![24.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[13]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[14]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[15]), vec![3, 3, 3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[16]), vec![3, 3, 3, 3]);
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_fused_attention_hide_padding_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
-        for (scaled_element_type, scaled_scale_type) in [
-            (DataType::F4E2M1FN, DataType::F8E4M3FN),
-            (DataType::F8E4M3FN, DataType::F8E8M0FNU),
-            (DataType::F8E5M2, DataType::F8E8M0FNU),
-        ] {
-            let scaled_dot_value = match scaled_element_type {
-                DataType::F8E4M3FN | DataType::F8E5M2 => 32.0,
-                _ => 16.0,
-            };
-            let size_type = replicated_scalar_type(&mesh, DataType::I64);
-            let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-            let program = data_derived_scaled_dot_attention_fixture(
-                size_type.clone(),
-                extent,
-                scaled_element_type,
-                scaled_scale_type,
-                AttentionImplementation::Fused,
-            );
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-            // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
-            // not `f8e5m2` on both sides, which keeps the composite.
-            let uses_custom_call = scaled_element_type != DataType::F8E5M2;
-            assert_eq!(lowered.stable_hlo().contains("stablehlo.custom_call @__op$block_scaled_dot"), uses_custom_call);
-            assert_eq!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""), !uses_custom_call);
-            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmax"));
-            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmaxBackward"));
-            let compiled = session.compile_program(&lowered).unwrap();
-            let execute = |size: i64| {
-                let input = Array::from_host_buffer(
-                    &session,
-                    size_type.clone(),
-                    mesh.clone(),
-                    None,
-                    size.to_ne_bytes().as_slice(),
-                )
-                .unwrap();
-                session.execute_program(&compiled, vec![input]).unwrap()
-            };
-
-            let small = execute(2);
-            assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![scaled_dot_value; 2]);
-            assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
-            assert_eq!(read_bf16s(&client, &small[1]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[2]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[3]), vec![0.0; 32]);
-            assert_eq!(
-                read_bf16s(&client, &small[4]),
-                [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-            );
-
-            let at_bound = execute(4);
-            assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![scaled_dot_value; 4]);
-            assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
-            assert_eq!(
-                read_bf16s(&client, &at_bound[1]),
-                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-            );
-            assert_eq!(read_bf16s(&client, &at_bound[2]), vec![0.0; 128]);
-            let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
-            let expected_query_gradient =
-                [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
-            // cuDNN's fused BF16 backward-attention kernel is not bit-identical to the unfused reference
-            // composition, so compare its gradients with an explicit reduced-precision tolerance.
-            actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
-                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
-            });
-            let actual_value_gradient = read_bf16s(&client, &at_bound[4]);
-            let expected_value_gradient =
-                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
-            actual_value_gradient.iter().zip(&expected_value_gradient).for_each(|(actual, expected)| {
-                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
-            });
-
-            let zero = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
-                .unwrap();
-            let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
-            assert!(
-                error.to_string().contains(
-                    "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
-                ),
-                "{error}",
-            );
-        }
-    }
-
-    #[test]
-    fn test_operation_lower_rejects_wrong_member_input_and_output_types() {
-        // Both descriptors lower to tensor<i64>. The array payload requires an array at each end of its boundary.
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let array = ArrayType::scalar(DataType::I64);
-        let block = context.block(&[(array.lower(&context, location).unwrap(), location)]);
-        let input_values = [block.argument(0).unwrap().as_ref()];
-        let mut lowering_context: LoweringContext =
-            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
-        let operation = Operation::Array(ArrayOperation::Neg(NegOperation::new()));
-        let array_types = [Type::Array(array)];
-        let dimension_types = [Type::Dimension(DimensionType::from(Dimension::Static(1)))];
-        let expected = Error::from(ProgramError::from(<&ArrayType>::try_from(&dimension_types[0]).unwrap_err()));
-        for (input_types, output_types) in [(&dimension_types, &array_types), (&array_types, &dimension_types)] {
-            assert_eq!(
-                operation.lower(&mut lowering_context, &input_values, input_types, output_types).unwrap_err(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn test_operation_lower_rejects_bound_manual_placement_on_array_ir_cast() {
-        // Exercise the native array IR cast variant. The cast shards a local dimension over `x`, whose placement
-        // belongs to the enclosing `shard_map` boundary.
-        let vector_type = test_vector_type(4);
-        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let explicit_type = vector_type
-            .clone()
-            .with_sharding(Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
-            .unwrap();
-        let cast = |output_type: &ArrayType, input_type: &ArrayType| {
-            Operation::Cast(
-                CastOperation::unchecked(output_type.clone().into(), vec![input_type.clone().into()]).unwrap(),
-            )
-        };
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(vector_type.clone().into());
-        let placed =
-            builder.add_instruction(cast(&explicit_type, &vector_type), Vec::new(), vec![input], None).unwrap()[0];
-        let output =
-            builder.add_instruction(cast(&vector_type, &explicit_type), Vec::new(), vec![placed], None).unwrap()[0];
-        let body = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert_eq!(
-            lower_replicated_shard_map_body(body, 2),
-            Err(Error::from(ProgramError::UnsupportedOperation {
-                message: "`cast` cannot assign bound manual mesh axes to local output dimensions".to_string(),
-            })),
-        );
-    }
-
-    #[test]
-    fn test_operation_provides_memory_transfers() {
-        // The XLA family provides memory transfers through its projected array member.
-        let destination = Memory::Host { pinned: true };
-        let input_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
-        let operation =
-            Operation::<Constant>::provide(TransferToMemoryOperation::new(destination), &[&input_type]).unwrap();
-        assert!(matches!(
-            &operation,
-            Operation::Array(ArrayOperation::TransferToMemory(operation)) if operation.destination() == destination,
-        ));
-        assert_eq!(operation.to_string(), "transfer_to_memory [destination=Host[Pinned]]");
-        assert_eq!(
-            Operation::<Constant>::provide(TransferToMemoryOperation::new(destination), &[]).unwrap_err(),
-            ProgramError::InvalidInputCount { expected: 1, actual: 0 },
-        );
-    }
-
-    #[test]
-    fn test_dimension_assertion_proofs() {
-        let dimension_type = DimensionType::new("extent", DimensionBounds::unbounded());
-        let context = TracingContext::<Constant, Operation>::new();
-        let dimension = context.input(dimension_type.clone().into());
-        let dimension = ValueProjection::<DimensionType>::into_projected(dimension).unwrap();
-        let predicate = dimension.equal(&dimension).unwrap();
-        assert!(matches!(context.resolve(&predicate), ValueResolution::Constant(Constant::Boolean(true))));
-        predicate.assert("identity must agree", &[]).unwrap();
-        let predicate = dimension.not_equal(&dimension).unwrap();
-        predicate.assert("identity must differ", &[]).unwrap();
-        assert!(matches!(
-            context.builder().borrow().instructions(),
-            [instruction] if matches!(
-                instruction.operation(),
-                Operation::Assert(operation) if operation.message() == "identity must differ",
-            ),
-        ));
-
-        let context = TracingContext::<Constant, Operation>::new();
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let dimension = builder.add_input(dimension_type.clone().into());
-        let predicate = builder
-            .add_instruction(
-                CompareOperation::<Type>::new(ComparisonDirection::Equal),
-                vec![],
-                vec![dimension, dimension],
-                None,
-            )
-            .unwrap()[0];
-        builder
-            .add_instruction(AssertOperation::<Type>::new("identity must agree"), vec![], vec![predicate], None)
-            .unwrap();
-        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap();
-        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
-        let evaluation = program
-            .partially_evaluate_in_context(&context, &[PartialValue::Unknown(dimension_type.into())])
-            .unwrap();
-        assert_eq!(evaluation.program().effects().classes(), EffectClasses::NONE);
-        assert!(evaluation.program().instructions().is_empty());
-        assert!(context.builder().borrow().instructions().is_empty());
-    }
-
-    #[test]
-    fn test_operation_batch_dimension_member() {
-        // The first-class dimension member family has no batching rules of its own, so the derived dispatcher binds a
-        // checked dimension division once in the parent trace under the replicated dimension policy. The staged
-        // division keeps its replicated inputs and its ordered assertion that the divisor is nonzero.
-        let dividend_type = DimensionType::new("dividend", DimensionBounds::new(0, Some(9)).unwrap());
-        let divisor_type = DimensionType::new("divisor", DimensionBounds::new(0, Some(5)).unwrap());
-        let (_, program) = TracingContext::<Constant, Operation>::trace(
-            |inputs: Vec<CoreTracer<TracingContext<Constant, Operation>>>| {
-                let parent = inputs[0].context();
-                let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
-                let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
-                let operation = Operation::from(DimensionOperation::Div(DimensionDivOperation::new(
-                    &dividend_type,
-                    &divisor_type,
-                )?));
-                let outputs = operation.batch(
-                    &context,
-                    &EmptyRegionDriver,
-                    &[ArrayIrBatch::replicated(inputs[0].clone()), ArrayIrBatch::replicated(inputs[1].clone())],
-                )?;
-                assert!(outputs.iter().all(|output| output.batch_axis().is_replicated()));
-                Ok::<_, ProgramError>(outputs.into_iter().map(ArrayIrBatch::into_value).collect::<Vec<_>>())
-            },
-            vec![Type::Dimension(dividend_type.clone()), Type::Dimension(divisor_type.clone())],
-        )
-        .unwrap();
-        assert_eq!(
-            program.to_string(),
-            indoc! {"
-                lambda %0:dimension<dividend ∈ [0, 9)>, %1:dimension<divisor ∈ [0, 5)> .
-                let %2:dimension<3> = const 3
-                    %3:dimension<dividend / divisor ∈ [0, 9)> = dimension_div [requires_runtime_assertion=true] %0 %1
-                in (%3)"},
-        );
-        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
-    }
-
-    #[test]
-    fn test_operation_reference_access_descriptor() {
-        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
-        let operation = Operation::<Constant>::ReferenceRead(
-            ReferenceReadOperation::new().with_transforms(vec![transform.clone()]),
-        );
-        let descriptor = operation.reference_access_descriptor(0).unwrap();
-        assert_eq!(descriptor.transforms(), &[transform]);
-        assert_eq!(descriptor.bindings(), 1..2);
-        assert_eq!(operation.reference_access_descriptor(1), None);
-        let root = ReferenceType::new(ArrayType::new_static(DataType::F32, [3, 2])).into();
-        let index = ArrayType::scalar(DataType::I64).into();
-        assert_eq!(
-            operation.infer_output_types(&[root, index], &[]),
-            Ok(vec![ArrayType::new_static(DataType::F32, [2]).into()])
-        );
-    }
-
-    #[test]
-    fn test_core_reference_operations_promote_to_reference_operations() {
-        let write: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::ReferenceWrite(ReferenceWriteOperation::new()).into();
-        assert!(matches!(&write, Operation::ReferenceWrite(_)));
-
-        let swap: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::ReferenceSwap(ReferenceSwapOperation::new()).into();
-        assert!(matches!(&swap, Operation::ReferenceSwap(_)));
-
-        let add_update: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::ReferenceAddUpdate(ReferenceAddUpdateOperation::new()).into();
-        assert!(matches!(&add_update, Operation::ReferenceAddUpdate(_)));
-
-        let atomic_update: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::ReferenceAtomicAddUpdate(ReferenceAtomicAddUpdateOperation::new())
-                .into();
-        assert!(matches!(&atomic_update, Operation::ReferenceAtomicAddUpdate(_)));
-
-        let freeze: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::ReferenceFreeze(ReferenceFreezeOperation::new()).into();
-        assert!(matches!(&freeze, Operation::ReferenceFreeze(_)));
-    }
-
-    #[test]
-    fn test_reference_discharge_rewrites_the_flat_reference_language() {
-        // The backend operation family participates in reference discharge through its generated `discharge`
-        // dispatcher, so a flat backend program rewrites into explicit immutable state with its external root
-        // entering at its own boundary position and publishing its final state as one hidden output.
-        let scalar_type = ArrayType::scalar(DataType::F32);
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let external = builder.add_input(Type::Reference(ReferenceType::new(scalar_type.clone())));
-        let initial = builder.add_input(Type::Array(scalar_type.clone()));
-        let update = builder.add_input(Type::Array(scalar_type));
-        let root = builder
-            .add_instruction(Operation::ReferenceNew(ReferenceNewOperation::new()), Vec::new(), vec![initial], None)
-            .unwrap()[0];
-        builder
-            .add_instruction(
-                Operation::ReferenceAddUpdate(ReferenceAddUpdateOperation::new()),
-                Vec::new(),
-                vec![root, update],
-                None,
-            )
-            .unwrap();
-        let local = builder
-            .add_instruction(Operation::ReferenceFreeze(ReferenceFreezeOperation::new()), Vec::new(), vec![root], None)
-            .unwrap()[0];
-        let previous = builder
-            .add_instruction(
-                Operation::ReferenceSwap(ReferenceSwapOperation::new()),
-                Vec::new(),
-                vec![external, local],
-                None,
-            )
-            .unwrap()[0];
-        let source: FlatProgram<Session> =
-            builder.build(vec![previous], vec![Placeholder; 3], vec![Placeholder]).unwrap();
-
-        let discharged = source.discharge_references(0).unwrap();
-
-        // The one external root is written, so it enters as state at its own boundary position and publishes its
-        // final state as the single hidden output after the public prefix, while the local root's allocation,
-        // accumulation, and consumption become ordinary array SSA.
-        assert_eq!(discharged.output_count(), 1);
-        assert_eq!(
-            discharged.external_reference_bindings(),
-            &[ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, Some(1))],
-        );
-        assert_eq!(
-            discharged.program().to_string(),
-            indoc! {"
-                lambda %0:f32[], %1:f32[], %2:f32[] .
-                let %3:f32[] = add %1 %2
-                in (%0, %3)"},
-        );
-    }
-
-    #[test]
-    fn test_core_array_ir_control_flow_promotes_to_control_flow() {
-        let condition: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::Condition(ConditionOperation::new()).into();
-        assert!(matches!(condition, Operation::Condition(_)));
-        assert_eq!(condition.region_slots(), ConditionOperation::<Type>::new().region_slots());
-
-        let r#while: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::While(WhileOperation::new().with_iteration_bound(3).unwrap()).into();
-        assert!(matches!(r#while, Operation::While(operation) if operation.iteration_bound() == Some(3)));
-
-        let scan: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::Scan(ScanOperation::new(2, 5).with_reverse(true)).into();
-        assert!(matches!(
-            scan,
-            Operation::Scan(operation)
-                if operation.carry_count() == 2
-                    && operation.iteration_count() == &Dimension::Static(5)
-                    && operation.reverse()
-        ));
-
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let zero: Operation<Constant> = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![Dimension::Dynamic(extent)]),
-        )))
-        .into();
-        assert!(matches!(zero, Operation::Zero(_)));
-
-        // Member control flow must also promote to the array IR carriers when it enters through the member family
-        // conversion, because the projected `Array` variant cannot own array IR regions, so landing there would make
-        // the staged regions unprojectable.
-        let condition: Operation<Constant> =
-            ArrayOperation::<ArrayConstant>::Condition(ConditionOperation::new()).into();
-        assert!(matches!(condition, Operation::Condition(_)));
-        let r#while: Operation<Constant> =
-            ArrayOperation::<ArrayConstant>::While(WhileOperation::new().with_iteration_bound(3).unwrap()).into();
-        assert!(matches!(r#while, Operation::While(operation) if operation.iteration_bound() == Some(3)));
-        let scan: Operation<Constant> =
-            ArrayOperation::<ArrayConstant>::Scan(ScanOperation::new(2, 5).with_reverse(true)).into();
-        assert!(matches!(
-            scan,
-            Operation::Scan(operation)
-                if operation.carry_count() == 2
-                    && operation.iteration_count() == &Dimension::Static(5)
-                    && operation.reverse()
-        ));
-    }
-
-    #[test]
-    fn test_core_composite_and_rematerialization_promotions_preserve_metadata() {
-        // These payloads are promoted by move rather than reconstructed, so their complete stored surface must survive,
-        // including the rule layout and the non-differentiated input split of composite calls, and the policy and
-        // flags of rematerialized calls. The promoted carrier must also keep contributing the payload's own operation
-        // name and region slots, because the attached regions are matched against those slots by name.
-        for (jvp_rule, has_vjp_rule, non_differentiated_count) in [
-            (CompositeJvpRule::Explicit, false, 2),
-            (CompositeJvpRule::Absent, true, 3),
-            (CompositeJvpRule::Derived, true, 1),
-        ] {
-            let composite = CompositeOperation::from_rule_regions(jvp_rule, has_vjp_rule)
-                .with_non_differentiated_count(non_differentiated_count)
-                .unwrap();
-            let promoted: Operation<Constant> = ArrayIrOperation::<ArrayConstant>::Composite(composite.clone()).into();
-            assert!(matches!(
-                &promoted,
-                Operation::Composite(operation)
-                    if operation.rules().is_none()
-                        && operation.jvp_rule() == jvp_rule
-                        && operation.has_vjp_rule() == has_vjp_rule
-                        && operation.non_differentiated_count() == non_differentiated_count,
-            ));
-            assert_eq!(promoted.name(), composite.name());
-            assert_eq!(promoted.region_slots(), composite.region_slots());
-
-            // A call with attached rules that reaches this family from the array member family follows its regions
-            // into the native variant as well.
-            let promoted: Operation<Constant> = ArrayOperation::<ArrayConstant>::Composite(
-                CompositeOperation::from_rule_regions(jvp_rule, has_vjp_rule),
-            )
-            .into();
-            assert!(matches!(
-                &promoted,
-                Operation::Composite(operation)
-                    if operation.rules().is_none()
-                        && operation.jvp_rule() == jvp_rule
-                        && operation.has_vjp_rule() == has_vjp_rule,
-            ));
-        }
-
-        // A carrier with an attached backward rule keeps its tangent interface and follows its region into the native
-        // carrier variant.
-        let tangent_type = Type::Array(ArrayType::scalar(DataType::F32));
-        let carrier = CompositeTransposeOperation::from_backward_region(
-            1,
-            vec![tangent_type.clone()],
-            vec![tangent_type.clone()],
-        );
-        let promoted: Operation<Constant> = ArrayIrOperation::<ArrayConstant>::CompositeTranspose(carrier).into();
-        assert!(matches!(
-            &promoted,
-            Operation::CompositeTranspose(operation)
-                if operation.rules().is_none()
-                    && operation.leading_input_count() == 1
-                    && operation.input_tangent_types() == std::slice::from_ref(&tangent_type)
-                    && operation.output_tangent_types() == std::slice::from_ref(&tangent_type),
-        ));
-
-        let rematerialize = RematerializeOperation::<Type>::new(ResidualPolicyReference::new(DotsSavable))
-            .with_optimization_barrier(RematerializationOptimizationBarrier::None)
-            .with_differentiated(true);
-        let promoted: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::Rematerialize(rematerialize.clone()).into();
-        assert!(matches!(&promoted, Operation::Rematerialize(operation) if operation == &rematerialize));
-        assert_eq!(promoted.name(), rematerialize.name());
-        assert_eq!(promoted.region_slots(), rematerialize.region_slots());
-    }
-
-    #[test]
-    fn test_core_composite_retained_rule_promotions() {
-        // Converted member calls and carriers keep their member definition, which specializes their rules for this
-        // family on demand.
-        let scalar_type = ArrayType::scalar(DataType::F32);
-        let member = CustomRuleRegistration::new(
-            CustomRuleDefinition::<ArrayConstant, ArrayOperation<ArrayConstant>>::new("member"),
-        );
-        let promoted: Operation<Constant> =
-            ArrayOperation::<ArrayConstant>::Composite(CompositeOperation::new(member.reference())).into();
-        assert!(matches!(
-            &promoted,
-            Operation::LiftedComposite(operation)
-                if operation.rules() == Some(&LiftedCustomRules::Member(member.reference())),
-        ));
-        assert_eq!(promoted.to_string(), "composite [name=\"member\"]");
-        let promoted: Operation<Constant> =
-            ArrayOperation::<ArrayConstant>::CompositeTranspose(CompositeTransposeOperation::new(
-                member.reference(),
-                0,
-                vec![scalar_type.clone()],
-                vec![scalar_type.clone()],
-            ))
-            .into();
-        assert!(matches!(&promoted, Operation::LiftedCompositeTranspose(_)));
-
-        // Calls registered in the array IR family itself cannot follow their program, because constants of this family
-        // cannot represent array IR values. Their primal still executes, but their explicit rules are unavailable.
-        let array_ir = CustomRuleRegistration::new(
-            CustomRuleDefinition::<ArrayIrValue<ArrayConstant>, ArrayIrOperation<ArrayConstant>>::new("array_ir")
-                .with_jvp(|primals, tangents| Ok((primals.to_vec(), tangents.to_vec()))),
-        );
-        let promoted: Operation<Constant> =
-            ArrayIrOperation::<ArrayConstant>::Composite(CompositeOperation::new(array_ir.reference())).into();
-        assert!(matches!(
-            &promoted,
-            Operation::LiftedComposite(operation)
-                if matches!(operation.rules(), Some(LiftedCustomRules::Unavailable(_))),
-        ));
-        let mut primal = CoreProgramBuilder::<Constant, Operation>::new();
-        let input = primal.add_input(scalar_type.clone().into());
-        let primal = primal
-            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let primal = builder.import_program(primal);
-        let input = builder.add_input(scalar_type.into());
-        let output = builder.add_instruction(promoted, vec![primal], vec![input], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        assert_eq!(
-            program.jvp().unwrap_err().to_string(),
-            "`composite` `array_ir` was converted from a family whose values its current family cannot \
-             represent, so its derivative rules are unavailable",
-        );
-    }
-
-    #[test]
-    fn test_rematerialize_recomputes_known_calls_in_its_body() {
-        // A rematerialized body squares its input inside a `call` operation and squares the output of the call
-        // outside of it. Linearizing it with the default policy, which saves nothing, saves only the input. Its pure
-        // primal call, whose inputs are all known, keeps its boundary, and the residual body replays that call to
-        // recompute the multiplication.
-        let scalar_type = Type::from(ArrayType::scalar(DataType::F64));
-        let callee = {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(scalar_type.clone());
-            let squared =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![squared], vec![Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-        let function = rematerialize(move |x: Tracer| -> Result<Tracer, ProgramError> {
-            let context = x.context().clone();
-            let called = context.bind(Operation::Call(CallOperation::new(0)), vec![callee.clone()], &[x])?;
-            let mut outputs = context.bind(MulOperation::new(), Vec::new(), &[called[0].clone(), called[0].clone()])?;
-            Ok(outputs.remove(0))
-        })
-        .with_policy(NothingSavable);
-        let (_, program) = DomainTracingContext::<Session>::trace(|x: Tracer| function.call(x), scalar_type).unwrap();
-        let linearization = program.into_flat_program().linearize().unwrap();
-        assert_eq!(
-            format!("{}\n{}", linearization.primal(), linearization.tangent()),
-            indoc! {"
-                lambda %0:f64[] .
-                let %1:f64[] = call [derived_input_shardings=[_]] %0 [
-                    callee={
-                        lambda %0:f64[] .
-                        let %1:f64[] = mul %0 %0
-                        in (%1)
-                    },
-                ]
-                    %2:f64[] = mul %1 %1
-                in (%2, %0)
-                lambda %0:f64[], %1:f64[] .
-                let %2:f64[] = rematerialize [differentiated=true] %0 %1 [
-                    body={
-                        lambda %0:f64[], %1:f64[] .
-                        let %2:f64[] = call [derived_input_shardings=[_]] %1 [
-                            callee={
-                                lambda %0:f64[] .
-                                let %1:f64[] = mul %0 %0
-                                in (%1)
-                            },
-                        ]
-                            %3:f64[] = call [derived_input_shardings=[_, _]] %0 %1 [
-                                callee={
-                                    lambda %0:f64[], %1:f64[] .
-                                    let %2:f64[] = mul %1 %0
-                                        %3:f64[] = mul %1 %0
-                                        %4:f64[] = add %2 %3
-                                    in (%4)
-                                },
-                            ]
-                            %4:f64[] = mul %2 %3
-                            %5:f64[] = mul %2 %3
-                            %6:f64[] = add %4 %5
-                        in (%6)
-                    },
-                ]
-                in (%2)"},
-        );
-    }
-
-    #[test]
-    fn test_rematerialize_rejects_captures_registered_in_its_body() {
-        // This guards an unowned capture reference rather than a legitimate closed-over array, which enters the body as
-        // a session constant through `ThroughSession` instead. The rematerialized body is traced through a fresh root
-        // context whose capture table is discarded, so a body that registers a capture is rejected at trace time
-        // rather than leaving a reference that a later scope owning captures would resolve against an unrelated value.
-        // Refer to `TracingContext::trace_with_named_axes` for the full rationale.
-        let scalar_type = Type::from(ArrayType::scalar(DataType::F32));
-        let captured_value = Constant::Captured(CaptureReference::new(0, scalar_type.clone()));
-        let function = rematerialize(move |x: Tracer| -> Result<Tracer, ProgramError> {
-            let context = x.context().clone();
-            let reference = context.capture(captured_value.clone())?;
-            let captured = StagingContext::constant(&context, reference);
-            let mut outputs = context.bind(AddOperation::new(), Vec::new(), &[x, captured])?;
-            Ok(outputs.remove(0))
-        });
-        let root = DomainTracingContext::<Session>::new();
-        let input = root.input(scalar_type);
-        let result = function.call(input);
-        assert!(matches!(result, Err(ProgramError::DiscardedCaptures { count: 1 })));
-    }
-
-    #[test]
-    fn test_dynamic_disconnected_pullback_omits_structural_zero_cotangent() {
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let dynamic_type = ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Dynamic(extent)]));
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        builder.add_input(dynamic_type.into());
-        let scalar = builder.add_input(scalar_type.into());
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![scalar], vec![Placeholder, Placeholder], vec![Placeholder])
-            .unwrap();
-
-        // A disconnected cotangent remains structural and spends no extent residual or executable output.
-        let linearization = program.linearize().unwrap();
-        assert_eq!(linearization.residual_count(), 0);
-        assert!(linearization.primal().instructions().is_empty());
-        let pullback = linearization.pullback().unwrap();
-        assert_eq!(pullback.cotangents(), &[TransposedProgramCotangent::Zero, TransposedProgramCotangent::Output]);
-        assert_eq!(
-            pullback.program().to_string(),
-            indoc! {"
-            lambda %0:f64[] .
-            in (%0)
-        "}
-            .trim_end()
-        );
-    }
-
-    #[test]
-    fn test_residual_zero_provider_materializes_dynamic_zero_from_array_source() {
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let primal_type = ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
-        let tangent_type = primal_type.tangent().unwrap();
-        let context = TracingContext::<Constant, Operation>::new();
-        let primal = context.input(Type::Array(primal_type));
-
-        // The shared array IR blanket implementation captures the named extent even when the source's element
-        // representation differs from the dynamic tangent zero's. The XLA family uses the same identity-directed rule
-        // as the core family.
-        let zero = Operation::<Constant>::materialize_zero_from_residual_sources(
-            &context,
-            MaybeZero::Zero(Type::Array(tangent_type.clone())),
-            std::slice::from_ref(&primal),
-        )
-        .unwrap();
-        assert_eq!(zero.r#type().as_ref(), &Type::Array(tangent_type));
-
-        let builder = context.builder().borrow();
-        let [dimension_size, zero] = builder.instructions() else {
-            panic!("expected one dimension-size instruction followed by one dynamic zero instruction");
-        };
-        assert!(matches!(dimension_size.operation(), Operation::DimensionSize(operation) if operation.axis() == 0));
-        assert_eq!(dimension_size.inputs(), &[primal.atom_id().unwrap()]);
-        assert!(matches!(zero.operation(), Operation::Zero(_)));
-        assert_eq!(zero.inputs(), &[dimension_size.outputs()[0]]);
-    }
-
-    #[test]
-    fn test_residual_zero_provider_assembles_dynamic_zero_from_several_sources() {
-        let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(5)).unwrap());
-        let columns = DimensionVariable::new("columns", DimensionBounds::new(1, Some(7)).unwrap());
-        let zero_type = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Dynamic(columns.clone())]),
-        );
-        let context = TracingContext::<Constant, Operation>::new();
-        let sources = [
-            context.input(Type::Array(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)])))),
-            context.input(Type::Array(ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Dynamic(rows)])))),
-            context.input(Type::Dimension(DimensionType::from(columns))),
-        ];
-
-        // No single source has the zero's type, so its shape is assembled per declared residual. The statically shaped
-        // candidate names neither identity and is skipped without staging anything, the dynamic array supplies the row
-        // extent through a `dimension_size` read, and the first-class dimension supplies the column extent as itself.
-        // The shared array IR implementation emits XLA operations directly for the selected sources.
-        let zero = Operation::<Constant>::materialize_zero_from_residual_sources(
-            &context,
-            MaybeZero::Zero(Type::Array(zero_type.clone())),
-            &sources,
-        )
-        .unwrap();
-        assert_eq!(zero.r#type().as_ref(), &Type::Array(zero_type));
-
-        let builder = context.builder().borrow();
-        let [dimension_size, zero] = builder.instructions() else {
-            panic!("expected one dimension-size instruction followed by one dynamic zero instruction");
-        };
-        assert!(matches!(dimension_size.operation(), Operation::DimensionSize(operation) if operation.axis() == 0));
-        assert_eq!(dimension_size.inputs(), &[sources[1].atom_id().unwrap()]);
-        assert!(matches!(zero.operation(), Operation::Zero(_)));
-        assert_eq!(zero.inputs(), &[dimension_size.outputs()[0], sources[2].atom_id().unwrap()]);
-    }
-
-    #[test]
-    fn test_gateway_region_program_imports_with_fresh_alpha_equivalent_identities() {
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
-        let extent_type = DimensionType::from(extent.clone());
-        let output_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
-        let scalar_type = ArrayType::scalar(DataType::F32);
-
-        let branch = || {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let extent = builder.add_input(extent_type.clone().into());
-            let scalar = builder.add_input(scalar_type.clone().into());
-            let output = builder
-                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, extent], None)
-                .unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
-                .unwrap()
-        };
-
-        let integer_type = ArrayType::scalar(DataType::I32);
-        let predicate_type = ArrayType::scalar(DataType::Boolean);
-        let mut source_builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let true_region = source_builder.import_region(branch().entry_region_ref());
-        let false_region = source_builder.import_region(branch().entry_region_ref());
-        let integer = source_builder.add_input(integer_type.clone().into());
-        let predicate = source_builder.add_input(predicate_type.clone().into());
-        let scalar = source_builder.add_input(scalar_type.clone().into());
-        let gateway = source_builder
-            .add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![integer], None)
-            .unwrap()[0];
-        let output = source_builder
-            .add_instruction(
-                Operation::Condition(ConditionOperation::new()),
-                vec![true_region, false_region],
-                vec![predicate, gateway, scalar],
-                None,
-            )
-            .unwrap()[0];
-        let source = source_builder
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![output],
-                vec![Placeholder, Placeholder, Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
-        assert_eq!(source.output_types(), vec![Type::Array(output_type)]);
-        assert!(source.type_identity_signature().input_identities().is_empty());
-        assert_eq!(
-            source.type_identity_signature().internal_identities(),
-            std::slice::from_ref(extent_type.variable().unwrap())
-        );
-
-        let mut destination = CoreProgramBuilder::<Constant, Operation>::new();
-        let integer = destination.add_input(integer_type.into());
-        let predicate = destination.add_input(predicate_type.into());
-        let scalar = destination.add_input(scalar_type.into());
-        let first = destination.splice_program(&source, &[integer, predicate, scalar]).unwrap()[0];
-        let second = destination.splice_program(&source, &[integer, predicate, scalar]).unwrap()[0];
-
-        let [first_gateway, first_condition, second_gateway, second_condition] = destination.instructions() else {
-            panic!("expected two imported gateway-condition pairs");
-        };
-        assert_eq!(first_condition.inputs(), &[predicate, first_gateway.outputs()[0], scalar]);
-        assert_eq!(second_condition.inputs(), &[predicate, second_gateway.outputs()[0], scalar]);
-        assert_eq!(first_condition.outputs(), &[first]);
-        assert_eq!(second_condition.outputs(), &[second]);
-        assert_eq!(first_condition.regions().len(), 2);
-        assert_eq!(second_condition.regions().len(), 2);
-
-        let first_type = destination.atoms()[first_gateway.outputs()[0].index()].r#type().into_owned();
-        let second_type = destination.atoms()[second_gateway.outputs()[0].index()].r#type().into_owned();
-        let first_dimension = <&DimensionType>::try_from(&first_type).unwrap();
-        let second_dimension = <&DimensionType>::try_from(&second_type).unwrap();
-        assert_ne!(first_dimension.variable(), second_dimension.variable());
-        assert_eq!(first_dimension.bounds(), second_dimension.bounds());
-        for (condition, dimension) in [(first_condition, first_dimension), (second_condition, second_dimension)] {
-            for region in condition.regions() {
-                let interface = destination.region_ref(*region).unwrap().interface();
-                assert_eq!(interface.input_types()[0], Type::Dimension(dimension.clone()));
-                let output = <&ArrayType>::try_from(&interface.output_types()[0]).unwrap();
-                assert_eq!(output.shape().dimensions(), &[dimension.dimension().clone()],);
-            }
-        }
-
-        let destination = destination
-            .build::<Vec<Constant>, Vec<Constant>>(
-                vec![first, second],
-                vec![Placeholder, Placeholder, Placeholder],
-                vec![Placeholder, Placeholder],
-            )
-            .unwrap();
-        let signature = destination.type_identity_signature();
-        assert!(signature.input_identities().is_empty());
-        assert_eq!(
-            signature.internal_identities(),
-            &[first_dimension.variable().unwrap().clone(), second_dimension.variable().unwrap().clone()],
-        );
-    }
-
-    #[test]
-    fn test_scan_reference_discharge_widens_carries_and_preserves_scan_metadata() {
-        let reference_type = ReferenceType::new(vector_type());
-        let mut body_builder = CoreProgramBuilder::<Constant, Operation>::new();
-        body_builder.add_input(ArrayType::scalar(DataType::I64).into());
-        let body_carry = body_builder.add_input(vector_type().into());
-        let reference =
-            body_builder.add_constant(Constant::Captured(CaptureReference::new(0, reference_type.clone().into())));
-        let value = body_builder
-            .add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)
-            .unwrap()[0];
-        let body = body_builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![body_carry, value], vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
-
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let body = builder.import_region(body.entry_region_ref());
-        builder.add_input(reference_type.into());
-        let carry = builder.add_input(vector_type().into());
-        let operation = ScanOperation::new(1, 3).with_reverse(true).with_unroll(3).unwrap();
-        let outputs =
-            builder.add_instruction(Operation::Scan(operation), vec![body], vec![carry], None).unwrap().to_vec();
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
-
-        let targets = program.reference_discharge_targets(1).unwrap();
-        assert_eq!(targets, vec![ReferenceDischargeTarget::External(ReferenceSource::Capture { index: 0 })],);
-
-        // The partial discharge entry point that handles captures resolves the body's capture constant even when its
-        // allocation is preserved. The scan retains its reference access and gains a carry of reference type that binds
-        // the rebuilt body's capture without turning it into state.
-        let preserved = program.clone().partially_discharge_references_in_capture_lifted_program(1, &[]).unwrap();
-        assert!(preserved.external_reference_bindings().is_empty());
-        assert!(preserved.program().entry_region_ref().contains_references_in_closure());
-        let Operation::Scan(scan) = preserved.program().entry_region_ref().instructions()[0].operation() else {
-            panic!("expected a partially discharged scan operation");
-        };
-        assert_eq!(scan.carry_count(), 2);
-
-        // Selecting the captured allocation through the partial entry point agrees exactly with full discharge that
-        // handles captures. Threading its state widens the carry list while preserving the scan's direction and unroll
-        // factor.
-        let selected = ReferenceDischargeResult::try_from(
-            program
-                .clone()
-                .partially_discharge_references_in_capture_lifted_program(1, targets.as_slice())
-                .unwrap(),
-        )
-        .unwrap();
-        let discharged = program.discharge_references_in_capture_lifted_program(1).unwrap();
-        assert_eq!(selected.program().to_string(), discharged.program().to_string());
-        assert_eq!(selected.external_reference_bindings(), discharged.external_reference_bindings());
-        assert_eq!(discharged.output_count(), 2);
-        assert_eq!(discharged.external_reference_bindings().len(), 1);
-        assert_eq!(discharged.external_reference_bindings()[0].source(), ReferenceSource::Capture { index: 0 });
-        assert!(!discharged.external_reference_bindings()[0].is_mutated());
-        let Operation::Scan(scan) = discharged.program().entry_region_ref().instructions()[0].operation() else {
-            panic!("expected a discharged scan operation");
-        };
-        assert_eq!(scan.carry_count(), 2);
-        assert_eq!(scan.unroll(), 3);
-        assert!(scan.reverse());
-    }
-
-    #[test]
-    fn test_rematerialization_policies_are_available_for_the_operation_family() {
-        // The built-in rematerialization policies, including the offloading ones, classify candidates of the
-        // `Type` universe of `Operation`, whose producers they recognize through the payload projection that
-        // the derive generates. This is a compile-time capability check, because the assertions below fail to compile
-        // if a policy is not available for the universe.
-        fn assert_policy<P: ResidualPolicy<Type>>(_policy: P) {}
-        assert_policy(NothingSavable);
-        assert_policy(EverythingSavable);
-        assert_policy(DotsSavable);
-        assert_policy(DotsWithNoBatchDimensionsSavable);
-        assert_policy(SaveOnlyTheseNames::new(["u"]));
-        assert_policy(SaveAndOffloadOnlyTheseNames::new(["u"], ["v"], Memory::Host { pinned: true }).unwrap());
-        assert_policy(OffloadDotsWithNoBatchDimensions::new(Memory::Host { pinned: true }));
-        assert_policy(SaveFromBothPolicies::new(DotsSavable, SaveOnlyTheseNames::new(["u"])));
-    }
-
-    #[test]
-    fn test_broadcast_scalar_like_bounded_extent() -> Result<(), Error> {
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let module = context.module(location)?;
-        let block = context.block_with_no_arguments();
-        let mut body = block.as_ref();
-        let exemplar_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(6))]));
-        let storage = exemplar_type.physical_bound_type()?.lower_f64_splat(0.0, &mut body, location)?;
-        let size_type = ArrayType::scalar(DataType::I32);
-        let size = size_type.lower_i64_splat(3, &mut body, location)?;
-        let exemplar = body
-            .append_operation(stable_hlo::set_dimension_size(
-                storage,
-                size,
-                exemplar_type.lower(&context, location)?,
-                0,
-                location,
-            )?)?
-            .result(0)?
-            .as_ref();
-        let scalar = ArrayType::scalar(DataType::F64).lower_f64_splat(1.0, &mut body, location)?;
-        let splat = broadcast_scalar_like(scalar, exemplar, &exemplar_type, &mut body, location.as_ref())?;
-
-        // Read the splat's own extent. An elementwise consumer could recover the exemplar's size independently.
-        let size = body.append_operation(stable_hlo::get_dimension_size(splat, 0, location)?)?.result(0)?.as_ref();
-        body.append_operation(func::r#return(&[size], location)?)?;
-        let mut region = context.region();
-        region.append_block(block)?;
-        let attributes =
-            func::FuncAttributes { results: vec![size_type.lower(&context, location)?.into()], ..Default::default() };
-        module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
-        let client = execution_client();
-        let executable = client.compile(
-            &PjrtProgram::Mlir { bytecode: module.to_string().into_bytes() },
-            &test_compilation_options(client, None),
-        )?;
-        let outputs = executable
-            .execute(vec![ExecutionDeviceInputs::default()], Vec::new(), 0, None, None, None, None, &[])?
-            .block_until_ready()?;
-        assert_eq!(outputs[0].outputs[0].copy_to_host(None)?.r#await()?.as_slice(), 3i32.to_ne_bytes());
-        Ok(())
-    }
-
-    #[test]
-    fn test_normalize_elementwise_input() {
-        let mut builder = PlainProgramBuilder::new();
-        let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
-        let left = builder
-            .add_input(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3), Dimension::Static(1)])));
-        let right = builder
-            .add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(1), Dimension::Static(4)])));
-        let condition = builder.add_input(ArrayType::scalar(DataType::Boolean));
-        let boolean_vector =
-            builder.add_input(ArrayType::new(DataType::Boolean, Shape::new(vec![Dimension::Static(4)])));
-        let divide = builder.add_instruction(DivOperation::new(), Vec::new(), vec![left, right], None).unwrap()[0];
-        let atan2 = builder.add_instruction(Atan2Operation::new(), Vec::new(), vec![right, left], None).unwrap()[0];
-        let compare = builder
-            .add_instruction(
-                CompareOperation::new(ComparisonDirection::GreaterThan),
-                Vec::new(),
-                vec![left, right],
-                None,
-            )
-            .unwrap()[0];
-        let select = builder
-            .add_instruction(SelectOperation::new(), Vec::new(), vec![condition, scalar, right], None)
-            .unwrap()[0];
-        let and = builder
-            .add_instruction(AndOperation::new(), Vec::new(), vec![condition, boolean_vector], None)
-            .unwrap()[0];
-        let or = builder
-            .add_instruction(OrOperation::new(), Vec::new(), vec![boolean_vector, condition], None)
-            .unwrap()[0];
-        let xor = builder
-            .add_instruction(XorOperation::new(), Vec::new(), vec![condition, boolean_vector], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
-                vec![divide, atan2, compare, select, and, or, xor],
-                vec![Placeholder; 5],
-                vec![Placeholder; 7],
-            )
-            .unwrap();
-        let module = unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
-        assert_eq!(
-            module,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<3x1xf32>, %arg2: tensor<1x4xf64>, %arg3: tensor<i1>, %arg4: tensor<4xi1>) -> (tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>) {
-                    %0 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
-                    %1 = stablehlo.broadcast_in_dim %0, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
-                    %2 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
-                    %3 = stablehlo.divide %1, %2 : tensor<3x4xf64>
-                    %4 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
-                    %5 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
-                    %6 = stablehlo.broadcast_in_dim %5, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
-                    %cst = stablehlo.constant dense<1.000000e+00> : tensor<f64>
-                    %7 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
-                    %8 = stablehlo.bitcast_convert %4 : (tensor<3x4xf64>) -> tensor<3x4xui64>
-                    %9 = stablehlo.bitcast_convert %7 : (tensor<3x4xf64>) -> tensor<3x4xui64>
-                    %c = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
-                    %10 = stablehlo.broadcast_in_dim %c, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %c_0 = stablehlo.constant dense<1> : tensor<ui64>
-                    %11 = stablehlo.broadcast_in_dim %c_0, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %c_1 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
-                    %12 = stablehlo.broadcast_in_dim %c_1, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %13 = stablehlo.and %8, %10 : tensor<3x4xui64>
-                    %14 = stablehlo.subtract %13, %11 : tensor<3x4xui64>
-                    %15 = stablehlo.compare LT, %14, %12, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
-                        tensor<3x4xi1>
-                    %16 = stablehlo.or %8, %9 : tensor<3x4xui64>
-                    %17 = stablehlo.bitcast_convert %16 : (tensor<3x4xui64>) -> tensor<3x4xf64>
-                    %18 = stablehlo.sign %17 : tensor<3x4xf64>
-                    %19 = stablehlo.abs %17 : tensor<3x4xf64>
-                    %20 = stablehlo.subtract %19, %7 : tensor<3x4xf64>
-                    %21 = stablehlo.multiply %20, %18 : tensor<3x4xf64>
-                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
-                    %22 = stablehlo.broadcast_in_dim %cst_2, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
-                    %23 = stablehlo.bitcast_convert %6 : (tensor<3x4xf64>) -> tensor<3x4xui64>
-                    %24 = stablehlo.bitcast_convert %22 : (tensor<3x4xf64>) -> tensor<3x4xui64>
-                    %c_3 = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
-                    %25 = stablehlo.broadcast_in_dim %c_3, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %c_4 = stablehlo.constant dense<1> : tensor<ui64>
-                    %26 = stablehlo.broadcast_in_dim %c_4, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %c_5 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
-                    %27 = stablehlo.broadcast_in_dim %c_5, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
-                    %28 = stablehlo.and %23, %25 : tensor<3x4xui64>
-                    %29 = stablehlo.subtract %28, %26 : tensor<3x4xui64>
-                    %30 = stablehlo.compare LT, %29, %27, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
-                        tensor<3x4xi1>
-                    %31 = stablehlo.or %23, %24 : tensor<3x4xui64>
-                    %32 = stablehlo.bitcast_convert %31 : (tensor<3x4xui64>) -> tensor<3x4xf64>
-                    %33 = stablehlo.sign %32 : tensor<3x4xf64>
-                    %34 = stablehlo.abs %32 : tensor<3x4xf64>
-                    %35 = stablehlo.subtract %34, %22 : tensor<3x4xf64>
-                    %36 = stablehlo.multiply %35, %33 : tensor<3x4xf64>
-                    %cst_6 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
-                    %37 = stablehlo.broadcast_in_dim %cst_6, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
-                    %38 = stablehlo.or %15, %30 : tensor<3x4xi1>
-                    %39 = stablehlo.multiply %4, %37 : tensor<3x4xf64>
-                    %40 = stablehlo.select %15, %21, %39 : tensor<3x4xi1>, tensor<3x4xf64>
-                    %41 = stablehlo.select %38, %40, %4 : tensor<3x4xi1>, tensor<3x4xf64>
-                    %42 = stablehlo.multiply %6, %37 : tensor<3x4xf64>
-                    %43 = stablehlo.select %30, %36, %42 : tensor<3x4xi1>, tensor<3x4xf64>
-                    %44 = stablehlo.select %38, %43, %6 : tensor<3x4xi1>, tensor<3x4xf64>
-                    %45 = stablehlo.atan2 %41, %44 : tensor<3x4xf64>
-                    %46 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
-                    %47 = stablehlo.broadcast_in_dim %46, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
-                    %48 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
-                    %49 = stablehlo.compare GT, %47, %48, FLOAT : (tensor<3x4xf64>, tensor<3x4xf64>) -> tensor<3x4xi1>
-                    %50 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<1x4xi1>
-                    %51 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
-                    %52 = stablehlo.broadcast_in_dim %51, dims = [] : (tensor<f64>) -> tensor<1x4xf64>
-                    %53 = stablehlo.select %50, %52, %arg2 : tensor<1x4xi1>, tensor<1x4xf64>
-                    %54 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %55 = stablehlo.and %54, %arg4 : tensor<4xi1>
-                    %56 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %57 = stablehlo.or %arg4, %56 : tensor<4xi1>
-                    %58 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
-                    %59 = stablehlo.xor %58, %arg4 : tensor<4xi1>
-                    return %3, %45, %49, %53, %55, %57, %59 : tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, \
-                        tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_normalize_elementwise_input_zero_sized_inputs() {
-        let mut builder = PlainProgramBuilder::new();
-        let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
-        let empty = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0)])));
-        let output = builder.add_instruction(DivOperation::new(), Vec::new(), vec![scalar, empty], None).unwrap()[0];
-        let program = builder
-            .build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
-                vec![output],
-                vec![Placeholder, Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
-
-        assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
-                .unwrap(),
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<0xf64>) -> tensor<0xf64> {
-                    %0 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
-                    %1 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<f64>) -> tensor<0xf64>
-                    %2 = stablehlo.divide %1, %arg1 : tensor<0xf64>
-                    return %2 : tensor<0xf64>
-                  }
-                }
-            "},
-        );
-    }
-
-    #[test]
-    fn test_normalize_elementwise_input_preserves_bounds_on_promotion() -> Result<(), Error> {
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let input_type = ArrayType::new(DataType::I32, Shape::new(vec![dynamic_dimension("rows", Some(5))]));
-        let output_type = input_type.clone().with_data_type(DataType::F64);
-        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
-        let input = block.as_ref().argument(0)?.as_ref();
-        let output = normalize_elementwise_input(input, &output_type, &mut block.as_ref(), &context, location)?;
-        assert_eq!(output.r#type()?, output_type.lower(&context, location)?.as_ref());
-        Ok(())
-    }
-
-    #[test]
-    fn test_normalize_elementwise_input_rejects_incompatible_inputs() {
-        let context = MlirContext::new();
-        let location = context.unknown_location().as_ref();
-        let token_type = context.stable_hlo_token_type().unwrap();
-        let matrix_type = ArrayType::new_static(DataType::F32, [2, 3]);
-        let vector_type = ArrayType::new_static(DataType::F32, [3]);
-        let block = context.block(&[
-            (token_type.as_ref(), location),
-            (matrix_type.lower(&context, location).unwrap().as_ref(), location),
-        ]);
-        let token = block.as_ref().argument(0).unwrap().as_ref();
-        let matrix = block.as_ref().argument(1).unwrap().as_ref();
-        assert!(matches!(
-            normalize_elementwise_input(token, &vector_type, &mut block.as_ref(), &context, location),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "elementwise input"
-                    && reason == "elementwise operand has non-tensor MLIR type `!stablehlo.token`",
-        ));
-        assert!(matches!(
-            normalize_elementwise_input(matrix, &vector_type, &mut block.as_ref(), &context, location),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "elementwise input"
-                    && reason == "cannot broadcast rank-2 elementwise operand to rank-1 output",
-        ));
-    }
-
-    #[test]
-    fn test_elementwise_lowering_matches_reference_backend() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let left_values = [0.5f32, 1.25, 2.0, 3.75];
-        let right_values = [4.0f32, 0.25, -1.5, 2.5];
-        let left = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&left_values));
-        let right = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&right_values));
-        let reference_left = CoreArray::vector(left_values.to_vec()).unwrap();
-        let reference_right = CoreArray::vector(right_values.to_vec()).unwrap();
-
-        // Each of these operations lowers to a single StableHLO operation, so agreement with the reference backend
-        // pins the operation that the lowering selects. Both backends compute in `f32` and may round transcendental
-        // functions differently in the last unit of precision, so results are compared within a relative tolerance.
-        let cases = [
-            ("abs", right.abs().unwrap(), reference_right.abs().unwrap()),
-            ("sign", right.sign().unwrap(), reference_right.sign().unwrap()),
-            ("sin", left.sin().unwrap(), reference_left.sin().unwrap()),
-            ("cos", left.cos().unwrap(), reference_left.cos().unwrap()),
-            ("tanh", left.tanh().unwrap(), reference_left.tanh().unwrap()),
-            ("exp", left.exp().unwrap(), reference_left.exp().unwrap()),
-            ("log", left.log().unwrap(), reference_left.log().unwrap()),
-            ("sqrt", left.sqrt().unwrap(), reference_left.sqrt().unwrap()),
-            ("rsqrt", left.rsqrt().unwrap(), reference_left.rsqrt().unwrap()),
-            ("atan2", left.atan2(&right).unwrap(), reference_left.atan2(&reference_right).unwrap()),
-            ("pow", left.pow(&right).unwrap(), reference_left.pow(&reference_right).unwrap()),
-            ("rem", left.rem(&right).unwrap(), reference_left.rem(&reference_right).unwrap()),
-        ];
-        for (name, output, reference) in cases {
-            let values = output.copy_to_host().unwrap().elements::<f32>().unwrap();
-            let expected = reference.elements::<f32>().unwrap();
-            assert_eq!(values.len(), expected.len(), "`{name}`");
-            for (&value, &expected) in values.iter().zip(&expected) {
-                assert!(
-                    (value - expected).abs() <= 1e-5 * expected.abs().max(1.0),
-                    "`{name}` computed {value} but the reference backend computed {expected}",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_accuracy_lower() {
-        // The default accuracy keeps the default StableHLO result accuracy, while other accuracies request theirs.
-        assert_eq!(
-            lowered_unary_module(ArrayOperation::Sin(SinOperation::new()), DataType::F32, vec![2]).unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
-                    %0 = stablehlo.sine %arg0 : tensor<2xf32>
-                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
-                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2xf32>
-                    %2 = stablehlo.abs %arg0 : tensor<2xf32>
-                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>
-                    %4 = stablehlo.select %3, %arg0, %0 : tensor<2xi1>, tensor<2xf32>
-                    return %4 : tensor<2xf32>
-                  }
-                }
-            "#},
-        );
-        assert_eq!(
-            lowered_unary_module(
-                ArrayOperation::Tanh(TanhOperation::new().with_accuracy(Accuracy::Highest)),
-                DataType::F32,
-                vec![2],
-            )
-            .unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
-                    %0 = stablehlo.tanh %arg0 {result_accuracy = #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<2xf32>
-                    return %0 : tensor<2xf32>
-                  }
-                }
-            "#},
-        );
-        let tolerance = Tolerance::new(1e-6, 0.0, 2).unwrap();
-        assert_eq!(
-            lowered_unary_module(
-                ArrayOperation::Exp(ExpOperation::new().with_accuracy(Accuracy::Tolerance(tolerance))),
-                DataType::F16,
-                vec![2],
-            )
-            .unwrap(),
-            indoc! {r#"
-                module {
-                  func.func @main(%arg0: tensor<2xf16>) -> tensor<2xf16> {
-                    %0 = stablehlo.exponential %arg0 {result_accuracy = #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf16>
-                    return %0 : tensor<2xf16>
-                  }
-                }
-            "#},
-        );
-    }
-
-    #[test]
-    fn test_accuracy_lower_matches_reference_backend() {
-        let client = execution_client();
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let values = [0.5f32, -1.0, 2.0];
-        let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
-        let reference = CoreArray::vector(values.to_vec()).unwrap();
-        let expected_sine = reference.sin().unwrap().elements::<f32>().unwrap();
-        let expected_tanh = reference.tanh().unwrap().elements::<f32>().unwrap();
-
-        // XLA compiles every requested result accuracy. Each one only bounds the error of the implementation XLA
-        // selects, so results are compared with the reference within that bound.
-        let tolerance = Accuracy::Tolerance(Tolerance::new(1e-6, 0.0, 0).unwrap());
-        for accuracy in [Accuracy::Highest, tolerance] {
-            let sine = input.sin_with_accuracy(accuracy).unwrap().copy_to_host().unwrap().elements::<f32>().unwrap();
-            assert_eq!(sine.len(), expected_sine.len());
-            for (sine, expected) in sine.iter().zip(&expected_sine) {
-                assert!((sine - expected).abs() <= 1e-6, "{accuracy:?}: {sine} vs {expected}");
-            }
-            let tanh = input.tanh_with_accuracy(accuracy).unwrap().copy_to_host().unwrap().elements::<f32>().unwrap();
-            assert_eq!(tanh.len(), expected_tanh.len());
-            for (tanh, expected) in tanh.iter().zip(&expected_tanh) {
-                assert!((tanh - expected).abs() <= 1e-6, "{accuracy:?}: {tanh} vs {expected}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_lower_promoted_inputs() -> Result<(), Error> {
-        let client = execution_client();
-        let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 1);
-
-        // A set signed one-bit input is -1 when it widens, where the predicate carrier alone would give +1.
-        let bits = replicated_array(&session, &mesh, DataType::I1, &[2], &[1, 0]);
-        let zero = replicated_array(&session, &mesh, DataType::I8, &[], &[0]);
-        assert_eq!(
-            bits.compare(&zero, ComparisonDirection::LessThan)?.copy_to_host()?.elements::<bool>()?,
-            [true, false],
-        );
-
-        // An integer rounds once to a promoted floating-point type. This one lies just above the midpoint of two
-        // BF16 values, which rounding to F32 first would turn into a tie.
-        let integer = (1u64 << 60) + (1u64 << 52) + 1;
-        let integer = replicated_array(&session, &mesh, DataType::U64, &[1], &values_to_bytes(&[integer]));
-        let rounded = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[0x5d81u16]));
-        assert_eq!(integer.compare(&rounded, ComparisonDirection::Equal)?.copy_to_host()?.elements::<bool>()?, [true],);
-        Ok(())
-    }
-
     /// Operation of [`UnreducedRow`], which [`lower_unreduced_application`] applies to values with and without
     /// reduction state.
     #[derive(Clone, Copy, Debug)]
@@ -3773,7 +2134,1904 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_binary_elementwise_inputs_dynamic_broadcast() -> Result<(), Error> {
+    fn test_operation_values_satisfy_the_core_capability_bundles() {
+        // Each bundle is satisfied exactly when every one of its member capabilities is, so instantiating these
+        // functions is a compile-time assertion that the XLA value families expose the complete value-level surface
+        // of the operation families they pair with.
+        fn requires_array_operations<V: ArrayOperations>() {}
+        fn requires_array_ir_operations<V: ArrayIrOperations>() {}
+        fn requires_dimension_operations<V: DimensionOperations>() {}
+
+        requires_array_operations::<Array>();
+        requires_array_operations::<ArrayTracer>();
+        requires_array_operations::<crate::Value>();
+        requires_array_ir_operations::<crate::Value>();
+        requires_dimension_operations::<crate::Dimension>();
+        requires_array_operations::<Tracer>();
+        requires_array_ir_operations::<Tracer>();
+        requires_array_ir_operations::<CoreTracer<TracingContext<Constant, Operation>>>();
+    }
+
+    #[test]
+    fn test_operation_from_payload() {
+        // Array payloads are reached through the projected array member in both directions, including tags, while
+        // native payloads construct their own variants.
+        let add = ErasedOperation::new(AddOperation::<ArrayType>::new());
+        let add = Operation::<Constant>::from_payload(add).unwrap();
+        assert!(matches!(add, Operation::Array(ArrayOperation::Add(_))));
+        assert!(add.projected_payload::<AddOperation<ArrayType>>().is_some());
+        let reference = ErasedOperation::new(ReferenceNewOperation::<ArrayType, Type>::new());
+        let reference = Operation::<Constant>::from_payload(reference).unwrap();
+        assert!(matches!(reference, Operation::ReferenceNew(_)));
+        assert!(reference.projected_payload::<ReferenceNewOperation<ArrayType, Type>>().is_some());
+        assert!(reference.projected_payload::<AddOperation<ArrayType>>().is_none());
+        let tag = ErasedOperation::new(TagOperation::<ArrayType>::new("residual"));
+        let tag = Operation::<Constant>::from_payload(tag).unwrap();
+        assert_eq!(TagOperation::<Type>::key_of(&tag), Some("residual"));
+    }
+
+    #[test]
+    fn test_operation_partial_evaluation_dimension_assertion_proofs() {
+        // A predicate that a shared dimension identity proves folds to a constant, so asserting it stages nothing,
+        // while a predicate that the identity disproves still stages its ordered assertion. Partial evaluation folds a
+        // staged proved assertion away together with its effect.
+        let dimension_type = DimensionType::new("extent", DimensionBounds::unbounded());
+        let context = TracingContext::<Constant, Operation>::new();
+        let dimension = context.input(dimension_type.clone().into());
+        let dimension = ValueProjection::<DimensionType>::into_projected(dimension).unwrap();
+        let predicate = dimension.equal(&dimension).unwrap();
+        assert!(matches!(context.resolve(&predicate), ValueResolution::Constant(Constant::Boolean(true))));
+        predicate.assert("identity must agree", &[]).unwrap();
+        let predicate = dimension.not_equal(&dimension).unwrap();
+        predicate.assert("identity must differ", &[]).unwrap();
+        assert!(matches!(
+            context.builder().borrow().instructions(),
+            [instruction] if matches!(
+                instruction.operation(),
+                Operation::Assert(operation) if operation.message() == "identity must differ",
+            ),
+        ));
+
+        let context = TracingContext::<Constant, Operation>::new();
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let dimension = builder.add_input(dimension_type.clone().into());
+        let predicate = builder
+            .add_instruction(
+                CompareOperation::<Type>::new(ComparisonDirection::Equal),
+                vec![],
+                vec![dimension, dimension],
+                None,
+            )
+            .unwrap()[0];
+        builder
+            .add_instruction(AssertOperation::<Type>::new("identity must agree"), vec![], vec![predicate], None)
+            .unwrap();
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap();
+        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+        let evaluation = program
+            .partially_evaluate_in_context(&context, &[PartialValue::Unknown(dimension_type.into())])
+            .unwrap();
+        assert_eq!(evaluation.program().effects().classes(), EffectClasses::NONE);
+        assert!(evaluation.program().instructions().is_empty());
+        assert!(context.builder().borrow().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_operation_batch_dimension_member() {
+        // The first-class dimension member family has no batching rules of its own, so the derived dispatcher binds a
+        // checked dimension division once in the parent trace under the replicated dimension policy. The staged
+        // division keeps its replicated inputs and its ordered assertion that the divisor is nonzero.
+        let dividend_type = DimensionType::new("dividend", DimensionBounds::new(0, Some(9)).unwrap());
+        let divisor_type = DimensionType::new("divisor", DimensionBounds::new(0, Some(5)).unwrap());
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<CoreTracer<TracingContext<Constant, Operation>>>| {
+                let parent = inputs[0].context();
+                let extent = parent.constant(Constant::Dimension(DimensionValue::constant(3).unwrap()));
+                let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent);
+                let operation = Operation::from(DimensionOperation::Div(DimensionDivOperation::new(
+                    &dividend_type,
+                    &divisor_type,
+                )?));
+                let outputs = operation.batch(
+                    &context,
+                    &EmptyRegionDriver,
+                    &[ArrayIrBatch::replicated(inputs[0].clone()), ArrayIrBatch::replicated(inputs[1].clone())],
+                )?;
+                assert!(outputs.iter().all(|output| output.batch_axis().is_replicated()));
+                Ok::<_, ProgramError>(outputs.into_iter().map(ArrayIrBatch::into_value).collect::<Vec<_>>())
+            },
+            vec![Type::Dimension(dividend_type.clone()), Type::Dimension(divisor_type.clone())],
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:dimension<dividend ∈ [0, 9)>, %1:dimension<divisor ∈ [0, 5)> .
+                let %2:dimension<3> = const 3
+                    %3:dimension<dividend / divisor ∈ [0, 9)> = dimension_div [requires_runtime_assertion=true] %0 %1
+                in (%3)"},
+        );
+        assert_eq!(program.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+    }
+
+    #[test]
+    fn test_operation_discharge_references() {
+        // The backend operation family participates in reference discharge through its generated `discharge`
+        // dispatcher, so a flat backend program rewrites into explicit immutable state with its external root
+        // entering at its own boundary position and publishing its final state as one hidden output.
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let external = builder.add_input(Type::Reference(ReferenceType::new(scalar_type.clone())));
+        let initial = builder.add_input(Type::Array(scalar_type.clone()));
+        let update = builder.add_input(Type::Array(scalar_type));
+        let root = builder
+            .add_instruction(Operation::ReferenceNew(ReferenceNewOperation::new()), Vec::new(), vec![initial], None)
+            .unwrap()[0];
+        builder
+            .add_instruction(
+                Operation::ReferenceAddUpdate(ReferenceAddUpdateOperation::new()),
+                Vec::new(),
+                vec![root, update],
+                None,
+            )
+            .unwrap();
+        let local = builder
+            .add_instruction(Operation::ReferenceFreeze(ReferenceFreezeOperation::new()), Vec::new(), vec![root], None)
+            .unwrap()[0];
+        let previous = builder
+            .add_instruction(
+                Operation::ReferenceSwap(ReferenceSwapOperation::new()),
+                Vec::new(),
+                vec![external, local],
+                None,
+            )
+            .unwrap()[0];
+        let source: FlatProgram<Session> =
+            builder.build(vec![previous], vec![Placeholder; 3], vec![Placeholder]).unwrap();
+
+        let discharged = source.discharge_references(0).unwrap();
+
+        // The one external root is written, so it enters as state at its own boundary position and publishes its
+        // final state as the single hidden output after the public prefix, while the local root's allocation,
+        // accumulation, and consumption become ordinary array SSA.
+        assert_eq!(discharged.output_count(), 1);
+        assert_eq!(
+            discharged.external_reference_bindings(),
+            &[ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, Some(1))],
+        );
+        assert_eq!(
+            discharged.program().to_string(),
+            indoc! {"
+                lambda %0:f32[], %1:f32[], %2:f32[] .
+                let %3:f32[] = add %1 %2
+                in (%0, %3)"},
+        );
+    }
+
+    #[test]
+    fn test_operation_discharge_references_scan_reference_captures() {
+        let reference_type = ReferenceType::new(vector_type());
+        let mut body_builder = CoreProgramBuilder::<Constant, Operation>::new();
+        body_builder.add_input(ArrayType::scalar(DataType::I64).into());
+        let body_carry = body_builder.add_input(vector_type().into());
+        let reference =
+            body_builder.add_constant(Constant::Captured(CaptureReference::new(0, reference_type.clone().into())));
+        let value = body_builder
+            .add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None)
+            .unwrap()[0];
+        let body = body_builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![body_carry, value], vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let body = builder.import_region(body.entry_region_ref());
+        builder.add_input(reference_type.into());
+        let carry = builder.add_input(vector_type().into());
+        let operation = ScanOperation::new(1, 3).with_reverse(true).with_unroll(3).unwrap();
+        let outputs =
+            builder.add_instruction(Operation::Scan(operation), vec![body], vec![carry], None).unwrap().to_vec();
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+
+        let targets = program.reference_discharge_targets(1).unwrap();
+        assert_eq!(targets, vec![ReferenceDischargeTarget::External(ReferenceSource::Capture { index: 0 })]);
+
+        // The partial discharge entry point that handles captures resolves the body's capture constant even when its
+        // allocation is preserved. The scan retains its reference access and gains a carry of reference type that binds
+        // the rebuilt body's capture without turning it into state.
+        let preserved = program.clone().partially_discharge_references_in_capture_lifted_program(1, &[]).unwrap();
+        assert!(preserved.external_reference_bindings().is_empty());
+        assert!(preserved.program().entry_region_ref().contains_references_in_closure());
+        let Operation::Scan(scan) = preserved.program().entry_region_ref().instructions()[0].operation() else {
+            panic!("expected a partially discharged scan operation");
+        };
+        assert_eq!(scan.carry_count(), 2);
+
+        // Selecting the captured allocation through the partial entry point agrees exactly with full discharge that
+        // handles captures. Threading its state widens the carry list while preserving the scan's direction and unroll
+        // factor.
+        let selected = ReferenceDischargeResult::try_from(
+            program
+                .clone()
+                .partially_discharge_references_in_capture_lifted_program(1, targets.as_slice())
+                .unwrap(),
+        )
+        .unwrap();
+        let discharged = program.discharge_references_in_capture_lifted_program(1).unwrap();
+        assert_eq!(selected.program().to_string(), discharged.program().to_string());
+        assert_eq!(selected.external_reference_bindings(), discharged.external_reference_bindings());
+        assert_eq!(discharged.output_count(), 2);
+        assert_eq!(discharged.external_reference_bindings().len(), 1);
+        assert_eq!(discharged.external_reference_bindings()[0].source(), ReferenceSource::Capture { index: 0 });
+        assert!(!discharged.external_reference_bindings()[0].is_mutated());
+        let Operation::Scan(scan) = discharged.program().entry_region_ref().instructions()[0].operation() else {
+            panic!("expected a discharged scan operation");
+        };
+        assert_eq!(scan.carry_count(), 2);
+        assert_eq!(scan.unroll(), 3);
+        assert!(scan.reverse());
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use() {
+        // An operation whose lowering keeps padding unobservable passes, and one that does not is rejected with an
+        // error that names it and the reason. Every reference operation shares one collapsed match arm, so one
+        // representative pins that arm.
+        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_use(), Ok(()));
+        assert_eq!(
+            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                     lowering because references must be discharged before bounded-dynamic XLA validation",
+                ),
+            })),
+        );
+
+        for kind in [
+            ReductionKind::Sum,
+            ReductionKind::Product,
+            ReductionKind::LogSumExp,
+            ReductionKind::Max,
+            ReductionKind::Min,
+            ReductionKind::Any,
+            ReductionKind::All,
+        ] {
+            let reduction = Operation::from(ReduceOperation::new(vec![0], kind));
+            assert_eq!(reduction.validate_data_derived_dimension_use(), Ok(()), "{kind:?}");
+        }
+        assert_eq!(
+            Operation::from(ReduceOperation::new(vec![0], ReductionKind::Mean)).validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{REDUCE_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
+                     because mean over a dynamically sized reduction axis is not supported by the XLA lowering",
+                ),
+            })),
+        );
+        for operation in [
+            Operation::from(ArgMaxOperation::new(0, DataType::I32)),
+            Operation::from(ArgMinOperation::new(0, DataType::I32)),
+        ] {
+            assert_eq!(operation.validate_data_derived_dimension_use(), Ok(()));
+        }
+        let scatter_dimensions = ScatterDimensionNumbers::new(Vec::new(), vec![0], vec![0]);
+        for (kind, combiner) in [
+            (ScatterReductionKind::Overwrite, "overwrite"),
+            (ScatterReductionKind::Add, "add"),
+            (ScatterReductionKind::Mul, "multiply"),
+            (ScatterReductionKind::Min, "minimum"),
+            (ScatterReductionKind::Max, "maximum"),
+        ] {
+            let scatter = Operation::from(ScatterOperation::new(scatter_dimensions.clone(), kind));
+            assert_eq!(
+                scatter.validate_data_derived_dimension_use(),
+                Err(Error::from(ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "operation `{SCATTER_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                         lowering because {combiner}-scatter padding semantics have not been verified for data-derived \
+                         dimensions",
+                    ),
+                })),
+            );
+        }
+
+        // Unique in-bounds point updates that add are the runtime-sized slice pullback, which XLA masks. Dropping any
+        // one of these guards falls back to the add rejection.
+        let add_rejection = Err(Error::from(ProgramError::UnsupportedOperation {
+            message: format!(
+                "operation `{SCATTER_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
+                 because add-scatter padding semantics have not been verified for data-derived dimensions",
+            ),
+        }));
+        let point_updates = ScatterOperation::new(scatter_dimensions.clone(), ScatterReductionKind::Add)
+            .with_mode(ScatterMode::PromiseInBounds)
+            .with_unique_indices(true);
+        assert_eq!(Operation::from(point_updates.clone()).validate_data_derived_dimension_use(), Ok(()));
+        assert_eq!(
+            Operation::from(point_updates.clone().with_unique_indices(false)).validate_data_derived_dimension_use(),
+            add_rejection,
+        );
+        let window_updates = ScatterOperation::new(
+            ScatterDimensionNumbers::new(vec![0], Vec::new(), vec![0]),
+            ScatterReductionKind::Add,
+        )
+        .with_mode(ScatterMode::PromiseInBounds)
+        .with_unique_indices(true);
+        assert_eq!(Operation::from(window_updates).validate_data_derived_dimension_use(), add_rejection);
+
+        assert_eq!(
+            Operation::from(SortOperation::new(0, SortDirection::Ascending)).validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(DotOperation::new(DotDimensionNumbers::inner_product()))
+                .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::from(RaggedDotOperation::new(RaggedDotDimensionNumbers::matmul()))
+                .validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{RAGGED_DOT_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                     lowering because group-size metadata may describe positions in bounded physical padding",
+                ),
+            })),
+        );
+        assert_eq!(
+            Operation::from(ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+                DataType::F32,
+                true,
+                true,
+            ))
+            .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+        assert_eq!(
+            Operation::Array(ArrayOperation::RngBitGenerator(RngBitGeneratorOperation::new(
+                RandomAlgorithm::ThreeFry,
+                ArrayType::new_static(DataType::U32, [2]),
+            )))
+            .validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{RNG_BIT_GENERATOR_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                     lowering because random generation advances state according to physical rather than logical \
+                     element count",
+                ),
+            })),
+        );
+        assert_eq!(
+            Operation::from(DropoutOperation::new(0.5, Vec::<usize>::new())).validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{DROPOUT_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
+                     because dropout masks are drawn according to physical rather than logical extents",
+                ),
+            })),
+        );
+        assert_eq!(
+            Operation::from(PrintOperation::<ArrayType>::new("value")).validate_data_derived_dimension_use(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{PRINT_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
+                     because print exposes the physical representation of its input",
+                ),
+            })),
+        );
+        let cast_type = ArrayType::new_static(DataType::F32, [2]);
+        assert_eq!(
+            Operation::from(CastOperation::<ArrayType>::unchecked(cast_type.clone(), vec![cast_type]).unwrap())
+                .validate_data_derived_dimension_use(),
+            Ok(()),
+        );
+
+        // The prefix scans own their own arm rather than sharing the collapsed shape-preserving one, because their
+        // admission rests on type inference keeping the scanned axis static.
+        for kind in [
+            CumulativeKind::Sum,
+            CumulativeKind::Product,
+            CumulativeKind::Max,
+            CumulativeKind::Min,
+            CumulativeKind::LogSumExp,
+        ] {
+            assert_eq!(
+                Operation::from(CumulativeOperation::new(0, kind)).validate_data_derived_dimension_use(),
+                Ok(()),
+                "{kind:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use_admitted_operations_hide_padding() {
+        // Every output of the fixture is produced by operations that the validation passes. The compiled program
+        // pads each bounded dynamic value to its bound, so an output that equals the eager one byte for byte shows
+        // that the padding is unobservable.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_padding_fixture(size_type.clone(), extent);
+
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
+
+        let small = execute(2);
+        assert_eq!(small[0].shape(), StaticShape::new(vec![2]));
+        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![-1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[1]), vec![1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[2]), vec![1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[3]), vec![1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[4]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[5]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[6]), vec![-1.0]);
+        assert_eq!(read_booleans(client, &small[7]), vec![true]);
+        assert_eq!(read_booleans(client, &small[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &small[9]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[12]), vec![2.0]);
+        assert_eq!(read_first_shard::<i32>(client, &small[13]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[14]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[15]), vec![3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &small[16]), vec![1, 1, 1, 1]);
+
+        // Row `i` of the `i + j` matrix reduces to `i + ln(1 + e + e² + e³)`, so exactly the live rows appear and a
+        // physical suffix row would show up as an extra element. The tolerance is here because the expansion runs
+        // `exp` and `log`, not because the masking is approximate, and the byte comparison against the reference
+        // kernel inside `execute` is exact.
+        assert_eq!(small[10].shape(), StaticShape::new(vec![2]));
+        let log_sum_exp = read_first_shard::<f32>(client, &small[10]);
+        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+
+        // The prefix scan runs along the static axis, so row `i` accumulates `[i, 2i + 1, 3i + 3, 4i + 6]` while the
+        // data-derived extent rides through on the rows it never mixes.
+        assert_eq!(small[11].shape(), StaticShape::new(vec![2, 4]));
+        assert_eq!(read_first_shard::<f32>(client, &small[11]), vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0]);
+
+        // With a single live position, every physical suffix position of the data-derived axis is padding, which index
+        // reductions must still never select.
+        let single = execute(1);
+        assert_eq!(read_first_shard::<i32>(client, &single[13]), vec![0]);
+        assert_eq!(read_first_shard::<i32>(client, &single[14]), vec![0]);
+        assert_eq!(read_first_shard::<i32>(client, &single[15]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &single[16]), vec![0, 0, 0, 0]);
+
+        let at_bound = execute(4);
+        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[2]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[3]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[4]), vec![6.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[5]), vec![3.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[6]), vec![-3.0]);
+        assert_eq!(read_booleans(client, &at_bound[7]), vec![true]);
+        assert_eq!(read_booleans(client, &at_bound[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[9]), vec![14.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[12]), vec![24.0]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[13]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[14]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[15]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[16]), vec![3, 3, 3, 3]);
+
+        // At the bound the reduction and the scan grow by exactly the two extra live rows, which is what rules out a
+        // padded row silently participating at the smaller size.
+        assert_eq!(at_bound[10].shape(), StaticShape::new(vec![4]));
+        let log_sum_exp = read_first_shard::<f32>(client, &at_bound[10]);
+        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[2] - 5.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[3] - 6.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert_eq!(at_bound[11].shape(), StaticShape::new(vec![4, 4]));
+        assert_eq!(
+            read_first_shard::<f32>(client, &at_bound[11]),
+            vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0, 2.0, 5.0, 9.0, 14.0, 3.0, 7.0, 12.0, 18.0],
+        );
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use_admitted_scaled_dot_and_attention_hide_padding() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_scaled_dot_attention_fixture(
+            size_type.clone(),
+            extent,
+            DataType::F32,
+            DataType::F32,
+            AttentionImplementation::Automatic,
+        );
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        assert_eq!(lowered.stable_hlo().matches("stablehlo.composite \"xla.scaled_dot\"").count(), 999);
+        assert_eq!(lowered.stable_hlo().matches("__cudnn$fmha").count(), 0);
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
+
+        let small = execute(2);
+        assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
+        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![16.0; 2]);
+        assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
+        assert_eq!(read_bf16s(client, &small[1]), vec![0.0; 32]);
+        assert_eq!(read_bf16s(client, &small[2]), vec![0.0; 32]);
+        assert_eq!(read_bf16s(client, &small[3]), vec![0.0; 32]);
+        assert_eq!(
+            read_bf16s(client, &small[4]),
+            [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+
+        let at_bound = execute(4);
+        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![16.0; 4]);
+        assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
+        assert_eq!(
+            read_bf16s(client, &at_bound[1]),
+            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+        assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
+        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes
+        // `dS[j] = (1 / 3) * 8 * (j - 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)`
+        // and `dV[j] = 3 * (1 / 3) = 1`. The rounded BF16 residual must not rescale these probabilities.
+        assert_eq!(
+            read_bf16s(client, &at_bound[3]),
+            [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            read_bf16s(client, &at_bound[4]),
+            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use_rejects_eager_fused_attention() {
+        // Eager execution replays the attention calls of the bounded dynamic program at the exact types of their
+        // inputs, so a program that explicitly requests the fused kernels reports that it cannot use them instead of
+        // silently computing the portable result.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let fused = data_derived_scaled_dot_attention_fixture(
+            size_type.clone(),
+            extent,
+            DataType::F32,
+            DataType::F32,
+            AttentionImplementation::Fused,
+        );
+        let input = Array::from_host_buffer(&session, size_type, mesh, None, 2i64.to_ne_bytes().as_slice()).unwrap();
+        let error = fused.interpret_in_context(&session, vec![crate::Value::Array(input)]).unwrap_err();
+        assert!(matches!(
+            error,
+            ProgramError::UnsupportedOperation { message }
+                if message == "cannot lower `ryft.dot_product_attention`: the fused attention implementation is \
+                    unavailable because the target platform is not CUDA",
+        ));
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use_admitted_operations_hide_padding_on_cuda() {
+        let client = Platform::Cuda
+            .client(Some(ClientOptions::GPU(GpuClientOptions {
+                platform: Some(GpuPlatform::CUDA),
+                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })))
+            .unwrap();
+        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_padding_fixture(size_type.clone(), extent);
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| {
+            let input =
+                Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size.to_ne_bytes().as_slice())
+                    .unwrap();
+            session.execute_program(&compiled, vec![input]).unwrap()
+        };
+
+        let small = execute(2);
+        assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![-1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[1]), vec![1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(&client, &small[2]), vec![1, 0]);
+        assert_eq!(read_first_shard::<u64>(&client, &small[3]), vec![1, 0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[4]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[5]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[6]), vec![-1.0]);
+        assert_eq!(read_booleans(&client, &small[7]), vec![true]);
+        assert_eq!(read_booleans(&client, &small[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[9]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[12]), vec![2.0]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[13]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[14]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[15]), vec![3, 3]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[16]), vec![1, 1, 1, 1]);
+
+        let at_bound = execute(4);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(&client, &at_bound[2]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<u64>(&client, &at_bound[3]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[4]), vec![6.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[5]), vec![3.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[6]), vec![-3.0]);
+        assert_eq!(read_booleans(&client, &at_bound[7]), vec![true]);
+        assert_eq!(read_booleans(&client, &at_bound[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[9]), vec![14.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[12]), vec![24.0]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[13]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[14]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[15]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[16]), vec![3, 3, 3, 3]);
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_operation_validate_data_derived_dimension_use_admitted_fused_attention_hide_padding_on_cuda() {
+        let client = Platform::Cuda
+            .client(Some(ClientOptions::GPU(GpuClientOptions {
+                platform: Some(GpuPlatform::CUDA),
+                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })))
+            .unwrap();
+        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        for (scaled_element_type, scaled_scale_type) in [
+            (DataType::F4E2M1FN, DataType::F8E4M3FN),
+            (DataType::F8E4M3FN, DataType::F8E8M0FNU),
+            (DataType::F8E5M2, DataType::F8E8M0FNU),
+        ] {
+            let scaled_dot_value = match scaled_element_type {
+                DataType::F8E4M3FN | DataType::F8E5M2 => 32.0,
+                _ => 16.0,
+            };
+            let size_type = replicated_scalar_type(&mesh, DataType::I64);
+            let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+            let program = data_derived_scaled_dot_attention_fixture(
+                size_type.clone(),
+                extent,
+                scaled_element_type,
+                scaled_scale_type,
+                AttentionImplementation::Fused,
+            );
+            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+            // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
+            // not `f8e5m2` on both sides, which keeps the composite.
+            let uses_custom_call = scaled_element_type != DataType::F8E5M2;
+            assert_eq!(lowered.stable_hlo().contains("stablehlo.custom_call @__op$block_scaled_dot"), uses_custom_call);
+            assert_eq!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""), !uses_custom_call);
+            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmax"));
+            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmaxBackward"));
+            let compiled = session.compile_program(&lowered).unwrap();
+            let execute = |size: i64| {
+                let input = Array::from_host_buffer(
+                    &session,
+                    size_type.clone(),
+                    mesh.clone(),
+                    None,
+                    size.to_ne_bytes().as_slice(),
+                )
+                .unwrap();
+                session.execute_program(&compiled, vec![input]).unwrap()
+            };
+
+            let small = execute(2);
+            assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
+            assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![scaled_dot_value; 2]);
+            assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
+            assert_eq!(read_bf16s(&client, &small[1]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(&client, &small[2]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(&client, &small[3]), vec![0.0; 32]);
+            assert_eq!(
+                read_bf16s(&client, &small[4]),
+                [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+            );
+
+            let at_bound = execute(4);
+            assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
+            assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![scaled_dot_value; 4]);
+            assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
+            assert_eq!(
+                read_bf16s(&client, &at_bound[1]),
+                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+            );
+            assert_eq!(read_bf16s(&client, &at_bound[2]), vec![0.0; 128]);
+            let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
+            let expected_query_gradient =
+                [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
+            // cuDNN's fused BF16 backward-attention kernel is not bit-identical to the unfused reference
+            // composition, so compare its gradients with an explicit reduced-precision tolerance.
+            actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
+                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
+            });
+            let actual_value_gradient = read_bf16s(&client, &at_bound[4]);
+            let expected_value_gradient =
+                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
+            actual_value_gradient.iter().zip(&expected_value_gradient).for_each(|(actual, expected)| {
+                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
+            });
+
+            let zero = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
+                .unwrap();
+            let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
+            assert!(
+                error.to_string().contains(
+                    "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
+                ),
+                "{error}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_operation_base_input_count() {
+        // Reference operations count the inputs that precede their dynamic transform indices, `reference_freeze` reads
+        // only its reference, and every other operation has no reference inputs.
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        let read = Operation::<Constant>::ReferenceRead(ReferenceReadOperation::new().with_transforms(vec![transform]));
+        assert_eq!(read.base_input_count(), 999);
+        assert_eq!(Operation::<Constant>::ReferenceFreeze(ReferenceFreezeOperation::new()).base_input_count(), 1);
+        assert_eq!(Operation::<Constant>::from(AddOperation::<ArrayType>::new()).base_input_count(), 0);
+    }
+
+    #[test]
+    fn test_operation_reference_access_descriptor() {
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        let operation = Operation::<Constant>::ReferenceRead(
+            ReferenceReadOperation::new().with_transforms(vec![transform.clone()]),
+        );
+        let descriptor = operation.reference_access_descriptor(0).unwrap();
+        assert_eq!(descriptor.transforms(), &[transform]);
+        assert_eq!(descriptor.bindings(), 1..2);
+        assert_eq!(operation.reference_access_descriptor(1), None);
+        let root = ReferenceType::new(ArrayType::new_static(DataType::F32, [3, 2])).into();
+        let index = ArrayType::scalar(DataType::I64).into();
+        assert_eq!(
+            operation.infer_output_types(&[root, index], &[]),
+            Ok(vec![ArrayType::new_static(DataType::F32, [2]).into()]),
+        );
+
+        // The handwritten `reference_freeze` arm accesses its reference without transforms, and operations that read
+        // no reference have no descriptor.
+        let freeze = Operation::<Constant>::ReferenceFreeze(ReferenceFreezeOperation::new());
+        let descriptor = freeze.reference_access_descriptor(0).unwrap();
+        assert_eq!(descriptor.transforms(), &[]);
+        assert_eq!(descriptor.bindings(), 1..1);
+        assert_eq!(freeze.reference_access_descriptor(1), None);
+        assert_eq!(Operation::<Constant>::from(AddOperation::<ArrayType>::new()).reference_access_descriptor(0), None);
+    }
+
+    #[test]
+    fn test_operation_with_reference_access_transforms() {
+        // Reference operations replace the transforms of their payload. An operation without transforms accepts only
+        // an empty replacement at an input that it accesses as a reference, and rejects every other replacement.
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        let read = Operation::<Constant>::ReferenceRead(ReferenceReadOperation::new())
+            .with_reference_access_transforms(0, vec![transform.clone()])
+            .unwrap();
+        assert_eq!(read.reference_access_descriptor(0).unwrap().transforms(), std::slice::from_ref(&transform));
+        let freeze = Operation::<Constant>::ReferenceFreeze(ReferenceFreezeOperation::new());
+        assert!(matches!(freeze.with_reference_access_transforms(0, Vec::new()), Ok(Operation::ReferenceFreeze(_))));
+        assert!(matches!(
+            freeze.with_reference_access_transforms(0, vec![transform]),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "`reference_freeze` cannot replace the reference transforms at input 0",
+        ));
+        assert!(matches!(
+            Operation::<Constant>::from(AddOperation::<ArrayType>::new()).with_reference_access_transforms(0, Vec::new()),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "`add` cannot replace the reference transforms at input 0",
+        ));
+    }
+
+    #[test]
+    fn test_operation_swap_output_index() {
+        // A swap returns the previous referent value as its only output, and other operations swap nothing.
+        assert_eq!(Operation::<Constant>::ReferenceSwap(ReferenceSwapOperation::new()).swap_output_index(), Some(0));
+        assert_eq!(Operation::<Constant>::ReferenceRead(ReferenceReadOperation::new()).swap_output_index(), None);
+    }
+
+    #[test]
+    fn test_operation_lower() -> Result<(), Error> {
+        // The projected array and dimension members lower with the types of their own universes, and dimensions keep
+        // their scalar `i64` representation.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let array_type = ArrayType::scalar(DataType::I64);
+        let rows_type = DimensionType::new("rows", DimensionBounds::new(0, Some(9))?);
+        let columns_type = DimensionType::new("columns", DimensionBounds::new(0, Some(5))?);
+        let block = context.block(&[(array_type.lower(&context, location)?, location); 3]);
+        let array = block.argument(0)?.as_ref();
+        let rows = block.argument(1)?.as_ref();
+        let columns = block.argument(2)?.as_ref();
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let negation = Operation::Array(ArrayOperation::Neg(NegOperation::new()));
+        let array_types = [Type::Array(array_type)];
+        let negated = negation.lower(&mut lowering_context, &[array], &array_types, &array_types)?;
+        assert_eq!(negated.len(), 1);
+        let addition =
+            Operation::Dimension(DimensionOperation::Add(DimensionAddOperation::new(&rows_type, &columns_type)?));
+        let dimension_types = [Type::Dimension(rows_type), Type::Dimension(columns_type)];
+        let sum_types = addition.infer_output_types(&dimension_types, &[])?;
+        let sum = addition.lower(&mut lowering_context, &[rows, columns], &dimension_types, &sum_types)?;
+        assert_eq!(sum.len(), 1);
+        assert_eq!(
+            block.to_string(),
+            indoc! {"
+            "}
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_operation_lower_rejects_wrong_member_input_and_output_types() {
+        // Both descriptors lower to tensor<i64>. The array payload requires an array at each end of its boundary.
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let array = ArrayType::scalar(DataType::I64);
+        let block = context.block(&[(array.lower(&context, location).unwrap(), location)]);
+        let input_values = [block.argument(0).unwrap().as_ref()];
+        let mut lowering_context: LoweringContext =
+            LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location);
+        let operation = Operation::Array(ArrayOperation::Neg(NegOperation::new()));
+        let array_types = [Type::Array(array)];
+        let dimension_types = [Type::Dimension(DimensionType::from(Dimension::Static(1)))];
+        let expected = Error::from(ProgramError::Type(TypeError::Invalid {
+            message: "expected array type but got dimension type".to_string(),
+        }));
+        for (input_types, output_types) in [(&dimension_types, &array_types), (&array_types, &dimension_types)] {
+            assert_eq!(
+                operation.lower(&mut lowering_context, &input_values, input_types, output_types).unwrap_err(),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn test_operation_lower_rejects_bound_manual_placement_on_array_ir_cast() {
+        // Exercise the native array IR cast variant. The cast shards a local dimension over `x`, whose placement
+        // belongs to the enclosing `shard_map` boundary.
+        let vector_type = test_vector_type(4);
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let explicit_type = vector_type
+            .clone()
+            .with_sharding(Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
+            .unwrap();
+        let cast = |output_type: &ArrayType, input_type: &ArrayType| {
+            Operation::Cast(
+                CastOperation::unchecked(output_type.clone().into(), vec![input_type.clone().into()]).unwrap(),
+            )
+        };
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(vector_type.clone().into());
+        let placed =
+            builder.add_instruction(cast(&explicit_type, &vector_type), Vec::new(), vec![input], None).unwrap()[0];
+        let output =
+            builder.add_instruction(cast(&vector_type, &explicit_type), Vec::new(), vec![placed], None).unwrap()[0];
+        let body = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            lower_replicated_shard_map_body(body, 2),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "`cast` cannot assign bound manual mesh axes to local output dimensions".to_string(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_operation_lower_unreduced_values() {
+        // Every operation that accepts unreduced inputs, with every kind of pending reduction, at the top level of a
+        // compiled function, in the body of a `scan`, and in a called function, executes on each device what the same
+        // operation computes for the contribution of that device. The core type rules reject the other combinations.
+        let rows = [
+            UnreducedRow(UnreducedOperation::Neg, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndScalar),
+            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndF64Vector),
+            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndReplicated),
+            UnreducedRow(UnreducedOperation::Sub, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Mul, UnreducedInputs::VectorAndReduced),
+            UnreducedRow(UnreducedOperation::Mul, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Div, UnreducedInputs::VectorAndReduced),
+            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::VectorAndScalar),
+            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::VectorAndF64Vector),
+            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::VectorAndScalar),
+            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::VectorAndF64Vector),
+            UnreducedRow(UnreducedOperation::Clamp, UnreducedInputs::ThreeVectors),
+            UnreducedRow(UnreducedOperation::Abs, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Exp, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::ConvertToF64, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Sum), UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Mean), UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Max), UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Min), UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Product), UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::ArgMax, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reshape, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Transpose, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Slice, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Reverse, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Concatenate, UnreducedInputs::VectorAndReplicated),
+            UnreducedRow(UnreducedOperation::Select, UnreducedInputs::ConditionAndVectors),
+            UnreducedRow(UnreducedOperation::Pad, UnreducedInputs::VectorAndScalar),
+            UnreducedRow(UnreducedOperation::CumulativeSum, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::CumulativeMax, UnreducedInputs::Vector),
+            UnreducedRow(UnreducedOperation::Compare, UnreducedInputs::Vectors),
+            UnreducedRow(UnreducedOperation::Not, UnreducedInputs::BooleanVector),
+        ];
+        let mut outcomes = Vec::new();
+        for row in rows {
+            for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
+                let outcome = match lower_unreduced_application(&row, &row.1.inputs(kind)) {
+                    Ok(lowering) => {
+                        let (_, outcomes, expected_outcomes) = lowering.into_parts();
+                        if outcomes == expected_outcomes {
+                            "lowered".to_string()
+                        } else {
+                            format!("{outcomes}\n  expected {expected_outcomes}")
+                        }
+                    }
+                    Err(error) => error.lines().next().unwrap_or_default().to_string(),
+                };
+                outcomes.push(format!("{:?} of {:?} with {kind}: {outcome}\n", row.0, row.1));
+            }
+        }
+        assert_eq!(
+            outcomes.concat(),
+            indoc! {"
+                Neg of Vector with sum: lowered
+                Neg of Vector with max: `neg` supports only unreduced inputs of kind `sum` but got kind `max`
+                Neg of Vector with min: `neg` supports only unreduced inputs of kind `sum` but got kind `min`
+                Add of Vectors with sum: lowered
+                Add of Vectors with max: `add` supports only unreduced inputs of kind `sum` but got kind `max`
+                Add of Vectors with min: `add` supports only unreduced inputs of kind `sum` but got kind `min`
+                Add of VectorAndScalar with sum: lowered
+                Add of VectorAndScalar with max: `add` supports only unreduced inputs of kind `sum` but got kind `max`
+                Add of VectorAndScalar with min: `add` supports only unreduced inputs of kind `sum` but got kind `min`
+                Add of VectorAndF64Vector with sum: lowered
+                Add of VectorAndF64Vector with max: `add` supports only unreduced inputs of kind `sum` \
+                    but got kind `max`
+                Add of VectorAndF64Vector with min: `add` supports only unreduced inputs of kind `sum` \
+                    but got kind `min`
+                Add of VectorAndReplicated with sum: `add` inputs must be unreduced over the same axes
+                Add of VectorAndReplicated with max: `add` inputs must be unreduced over the same axes
+                Add of VectorAndReplicated with min: `add` inputs must be unreduced over the same axes
+                Sub of Vectors with sum: lowered
+                Sub of Vectors with max: `sub` supports only unreduced inputs of kind `sum` but got kind `max`
+                Sub of Vectors with min: `sub` supports only unreduced inputs of kind `sum` but got kind `min`
+                Mul of VectorAndReduced with sum: lowered
+                Mul of VectorAndReduced with max: `mul` supports only unreduced inputs of kind `sum` but got kind `max`
+                Mul of VectorAndReduced with min: `mul` supports only unreduced inputs of kind `sum` but got kind `min`
+                Mul of Vectors with sum: `mul` cannot multiply inputs that are unreduced over the same mesh axis
+                Mul of Vectors with max: `mul` supports only unreduced inputs of kind `sum` but got kind `max`
+                Mul of Vectors with min: `mul` supports only unreduced inputs of kind `sum` but got kind `min`
+                Div of VectorAndReduced with sum: lowered
+                Div of VectorAndReduced with max: `div` supports only unreduced inputs of kind `sum` but got kind `max`
+                Div of VectorAndReduced with min: `div` supports only unreduced inputs of kind `sum` but got kind `min`
+                Max of Vectors with sum: `max` supports only unreduced inputs of kind `max` but got kind `sum`
+                Max of Vectors with max: lowered
+                Max of Vectors with min: `max` supports only unreduced inputs of kind `max` but got kind `min`
+                Max of VectorAndScalar with sum: `max` supports only unreduced inputs of kind `max` but got kind `sum`
+                Max of VectorAndScalar with max: lowered
+                Max of VectorAndScalar with min: `max` supports only unreduced inputs of kind `max` but got kind `min`
+                Max of VectorAndF64Vector with sum: `max` supports only unreduced inputs of kind `max` \
+                    but got kind `sum`
+                Max of VectorAndF64Vector with max: lowered
+                Max of VectorAndF64Vector with min: `max` supports only unreduced inputs of kind `max` \
+                    but got kind `min`
+                Min of Vectors with sum: `min` supports only unreduced inputs of kind `min` but got kind `sum`
+                Min of Vectors with max: `min` supports only unreduced inputs of kind `min` but got kind `max`
+                Min of Vectors with min: lowered
+                Min of VectorAndScalar with sum: `min` supports only unreduced inputs of kind `min` but got kind `sum`
+                Min of VectorAndScalar with max: `min` supports only unreduced inputs of kind `min` but got kind `max`
+                Min of VectorAndScalar with min: lowered
+                Min of VectorAndF64Vector with sum: `min` supports only unreduced inputs of kind `min` \
+                    but got kind `sum`
+                Min of VectorAndF64Vector with max: `min` supports only unreduced inputs of kind `min` \
+                    but got kind `max`
+                Min of VectorAndF64Vector with min: lowered
+                Clamp of ThreeVectors with sum: `clamp` does not support unreduced inputs
+                Clamp of ThreeVectors with max: `clamp` does not support unreduced inputs
+                Clamp of ThreeVectors with min: `clamp` does not support unreduced inputs
+                Abs of Vector with sum: `abs` does not support unreduced inputs
+                Abs of Vector with max: `abs` does not support unreduced inputs
+                Abs of Vector with min: `abs` does not support unreduced inputs
+                Exp of Vector with sum: `exp` does not support unreduced inputs
+                Exp of Vector with max: `exp` does not support unreduced inputs
+                Exp of Vector with min: `exp` does not support unreduced inputs
+                ConvertToF64 of Vector with sum: lowered
+                ConvertToF64 of Vector with max: lowered
+                ConvertToF64 of Vector with min: lowered
+                Reduce(Sum) of Vector with sum: lowered
+                Reduce(Sum) of Vector with max: `reduce` with kind `sum` supports only unreduced inputs of kind `sum` \
+                    but got kind `max`
+                Reduce(Sum) of Vector with min: `reduce` with kind `sum` supports only unreduced inputs of kind `sum` \
+                    but got kind `min`
+                Reduce(Mean) of Vector with sum: lowered
+                Reduce(Mean) of Vector with max: `reduce` with kind `mean` \
+                    supports only unreduced inputs of kind `sum` but got kind `max`
+                Reduce(Mean) of Vector with min: `reduce` with kind `mean` \
+                    supports only unreduced inputs of kind `sum` but got kind `min`
+                Reduce(Max) of Vector with sum: `reduce` with kind `max` supports only unreduced inputs of kind `max` \
+                    but got kind `sum`
+                Reduce(Max) of Vector with max: lowered
+                Reduce(Max) of Vector with min: `reduce` with kind `max` supports only unreduced inputs of kind `max` \
+                    but got kind `min`
+                Reduce(Min) of Vector with sum: `reduce` with kind `min` supports only unreduced inputs of kind `min` \
+                    but got kind `sum`
+                Reduce(Min) of Vector with max: `reduce` with kind `min` supports only unreduced inputs of kind `min` \
+                    but got kind `max`
+                Reduce(Min) of Vector with min: lowered
+                Reduce(Product) of Vector with sum: `reduce` with kind `product` \
+                    cannot reduce inputs with unreduced axes
+                Reduce(Product) of Vector with max: `reduce` with kind `product` \
+                    cannot reduce inputs with unreduced axes
+                Reduce(Product) of Vector with min: `reduce` with kind `product` \
+                    cannot reduce inputs with unreduced axes
+                ArgMax of Vector with sum: `argmax` cannot reduce inputs with unreduced axes
+                ArgMax of Vector with max: `argmax` cannot reduce inputs with unreduced axes
+                ArgMax of Vector with min: `argmax` cannot reduce inputs with unreduced axes
+                Reshape of Vector with sum: lowered
+                Reshape of Vector with max: lowered
+                Reshape of Vector with min: lowered
+                Transpose of Vector with sum: lowered
+                Transpose of Vector with max: lowered
+                Transpose of Vector with min: lowered
+                Slice of Vector with sum: lowered
+                Slice of Vector with max: lowered
+                Slice of Vector with min: lowered
+                Reverse of Vector with sum: lowered
+                Reverse of Vector with max: lowered
+                Reverse of Vector with min: lowered
+                Concatenate of VectorAndReplicated with sum: lowered
+                Concatenate of VectorAndReplicated with max: lowered
+                Concatenate of VectorAndReplicated with min: lowered
+                Select of ConditionAndVectors with sum: lowered
+                Select of ConditionAndVectors with max: lowered
+                Select of ConditionAndVectors with min: lowered
+                Pad of VectorAndScalar with sum: lowered
+                Pad of VectorAndScalar with max: `pad` supports only unreduced inputs of kind `sum` but got kind `max`
+                Pad of VectorAndScalar with min: `pad` supports only unreduced inputs of kind `sum` but got kind `min`
+                CumulativeSum of Vector with sum: lowered
+                CumulativeSum of Vector with max: `cumulative` supports only unreduced inputs of kind `sum` \
+                    but got kind `max`
+                CumulativeSum of Vector with min: `cumulative` supports only unreduced inputs of kind `sum` \
+                    but got kind `min`
+                CumulativeMax of Vector with sum: `cumulative` with kind `max` cannot scan inputs with unreduced axes
+                CumulativeMax of Vector with max: `cumulative` with kind `max` cannot scan inputs with unreduced axes
+                CumulativeMax of Vector with min: `cumulative` with kind `max` cannot scan inputs with unreduced axes
+                Compare of Vectors with sum: `compare` does not support unreduced inputs
+                Compare of Vectors with max: `compare` does not support unreduced inputs
+                Compare of Vectors with min: `compare` does not support unreduced inputs
+                Not of BooleanVector with sum: lowered
+                Not of BooleanVector with max: lowered
+                Not of BooleanVector with min: lowered
+            "},
+        );
+    }
+
+    #[test]
+    fn test_operation_provide_transfer_to_memory() {
+        // The XLA family provides memory transfers through its projected array member.
+        let destination = Memory::Host { pinned: true };
+        let input_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
+        let operation =
+            Operation::<Constant>::provide(TransferToMemoryOperation::new(destination), &[&input_type]).unwrap();
+        assert!(matches!(
+            &operation,
+            Operation::Array(ArrayOperation::TransferToMemory(operation)) if operation.destination() == destination,
+        ));
+        assert_eq!(operation.to_string(), "transfer_to_memory [destination=Host[Pinned]]");
+        assert_eq!(
+            Operation::<Constant>::provide(TransferToMemoryOperation::new(destination), &[]).unwrap_err(),
+            ProgramError::InvalidInputCount { expected: 1, actual: 0 },
+        );
+    }
+
+    #[test]
+    fn test_operation_provide_zero() {
+        // An array zero is the array member operation, while a first-class dimension has no zero value.
+        let array_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
+        let operation = Operation::<Constant>::provide(ZeroOperation::new(array_type), &[]).unwrap();
+        assert!(matches!(&operation, Operation::Array(ArrayOperation::Zero(_))));
+        assert_eq!(operation.to_string(), "");
+        let dimension_type = Type::Dimension(DimensionType::from(Dimension::Static(2)));
+        assert!(matches!(
+            Operation::<Constant>::provide(ZeroOperation::new(dimension_type), &[]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "cannot materialize a zero for a first-class dimension type",
+        ));
+    }
+
+    #[test]
+    fn test_operation_provide_one() {
+        let array_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
+        let operation = Operation::<Constant>::provide(OneOperation::new(array_type), &[]).unwrap();
+        assert!(matches!(&operation, Operation::Array(ArrayOperation::One(_))));
+        assert_eq!(operation.to_string(), "");
+    }
+
+    #[test]
+    fn test_operation_provide_add() {
+        // Cotangent addition requests the dense array member, which adds arrays only.
+        let array_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
+        let operation = Operation::<Constant>::provide(AddOperation::new(), &[&array_type, &array_type]).unwrap();
+        assert!(matches!(&operation, Operation::Array(ArrayOperation::Add(_))));
+        let dimension_type = Type::Dimension(DimensionType::from(Dimension::Static(2)));
+        assert!(matches!(
+            Operation::<Constant>::provide(AddOperation::new(), &[&dimension_type, &array_type]),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "`add` input 0 must be an array but got type `dimension<2>`",
+        ));
+    }
+
+    #[test]
+    fn test_operation_from_array_operation() {
+        // Member operations land in the projected array member, except that a dynamically shaped zero takes its
+        // extents as inputs through the native dynamic zero.
+        let add: Operation<Constant> = ArrayOperation::<ArrayConstant>::Add(AddOperation::new()).into();
+        assert!(matches!(add, Operation::Array(ArrayOperation::Add(_))));
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let zero: Operation<Constant> = ArrayOperation::Zero(ZeroOperation::new(ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(extent)]),
+        )))
+        .into();
+        assert!(matches!(zero, Operation::Zero(_)));
+
+        // Member control flow must also promote to the array IR carriers when it enters through the member family
+        // conversion, because the projected `Array` variant cannot own array IR regions, so landing there would make
+        // the staged regions unprojectable.
+        let condition: Operation<Constant> =
+            ArrayOperation::<ArrayConstant>::Condition(ConditionOperation::new()).into();
+        assert!(matches!(condition, Operation::Condition(_)));
+        let r#while: Operation<Constant> =
+            ArrayOperation::<ArrayConstant>::While(WhileOperation::new().with_iteration_bound(3).unwrap()).into();
+        assert!(matches!(r#while, Operation::While(operation) if operation.iteration_bound() == Some(3)));
+        let scan: Operation<Constant> =
+            ArrayOperation::<ArrayConstant>::Scan(ScanOperation::new(2, 5).with_reverse(true)).into();
+        assert!(matches!(
+            scan,
+            Operation::Scan(operation)
+                if operation.carry_count() == 2
+                    && operation.iteration_count() == &Dimension::Static(5)
+                    && operation.reverse()
+        ));
+    }
+
+    #[test]
+    fn test_operation_from_array_ir_operation() {
+        let array: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::Array(ArrayOperation::Add(AddOperation::new())).into();
+        assert!(matches!(&array, Operation::Array(ArrayOperation::Add(_))));
+
+        let new: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceNew(ReferenceNewOperation::new()).into();
+        assert!(matches!(&new, Operation::ReferenceNew(_)));
+
+        let read: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceRead(ReferenceReadOperation::new()).into();
+        assert!(matches!(&read, Operation::ReferenceRead(_)));
+
+        let write: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceWrite(ReferenceWriteOperation::new()).into();
+        assert!(matches!(&write, Operation::ReferenceWrite(_)));
+
+        let swap: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceSwap(ReferenceSwapOperation::new()).into();
+        assert!(matches!(&swap, Operation::ReferenceSwap(_)));
+
+        let add_update: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceAddUpdate(ReferenceAddUpdateOperation::new()).into();
+        assert!(matches!(&add_update, Operation::ReferenceAddUpdate(_)));
+
+        let atomic_update: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceAtomicAddUpdate(ReferenceAtomicAddUpdateOperation::new())
+                .into();
+        assert!(matches!(&atomic_update, Operation::ReferenceAtomicAddUpdate(_)));
+
+        let freeze: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::ReferenceFreeze(ReferenceFreezeOperation::new()).into();
+        assert!(matches!(&freeze, Operation::ReferenceFreeze(_)));
+    }
+
+    #[test]
+    fn test_operation_from_array_ir_operation_control_flow() {
+        let condition: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::Condition(ConditionOperation::new()).into();
+        assert!(matches!(condition, Operation::Condition(_)));
+        assert_eq!(condition.region_slots(), ConditionOperation::<Type>::new().region_slots());
+
+        let r#while: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::While(WhileOperation::new().with_iteration_bound(3).unwrap()).into();
+        assert!(matches!(r#while, Operation::While(operation) if operation.iteration_bound() == Some(3)));
+
+        let scan: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::Scan(ScanOperation::new(2, 5).with_reverse(true)).into();
+        assert!(matches!(
+            scan,
+            Operation::Scan(operation)
+                if operation.carry_count() == 2
+                    && operation.iteration_count() == &Dimension::Static(5)
+                    && operation.reverse()
+        ));
+    }
+
+    #[test]
+    fn test_operation_from_array_ir_operation_preserves_composite_and_rematerialize_metadata() {
+        // These payloads are promoted by move rather than reconstructed, so their complete stored surface must survive,
+        // including the rule layout and the non-differentiated input split of composite calls, and the policy and
+        // flags of rematerialized calls. The promoted carrier must also keep contributing the payload's own operation
+        // name and region slots, because the attached regions are matched against those slots by name.
+        for (jvp_rule, has_vjp_rule, non_differentiated_count) in [
+            (CompositeJvpRule::Explicit, false, 2),
+            (CompositeJvpRule::Absent, true, 3),
+            (CompositeJvpRule::Derived, true, 1),
+        ] {
+            let composite = CompositeOperation::from_rule_regions(jvp_rule, has_vjp_rule)
+                .with_non_differentiated_count(non_differentiated_count)
+                .unwrap();
+            let promoted: Operation<Constant> = ArrayIrOperation::<ArrayConstant>::Composite(composite.clone()).into();
+            assert!(matches!(
+                &promoted,
+                Operation::Composite(operation)
+                    if operation.rules().is_none()
+                        && operation.jvp_rule() == jvp_rule
+                        && operation.has_vjp_rule() == has_vjp_rule
+                        && operation.non_differentiated_count() == non_differentiated_count,
+            ));
+            assert_eq!(promoted.name(), composite.name());
+            assert_eq!(promoted.region_slots(), composite.region_slots());
+
+            // A call with attached rules that reaches this family from the array member family follows its regions
+            // into the native variant as well.
+            let promoted: Operation<Constant> = ArrayOperation::<ArrayConstant>::Composite(
+                CompositeOperation::from_rule_regions(jvp_rule, has_vjp_rule),
+            )
+            .into();
+            assert!(matches!(
+                &promoted,
+                Operation::Composite(operation)
+                    if operation.rules().is_none()
+                        && operation.jvp_rule() == jvp_rule
+                        && operation.has_vjp_rule() == has_vjp_rule,
+            ));
+        }
+
+        // A carrier with an attached backward rule keeps its tangent interface and follows its region into the native
+        // carrier variant.
+        let tangent_type = Type::Array(ArrayType::scalar(DataType::F32));
+        let carrier = CompositeTransposeOperation::from_backward_region(
+            1,
+            vec![tangent_type.clone()],
+            vec![tangent_type.clone()],
+        );
+        let promoted: Operation<Constant> = ArrayIrOperation::<ArrayConstant>::CompositeTranspose(carrier).into();
+        assert!(matches!(
+            &promoted,
+            Operation::CompositeTranspose(operation)
+                if operation.rules().is_none()
+                    && operation.leading_input_count() == 1
+                    && operation.input_tangent_types() == std::slice::from_ref(&tangent_type)
+                    && operation.output_tangent_types() == std::slice::from_ref(&tangent_type),
+        ));
+
+        let rematerialize = RematerializeOperation::<Type>::new(ResidualPolicyReference::new(DotsSavable))
+            .with_optimization_barrier(RematerializationOptimizationBarrier::None)
+            .with_differentiated(true);
+        let promoted: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::Rematerialize(rematerialize.clone()).into();
+        assert!(matches!(&promoted, Operation::Rematerialize(operation) if operation == &rematerialize));
+        assert_eq!(promoted.name(), rematerialize.name());
+        assert_eq!(promoted.region_slots(), rematerialize.region_slots());
+    }
+
+    #[test]
+    fn test_operation_from_array_ir_operation_retained_composite_rules() {
+        // Converted member calls and carriers keep their member definition, which specializes their rules for this
+        // family on demand.
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let member = CustomRuleRegistration::new(
+            CustomRuleDefinition::<ArrayConstant, ArrayOperation<ArrayConstant>>::new("member"),
+        );
+        let promoted: Operation<Constant> =
+            ArrayOperation::<ArrayConstant>::Composite(CompositeOperation::new(member.reference())).into();
+        assert!(matches!(
+            &promoted,
+            Operation::LiftedComposite(operation)
+                if operation.rules() == Some(&LiftedCustomRules::Member(member.reference())),
+        ));
+        assert_eq!(promoted.to_string(), "composite [name=\"member\"]");
+        let promoted: Operation<Constant> =
+            ArrayOperation::<ArrayConstant>::CompositeTranspose(CompositeTransposeOperation::new(
+                member.reference(),
+                0,
+                vec![scalar_type.clone()],
+                vec![scalar_type.clone()],
+            ))
+            .into();
+        assert!(matches!(&promoted, Operation::LiftedCompositeTranspose(_)));
+
+        // Calls registered in the array IR family itself cannot follow their program, because constants of this family
+        // cannot represent array IR values. Their primal still executes, but their explicit rules are unavailable.
+        let array_ir = CustomRuleRegistration::new(
+            CustomRuleDefinition::<ArrayIrValue<ArrayConstant>, ArrayIrOperation<ArrayConstant>>::new("array_ir")
+                .with_jvp(|primals, tangents| Ok((primals.to_vec(), tangents.to_vec()))),
+        );
+        let promoted: Operation<Constant> =
+            ArrayIrOperation::<ArrayConstant>::Composite(CompositeOperation::new(array_ir.reference())).into();
+        assert!(matches!(
+            &promoted,
+            Operation::LiftedComposite(operation)
+                if matches!(operation.rules(), Some(LiftedCustomRules::Unavailable(_))),
+        ));
+        let mut primal = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = primal.add_input(scalar_type.clone().into());
+        let primal = primal
+            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let primal = builder.import_program(primal);
+        let input = builder.add_input(scalar_type.into());
+        let output = builder.add_instruction(promoted, vec![primal], vec![input], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert!(matches!(
+            program.jvp(),
+            Err(DifferentiationError::Program(ProgramError::UnsupportedOperation { message }))
+                if message == "`composite` `array_ir` was converted from a family whose values its current family \
+                               cannot represent, so its derivative rules are unavailable",
+        ));
+    }
+
+    #[test]
+    fn test_operation_from_constant_operation() {
+        // Dimension constants lift directly into the dimension member.
+        let constant: Operation<Constant> = ConstantOperation::new(DimensionValue::constant(3).unwrap()).into();
+        assert!(matches!(constant, Operation::Dimension(DimensionOperation::Constant(_))));
+        assert_eq!(constant.to_string(), "");
+    }
+
+    #[test]
+    fn test_rematerialize_rejects_captures_registered_in_its_body() {
+        // This guards an unowned capture reference rather than a legitimate closed-over array, which enters the body as
+        // a session constant through `ThroughSession` instead. The rematerialized body is traced through a fresh root
+        // context whose capture table is discarded, so a body that registers a capture is rejected at trace time
+        // rather than leaving a reference that a later scope owning captures would resolve against an unrelated value.
+        // Refer to `TracingContext::trace_with_named_axes` for the full rationale.
+        let scalar_type = Type::from(ArrayType::scalar(DataType::F32));
+        let captured_value = Constant::Captured(CaptureReference::new(0, scalar_type.clone()));
+        let function = rematerialize(move |x: Tracer| -> Result<Tracer, ProgramError> {
+            let context = x.context().clone();
+            let reference = context.capture(captured_value.clone())?;
+            let captured = StagingContext::constant(&context, reference);
+            let mut outputs = context.bind(AddOperation::new(), Vec::new(), &[x, captured])?;
+            Ok(outputs.remove(0))
+        });
+        let root = DomainTracingContext::<Session>::new();
+        let input = root.input(scalar_type);
+        let result = function.call(input);
+        assert!(matches!(result, Err(ProgramError::DiscardedCaptures { count: 1 })));
+    }
+
+    #[test]
+    fn test_operation_materialize_zero_from_residual_sources_widened_source() {
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let primal_type = ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
+        let tangent_type = primal_type.tangent().unwrap();
+        let context = TracingContext::<Constant, Operation>::new();
+        let primal = context.input(Type::Array(primal_type));
+
+        // The shared array IR blanket implementation captures the named extent even when the source's element
+        // representation differs from the dynamic tangent zero's. The XLA family uses the same identity-directed rule
+        // as the core family.
+        let zero = Operation::<Constant>::materialize_zero_from_residual_sources(
+            &context,
+            MaybeZero::Zero(Type::Array(tangent_type.clone())),
+            std::slice::from_ref(&primal),
+        )
+        .unwrap();
+        assert_eq!(zero.r#type().as_ref(), &Type::Array(tangent_type));
+        let program = context
+            .builder()
+            .borrow()
+            .clone()
+            .build::<Vec<Constant>, Vec<Constant>>(vec![zero.atom_id().unwrap()], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+            "}
+        );
+    }
+
+    #[test]
+    fn test_operation_materialize_zero_from_residual_sources_several_sources() {
+        let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(5)).unwrap());
+        let columns = DimensionVariable::new("columns", DimensionBounds::new(1, Some(7)).unwrap());
+        let zero_type = ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Dynamic(columns.clone())]),
+        );
+        let context = TracingContext::<Constant, Operation>::new();
+        let sources = [
+            context.input(Type::Array(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)])))),
+            context.input(Type::Array(ArrayType::new(DataType::F8E8M0FNU, Shape::new(vec![Dimension::Dynamic(rows)])))),
+            context.input(Type::Dimension(DimensionType::from(columns))),
+        ];
+
+        // No single source has the zero's type, so its shape is assembled per declared residual. The statically shaped
+        // candidate names neither identity and is skipped without staging anything, the dynamic array supplies the row
+        // extent through a `dimension_size` read, and the first-class dimension supplies the column extent as itself.
+        // The shared array IR implementation emits XLA operations directly for the selected sources.
+        let zero = Operation::<Constant>::materialize_zero_from_residual_sources(
+            &context,
+            MaybeZero::Zero(Type::Array(zero_type.clone())),
+            &sources,
+        )
+        .unwrap();
+        assert_eq!(zero.r#type().as_ref(), &Type::Array(zero_type));
+        let program = context
+            .builder()
+            .borrow()
+            .clone()
+            .build::<Vec<Constant>, Vec<Constant>>(
+                vec![zero.atom_id().unwrap()],
+                vec![Placeholder; 3],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+            "}
+        );
+    }
+
+    #[test]
+    fn test_operation_splice_program_freshens_internal_identities() {
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(9)).unwrap());
+        let extent_type = DimensionType::from(extent.clone());
+        let output_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
+        let scalar_type = ArrayType::scalar(DataType::F32);
+
+        let branch = || {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let extent = builder.add_input(extent_type.clone().into());
+            let scalar = builder.add_input(scalar_type.clone().into());
+            let output = builder
+                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, extent], None)
+                .unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+
+        let integer_type = ArrayType::scalar(DataType::I32);
+        let predicate_type = ArrayType::scalar(DataType::Boolean);
+        let mut source_builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let true_region = source_builder.import_region(branch().entry_region_ref());
+        let false_region = source_builder.import_region(branch().entry_region_ref());
+        let integer = source_builder.add_input(integer_type.clone().into());
+        let predicate = source_builder.add_input(predicate_type.clone().into());
+        let scalar = source_builder.add_input(scalar_type.clone().into());
+        let gateway = source_builder
+            .add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![integer], None)
+            .unwrap()[0];
+        let output = source_builder
+            .add_instruction(
+                Operation::Condition(ConditionOperation::new()),
+                vec![true_region, false_region],
+                vec![predicate, gateway, scalar],
+                None,
+            )
+            .unwrap()[0];
+        let source = source_builder
+            .build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder, Placeholder, Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(source.output_types(), vec![Type::Array(output_type)]);
+        assert_eq!(source.type_identity_signature().input_identities(), &[]);
+        assert_eq!(
+            source.type_identity_signature().internal_identities(),
+            std::slice::from_ref(extent_type.variable().unwrap())
+        );
+
+        let mut destination = CoreProgramBuilder::<Constant, Operation>::new();
+        let integer = destination.add_input(integer_type.into());
+        let predicate = destination.add_input(predicate_type.into());
+        let scalar = destination.add_input(scalar_type.into());
+        let first = destination.splice_program(&source, &[integer, predicate, scalar]).unwrap()[0];
+        let second = destination.splice_program(&source, &[integer, predicate, scalar]).unwrap()[0];
+
+        let [first_gateway, first_condition, second_gateway, second_condition] = destination.instructions() else {
+            panic!("expected two spliced `dimension_from_scalar` and `condition` instruction pairs");
+        };
+        assert_eq!(first_condition.inputs(), &[predicate, first_gateway.outputs()[0], scalar]);
+        assert_eq!(second_condition.inputs(), &[predicate, second_gateway.outputs()[0], scalar]);
+        assert_eq!(first_condition.outputs(), &[first]);
+        assert_eq!(second_condition.outputs(), &[second]);
+        assert_eq!(first_condition.regions().len(), 2);
+        assert_eq!(second_condition.regions().len(), 2);
+
+        let first_type = destination.atoms()[first_gateway.outputs()[0].index()].r#type().into_owned();
+        let second_type = destination.atoms()[second_gateway.outputs()[0].index()].r#type().into_owned();
+        let first_dimension = <&DimensionType>::try_from(&first_type).unwrap();
+        let second_dimension = <&DimensionType>::try_from(&second_type).unwrap();
+        assert_ne!(first_dimension.variable(), second_dimension.variable());
+        assert_eq!(first_dimension.bounds(), second_dimension.bounds());
+        for (condition, dimension) in [(first_condition, first_dimension), (second_condition, second_dimension)] {
+            for region in condition.regions() {
+                let interface = destination.region_ref(*region).unwrap().interface();
+                assert_eq!(interface.input_types()[0], Type::Dimension(dimension.clone()));
+                let output = <&ArrayType>::try_from(&interface.output_types()[0]).unwrap();
+                assert_eq!(output.shape().dimensions(), &[dimension.dimension().clone()]);
+            }
+        }
+
+        let destination = destination
+            .build::<Vec<Constant>, Vec<Constant>>(
+                vec![first, second],
+                vec![Placeholder, Placeholder, Placeholder],
+                vec![Placeholder, Placeholder],
+            )
+            .unwrap();
+        let signature = destination.type_identity_signature();
+        assert_eq!(signature.input_identities(), &[]);
+        assert_eq!(
+            signature.internal_identities(),
+            &[first_dimension.variable().unwrap().clone(), second_dimension.variable().unwrap().clone()],
+        );
+    }
+
+    #[test]
+    fn test_array_operation_lower_matches_reference_backend() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let left_values = [0.5f32, 1.25, 2.0, 3.75];
+        let right_values = [4.0f32, 0.25, -1.5, 2.5];
+        let left = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&left_values));
+        let right = replicated_array(&session, &mesh, DataType::F32, &[4], &values_to_bytes(&right_values));
+        let reference_left = CoreArray::vector(left_values.to_vec())?;
+        let reference_right = CoreArray::vector(right_values.to_vec())?;
+
+        // Each of these operations lowers to a single StableHLO operation, so agreement with the reference backend
+        // pins the operation that the lowering selects. The absolute value and the sign of finite inputs are exact in
+        // both backends.
+        assert_eq!(right.abs()?.copy_to_host()?.elements::<f32>()?, reference_right.abs()?.elements::<f32>()?);
+        assert_eq!(right.sign()?.copy_to_host()?.elements::<f32>()?, reference_right.sign()?.elements::<f32>()?);
+
+        // Both backends compute in `f32` and may round transcendental functions differently in the last unit of
+        // precision, so these results are compared within a relative tolerance.
+        let cases = [
+            ("sin", left.sin()?, reference_left.sin()?),
+            ("cos", left.cos()?, reference_left.cos()?),
+            ("tanh", left.tanh()?, reference_left.tanh()?),
+            ("exp", left.exp()?, reference_left.exp()?),
+            ("log", left.log()?, reference_left.log()?),
+            ("sqrt", left.sqrt()?, reference_left.sqrt()?),
+            ("rsqrt", left.rsqrt()?, reference_left.rsqrt()?),
+            ("atan2", left.atan2(&right)?, reference_left.atan2(&reference_right)?),
+            ("pow", left.pow(&right)?, reference_left.pow(&reference_right)?),
+            ("rem", left.rem(&right)?, reference_left.rem(&reference_right)?),
+        ];
+        for (name, output, reference) in cases {
+            let values = output.copy_to_host()?.elements::<f32>()?;
+            let expected = reference.elements::<f32>()?;
+            assert_eq!(values.len(), expected.len(), "`{name}`");
+            for (&value, &expected) in values.iter().zip(&expected) {
+                assert!(
+                    (value - expected).abs() <= 1e-5 * expected.abs().max(1.0),
+                    "`{name}` computed {value} but the reference backend computed {expected}",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_accuracy_lower() -> Result<(), Error> {
+        // The default accuracy keeps the default StableHLO result accuracy, while other accuracies request theirs.
+        assert_eq!(
+            lowered_unary_module(ArrayOperation::Sin(SinOperation::new()), DataType::F32, vec![2])?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+                    %0 = stablehlo.sine %arg0 : tensor<2xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<2xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<2xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<2xi1>, tensor<2xf32>
+                    return %4 : tensor<2xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            lowered_unary_module(
+                ArrayOperation::Tanh(TanhOperation::new().with_accuracy(Accuracy::Highest)),
+                DataType::F32,
+                vec![2],
+            )?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
+                    %0 = stablehlo.tanh %arg0 {result_accuracy = #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<2xf32>
+                    return %0 : tensor<2xf32>
+                  }
+                }
+            "#},
+        );
+        let tolerance = Tolerance::new(1e-6, 0.0, 2)?;
+        assert_eq!(
+            lowered_unary_module(
+                ArrayOperation::Exp(ExpOperation::new().with_accuracy(Accuracy::Tolerance(tolerance))),
+                DataType::F16,
+                vec![2],
+            )?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<2xf16>) -> tensor<2xf16> {
+                    %0 = stablehlo.exponential %arg0 {result_accuracy = #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf16>
+                    return %0 : tensor<2xf16>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_accuracy_lower_matches_reference_backend() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let values = [0.5f32, -1.0, 2.0];
+        let input = replicated_array(&session, &mesh, DataType::F32, &[values.len()], &values_to_bytes(&values));
+        let reference = CoreArray::vector(values.to_vec())?;
+        let expected_sine = reference.sin()?.elements::<f32>()?;
+        let expected_tanh = reference.tanh()?.elements::<f32>()?;
+
+        // XLA compiles every requested result accuracy. Each one only bounds the error of the implementation XLA
+        // selects, so results are compared with the reference within that bound.
+        let tolerance = Accuracy::Tolerance(Tolerance::new(1e-6, 0.0, 0)?);
+        for accuracy in [Accuracy::Highest, tolerance] {
+            let sine = input.sin_with_accuracy(accuracy)?.copy_to_host()?.elements::<f32>()?;
+            assert_eq!(sine.len(), expected_sine.len());
+            for (sine, expected) in sine.iter().zip(&expected_sine) {
+                assert!((sine - expected).abs() <= 1e-6, "{accuracy:?}: {sine} vs {expected}");
+            }
+            let tanh = input.tanh_with_accuracy(accuracy)?.copy_to_host()?.elements::<f32>()?;
+            assert_eq!(tanh.len(), expected_tanh.len());
+            for (tanh, expected) in tanh.iter().zip(&expected_tanh) {
+                assert!((tanh - expected).abs() <= 1e-6, "{accuracy:?}: {tanh} vs {expected}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_input() -> Result<(), Error> {
+        // The input converts to the output element type and then broadcasts, right aligned, to the higher output rank.
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let input_type = ArrayType::new_static(DataType::F32, [3, 1]);
+        let output_type = ArrayType::new_static(DataType::F64, [2, 3, 4]);
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let input = block.as_ref().argument(0)?.as_ref();
+        let output = normalize_elementwise_input(input, &output_type, &mut block.as_ref(), &context, location)?;
+        assert_eq!(output.r#type()?, output_type.lower(&context, location)?.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_input_zero_sized_inputs() -> Result<(), Error> {
+        let mut builder = PlainProgramBuilder::new();
+        let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
+        let empty = builder.add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(0)])));
+        let output = builder.add_instruction(DivOperation::new(), Vec::new(), vec![scalar, empty], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+
+        assert_eq!(
+            unproject_plain_program(program)
+                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<0xf64>) -> tensor<0xf64> {
+                    %0 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
+                    %1 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<f64>) -> tensor<0xf64>
+                    %2 = stablehlo.divide %1, %arg1 : tensor<0xf64>
+                    return %2 : tensor<0xf64>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_input_preserves_bounds_on_promotion() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let input_type = ArrayType::new(DataType::I32, Shape::new(vec![dynamic_dimension("rows", Some(5))]));
+        let output_type = input_type.clone().with_data_type(DataType::F64);
+        let block = context.block(&[(input_type.lower(&context, location)?, location)]);
+        let input = block.as_ref().argument(0)?.as_ref();
+        let output = normalize_elementwise_input(input, &output_type, &mut block.as_ref(), &context, location)?;
+        assert_eq!(output.r#type()?, output_type.lower(&context, location)?.as_ref());
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_input_rejects_incompatible_inputs() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location().as_ref();
+        let token_type = context.stable_hlo_token_type()?;
+        let matrix_type = ArrayType::new_static(DataType::F32, [2, 3]);
+        let vector_type = ArrayType::new_static(DataType::F32, [3]);
+        let block = context
+            .block(&[(token_type.as_ref(), location), (matrix_type.lower(&context, location)?.as_ref(), location)]);
+        let token = block.as_ref().argument(0)?.as_ref();
+        let matrix = block.as_ref().argument(1)?.as_ref();
+        assert!(matches!(
+            normalize_elementwise_input(token, &vector_type, &mut block.as_ref(), &context, location),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise input"
+                    && reason == "elementwise operand has non-tensor MLIR type `!stablehlo.token`",
+        ));
+        assert!(matches!(
+            normalize_elementwise_input(matrix, &vector_type, &mut block.as_ref(), &context, location),
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise input"
+                    && reason == "cannot broadcast rank-2 elementwise operand to rank-1 output",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_inputs() -> Result<(), Error> {
+        let mut builder = PlainProgramBuilder::new();
+        let scalar = builder.add_input(ArrayType::scalar(DataType::F32));
+        let left = builder
+            .add_input(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3), Dimension::Static(1)])));
+        let right = builder
+            .add_input(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(1), Dimension::Static(4)])));
+        let condition = builder.add_input(ArrayType::scalar(DataType::Boolean));
+        let boolean_vector =
+            builder.add_input(ArrayType::new(DataType::Boolean, Shape::new(vec![Dimension::Static(4)])));
+        let divide = builder.add_instruction(DivOperation::new(), Vec::new(), vec![left, right], None)?[0];
+        let atan2 = builder.add_instruction(Atan2Operation::new(), Vec::new(), vec![right, left], None)?[0];
+        let compare = builder.add_instruction(
+            CompareOperation::new(ComparisonDirection::GreaterThan),
+            Vec::new(),
+            vec![left, right],
+            None,
+        )?[0];
+        let select =
+            builder.add_instruction(SelectOperation::new(), Vec::new(), vec![condition, scalar, right], None)?[0];
+        let and = builder.add_instruction(AndOperation::new(), Vec::new(), vec![condition, boolean_vector], None)?[0];
+        let or = builder.add_instruction(OrOperation::new(), Vec::new(), vec![boolean_vector, condition], None)?[0];
+        let xor = builder.add_instruction(XorOperation::new(), Vec::new(), vec![condition, boolean_vector], None)?[0];
+        let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(
+            vec![divide, atan2, compare, select, and, or, xor],
+            vec![Placeholder; 5],
+            vec![Placeholder; 7],
+        )?;
+        let module = unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        assert_eq!(
+            module,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<3x1xf32>, %arg2: tensor<1x4xf64>, \
+                      %arg3: tensor<i1>, %arg4: tensor<4xi1>) -> (tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, \
+                      tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>) {
+                    %0 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
+                    %1 = stablehlo.broadcast_in_dim %0, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
+                    %2 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
+                    %3 = stablehlo.divide %1, %2 : tensor<3x4xf64>
+                    %4 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
+                    %5 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
+                    %6 = stablehlo.broadcast_in_dim %5, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
+                    %cst = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+                    %7 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %8 = stablehlo.bitcast_convert %4 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %9 = stablehlo.bitcast_convert %7 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %c = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
+                    %10 = stablehlo.broadcast_in_dim %c, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_0 = stablehlo.constant dense<1> : tensor<ui64>
+                    %11 = stablehlo.broadcast_in_dim %c_0, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_1 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
+                    %12 = stablehlo.broadcast_in_dim %c_1, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %13 = stablehlo.and %8, %10 : tensor<3x4xui64>
+                    %14 = stablehlo.subtract %13, %11 : tensor<3x4xui64>
+                    %15 = stablehlo.compare LT, %14, %12, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
+                        tensor<3x4xi1>
+                    %16 = stablehlo.or %8, %9 : tensor<3x4xui64>
+                    %17 = stablehlo.bitcast_convert %16 : (tensor<3x4xui64>) -> tensor<3x4xf64>
+                    %18 = stablehlo.sign %17 : tensor<3x4xf64>
+                    %19 = stablehlo.abs %17 : tensor<3x4xf64>
+                    %20 = stablehlo.subtract %19, %7 : tensor<3x4xf64>
+                    %21 = stablehlo.multiply %20, %18 : tensor<3x4xf64>
+                    %cst_2 = stablehlo.constant dense<1.000000e+00> : tensor<f64>
+                    %22 = stablehlo.broadcast_in_dim %cst_2, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %23 = stablehlo.bitcast_convert %6 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %24 = stablehlo.bitcast_convert %22 : (tensor<3x4xf64>) -> tensor<3x4xui64>
+                    %c_3 = stablehlo.constant dense<9223372036854775807> : tensor<ui64>
+                    %25 = stablehlo.broadcast_in_dim %c_3, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_4 = stablehlo.constant dense<1> : tensor<ui64>
+                    %26 = stablehlo.broadcast_in_dim %c_4, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %c_5 = stablehlo.constant dense<4503599627370495> : tensor<ui64>
+                    %27 = stablehlo.broadcast_in_dim %c_5, dims = [] : (tensor<ui64>) -> tensor<3x4xui64>
+                    %28 = stablehlo.and %23, %25 : tensor<3x4xui64>
+                    %29 = stablehlo.subtract %28, %26 : tensor<3x4xui64>
+                    %30 = stablehlo.compare LT, %29, %27, UNSIGNED : (tensor<3x4xui64>, tensor<3x4xui64>) -> \
+                        tensor<3x4xi1>
+                    %31 = stablehlo.or %23, %24 : tensor<3x4xui64>
+                    %32 = stablehlo.bitcast_convert %31 : (tensor<3x4xui64>) -> tensor<3x4xf64>
+                    %33 = stablehlo.sign %32 : tensor<3x4xf64>
+                    %34 = stablehlo.abs %32 : tensor<3x4xf64>
+                    %35 = stablehlo.subtract %34, %22 : tensor<3x4xf64>
+                    %36 = stablehlo.multiply %35, %33 : tensor<3x4xf64>
+                    %cst_6 = stablehlo.constant dense<4.4942328371557898E+307> : tensor<f64>
+                    %37 = stablehlo.broadcast_in_dim %cst_6, dims = [] : (tensor<f64>) -> tensor<3x4xf64>
+                    %38 = stablehlo.or %15, %30 : tensor<3x4xi1>
+                    %39 = stablehlo.multiply %4, %37 : tensor<3x4xf64>
+                    %40 = stablehlo.select %15, %21, %39 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %41 = stablehlo.select %38, %40, %4 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %42 = stablehlo.multiply %6, %37 : tensor<3x4xf64>
+                    %43 = stablehlo.select %30, %36, %42 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %44 = stablehlo.select %38, %43, %6 : tensor<3x4xi1>, tensor<3x4xf64>
+                    %45 = stablehlo.atan2 %41, %44 : tensor<3x4xf64>
+                    %46 = stablehlo.convert %arg1 : (tensor<3x1xf32>) -> tensor<3x1xf64>
+                    %47 = stablehlo.broadcast_in_dim %46, dims = [0, 1] : (tensor<3x1xf64>) -> tensor<3x4xf64>
+                    %48 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x4xf64>) -> tensor<3x4xf64>
+                    %49 = stablehlo.compare GT, %47, %48, FLOAT : (tensor<3x4xf64>, tensor<3x4xf64>) -> tensor<3x4xi1>
+                    %50 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<1x4xi1>
+                    %51 = stablehlo.convert %arg0 : (tensor<f32>) -> tensor<f64>
+                    %52 = stablehlo.broadcast_in_dim %51, dims = [] : (tensor<f64>) -> tensor<1x4xf64>
+                    %53 = stablehlo.select %50, %52, %arg2 : tensor<1x4xi1>, tensor<1x4xf64>
+                    %54 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %55 = stablehlo.and %54, %arg4 : tensor<4xi1>
+                    %56 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %57 = stablehlo.or %arg4, %56 : tensor<4xi1>
+                    %58 = stablehlo.broadcast_in_dim %arg3, dims = [] : (tensor<i1>) -> tensor<4xi1>
+                    %59 = stablehlo.xor %58, %arg4 : tensor<4xi1>
+                    return %3, %45, %49, %53, %55, %57, %59 : tensor<3x4xf64>, tensor<3x4xf64>, tensor<3x4xi1>, \
+                        tensor<1x4xf64>, tensor<4xi1>, tensor<4xi1>, tensor<4xi1>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_inputs_bounded_broadcast() -> Result<(), Error> {
         let rows = dynamic_dimension("rows", Some(5));
         let columns = dynamic_dimension("columns", Some(5));
         let mut builder = PlainProgramBuilder::new();
@@ -3813,7 +4071,7 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_binary_elementwise_inputs_unbounded_broadcast() -> Result<(), Error> {
+    fn test_normalize_elementwise_inputs_unbounded_broadcast() -> Result<(), Error> {
         let mut builder = PlainProgramBuilder::new();
         let rows = builder
             .add_input(ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", None), 1.into()])));
@@ -3835,14 +4093,16 @@ mod tests {
                 .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
             indoc! {"
                 module {
-                  func.func @main(%arg0: tensor<?x1xf32>, %arg1: tensor<1x?xf32>, %arg2: tensor<f32>) -> tensor<?x?xf32> {
+                  func.func @main(%arg0: tensor<?x1xf32>, %arg1: tensor<1x?xf32>, %arg2: tensor<f32>) -> \
+                      tensor<?x?xf32> {
                     %c = stablehlo.constant dense<1> : tensor<i64>
                     %0 = stablehlo.get_dimension_size %arg1, dim = 1 : (tensor<1x?xf32>) -> tensor<i32>
                     %1 = stablehlo.convert %0 : (tensor<i32>) -> tensor<i64>
                     %2 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
                     %3 = stablehlo.reshape %1 : (tensor<i64>) -> tensor<1xi64>
                     %4 = stablehlo.concatenate %2, %3, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
-                    %5 = stablehlo.dynamic_broadcast_in_dim %arg2, %4, dims = [] : (tensor<f32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %5 = stablehlo.dynamic_broadcast_in_dim %arg2, %4, dims = [] : \
+                        (tensor<f32>, tensor<2xi64>) -> tensor<?x?xf32>
                     %cast = tensor.cast %5 : tensor<?x?xf32> to tensor<1x?xf32>
                     %6 = stablehlo.add %cast, %arg1 : tensor<1x?xf32>
                     %7 = stablehlo.get_dimension_size %arg0, dim = 0 : (tensor<?x1xf32>) -> tensor<i32>
@@ -3852,8 +4112,10 @@ mod tests {
                     %11 = stablehlo.reshape %8 : (tensor<i64>) -> tensor<1xi64>
                     %12 = stablehlo.reshape %10 : (tensor<i64>) -> tensor<1xi64>
                     %13 = stablehlo.concatenate %11, %12, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
-                    %14 = stablehlo.dynamic_broadcast_in_dim %arg0, %13, dims = [0, 1] : (tensor<?x1xf32>, tensor<2xi64>) -> tensor<?x?xf32>
-                    %15 = stablehlo.dynamic_broadcast_in_dim %6, %13, dims = [0, 1] : (tensor<1x?xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %14 = stablehlo.dynamic_broadcast_in_dim %arg0, %13, dims = [0, 1] : \
+                        (tensor<?x1xf32>, tensor<2xi64>) -> tensor<?x?xf32>
+                    %15 = stablehlo.dynamic_broadcast_in_dim %6, %13, dims = [0, 1] : \
+                        (tensor<1x?xf32>, tensor<2xi64>) -> tensor<?x?xf32>
                     %16 = stablehlo.add %14, %15 : tensor<?x?xf32>
                     return %16 : tensor<?x?xf32>
                   }
@@ -3864,46 +4126,7 @@ mod tests {
     }
 
     #[test]
-    fn test_normalize_elementwise_inputs_rejects_incompatible_shapes() -> Result<(), Error> {
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let scalar_type = ArrayType::scalar(DataType::F64);
-        let cube_type = ArrayType::new_static(DataType::F64, [2, 2, 2]);
-        let output_type = ArrayType::new(
-            DataType::F64,
-            Shape::new(vec![dynamic_dimension("rows", Some(5)), dynamic_dimension("columns", Some(5))]),
-        );
-        let block = context.block(&[
-            (scalar_type.lower(&context, location)?, location),
-            (cube_type.lower(&context, location)?, location),
-            (output_type.lower(&context, location)?, location),
-        ]);
-        let scalar = block.as_ref().argument(0)?.as_ref();
-        let cube = block.as_ref().argument(1)?.as_ref();
-        let matrix = block.as_ref().argument(2)?.as_ref();
-
-        // Each dynamic axis must come from an input, and the output rank must accommodate both inputs.
-        assert!(matches!(
-            normalize_elementwise_inputs(
-                "elementwise", [scalar, scalar], &[scalar_type.clone(), scalar_type], [&output_type; 2],
-                &mut block.as_ref(), &context, location,
-            ),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "elementwise" && reason == "cannot recover `elementwise` output axis 0 extent from its inputs",
-        ));
-        assert!(matches!(
-            normalize_elementwise_inputs(
-                "elementwise", [cube, matrix], &[cube_type, output_type.clone()], [&output_type; 2],
-                &mut block.as_ref(), &context, location,
-            ),
-            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
-                if operation == "elementwise" && reason == "cannot broadcast rank-3 `elementwise` input to rank-2 output",
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_normalize_binary_elementwise_operands_lower_unreduced_values() {
+    fn test_normalize_elementwise_inputs_unreduced_values() {
         // A scalar input is broadcast to the shape of the vector, and an `f32` input is converted to `f64`, before the
         // operation. Both are computed by each device on its own contribution, so they are unreduced like the inputs
         // of the operation.
@@ -4023,177 +4246,215 @@ mod tests {
     }
 
     #[test]
-    fn test_operations_lower_unreduced_values() {
-        // Every operation that accepts unreduced inputs, with every kind of pending reduction, at the top level of a
-        // compiled function, in the body of a `scan`, and in a called function, executes on each device what the same
-        // operation computes for the contribution of that device. The core type rules reject the other combinations.
-        let rows = [
-            UnreducedRow(UnreducedOperation::Neg, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndScalar),
-            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndF64Vector),
-            UnreducedRow(UnreducedOperation::Add, UnreducedInputs::VectorAndReplicated),
-            UnreducedRow(UnreducedOperation::Sub, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Mul, UnreducedInputs::VectorAndReduced),
-            UnreducedRow(UnreducedOperation::Mul, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Div, UnreducedInputs::VectorAndReduced),
-            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::VectorAndScalar),
-            UnreducedRow(UnreducedOperation::Max, UnreducedInputs::VectorAndF64Vector),
-            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::VectorAndScalar),
-            UnreducedRow(UnreducedOperation::Min, UnreducedInputs::VectorAndF64Vector),
-            UnreducedRow(UnreducedOperation::Clamp, UnreducedInputs::ThreeVectors),
-            UnreducedRow(UnreducedOperation::Abs, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Exp, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::ConvertToF64, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Sum), UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Mean), UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Max), UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Min), UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reduce(ReductionKind::Product), UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::ArgMax, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reshape, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Transpose, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Slice, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Reverse, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Concatenate, UnreducedInputs::VectorAndReplicated),
-            UnreducedRow(UnreducedOperation::Select, UnreducedInputs::ConditionAndVectors),
-            UnreducedRow(UnreducedOperation::Pad, UnreducedInputs::VectorAndScalar),
-            UnreducedRow(UnreducedOperation::CumulativeSum, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::CumulativeMax, UnreducedInputs::Vector),
-            UnreducedRow(UnreducedOperation::Compare, UnreducedInputs::Vectors),
-            UnreducedRow(UnreducedOperation::Not, UnreducedInputs::BooleanVector),
-        ];
-        let mut outcomes = Vec::new();
-        for row in rows {
-            for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
-                let outcome = match lower_unreduced_application(&row, &row.1.inputs(kind)) {
-                    Ok(lowering) => {
-                        let (_, outcomes, expected_outcomes) = lowering.into_parts();
-                        if outcomes == expected_outcomes {
-                            "lowered".to_string()
-                        } else {
-                            format!("{outcomes}\n  expected {expected_outcomes}")
-                        }
-                    }
-                    Err(error) => error.lines().next().unwrap_or_default().to_string(),
-                };
-                outcomes.push(format!("{:?} of {:?} with {kind}: {outcome}\n", row.0, row.1));
-            }
-        }
-        assert_eq!(
-            outcomes.concat(),
-            indoc! {"
-                Neg of Vector with sum: lowered
-                Neg of Vector with max: `neg` supports only unreduced inputs of kind `sum` but got kind `max`
-                Neg of Vector with min: `neg` supports only unreduced inputs of kind `sum` but got kind `min`
-                Add of Vectors with sum: lowered
-                Add of Vectors with max: `add` supports only unreduced inputs of kind `sum` but got kind `max`
-                Add of Vectors with min: `add` supports only unreduced inputs of kind `sum` but got kind `min`
-                Add of VectorAndScalar with sum: lowered
-                Add of VectorAndScalar with max: `add` supports only unreduced inputs of kind `sum` but got kind `max`
-                Add of VectorAndScalar with min: `add` supports only unreduced inputs of kind `sum` but got kind `min`
-                Add of VectorAndF64Vector with sum: lowered
-                Add of VectorAndF64Vector with max: `add` supports only unreduced inputs of kind `sum` but got kind `max`
-                Add of VectorAndF64Vector with min: `add` supports only unreduced inputs of kind `sum` but got kind `min`
-                Add of VectorAndReplicated with sum: `add` inputs must be unreduced over the same axes
-                Add of VectorAndReplicated with max: `add` inputs must be unreduced over the same axes
-                Add of VectorAndReplicated with min: `add` inputs must be unreduced over the same axes
-                Sub of Vectors with sum: lowered
-                Sub of Vectors with max: `sub` supports only unreduced inputs of kind `sum` but got kind `max`
-                Sub of Vectors with min: `sub` supports only unreduced inputs of kind `sum` but got kind `min`
-                Mul of VectorAndReduced with sum: lowered
-                Mul of VectorAndReduced with max: `mul` supports only unreduced inputs of kind `sum` but got kind `max`
-                Mul of VectorAndReduced with min: `mul` supports only unreduced inputs of kind `sum` but got kind `min`
-                Mul of Vectors with sum: `mul` cannot multiply inputs that are unreduced over the same mesh axis
-                Mul of Vectors with max: `mul` supports only unreduced inputs of kind `sum` but got kind `max`
-                Mul of Vectors with min: `mul` supports only unreduced inputs of kind `sum` but got kind `min`
-                Div of VectorAndReduced with sum: lowered
-                Div of VectorAndReduced with max: `div` supports only unreduced inputs of kind `sum` but got kind `max`
-                Div of VectorAndReduced with min: `div` supports only unreduced inputs of kind `sum` but got kind `min`
-                Max of Vectors with sum: `max` supports only unreduced inputs of kind `max` but got kind `sum`
-                Max of Vectors with max: lowered
-                Max of Vectors with min: `max` supports only unreduced inputs of kind `max` but got kind `min`
-                Max of VectorAndScalar with sum: `max` supports only unreduced inputs of kind `max` but got kind `sum`
-                Max of VectorAndScalar with max: lowered
-                Max of VectorAndScalar with min: `max` supports only unreduced inputs of kind `max` but got kind `min`
-                Max of VectorAndF64Vector with sum: `max` supports only unreduced inputs of kind `max` but got kind `sum`
-                Max of VectorAndF64Vector with max: lowered
-                Max of VectorAndF64Vector with min: `max` supports only unreduced inputs of kind `max` but got kind `min`
-                Min of Vectors with sum: `min` supports only unreduced inputs of kind `min` but got kind `sum`
-                Min of Vectors with max: `min` supports only unreduced inputs of kind `min` but got kind `max`
-                Min of Vectors with min: lowered
-                Min of VectorAndScalar with sum: `min` supports only unreduced inputs of kind `min` but got kind `sum`
-                Min of VectorAndScalar with max: `min` supports only unreduced inputs of kind `min` but got kind `max`
-                Min of VectorAndScalar with min: lowered
-                Min of VectorAndF64Vector with sum: `min` supports only unreduced inputs of kind `min` but got kind `sum`
-                Min of VectorAndF64Vector with max: `min` supports only unreduced inputs of kind `min` but got kind `max`
-                Min of VectorAndF64Vector with min: lowered
-                Clamp of ThreeVectors with sum: `clamp` does not support unreduced inputs
-                Clamp of ThreeVectors with max: `clamp` does not support unreduced inputs
-                Clamp of ThreeVectors with min: `clamp` does not support unreduced inputs
-                Abs of Vector with sum: `abs` does not support unreduced inputs
-                Abs of Vector with max: `abs` does not support unreduced inputs
-                Abs of Vector with min: `abs` does not support unreduced inputs
-                Exp of Vector with sum: `exp` does not support unreduced inputs
-                Exp of Vector with max: `exp` does not support unreduced inputs
-                Exp of Vector with min: `exp` does not support unreduced inputs
-                ConvertToF64 of Vector with sum: lowered
-                ConvertToF64 of Vector with max: lowered
-                ConvertToF64 of Vector with min: lowered
-                Reduce(Sum) of Vector with sum: lowered
-                Reduce(Sum) of Vector with max: `reduce` with kind `sum` supports only unreduced inputs of kind `sum` but got kind `max`
-                Reduce(Sum) of Vector with min: `reduce` with kind `sum` supports only unreduced inputs of kind `sum` but got kind `min`
-                Reduce(Mean) of Vector with sum: lowered
-                Reduce(Mean) of Vector with max: `reduce` with kind `mean` supports only unreduced inputs of kind `sum` but got kind `max`
-                Reduce(Mean) of Vector with min: `reduce` with kind `mean` supports only unreduced inputs of kind `sum` but got kind `min`
-                Reduce(Max) of Vector with sum: `reduce` with kind `max` supports only unreduced inputs of kind `max` but got kind `sum`
-                Reduce(Max) of Vector with max: lowered
-                Reduce(Max) of Vector with min: `reduce` with kind `max` supports only unreduced inputs of kind `max` but got kind `min`
-                Reduce(Min) of Vector with sum: `reduce` with kind `min` supports only unreduced inputs of kind `min` but got kind `sum`
-                Reduce(Min) of Vector with max: `reduce` with kind `min` supports only unreduced inputs of kind `min` but got kind `max`
-                Reduce(Min) of Vector with min: lowered
-                Reduce(Product) of Vector with sum: `reduce` with kind `product` cannot reduce inputs with unreduced axes
-                Reduce(Product) of Vector with max: `reduce` with kind `product` cannot reduce inputs with unreduced axes
-                Reduce(Product) of Vector with min: `reduce` with kind `product` cannot reduce inputs with unreduced axes
-                ArgMax of Vector with sum: `argmax` cannot reduce inputs with unreduced axes
-                ArgMax of Vector with max: `argmax` cannot reduce inputs with unreduced axes
-                ArgMax of Vector with min: `argmax` cannot reduce inputs with unreduced axes
-                Reshape of Vector with sum: lowered
-                Reshape of Vector with max: lowered
-                Reshape of Vector with min: lowered
-                Transpose of Vector with sum: lowered
-                Transpose of Vector with max: lowered
-                Transpose of Vector with min: lowered
-                Slice of Vector with sum: lowered
-                Slice of Vector with max: lowered
-                Slice of Vector with min: lowered
-                Reverse of Vector with sum: lowered
-                Reverse of Vector with max: lowered
-                Reverse of Vector with min: lowered
-                Concatenate of VectorAndReplicated with sum: lowered
-                Concatenate of VectorAndReplicated with max: lowered
-                Concatenate of VectorAndReplicated with min: lowered
-                Select of ConditionAndVectors with sum: lowered
-                Select of ConditionAndVectors with max: lowered
-                Select of ConditionAndVectors with min: lowered
-                Pad of VectorAndScalar with sum: lowered
-                Pad of VectorAndScalar with max: `pad` supports only unreduced inputs of kind `sum` but got kind `max`
-                Pad of VectorAndScalar with min: `pad` supports only unreduced inputs of kind `sum` but got kind `min`
-                CumulativeSum of Vector with sum: lowered
-                CumulativeSum of Vector with max: `cumulative` supports only unreduced inputs of kind `sum` but got kind `max`
-                CumulativeSum of Vector with min: `cumulative` supports only unreduced inputs of kind `sum` but got kind `min`
-                CumulativeMax of Vector with sum: `cumulative` with kind `max` cannot scan inputs with unreduced axes
-                CumulativeMax of Vector with max: `cumulative` with kind `max` cannot scan inputs with unreduced axes
-                CumulativeMax of Vector with min: `cumulative` with kind `max` cannot scan inputs with unreduced axes
-                Compare of Vectors with sum: `compare` does not support unreduced inputs
-                Compare of Vectors with max: `compare` does not support unreduced inputs
-                Compare of Vectors with min: `compare` does not support unreduced inputs
-                Not of BooleanVector with sum: lowered
-                Not of BooleanVector with max: lowered
-                Not of BooleanVector with min: lowered
-            "},
+    fn test_normalize_elementwise_inputs_rejects_incompatible_shapes() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let scalar_type = ArrayType::scalar(DataType::F64);
+        let cube_type = ArrayType::new_static(DataType::F64, [2, 2, 2]);
+        let output_type = ArrayType::new(
+            DataType::F64,
+            Shape::new(vec![dynamic_dimension("rows", Some(5)), dynamic_dimension("columns", Some(5))]),
         );
+        let block = context.block(&[
+            (scalar_type.lower(&context, location)?, location),
+            (cube_type.lower(&context, location)?, location),
+            (output_type.lower(&context, location)?, location),
+        ]);
+        let scalar = block.as_ref().argument(0)?.as_ref();
+        let cube = block.as_ref().argument(1)?.as_ref();
+        let matrix = block.as_ref().argument(2)?.as_ref();
+
+        // Each dynamic axis must come from an input, and the output rank must accommodate both inputs.
+        let result = normalize_elementwise_inputs(
+            "elementwise",
+            [scalar, scalar],
+            &[scalar_type.clone(), scalar_type],
+            [&output_type; 2],
+            &mut block.as_ref(),
+            &context,
+            location,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise"
+                    && reason == "cannot recover `elementwise` output axis 0 extent from its inputs",
+        ));
+        let result = normalize_elementwise_inputs(
+            "elementwise",
+            [cube, matrix],
+            &[cube_type, output_type.clone()],
+            [&output_type; 2],
+            &mut block.as_ref(),
+            &context,
+            location,
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == "elementwise"
+                    && reason == "cannot broadcast rank-3 `elementwise` input to rank-2 output",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_binary_elementwise_inputs() -> Result<(), Error> {
+        // Both inputs normalize to the single output type after the input and output counts are checked.
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let left_type = ArrayType::new_static(DataType::F32, [3, 1]);
+        let right_type = ArrayType::new_static(DataType::F64, [1, 4]);
+        let output_type = ArrayType::new_static(DataType::F64, [3, 4]);
+        let block = context.block(&[
+            (left_type.lower(&context, location)?, location),
+            (right_type.lower(&context, location)?, location),
+        ]);
+        let left = block.as_ref().argument(0)?.as_ref();
+        let right = block.as_ref().argument(1)?.as_ref();
+        let input_types = [left_type, right_type];
+        let output_types = [output_type.clone()];
+        let [left, right] = normalize_binary_elementwise_inputs(
+            &[left, right],
+            &input_types,
+            &output_types,
+            &mut block.as_ref(),
+            &context,
+            location,
+        )?;
+        assert_eq!(left.r#type()?, output_type.lower(&context, location)?.as_ref());
+        assert_eq!(right.r#type()?, output_type.lower(&context, location)?.as_ref());
+        assert_eq!(
+            normalize_binary_elementwise_inputs(
+                &[left],
+                &input_types,
+                &output_types,
+                &mut block.as_ref(),
+                &context,
+                location,
+            ),
+            Err(Error::from(ProgramError::InvalidInputCount { expected: 2, actual: 1 })),
+        );
+        assert_eq!(
+            normalize_binary_elementwise_inputs(
+                &[left, right],
+                &input_types,
+                &[output_type.clone(), output_type],
+                &mut block.as_ref(),
+                &context,
+                location,
+            ),
+            Err(Error::from(ProgramError::InvalidOutputCount { expected: 1, actual: 2 })),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_subnormal_fraction() -> Result<(), Error> {
+        // Subnormals of both signs decode exactly to their fractions of the smallest normal value, and a negative zero
+        // stays a negative zero.
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let module = context.module(location)?;
+        let float_type = ArrayType::new_static(DataType::F32, [4]);
+        let float_tensor_type = float_type.lower(&context, location)?;
+        let bits_tensor_type = float_type.clone().with_data_type(DataType::U32).lower(&context, location)?;
+        let block = context.block(&[(float_tensor_type, location)]);
+        let mut body = block.as_ref();
+        let input = body.argument(0)?.as_ref();
+        let bits = body
+            .append_operation(stable_hlo::bitcast_convert(input, bits_tensor_type, location)?)?
+            .result(0)?
+            .as_ref();
+        let one = float_type.lower_f64_splat(1.0, &mut body, location)?;
+        let one_bits = body
+            .append_operation(stable_hlo::bitcast_convert(one, bits_tensor_type, location)?)?
+            .result(0)?
+            .as_ref();
+        let fraction = lower_subnormal_fraction(bits, one_bits, one, float_tensor_type, &mut body, location.as_ref())?;
+        body.append_operation(func::r#return(&[fraction], location)?)?;
+        let mut region = context.region();
+        region.append_block(block)?;
+        let attributes = func::FuncAttributes {
+            arguments: vec![float_tensor_type.into()],
+            results: vec![float_tensor_type.into()],
+            ..Default::default()
+        };
+        module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
+        let inputs = [0x0000_0001, 0x0040_0000, 0x807f_ffff, 0x8000_0000].map(f32::from_bits);
+        let outputs = execute_inputs_on_cpu_devices::<1>(module.to_string(), &[(&[4], [&inputs])]);
+        assert_eq!(
+            outputs[0].iter().map(|output| output.to_bits()).collect::<Vec<_>>(),
+            [2f32.powi(-23), 0.5, -(1.0 - 2f32.powi(-23)), -0.0].map(f32::to_bits),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_promoted_inputs() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+
+        // A set signed one-bit input is -1 when it widens, where the predicate carrier alone would give +1.
+        let bits = replicated_array(&session, &mesh, DataType::I1, &[2], &[1, 0]);
+        let zero = replicated_array(&session, &mesh, DataType::I8, &[], &[0]);
+        assert_eq!(
+            bits.compare(&zero, ComparisonDirection::LessThan)?.copy_to_host()?.elements::<bool>()?,
+            [true, false],
+        );
+
+        // An integer rounds once to a promoted floating-point type. This one lies just above the midpoint of two
+        // BF16 values, which rounding to F32 first would turn into a tie.
+        let integer = (1u64 << 60) + (1u64 << 52) + 1;
+        let integer = replicated_array(&session, &mesh, DataType::U64, &[1], &values_to_bytes(&[integer]));
+        let rounded = replicated_array(&session, &mesh, DataType::BF16, &[1], &values_to_bytes(&[0x5d81u16]));
+        assert_eq!(integer.compare(&rounded, ComparisonDirection::Equal)?.copy_to_host()?.elements::<bool>()?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_broadcast_scalar_like() -> Result<(), Error> {
+        let context = MlirContext::new();
+        let location = context.unknown_location();
+        let module = context.module(location)?;
+        let block = context.block_with_no_arguments();
+        let mut body = block.as_ref();
+        let exemplar_type = ArrayType::new(DataType::F64, Shape::new(vec![dynamic_dimension("n", Some(6))]));
+        let storage = exemplar_type.physical_bound_type()?.lower_f64_splat(0.0, &mut body, location)?;
+        let size_type = ArrayType::scalar(DataType::I32);
+        let size = size_type.lower_i64_splat(3, &mut body, location)?;
+        let exemplar = body
+            .append_operation(stable_hlo::set_dimension_size(
+                storage,
+                size,
+                exemplar_type.lower(&context, location)?,
+                0,
+                location,
+            )?)?
+            .result(0)?
+            .as_ref();
+        let scalar = ArrayType::scalar(DataType::F64).lower_f64_splat(1.0, &mut body, location)?;
+        let splat = broadcast_scalar_like(scalar, exemplar, &exemplar_type, &mut body, location.as_ref())?;
+
+        // Read the extent of the splat itself, because an elementwise consumer of the splat and the exemplar could
+        // recover the extent from the exemplar and hide a splat that lost it.
+        let size = body.append_operation(stable_hlo::get_dimension_size(splat, 0, location)?)?.result(0)?.as_ref();
+        body.append_operation(func::r#return(&[size], location)?)?;
+        let mut region = context.region();
+        region.append_block(block)?;
+        let attributes =
+            func::FuncAttributes { results: vec![size_type.lower(&context, location)?.into()], ..Default::default() };
+        module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
+        let client = execution_client();
+        let executable = client.compile(
+            &PjrtProgram::Mlir { bytecode: module.to_string().into_bytes() },
+            &test_compilation_options(client, None),
+        )?;
+        let outputs = executable
+            .execute(vec![ExecutionDeviceInputs::default()], Vec::new(), 0, None, None, None, None, &[])?
+            .block_until_ready()?;
+        assert_eq!(outputs[0].outputs[0].copy_to_host(None)?.r#await()?.as_slice(), 3i32.to_ne_bytes());
+        Ok(())
     }
 }

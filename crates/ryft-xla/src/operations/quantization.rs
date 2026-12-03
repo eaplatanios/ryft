@@ -11,7 +11,7 @@ use ryft_mlir::{
     Attribute, Block, Operation as MlirOperation, StringRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::operations::calls::lower_shared_function_call;
+use crate::operations::calls::lower_private_function_call;
 use crate::operations::composites::named_composition_input_types;
 use crate::{
     ArrayTypeExtension, ArrayTypeLoweringExtension, DataTypeLoweringExtension, Error, LowerableOperation,
@@ -217,7 +217,7 @@ impl LowerableOperation for ScaledDotOperation {
 
         if context.target_platform() == Some("cuda") && !uses_physical_boundary {
             let output_types = output_types.iter().cloned().map(Type::from).collect::<Vec<_>>();
-            return lower_shared_function_call(
+            return lower_private_function_call(
                 symbol.as_ref(),
                 &output_types,
                 input_values,

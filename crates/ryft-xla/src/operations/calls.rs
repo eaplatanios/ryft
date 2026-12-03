@@ -110,9 +110,9 @@ use crate::lowering::values::ArrayLiteralLoweringExtension;
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::{
-    Array, ArrayTypeLoweringExtension, Constant, Error, ExecutionError, ExportError, ExportedFunction,
-    LowerableOperation, LoweringContext, LoweringError, MemoryLoweringExtension, OpenDimensions, Operation,
-    ProgramLoweringOperation, Session, Type, TypeLoweringExtension, Value,
+    Array, ArrayTypeLoweringExtension, Constant, Error, ExportError, ExportedFunction, LowerableOperation,
+    LoweringContext, LoweringError, MemoryLoweringExtension, OpenDimensions, Operation, ProgramLoweringOperation,
+    Session, Type, TypeLoweringExtension, Value,
 };
 
 impl InterpretableOperation<Session> for CallOperation<Type> {
@@ -410,9 +410,26 @@ impl<'o> PreparedEagerCall<'o> {
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             call.validate_input_types(declared, &types)?;
             for (index, (input, declared)) in inputs.iter().zip(declared.iter()).enumerate() {
-                if let Some(array) = read_array(unread, index, input) {
-                    validate_input_admission(call, index, array, declared)?;
+                let Some(array) = read_array(unread, index, input) else { continue };
+                if array.sharding().unreduced_axes().is_empty() {
+                    continue;
                 }
+
+                // The executable of the callee receives the input at its eager placement, or else as `declared` places
+                // it. An input override of the callee is the input sharding of that executable as stated, including a
+                // pending reduction over auto mesh axes that it states, which the executable completes where the input
+                // enters, as a direct execution of the callee does. Any other placement is received without the pending
+                // reductions over auto mesh axes, which no type records, so such an input is rejected.
+                let expected = match (call.eager_input_placement(index, array, declared), declared) {
+                    (Some(placement), _) if call.input_sharding(index).is_some() => placement,
+                    (Some(placement), _) => placement.without_auto_axes(),
+                    (None, Type::Array(declared)) => {
+                        CallOperation::declared_input_sharding(declared, array.sharding().mesh())
+                    }
+                    (None, Type::Dimension(_) | Type::Reference(_)) => continue,
+                };
+
+                validate_input_reduction(array, &expected, index, call.capture_count())?;
             }
         }
 
@@ -453,16 +470,32 @@ impl<'o> PreparedEagerCall<'o> {
 
             call.validate_input_types(declared, &types)?;
 
+            // Each retained input is placed on the selected devices as its effective boundary sharding requests. An
+            // input without one keeps its sharding when the mesh topologies agree and is replicated when they differ.
+            // The input keeps its commitment.
             let placed = inputs
                 .iter()
                 .enumerate()
-                .map(|(index, input)| match read_array(unread, index, input) {
-                    Some(array) => {
-                        boundary_input(call, session, mesh, index, array.clone(), &declared[index]).map(Value::Array)
+                .map(|(index, input)| {
+                    let Some(array) = read_array(unread, index, input) else {
+                        return Ok(input.clone());
+                    };
+
+                    let sharding = match call.boundary_input_sharding(index, &array.r#type(), &declared[index]) {
+                        Some(sharding) => sharding.into_owned(),
+                        None if array.sharding().mesh().has_same_topology(mesh.logical_mesh()) => {
+                            array.sharding().clone()
+                        }
+                        None => Sharding::replicated(mesh.logical_mesh().clone(), array.r#type().shape().rank()),
+                    };
+
+                    if array.mesh() == mesh && array.sharding() == &sharding {
+                        return Ok(input.clone());
                     }
-                    None => Ok(input.clone()),
+
+                    array.clone().reshard_on_devices(session, mesh, &sharding, false).map(Value::Array)
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, Error>>()?;
 
             return Ok(Self {
                 inputs: Cow::Owned(placed),
@@ -524,7 +557,62 @@ impl<'o> PreparedEagerCall<'o> {
             },
         };
 
-        let mut prepared = capture_inputs(call, session, inputs, unread, &mesh)?;
+        // The arrays of the lifted capture prefix move to the selected devices. A capture keeps its logical mesh and
+        // sharding when the device count matches, and is replicated otherwise.
+        let mut prepared = Cow::Borrowed(inputs);
+        if call.capture_count() != 0 && inputs.len() >= call.capture_count() {
+            for (index, input) in inputs[..call.capture_count()].iter().enumerate() {
+                let Some(array) = read_array(unread, index, input) else { continue };
+
+                // The callee can name the capture's logical mesh in its types while running on the caller's devices.
+                let logical_mesh = array.sharding().mesh();
+                let (capture_mesh, sharding) = if logical_mesh.has_same_topology(mesh.logical_mesh()) {
+                    (mesh.as_ref().clone(), array.sharding().clone())
+                } else if logical_mesh.device_count() == mesh.device_count() {
+                    (DeviceMesh::new(logical_mesh.clone(), mesh.devices().to_vec())?, array.sharding().clone())
+                } else {
+                    (
+                        mesh.as_ref().clone(),
+                        Sharding::replicated(mesh.logical_mesh().clone(), array.r#type().shape().rank()),
+                    )
+                };
+
+                let capture = if array.mesh() == &capture_mesh && array.sharding() == &sharding {
+                    if !array.is_committed() {
+                        continue;
+                    }
+
+                    array.clone()
+                } else {
+                    array.clone().reshard_on_devices(session, &capture_mesh, &sharding, false)?
+                };
+
+                // The temporary handle contributes no commitment to the call.
+                prepared.to_mut()[index] = Value::Array(capture.with_committed(false));
+            }
+
+            // Eager dispatch compiles the callee on the logical mesh of its first array input, which is a capture
+            // here. A replicated public input on the devices of the captures is given that logical mesh too, which
+            // moves no data, so that the array inputs of the call name the logical mesh on which its callee runs.
+            let callee_mesh = prepared[..call.capture_count()]
+                .iter()
+                .enumerate()
+                .find_map(|(index, input)| read_array(unread, index, input).map(|array| array.mesh().clone()));
+            if let Some(callee_mesh) = callee_mesh {
+                for (index, input) in inputs.iter().enumerate().skip(call.capture_count()) {
+                    if let Some(array) = read_array(unread, index, input)
+                        && array.mesh().devices() == callee_mesh.devices()
+                        && array.mesh().logical_mesh() != callee_mesh.logical_mesh()
+                        && array.sharding().is_replicated()
+                    {
+                        let sharding =
+                            Sharding::replicated(callee_mesh.logical_mesh().clone(), array.sharding().rank());
+                        prepared.to_mut()[index] =
+                            Value::Array(array.clone().reshard_on_devices(session, &callee_mesh, &sharding, false)?);
+                    }
+                }
+            }
+        }
 
         // Uncommitted public inputs that live elsewhere follow the committed ones, or move to the default devices,
         // exactly as the inputs of any other eager operation do, so that every input of the callee is on the devices
@@ -1240,150 +1328,16 @@ pub(crate) fn lower_private_function_call<'b, 'c: 'b, 't: 'c>(
     (0..output_types.len()).map(|index| Ok(operation.result(index)?.as_ref())).collect()
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Returns the array at logical input `index` when the executable takes that input.
 fn read_array<'v>(unread_inputs: Option<&[bool]>, index: usize, input: &'v Value) -> Option<&'v Array> {
     input.as_array().filter(|_| !unread_inputs.is_some_and(|unread| unread.get(index) == Some(&true)))
 }
 
-/// Validates that `array`, the input at `index` of an eager application of `call` for a callee input of type
-/// `declared`, carries no pending reduction that the executable of the callee cannot receive, by the rule with which an
-/// execution admits its inputs (refer to [`validate_input_reduction`]). That executable receives the input at its eager
-/// placement (refer to [`CallOperationExtension::eager_input_placement`]), or else as `declared` places it (refer to
-/// [`CallOperation::declared_input_sharding`]). An input override of the callee is the input sharding of that
-/// executable as stated, including a pending reduction over auto mesh axes that it states, which the executable
-/// completes where the input enters, as a direct execution of the callee does. Any other placement is received without
-/// the pending reductions over auto mesh axes, which no type records (refer to [`Sharding::without_auto_axes`]), so
-/// such an input is rejected. An input without a pending reduction, which is the common case, costs one branch.
-///
-/// # Errors
-///
-/// Returns [`ExecutionError::UnreducedAutoAxisInput`] or [`ExecutionError::UnreducedAutoAxisCapture`] for such an
-/// input.
-fn validate_input_admission(
-    call: &CallOperation<Type>,
-    index: usize,
-    array: &Array,
-    declared: &Type,
-) -> Result<(), ExecutionError> {
-    if array.sharding().unreduced_axes().is_empty() {
-        return Ok(());
-    }
-
-    let expected = match (call.eager_input_placement(index, array, declared), declared) {
-        (Some(placement), _) if call.input_sharding(index).is_some() => placement,
-        (Some(placement), _) => placement.without_auto_axes(),
-        (None, Type::Array(declared)) => CallOperation::declared_input_sharding(declared, array.sharding().mesh()),
-        (None, Type::Dimension(_) | Type::Reference(_)) => return Ok(()),
-    };
-    validate_input_reduction(array, &expected, index, call.capture_count())
-}
-
-/// Places an input of `call` on the boundary's devices after all committed public inputs have passed the device check,
-/// as its effective boundary sharding requests (refer to [`CallOperation::boundary_input_sharding`]). An input without
-/// one keeps its sharding when the mesh topologies agree and is replicated when they differ. The input keeps its
-/// commitment.
-///
-/// # Errors
-///
-/// Returns the error of moving the input (e.g., for an input of another client).
-fn boundary_input(
-    call: &CallOperation<Type>,
-    session: &Session,
-    mesh: &DeviceMesh,
-    index: usize,
-    array: Array,
-    declared: &Type,
-) -> Result<Array, Error> {
-    let sharding = match call.boundary_input_sharding(index, &array.r#type(), declared) {
-        Some(sharding) => sharding.into_owned(),
-        None if array.sharding().mesh().has_same_topology(mesh.logical_mesh()) => array.sharding().clone(),
-        None => Sharding::replicated(mesh.logical_mesh().clone(), array.r#type().shape().rank()),
-    };
-    if array.mesh() == mesh && array.sharding() == &sharding {
-        return Ok(array);
-    }
-
-    array.reshard_on_devices(session, mesh, &sharding, false)
-}
-
-/// Returns `inputs`, the inputs of `call` that `session` executes eagerly on `target` when its callee names no devices
-/// (refer to [`PreparedEagerCall::for_call`]), with the arrays of the lifted capture prefix moved to
-/// `target`. A capture keeps its logical mesh and sharding when the device count matches, and is replicated otherwise.
-/// The temporary handle contributes no commitment to the call. The unread input mask excludes omitted inputs from
-/// placement.
-///
-/// # Errors
-///
-/// Returns the error of moving a capture.
-fn capture_inputs<'o>(
-    call: &CallOperation<Type>,
-    session: &Session,
-    inputs: &'o [Value],
-    unread_inputs: Option<&[bool]>,
-    target: &DeviceMesh,
-) -> Result<Cow<'o, [Value]>, Error> {
-    if call.capture_count() == 0 || inputs.len() < call.capture_count() {
-        return Ok(Cow::Borrowed(inputs));
-    }
-
-    let mut prepared = Cow::Borrowed(inputs);
-    for (index, input) in inputs[..call.capture_count()].iter().enumerate() {
-        let Some(array) = read_array(unread_inputs, index, input) else { continue };
-
-        // The callee can name the capture's logical mesh in its types while running on the caller's devices.
-        let logical_mesh = array.sharding().mesh();
-        let (mesh, sharding) = if logical_mesh.has_same_topology(target.logical_mesh()) {
-            (target.clone(), array.sharding().clone())
-        } else if logical_mesh.device_count() == target.device_count() {
-            (DeviceMesh::new(logical_mesh.clone(), target.devices().to_vec())?, array.sharding().clone())
-        } else {
-            (target.clone(), Sharding::replicated(target.logical_mesh().clone(), array.r#type().shape().rank()))
-        };
-
-        let capture = if array.mesh() == &mesh && array.sharding() == &sharding {
-            if !array.is_committed() {
-                continue;
-            }
-
-            array.clone()
-        } else {
-            array.clone().reshard_on_devices(session, &mesh, &sharding, false)?
-        };
-        prepared.to_mut()[index] = Value::Array(capture.with_committed(false));
-    }
-
-    // Eager dispatch compiles the callee on the logical mesh of its first array input, which is a capture here. A
-    // replicated public input on the devices of the captures is given that logical mesh too, which moves no data, so
-    // that the array inputs of the call name the logical mesh on which its callee runs.
-    let callee_mesh = prepared[..call.capture_count()]
-        .iter()
-        .enumerate()
-        .find_map(|(index, input)| read_array(unread_inputs, index, input).map(|array| array.mesh().clone()));
-    if let Some(mesh) = callee_mesh {
-        for (index, input) in inputs.iter().enumerate().skip(call.capture_count()) {
-            if let Some(array) = read_array(unread_inputs, index, input)
-                && array.mesh().devices() == mesh.devices()
-                && array.mesh().logical_mesh() != mesh.logical_mesh()
-                && array.sharding().is_replicated()
-            {
-                let sharding = Sharding::replicated(mesh.logical_mesh().clone(), array.sharding().rank());
-                prepared.to_mut()[index] =
-                    Value::Array(array.clone().reshard_on_devices(session, &mesh, &sharding, false)?);
-            }
-        }
-    }
-
-    Ok(prepared)
-}
-
 /// Constrains `value`, an input or an output of type `r#type` of a `call`, to `sharding`, the effective boundary
 /// sharding of the corresponding position of the boundary of its callee (i.e., its override, or the declared sharding
 /// of an input without one, refer to [`CallOperation::boundary_input_sharding`]), and returns the constrained value.
-/// The constraint is the sharding with which the called function annotates that position of its own boundary (refer to
-/// [`Sharding::with_unconstrained_dimensions_replicated`]), closed over auto mesh axes. Values that
-/// are not arrays are returned unchanged.
+/// The constraint is the sharding with which the called function annotates that position of its own boundary, closed
+/// over auto mesh axes. Values that are not arrays are returned unchanged.
 ///
 /// # Errors
 ///
@@ -1403,6 +1357,8 @@ fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     let declared = sharding.with_unconstrained_dimensions_replicated();
     lower_declared_sharding_constraint(context, value, array_type, &declared, CALL_OPERATION_NAME)
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Name of the [`ExportedCallOperation`].
 pub const EXPORTED_CALL_OPERATION_NAME: &str = "exported_call";
@@ -2022,15 +1978,15 @@ mod tests {
         CompositeJvpRule, CompositeOperation, CompositeTransposeOperation, Condition, ConditionOperation,
         ConvertElementTypeOperation, Cos, CustomRuleDefinition, CustomRuleRegistration, Differentiate,
         DifferentiationTracer, Dimension as CoreDimension, DimensionBounds, DimensionType, DimensionValue,
-        DimensionVariable, DotDimensionNumbers, DotOperation, DotsSavable, EagerInterpretationDriver,
-        EmptyRegionDriver, Fill, GatherDimensionNumbers, ImportingContext, IotaOperation, Layout, LogicalMesh, Max,
-        MeshAxis, MeshAxisType, MulOperation, NamedComposite, NothingSavable, PartialEvaluationContext,
-        PartialEvaluationValue, PartialTracer, Place, Placeholder, Print, PrintOperation,
+        DimensionVariable, DomainTracingContext, DotDimensionNumbers, DotOperation, DotsSavable,
+        EagerInterpretationDriver, EmptyRegionDriver, Fill, GatherDimensionNumbers, ImportingContext, IotaOperation,
+        Layout, LogicalMesh, Max, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NothingSavable,
+        PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder, Print, PrintOperation,
         ProgramBuilder as CoreProgramBuilder, Reduce, ReductionKind, ReferenceNewOperation, ReferenceReadOperation,
         RegionDriver, RematerializeOperation, ResidualInputSource, ResidualPolicyReference, SaveOnlyTheseNames,
         ScanOptions, Shape, ShardMapBoundary, ShardMapOptions, ShardingDimension, Sin, SinOperation, StagingContext,
         StopGradient, TagOperation, ThroughCapture, TiledLayout, UnreducedKind, ValueProjection, ZeroOperation, batch,
-        scan, shard_map,
+        rematerialize, scan, shard_map,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::{
@@ -2053,7 +2009,7 @@ mod tests {
     use crate::{
         CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions, FromPjrt,
         LogicalMeshExtension, Options, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray,
-        RuntimeRequirement, StagedFunction, ToPjrt, compile, ensure_print_handler_is_registered, stage,
+        RuntimeRequirement, StagedFunction, ToPjrt, Tracer, compile, ensure_print_handler_is_registered, stage,
     };
 
     use super::*;
@@ -2694,6 +2650,74 @@ mod tests {
         assert!(matches!(partition.known_program().instructions()[0].operation(), Operation::Call(_)));
         assert_eq!(partition.known_program().output_ids(), partition.known_program().instructions()[0].outputs());
         Ok(())
+    }
+
+    #[test]
+    fn test_call_operation_partial_evaluation_keeps_known_calls_whole_in_rematerialized_bodies() {
+        // A rematerialized body squares its input inside a `call` operation and squares the output of the call
+        // outside of it. Linearizing it with the default policy, which saves nothing, saves only the input. Its pure
+        // primal call, whose inputs are all known, keeps its boundary, and the residual body replays that call to
+        // recompute the multiplication.
+        let scalar_type = Type::from(ArrayType::scalar(DataType::F64));
+        let callee = {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(scalar_type.clone());
+            let squared =
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![squared], vec![Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+        let function = rematerialize(move |x: Tracer| -> Result<Tracer, ProgramError> {
+            let context = x.context().clone();
+            let called = context.bind(Operation::Call(CallOperation::new(0)), vec![callee.clone()], &[x])?;
+            let mut outputs = context.bind(MulOperation::new(), Vec::new(), &[called[0].clone(), called[0].clone()])?;
+            Ok(outputs.remove(0))
+        })
+        .with_policy(NothingSavable);
+        let (_, program) = DomainTracingContext::<Session>::trace(|x: Tracer| function.call(x), scalar_type).unwrap();
+        let linearization = program.into_flat_program().linearize().unwrap();
+        assert_eq!(
+            format!("{}\n{}", linearization.primal(), linearization.tangent()),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = call [derived_input_shardings=[_]] %0 [
+                    callee={
+                        lambda %0:f64[] .
+                        let %1:f64[] = mul %0 %0
+                        in (%1)
+                    },
+                ]
+                    %2:f64[] = mul %1 %1
+                in (%2, %0)
+                lambda %0:f64[], %1:f64[] .
+                let %2:f64[] = rematerialize [differentiated=true] %0 %1 [
+                    body={
+                        lambda %0:f64[], %1:f64[] .
+                        let %2:f64[] = call [derived_input_shardings=[_]] %1 [
+                            callee={
+                                lambda %0:f64[] .
+                                let %1:f64[] = mul %0 %0
+                                in (%1)
+                            },
+                        ]
+                            %3:f64[] = call [derived_input_shardings=[_, _]] %0 %1 [
+                                callee={
+                                    lambda %0:f64[], %1:f64[] .
+                                    let %2:f64[] = mul %1 %0
+                                        %3:f64[] = mul %1 %0
+                                        %4:f64[] = add %2 %3
+                                    in (%4)
+                                },
+                            ]
+                            %4:f64[] = mul %2 %3
+                            %5:f64[] = mul %2 %3
+                            %6:f64[] = add %4 %5
+                        in (%6)
+                    },
+                ]
+                in (%2)"},
+        );
     }
 
     #[test]

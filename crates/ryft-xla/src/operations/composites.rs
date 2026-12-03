@@ -7,7 +7,7 @@ use ryft_core::{
 use ryft_mlir::ValueRef;
 
 use crate::lowering::programs::ProgramInlineLoweringExtension;
-use crate::operations::calls::{NamedFunctionKey, lower_shared_call, lower_shared_function_call};
+use crate::operations::calls::{NamedFunctionKey, lower_private_function_call, lower_shared_call};
 use crate::{Error, LowerableOperation, LoweringContext, ProgramLoweringOperation, Type};
 
 impl<V: Typed + Parameter, RegionOperation, S: CustomRuleSource<V, RegionOperation>> LowerableOperation
@@ -37,7 +37,7 @@ where
             let named_key = NamedFunctionKey::new(key.clone(), input_types.clone(), output_types.clone());
             if let Some(function) = context.shared_function(&named_key) {
                 let symbol = function.symbol();
-                return lower_shared_function_call(
+                return lower_private_function_call(
                     symbol,
                     &output_types,
                     input_values,
