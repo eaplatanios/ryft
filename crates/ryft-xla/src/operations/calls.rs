@@ -107,7 +107,7 @@ use crate::lowering::programs::{
 };
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::values::ArrayLiteralLoweringExtension;
-use crate::operations::cached_unread_lifted_captures;
+use crate::operations::cached_unread_call_inputs;
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::{
@@ -165,13 +165,15 @@ impl LowerableOperation for CallOperation<Type> {
         check_count!("input", input_types, callee_interface.input_types().len(), ProgramError);
         check_count!("output", output_types, callee_interface.output_types().len(), ProgramError);
 
-        // A capture that the callee never reads receives a bufferless value, just like an unread entry argument.
-        // Both capture analysis and session constant partitioning use the same decision about those inputs.
-        let unread = match self.capture_count() {
-            0 => None,
-            capture_count => context.regions()[0]
-                .entry_region_ref()
-                .unread_lifted_captures(capture_count, &mut context.program().read_analysis()),
+        // An unread callee input receives a local placeholder. This also bypasses its input sharding constraint.
+        let unread = if self.capture_count() != 0 || self.prunes_unused_inputs() {
+            context.regions()[0].entry_region_ref().unread_call_inputs(
+                self.capture_count(),
+                self.prunes_unused_inputs(),
+                &mut context.program().read_analysis(),
+            )
+        } else {
+            None
         };
 
         let input_values = input_values
@@ -287,9 +289,8 @@ impl CallOperationExtension for CallOperation<Type> {
 /// sees only types, so it forwards an input through the call only when eager preparation would leave it unchanged
 /// for every input consistent with those types.
 pub(crate) struct PreparedEagerCall<'o> {
-    /// Inputs as the application receives them, which are admitted (i.e., they belong to the client of the session,
-    /// their committed public inputs agree on their devices, and none carries a pending reduction that its boundary
-    /// cannot receive) and placed on [`Self::mesh`] as an execution of the callee places them.
+    /// Logical inputs, with the inputs retained by the executable admitted and placed on [`Self::mesh`] as an
+    /// execution of the callee places them. Omitted inputs keep their original values and placement.
     inputs: Cow<'o, [Value]>,
 
     /// Devices on which the application runs, borrowed from the input that selected them when one did. An eager call
@@ -305,19 +306,16 @@ pub(crate) struct PreparedEagerCall<'o> {
     /// Whether this process alone chose [`Self::mesh`], which every output of the application states.
     locally_assigned: bool,
 
-    /// For each input, whether it is a capture that an executable of the callee has no physical input for, or [`None`]
-    /// when the callee has no such capture. The application neither admits, moves, nor requires the buffers of such a
-    /// capture, as an execution of the callee does not, so [`Self::inputs`] holds it as it arrived.
-    unread_captures: Option<Arc<[bool]>>,
+    /// One flag for each callee input that the executable omits, or [`None`] when every input is retained.
+    unread_inputs: Option<Arc<[bool]>>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<'o> PreparedEagerCall<'o> {
-    /// Prepares `inputs` for `call` of `callee` by `session`. This admits and places the inputs and records the
-    /// selected mesh, whether the outputs are committed, and whether this process alone chose the devices.
+    /// Prepares `inputs` for `call` of `callee` by `session`. This admits and places the inputs that the executable
+    /// retains and records the selected mesh, whether the outputs are committed, and whether this process alone chose
+    /// the devices. The placement rules below apply to retained inputs.
     ///
-    ///   - Every public input and each capture that the executable reads must belong to the client of `session`.
+    ///   - Every retained input must belong to the client of `session`.
     ///   - A call whose callee names devices runs on them. Its committed public inputs must already be on them, and
     ///     every input is placed there as its effective boundary sharding requests, or keeps its sharding when the mesh
     ///     topologies agree and is replicated otherwise. Its devices are named for every process, so they are not
@@ -354,19 +352,17 @@ impl<'o> PreparedEagerCall<'o> {
         inputs: &'o [Value],
         callee: RegionRef<'_, Constant, Operation>,
     ) -> Result<Self, Error> {
-        // TODO(eaplatanios): Skip the public inputs that the callee never reads as well (refer to
-        //  `Options::with_keep_unused`), which an execution of the compiled callee no longer admits or moves. The call
-        //  would have to record whether its callee keeps unused inputs.
-        // A capture that the executable of the callee has no physical input for is neither admitted, moved, nor
-        // required to hold buffers here, as an execution of the callee requires nothing of it. A callee without
-        // captures pays one comparison, and one with captures a look-up.
+        // The physical calling convention can omit unread static inputs. Keep their logical positions while excluding
+        // them from admission and placement.
         let target_platform = session.target()?.platform_name();
         let rules = session.lowering_rules();
-        let unread_captures = match call.capture_count() {
-            0 => None,
-            capture_count => cached_unread_lifted_captures(callee, capture_count, Some(target_platform), rules),
+        let prunes_unused_inputs = call.prunes_unused_inputs() && rules.get(call.name()).is_none();
+        let unread_inputs = if call.capture_count() != 0 || prunes_unused_inputs {
+            cached_unread_call_inputs(callee, call.capture_count(), prunes_unused_inputs, Some(target_platform), rules)?
+        } else {
+            None
         };
-        let unread = unread_captures.as_deref();
+        let unread = unread_inputs.as_deref();
         let read_arrays = inputs.iter().enumerate().map(|(index, input)| read_array(unread, index, input));
 
         validate_input_clients(session, read_arrays, call.capture_count())?;
@@ -391,11 +387,15 @@ impl<'o> PreparedEagerCall<'o> {
             }
         }
 
-        let public_arrays = inputs.iter().skip(call.capture_count()).filter_map(Value::as_array);
+        let public_arrays = inputs
+            .iter()
+            .enumerate()
+            .skip(call.capture_count())
+            .filter_map(|(index, input)| read_array(unread, index, input));
         let has_committed_public_input = public_arrays.clone().any(Array::is_committed);
 
         // The call records its mesh when it is staged, for no target, so whether it still names devices is read for the
-        // platform of this session, as the pruning of a compiled caller reads it (refer to `CallOperation::names_devices`).
+        // platform of this session, as the pruning of a compiled caller reads it.
         let assignment = call
             .names_devices(|| {
                 RegionPlacementRequests::for_lowering(callee, Some(target_platform), rules).has_requests(false)
@@ -411,16 +411,19 @@ impl<'o> PreparedEagerCall<'o> {
                     None
                 }
             });
+
         if let Some((mesh, locally_assigned)) = assignment {
-            for (index, input) in inputs.iter().skip(call.capture_count()).enumerate() {
-                if let Value::Array(array) = input {
-                    validate_committed_input_devices(array, index, mesh)?;
+            for (index, input) in inputs.iter().enumerate().skip(call.capture_count()) {
+                if let Some(array) = read_array(unread, index, input) {
+                    validate_committed_input_devices(array, index - call.capture_count(), mesh)?;
                 }
             }
 
             // Check the values' types before an override changes their sharding, including any reduction state.
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+
             call.validate_input_types(declared, &types)?;
+
             let placed = inputs
                 .iter()
                 .enumerate()
@@ -445,32 +448,29 @@ impl<'o> PreparedEagerCall<'o> {
                         }),
                     ),
                 locally_assigned,
-                unread_captures,
+                unread_inputs,
             });
         }
 
-        let mut committed_inputs =
-            inputs.iter().skip(call.capture_count()).enumerate().filter_map(|(index, input)| match input {
-                Value::Array(array) if array.is_committed() => Some((index, array)),
-                _ => None,
-            });
+        let mut committed_inputs = inputs.iter().enumerate().skip(call.capture_count()).filter_map(|(index, input)| {
+            let array = read_array(unread, index, input)?;
+            array.is_committed().then_some((index - call.capture_count(), array))
+        });
+
         let first_committed = committed_inputs.next();
         if let Some((first_index, first)) = first_committed {
             for (index, array) in committed_inputs {
                 if array.mesh().devices() != first.mesh().devices() {
                     // Each device is rendered by its `Display` implementation, which names its process when it is not
                     // process zero.
-                    let devices = |array: &Array| {
-                        let devices = array.mesh().devices().iter().map(Device::to_string).collect::<Vec<_>>();
-                        format!("[{}]", devices.join(", "))
-                    };
-
                     return Err(ProgramError::InvalidArgument {
                         message: format!(
-                            "public input #{index} is committed to devices {}, but public input #{first_index} \
-                             is committed to devices {}",
-                            devices(array),
-                            devices(first),
+                            "public input #{} is committed to devices [{}], but public input #{} \
+                             is committed to devices [{}]",
+                            index,
+                            array.mesh().devices().iter().map(Device::to_string).collect::<Vec<_>>().join(", "),
+                            first_index,
+                            first.mesh().devices().iter().map(Device::to_string).collect::<Vec<_>>().join(", "),
                         ),
                     }
                     .into());
@@ -494,13 +494,14 @@ impl<'o> PreparedEagerCall<'o> {
                 }
             },
         };
+
         let mut prepared = capture_inputs(call, session, inputs, unread, &mesh)?;
 
         // Uncommitted public inputs that live elsewhere follow the committed ones, or move to the default devices,
         // exactly as the inputs of any other eager operation do, so that every input of the callee is on the devices
         // where it runs, including an input that the callee returns as it is. Arrays produced by the same program, or
         // cloned from one array, share their mesh allocation, so the common case of inputs on one mesh only compares
-        // pointers, as the inputs of other eager operations do (refer to `Session::place_uncommitted_inputs`).
+        // pointers, as the inputs of other eager operations do.
         let shares_mesh = |mesh: &DeviceMesh, other: &DeviceMesh| std::ptr::eq(mesh, other) || mesh == other;
         let read_arrays = || prepared.iter().enumerate().filter_map(|(index, input)| read_array(unread, index, input));
         let mut prepared_arrays = read_arrays();
@@ -531,11 +532,18 @@ impl<'o> PreparedEagerCall<'o> {
             _ => false,
         };
 
-        let public_arrays = prepared.iter().skip(call.capture_count()).filter_map(Value::as_array);
+        let public_arrays = prepared
+            .iter()
+            .enumerate()
+            .skip(call.capture_count())
+            .filter_map(|(index, input)| read_array(unread, index, input));
         let locally_assigned = session.assigns_placement_locally(public_arrays, &[], false, moves);
 
         for (index, declared) in declared.iter().enumerate().skip(call.capture_count()) {
-            let Some(Value::Array(array)) = prepared.get(index) else { continue };
+            let Some(array) = prepared.get(index).and_then(|input| read_array(unread, index, input)) else {
+                continue;
+            };
+
             if let Some(sharding) = call.eager_boundary_input_sharding(index, &array.r#type(), declared)
                 && array.sharding() != sharding.as_ref()
             {
@@ -553,7 +561,8 @@ impl<'o> PreparedEagerCall<'o> {
                     RegionPlacementRequests::for_lowering(callee, Some(target_platform), rules)
                 }),
             );
-        Ok(Self { inputs: prepared, mesh, committed, locally_assigned, unread_captures })
+
+        Ok(Self { inputs: prepared, mesh, committed, locally_assigned, unread_inputs })
     }
 
     /// Returns the inputs as the application receives them (refer to [`PreparedEagerCall`]).
@@ -580,13 +589,14 @@ impl<'o> PreparedEagerCall<'o> {
         self.locally_assigned
     }
 
-    /// Returns, for each input, whether it is a capture that an executable of the callee has no physical input for, or
-    /// [`None`] when the callee has no such capture (refer to [`PreparedEagerCall`]).
+    /// Returns the unread input mask, or [`None`] when every logical input is retained.
     #[inline]
-    pub(crate) fn unread_captures(&self) -> Option<&[bool]> {
-        self.unread_captures.as_deref()
+    pub(crate) fn unread_inputs(&self) -> Option<&[bool]> {
+        self.unread_inputs.as_deref()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Structural identity of a flat callee program attached behind a `call`, used to deduplicate repeated nested
 /// programs into shared private `func.func`s at lowering time.
@@ -1200,11 +1210,9 @@ struct NamedRegionCall {
     count: usize,
 }
 
-/// Returns the array of input `index` of an eager application of a call, or [`None`] when the input is not an array or
-/// is a capture that `unread_captures` flags (refer to [`PreparedEagerCall::unread_captures`]), of which the
-/// application requires nothing.
-fn read_array<'v>(unread_captures: Option<&[bool]>, index: usize, input: &'v Value) -> Option<&'v Array> {
-    input.as_array().filter(|_| !unread_captures.is_some_and(|unread| unread.get(index) == Some(&true)))
+/// Returns the array at logical input `index` when the executable takes that input.
+fn read_array<'v>(unread_inputs: Option<&[bool]>, index: usize, input: &'v Value) -> Option<&'v Array> {
+    input.as_array().filter(|_| !unread_inputs.is_some_and(|unread| unread.get(index) == Some(&true)))
 }
 
 /// Validates that `array`, the input at `index` of an eager application of `call` for a callee input of type
@@ -1271,8 +1279,8 @@ fn boundary_input(
 /// Returns `inputs`, the inputs of `call` that `session` executes eagerly on `target` when its callee names no devices
 /// (refer to [`PreparedEagerCall::for_call`]), with the arrays of the lifted capture prefix moved to
 /// `target`. A capture keeps its logical mesh and sharding when the device count matches, and is replicated otherwise.
-/// The temporary handle contributes no commitment to the call. A capture that `unread_captures` flags stays as it is
-/// (refer to [`PreparedEagerCall::unread_captures`]).
+/// The temporary handle contributes no commitment to the call. The unread input mask excludes omitted inputs from
+/// placement.
 ///
 /// # Errors
 ///
@@ -1281,7 +1289,7 @@ fn capture_inputs<'o>(
     call: &CallOperation<Type>,
     session: &Session,
     inputs: &'o [Value],
-    unread_captures: Option<&[bool]>,
+    unread_inputs: Option<&[bool]>,
     target: &DeviceMesh,
 ) -> Result<Cow<'o, [Value]>, Error> {
     if call.capture_count() == 0 || inputs.len() < call.capture_count() {
@@ -1290,7 +1298,7 @@ fn capture_inputs<'o>(
 
     let mut prepared = Cow::Borrowed(inputs);
     for (index, input) in inputs[..call.capture_count()].iter().enumerate() {
-        let Some(array) = read_array(unread_captures, index, input) else { continue };
+        let Some(array) = read_array(unread_inputs, index, input) else { continue };
 
         // The callee can name the capture's logical mesh in its types while running on the caller's devices.
         let logical_mesh = array.sharding().mesh();
@@ -1320,10 +1328,10 @@ fn capture_inputs<'o>(
     let callee_mesh = prepared[..call.capture_count()]
         .iter()
         .enumerate()
-        .find_map(|(index, input)| read_array(unread_captures, index, input).map(|array| array.mesh().clone()));
+        .find_map(|(index, input)| read_array(unread_inputs, index, input).map(|array| array.mesh().clone()));
     if let Some(mesh) = callee_mesh {
         for (index, input) in inputs.iter().enumerate().skip(call.capture_count()) {
-            if let Value::Array(array) = input
+            if let Some(array) = read_array(unread_inputs, index, input)
                 && array.mesh().devices() == mesh.devices()
                 && array.mesh().logical_mesh() != mesh.logical_mesh()
                 && array.sharding().is_replicated()
@@ -3819,6 +3827,58 @@ mod tests {
                 .to_string(),
             },
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_prepared_eager_call_for_call_prunes_unread_public_inputs() -> Result<(), Error> {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let foreign_session = Session::builder().client(cpu_client(1)).build()?;
+        let devices = client.addressable_devices()?;
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&devices[0])?])?;
+        let other_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&devices[1])?])?;
+        let vector_type = ArrayType::new_static(DataType::F32, [3]);
+        let upload = |session: &Session, mesh: Option<DeviceMesh>| {
+            Array::from_host_buffer(session, vector_type.clone(), mesh, None, values_to_bytes(&[1f32, 2., 3.]))
+        };
+        let compile_function = |keep_unused| -> Result<CompiledFunction<(ArrayType, ArrayType), ArrayType>, Error> {
+            compile(
+                |(_, x)| x.clone() + x,
+                (vector_type.clone(), vector_type.clone()),
+                &session,
+                Options::new(mesh.clone()).with_keep_unused(keep_unused),
+            )
+        };
+
+        let pruned = compile_function(false)?;
+        let kept = compile_function(true)?;
+        // The outer executable can also omit an input used only by the pruned boundary of a nested call.
+        let nested = CompiledFunction::<(ArrayType, ArrayType), ArrayType>::compile(
+            |_, _, inputs| Ok(kept.call(inputs)?),
+            Vec::new(),
+            (vector_type.clone(), vector_type.clone()),
+            &session,
+            Options::new(mesh.clone()),
+        )?;
+        let local = upload(&session, None)?;
+        let on_other_device = upload(&session, Some(other_mesh.clone()))?;
+        let on_other_client = upload(&foreign_session, None)?;
+        for function in [&pruned, &nested] {
+            for unread in [&on_other_device, &on_other_client] {
+                let output = function.call_in_context(&session, (unread.clone(), local.clone()))?;
+                assert_eq!(output.mesh().devices(), mesh.devices());
+                assert!(!output.is_committed());
+                assert_eq!(output.copy_to_host()?.elements::<f32>()?, [2., 4., 6.]);
+            }
+        }
+
+        // Retaining the same unused input makes its device commitment and client part of eager admission.
+        let output = kept.call_in_context(&session, (on_other_device, local.clone()))?;
+        assert_eq!(output.mesh().devices(), other_mesh.devices());
+        assert!(output.is_committed());
+        let error = kept.call_in_context(&session, (on_other_client, local)).unwrap_err();
+        assert!(error.to_string().contains("public input #0 belongs to a different PJRT client"));
         Ok(())
     }
 
