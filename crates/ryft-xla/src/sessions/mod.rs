@@ -2626,7 +2626,7 @@ struct SessionState {
     host_upload_workers: HostUploadWorkers,
 
     /// [`LoweringRule`]s that everything that the session lowers uses, which are the built-in rules unless
-    /// [`SessionBuilder::named_composite_lowering_rule`] registered others.
+    /// [`SessionBuilder::lowering_rule`] or [`SessionBuilder::named_composite_lowering_rule`] registered others.
     lowering_rules: LoweringRules,
 
     /// State of the comparison of the values that the processes of a run place onto a destination that they share.
@@ -2719,7 +2719,8 @@ pub struct SessionBuilder {
     /// [`PrintSink`] of the session, if the caller supplied one. Refer to [`Self::print_sink`] for more information.
     print_sink: Option<Arc<dyn PrintSink>>,
 
-    /// [`LoweringRule`]s of the session. Refer to [`Self::named_composite_lowering_rule`] for more information.
+    /// [`LoweringRule`]s of the session. Refer to [`Self::lowering_rule`] and to
+    /// [`Self::named_composite_lowering_rule`] for more information.
     lowering_rules: LoweringRules,
 
     /// Whether placements of the session compare the values of the processes of a run.
@@ -2947,6 +2948,21 @@ impl SessionBuilder {
     #[inline]
     pub fn print_sink<S: 'static + PrintSink>(mut self, sink: S) -> Self {
         self.print_sink = Some(Arc::new(sink));
+        self
+    }
+
+    /// Registers `rule` as the [`LoweringRule`] that lowers the instructions of the operation named `operation_name`
+    /// (i.e., the name that [`Operation::name`](ryft_core::Operation::name) returns for it) in everything that the
+    /// session lowers, in place of the lowering of their operation family and of any rule that the session held for
+    /// that operation. Compiled functions and eager operations both use the rule, in every region and private function
+    /// that they lower, and the rule can still emit the lowering of the family. The analyses that decide what an
+    /// operation reads and places do not ask the rule, so they treat the instruction like any other instruction
+    /// of its operation, even when the rule ignores some of its inputs. Refer to
+    /// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule)
+    /// for the same registration for one lowering.
+    #[inline]
+    pub fn lowering_rule<N: Into<String>, R: LoweringRule + 'static>(mut self, operation_name: N, rule: R) -> Self {
+        self.lowering_rules = self.lowering_rules.with_rule(operation_name.into(), Arc::new(rule));
         self
     }
 
@@ -3334,20 +3350,21 @@ pub(crate) mod tests {
         DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionSizeOperation, DimensionToScalar,
         DimensionToScalarOperation, DimensionValue, DimensionVariable, DivOperation, DomainTracer,
         DynamicBroadcastOperation, DynamicReshapeOperation, Error as CoreError, Exp, Fill, Layout, LinearizationTracer,
-        Memory, MeshAxisType, Mul, MulOperation, NamedComposite, Neg, NegOperation, NothingSavable, OneOperation,
-        ParallelReduceOperation, Place, PlaceDispatch, PlaceOperation, Placeholder, Placement, PlacementRequest, Print,
-        ProjectedContext, ProjectedValue, Reduce, ReductionKind, ReferenceNewOperation, ReferenceReadOperation,
-        ReferenceType, RematerializeOperation, Reshape, ResidualPolicyReference, Round, ScanOperation, ScanOptions,
-        SelectOperation, Shape, ShardMapBoundary, ShardMapError, ShardMapOperation, ShardMapOptions, Sharding,
-        ShardingDimension, ShardingError, Sin, StaticShape, StopGradient, SubOperation, TiledLayout,
-        Tracer as CoreTracer, Typed, Value as CoreValue, WhileOperation, WhileOptions, ZeroOperation, batch,
-        differentiate_at, i4, rematerialize, scan, shard_map, shard_map_along, shard_map_with_inferred_input_shardings,
-        r#while,
+        Memory, MeshAxisType, Mul, MulOperation, NEG_OPERATION_NAME, NamedComposite, Neg, NegOperation, NothingSavable,
+        OneOperation, ParallelReduceOperation, Place, PlaceDispatch, PlaceOperation, Placeholder, Placement,
+        PlacementRequest, Print, ProjectedContext, ProjectedValue, Reduce, ReductionKind, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceType, RematerializeOperation, Reshape, ResidualPolicyReference, Round,
+        ScanOperation, ScanOptions, SelectOperation, Shape, ShardMapBoundary, ShardMapError, ShardMapOperation,
+        ShardMapOptions, Sharding, ShardingDimension, ShardingError, Sin, StaticShape, StopGradient, SubOperation,
+        TiledLayout, Tracer as CoreTracer, Typed, Value as CoreValue, WhileOperation, WhileOptions, ZeroOperation,
+        batch, differentiate_at, i4, rematerialize, scan, shard_map, shard_map_along,
+        shard_map_with_inferred_input_shardings, r#while,
     };
     use ryft_mlir::ValueRef;
     use ryft_pjrt::protos::Precision;
     use ryft_pjrt::{CpuClientOptions, ExecutionFence, load_cpu_plugin};
 
+    use crate::lowering::rules::tests::IdentityLoweringRule;
     use crate::lowering::tests::test_manual_mesh;
     use crate::operations::composites::tests::SquareLoweringRule;
     use crate::sessions::effects::EffectCallbackGuard;
@@ -9501,6 +9518,26 @@ pub(crate) mod tests {
             )
             .into()),
         );
+    }
+
+    #[test]
+    fn test_session_builder_lowering_rule() {
+        // The rule lowers `neg` to its input, so both an eager `neg` and a compiled one return their input, while a
+        // session without the rule negates it.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        for (has_rule, expected) in [(false, vec![-1.0, 2.0, -3.0]), (true, vec![1.0, -2.0, 3.0])] {
+            let builder = Session::builder().client(client);
+            let builder =
+                if has_rule { builder.lowering_rule(NEG_OPERATION_NAME, IdentityLoweringRule) } else { builder };
+            let session = builder.build().unwrap();
+            let input = f32_vector(&session, &mesh, &[1.0, -2.0, 3.0]);
+            assert_eq!(read_addressable_f32s(&input.neg().unwrap()), vec![expected.clone()]);
+
+            let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+                jit(|_, value: CompileTracer| Ok(value.neg()?), &session, Options::new(mesh.clone()));
+            assert_eq!(read_addressable_f32s(&function.execute((), input).unwrap()), vec![expected]);
+        }
     }
 
     #[test]

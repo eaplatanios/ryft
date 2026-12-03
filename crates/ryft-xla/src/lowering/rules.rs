@@ -251,7 +251,7 @@ pub(crate) mod tests {
     }
 
     /// [`LoweringRule`] that lowers every instruction to nothing and returns its inputs as its outputs.
-    struct IdentityLoweringRule;
+    pub(crate) struct IdentityLoweringRule;
 
     impl LoweringRule for IdentityLoweringRule {
         fn lower<'b, 'c: 'b, 't: 'c>(

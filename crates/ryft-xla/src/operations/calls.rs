@@ -88,9 +88,9 @@ use ryft_core::{
     ConstantOperation, Context, ConvertElementType, CustomCallOperation, DataType, Device, DeviceMesh,
     DifferentiationDual, Domain, EagerContext, EffectClass, EffectClasses, Effects, FillLikeOperation, FlatProgram,
     GatherMode, GatherOperation, InterpretableOperation, InterpretationDriver, Memory, Operation as CoreOperation,
-    OperationFormatter, Parameterized, PartiallyEvaluatableOperation, Program, ProgramError, RegionId, RegionInterface,
-    RegionPlacementRequests, RegionRef, RegionRole, ShardMapOperation, Sharding, Type as CoreType, TypeError,
-    TypeIdentityRenaming, Typed, TypedProgram, Value as CoreValue,
+    OperationFormatter, Parameterized, PartiallyEvaluatableOperation, Program, ProgramError, Region as CoreRegion,
+    RegionId, RegionInterface, RegionPlacementRequests, RegionRef, RegionRole, ShardMapOperation, Sharding, Transform,
+    TransformArtifact, Type as CoreType, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value as CoreValue,
 };
 use ryft_mlir::dialects::{func, stable_hlo};
 use ryft_mlir::{
@@ -102,12 +102,11 @@ use crate::compilation::placements::commits_public_outputs;
 use crate::execution::{validate_committed_input_devices, validate_input_clients, validate_input_reduction};
 use crate::lowering::contexts::{PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext};
 use crate::lowering::programs::{
-    CallTraversal, ProgramInlineLoweringExtension, ProgramSessionConstants, RegionLoweringExtension,
-    RegionPlacementRequestsExtension,
+    CallTraversal, ProgramInlineLoweringExtension, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
+    RegionLoweringExtension, RegionPlacementRequestsExtension, RegionReadAnalysis,
 };
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::values::ArrayLiteralLoweringExtension;
-use crate::operations::cached_unread_call_inputs;
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::{
@@ -791,13 +790,11 @@ enum CallProgramKeyPayload {
     ExportedCall(ExportedCallOperation),
 }
 
-/// Registers the private functions that the `call`s of `program` share with `lowering_context`, before `program`, which
-/// is the program that a module is lowered from, is lowered. A callee gets a function when it occurs at least twice
-/// (per [`CallProgramKey`] identity) and lowering it introduces no effects, and so does the body of a named composite
-/// that no backend implementation replaces on the target platform. Every other callee is inlined at its call site, so a
-/// module without repeated calls has no private functions. This runs as a pass over the whole program because whether a
-/// callee is shared depends on how often it occurs. At each `call` lowering site, a callee whose function is registered
-/// is emitted as a `func.call` of that function instead of being inlined.
+/// Registers the shared private functions of `program` with `context` before lowering the program. A callee gets a
+/// function when it occurs at least twice (per [`CallProgramKey`] identity) and lowering introduces no effects. This
+/// also applies to a named composite whose body is emitted for the target platform. The pass walks the whole program
+/// to count these occurrences. A call to a registered callee emits a `func.call`, and every other call inlines its
+/// callee.
 ///
 /// A function that named composite calls reach is named after the name and version of the first such definition (e.g.,
 /// `ryft.example.v1`, with a numeric suffix for other specializations), even when a `call` also reaches it, and the
@@ -810,7 +807,7 @@ enum CallProgramKeyPayload {
 /// Returns an error when the effects that lowering a callee introduces cannot be determined.
 pub(crate) fn register_shared_call_functions<Input, Output, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, Input, Output>,
-    lowering_context: &ProgramLoweringContext,
+    context: &ProgramLoweringContext,
 ) -> Result<(), Error>
 where
     Input: Parameterized<Constant>,
@@ -971,8 +968,8 @@ where
         Ok(())
     }
 
-    let target_platform = lowering_context.target_platform();
-    let lowering_rules = lowering_context.lowering_rules();
+    let target_platform = context.target_platform();
+    let lowering_rules = context.lowering_rules();
 
     // `callees` accumulates, in first-occurrence order, the identity, the occurrence count, and a representative callee
     // region with its materialized program of each counted callee, `positions` maps each identity to its position in
@@ -1056,7 +1053,7 @@ where
         };
 
         let body = PrivateFunctionBody::Region { region, capture_count: key.capture_count };
-        lowering_context.require_function(key.clone(), &name, || Ok(body))?;
+        context.require_function(key.clone(), &name, || Ok(body))?;
         function_count += 1;
 
         // A function that receives session constants is found by the body of each of its calls, which states the arrays
@@ -1074,7 +1071,7 @@ where
         };
 
         if *input_types == named_key.input_types && *output_types == named_key.output_types {
-            lowering_context.alias_function(named_key, &key);
+            context.alias_function(named_key, &key);
         }
     }
 
@@ -1112,21 +1109,20 @@ impl NamedFunctionKey {
     }
 }
 
-/// Lowers a call of `callee`, whose first `capture_count` inputs are its lifted captures, to a `func.call` of the
-/// shared private function that the module holds for it, in the block of `lowering_context`, and returns the results
-/// of that call. Returns [`None`] without emitting anything when the module holds no function for the identity of
-/// `callee` (refer to [`register_shared_call_functions`]), when the scope of `lowering_context` inlines its calls, or
-/// when `input_values` are not the inputs of `callee`.
+/// Emits a `func.call` to the shared private function of `callee` in the block of `context` and returns its results.
+/// The first `capture_count` inputs of `callee` are its lifted captures. Returns [`None`] without emitting anything
+/// when the module holds no function for the identity of `callee` (refer to [`register_shared_call_functions`]), when
+/// the scope of `context` inlines its calls, or when `input_values` are not the inputs of `callee`.
 ///
 /// The function takes the inputs of `callee` followed by the session constants that `callee` reads, so the call
-/// passes `input_values` followed by the values that the scope of `lowering_context` binds for those constants.
+/// passes `input_values` followed by the values that the scope of `context` binds for those constants.
 ///
 /// # Errors
 ///
 /// Returns [`LoweringError::UnboundSessionConstant`] when the calling scope binds no value for a session constant
 /// that `callee` reads.
 pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'b, 'c, 't, O>,
+    context: &LoweringContext<'b, 'c, 't, O>,
     callee: &FlatProgram<EagerContext<Constant, O>>,
     capture_count: usize,
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -1137,23 +1133,21 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
         return Ok(None);
     }
 
-    let function =
-        CallProgramKey::for_program(callee, capture_count).and_then(|key| lowering_context.shared_function(&key));
+    let function = CallProgramKey::for_program(callee, capture_count).and_then(|key| context.shared_function(&key));
     let Some(function) = function else {
         return Ok(None);
     };
 
-    let analysis = lowering_context.program().read_analysis();
+    let analysis = context.program().read_analysis();
     let regions = analysis.emitted_regions(callee.entry_region_ref(), CallTraversal::Enter);
     let session_constants = ProgramSessionConstants::from_regions(regions, analysis);
     let mut arguments = input_values.to_vec();
     for constant in session_constants.inputs() {
-        arguments.push(lowering_context.lower_session_constant(constant)?);
+        arguments.push(context.lower_session_constant(constant)?);
     }
 
     let output_types = callee.output_types();
-    let (mut block, mlir_context, location) =
-        (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+    let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
     lower_shared_function_call(function.symbol(), &output_types, &arguments, &mut block, mlir_context, location)
         .map(Some)
 }
@@ -1218,6 +1212,46 @@ struct NamedRegionCall {
 
     /// Number of calls.
     count: usize,
+}
+
+/// Caches the unread static array inputs of an eager callee for its capture count, public-input pruning policy, and
+/// target. The mask uses the same read analysis as call lowering (refer to
+/// [`RegionLoweringExtension::unread_call_inputs`]).
+///
+/// # Errors
+///
+/// Propagates errors from pruning the callee for lowering.
+fn cached_unread_call_inputs(
+    callee: RegionRef<'_, Constant, Operation>,
+    capture_count: usize,
+    prunes_unused_inputs: bool,
+    target_platform: Option<&str>,
+    rules: &LoweringRules,
+) -> Result<Option<Arc<[bool]>>, ProgramError> {
+    /// [`Transform`] marker that retains the unread input mask with a callee for its capture count, public-input
+    /// pruning policy, target, and lowering rules.
+    struct UnreadCallInputsAnalysis;
+
+    impl Transform<CoreRegion<Constant, Operation>> for UnreadCallInputsAnalysis {
+        type Arguments = (usize, bool, Option<String>);
+        type Artifact = TransformArtifact<Constant, Operation, Option<Arc<[bool]>>>;
+
+        const DEFAULT_CACHE_CAPACITY: usize = 1;
+    }
+
+    let arguments =
+        (capture_count, prunes_unused_inputs, target_platform.map(|platform| rules.target_key(platform).into_owned()));
+    let artifact = callee.transform::<UnreadCallInputsAnalysis, _, ProgramError>(arguments, |callee, _| {
+        // A compiled callee can discard uses of a public input when it prunes nested operation boundaries.
+        let pruned = prunes_unused_inputs
+            .then(|| callee.to_shared_program().pruned_for_lowering(target_platform, rules))
+            .transpose()?;
+        let callee = pruned.as_ref().map_or(callee, |program| program.entry_region_ref());
+        let mut analysis = RegionReadAnalysis::new(target_platform, rules);
+        let unread = callee.unread_call_inputs(capture_count, prunes_unused_inputs, &mut analysis);
+        Ok(TransformArtifact::new(Vec::new(), unread))
+    })?;
+    Ok(artifact.metadata().clone())
 }
 
 /// Returns the array at logical input `index` when the executable takes that input.
@@ -1368,7 +1402,7 @@ fn capture_inputs<'o>(
 /// Returns [`LoweringError::UnsupportedOperation`] when the boundary sharding declares a pending maximum or minimum
 /// that `r#type` does not record (refer to [`lower_declared_sharding_constraint`]), which XLA cannot introduce.
 fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'b, 'c, 't, O>,
+    context: &LoweringContext<'b, 'c, 't, O>,
     value: ValueRef<'b, 'c, 't>,
     r#type: &Type,
     sharding: &Sharding,
@@ -1379,7 +1413,7 @@ fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 
     // The boundary states the whole placement. Its reduction transition starts from the value's original type.
     let declared = sharding.with_unconstrained_dimensions_replicated();
-    lower_declared_sharding_constraint(lowering_context, value, array_type, &declared, CALL_OPERATION_NAME)
+    lower_declared_sharding_constraint(context, value, array_type, &declared, CALL_OPERATION_NAME)
 }
 
 /// Name of the [`ExportedCallOperation`].
@@ -1860,14 +1894,14 @@ struct ExportedModuleFunction {
 }
 
 impl ExportedModuleFunction {
-    /// Returns the symbol of the private function that the module of `lowering_context` holds for the function named
+    /// Returns the symbol of the private function that the module of `context` holds for the function named
     /// `name` of the module of `function`, whose record has the SHA-256 digest `digest`, and registers that private
     /// function when the module holds none yet.
     fn require(
         function: &Arc<ExportedFunction>,
         digest: [u8; 32],
         name: &str,
-        lowering_context: &ProgramLoweringContext,
+        context: &ProgramLoweringContext,
     ) -> Result<Rc<str>, Error> {
         let key = ExportedModuleFunctionKey { digest, name: name.to_string() };
 
@@ -1881,7 +1915,7 @@ impl ExportedModuleFunction {
             let program = Self { function: function.clone(), digest, name: name.to_string() };
             Ok(PrivateFunctionBody::Program(Rc::new(program)))
         };
-        Ok(Rc::clone(lowering_context.require_function(key, &symbol, body)?.symbol()))
+        Ok(Rc::clone(context.require_function(key, &symbol, body)?.symbol()))
     }
 }
 
@@ -2015,6 +2049,7 @@ mod tests {
         BufferSpecification, BufferType, ExecutionDeviceInputs, ExecutionFence, ExecutionInput, Program as PjrtProgram,
     };
 
+    use crate::lowering::rules::tests::test_lowering_rules;
     use crate::lowering::tests::{
         ProgramBuilder, add_call, execute_mixed_program, identity_branch, lower_replicated_shard_map_body, neg_branch,
         test_manual_mesh, test_vector_type, unproject_plain_program,
@@ -4464,7 +4499,10 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let lowered = program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?;
+        let options = ProgramLoweringOptions::new()
+            .with_target_platform(Some("cuda"))
+            .with_lowering_rules(test_lowering_rules());
+        let lowered = program.to_mlir("main", &options)?;
 
         let (stable_hlo, _, runtime_requirements) = lowered.into_parts();
         assert!(runtime_requirements.is_empty());
