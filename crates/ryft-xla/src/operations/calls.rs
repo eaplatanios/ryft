@@ -605,8 +605,8 @@ impl<'o> PreparedEagerCall<'o> {
 /// programs, and nested `call` callees) render contextually inside their instructions, so the rendering identifies the
 /// structure of a program, and the operations of every payload that it does not identify are compared by value. Two
 /// programs with equal keys therefore compute the same function and may share one emitted function. This holds even
-/// when they are distinct staged programs produced by separate transform passes (e.g., the per-block primal and
-/// pullback programs of `grad(jit(f))` over repeated blocks).
+/// when separate transform passes produce distinct staged programs, such as the primal and pullback programs that
+/// [`CompiledFunction::gradient`](crate::CompiledFunction::gradient) produces for repeated blocks.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CallProgramKey {
     /// Canonical [`Program`] rendering (i.e., operation names, all bracketed attributes, and attached region bodies).
@@ -791,27 +791,24 @@ enum CallProgramKeyPayload {
     ExportedCall(ExportedCallOperation),
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Plans the shared private functions of the `call`s of `program`, which is the program that a module is lowered from,
-/// by registering a function with `lowering_context` (refer to [`ProgramLoweringContext::require_function`]) for
-/// every `call` callee that occurs at least twice (per [`CallProgramKey`] identity), and for every named composite
-/// body that no backend implementation replaces on the target platform and that occurs at least twice.
-/// Single-occurrence callees are left to inline, so modules without repeated calls lower without private functions.
-/// At each `call` lowering site, a callee whose function is registered is emitted as a `func.call` of that function
-/// instead of being inlined (refer to [`lower_shared_call`]).
+/// Registers the private functions that the `call`s of `program` share with `lowering_context`, before `program`, which
+/// is the program that a module is lowered from, is lowered. A callee gets a function when it occurs at least twice
+/// (per [`CallProgramKey`] identity) and lowering it introduces no effects, and so does the body of a named composite
+/// that no backend implementation replaces on the target platform. Every other callee is inlined at its call site, so a
+/// module without repeated calls has no private functions. This runs as a pass over the whole program because whether a
+/// callee is shared depends on how often it occurs. At each `call` lowering site, a callee whose function is registered
+/// is emitted as a `func.call` of that function instead of being inlined.
 ///
 /// A function that named composite calls reach is named after the name and version of the first such definition (e.g.,
 /// `ryft.example.v1`, with a numeric suffix for other specializations), even when a `call` also reaches it, and the
 /// other functions are named `callee_N`, where `N` counts the functions that were planned before them. The calls of a
-/// named composite also find their function by their key and boundary (refer to [`NamedFunctionKey`]), but only when
-/// that boundary equals the boundary of the function, so that the emitted call signature matches the function.
+/// named composite also find their function by their key and boundary, but only when that boundary equals the boundary
+/// of the function, so that the emitted call signature matches the function.
 ///
 /// # Errors
 ///
-/// Returns an error when the effects that lowering a callee introduces cannot be determined (refer to
-/// [`lowered_effect_classes`]).
-pub(crate) fn plan_call_functions<Input, Output, O: ProgramLoweringOperation>(
+/// Returns an error when the effects that lowering a callee introduces cannot be determined.
+pub(crate) fn register_shared_call_functions<Input, Output, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, Input, Output>,
     lowering_context: &ProgramLoweringContext,
 ) -> Result<(), Error>
@@ -819,8 +816,8 @@ where
     Input: Parameterized<Constant>,
     Output: Parameterized<Constant>,
 {
-    // Adds `occurrences` to the count of the callee identified by `key`, recording the callee `region` as the
-    // representative of that identity when the identity first occurs.
+    /// Adds `occurrences` to the count of the callee identified by `key`, recording the callee `region` as the
+    /// representative of that identity when the identity first occurs.
     fn count<Input, Output, O: ProgramLoweringOperation>(
         program: &Program<Constant, O, Input, Output>,
         key: CallProgramKey,
@@ -840,17 +837,16 @@ where
                 entry.insert(callees.len() - 1);
             }
         }
-
         Ok(())
     }
 
-    // Counts the `call` callee occurrences of `region` and of the computations nested in it at every depth. Attached
-    // regions (i.e., control-flow bodies, composite programs, and callee bodies) all live in the one canonical region
-    // arena of the program, so the walk descends region edges without materializing nested programs. `shard_map` body
-    // regions are intentionally skipped, because their `call`s lower with shard-local types and always inline. The
-    // bodies of named composite calls count like callees (refer to `NamedComposite`), unless a rule of
-    // `lowering_rules` replaces the call on `target_platform`, so that each specialization lowers to one shared
-    // function. Their calls share one interned body region per specialization, so each body is rendered once.
+    /// Counts the `call` callee occurrences of `region` and of the computations nested in it at every depth. Attached
+    /// regions (i.e., control flow bodies, composite programs, and callee bodies) all live in the one canonical region
+    /// arena of the program, so the walk descends region edges without materializing nested programs. `shard_map` body
+    /// regions are intentionally skipped, because their `call`s lower with shard-local types and always inline. The
+    /// bodies of named composite calls count like callees, unless a rule of `lowering_rules` replaces the call on
+    /// `target_platform`, so that each specialization lowers to one shared function. Their calls share one interned
+    /// body region per specialization, so each body is rendered once.
     #[allow(clippy::too_many_arguments)]
     fn walk<Input, Output, O: ProgramLoweringOperation>(
         program: &Program<Constant, O, Input, Output>,
@@ -885,6 +881,7 @@ where
             {
                 continue;
             }
+
             for (index, &nested) in instruction.regions().iter().enumerate() {
                 if instruction.operation().region_role(index) == Some(RegionRole::Computation) {
                     walk(
@@ -931,6 +928,7 @@ where
                         &call.composite == composite_key && has_boundary(call)
                     })
                 });
+
                 if let Some(index) = grouped {
                     named_calls.calls[index].count += 1;
                     continue;
@@ -945,6 +943,7 @@ where
                     output_types,
                     count: 1,
                 });
+
                 continue;
             }
 
@@ -960,6 +959,7 @@ where
                         .insert(CallProgramKey::for_region(program.region_ref(callee_region)?, capture_count))
                         .clone(),
                 };
+
                 let Some(key) = key else {
                     continue;
                 };
@@ -967,6 +967,7 @@ where
                 count(program, key, callee_region, 1, positions, callees)?;
             }
         }
+
         Ok(())
     }
 
@@ -982,6 +983,7 @@ where
     let mut memo = HashMap::new();
     let mut visited = HashSet::new();
     let mut named_calls = NamedRegionCalls::default();
+
     walk(
         program,
         program.entry(),
@@ -1003,7 +1005,7 @@ where
         let named_key =
             NamedFunctionKey { key: call.composite, input_types: call.input_types, output_types: call.output_types };
 
-        // The body of a named composite call has no captures (refer to the lowering of `CompositeOperation`).
+        // The body of a named composite call has no captures.
         let key = match memo.entry((call.region, 0)) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
@@ -1041,9 +1043,9 @@ where
     let mut function_count = 0;
     let mut boundaries = HashMap::<CallProgramKey, (Vec<Type>, Vec<Type>)>::new();
     for (key, count, region, program) in callees {
-        // Effectful callees always inline (even when repeated) so their effectful instructions chain onto the
-        // caller's effect token in program order, which a shared token-free function could not preserve. That
-        // includes the entry guards that lowering synthesizes for the callee's nested control flow.
+        // Effectful callees always inline (even when repeated) so their effectful instructions chain onto the caller's
+        // effect token in program order, which a shared token-free function could not preserve. That includes the entry
+        // guards that lowering synthesizes for the callee's nested control flow.
         if count < 2 || !lowered_effect_classes(&program)?.is_empty() {
             continue;
         }
@@ -1052,16 +1054,18 @@ where
             Some(name) => Cow::Borrowed(name.as_str()),
             None => Cow::Owned(format!("callee_{}", function_count)),
         };
+
         let body = PrivateFunctionBody::Region { region, capture_count: key.capture_count };
         lowering_context.require_function(key.clone(), &name, || Ok(body))?;
         function_count += 1;
 
-        // A function that receives session constants is found by the body of each of its calls, which states the
-        // arrays that the call passes, and never by a key and boundary alone.
+        // A function that receives session constants is found by the body of each of its calls, which states the arrays
+        // that the call passes, and never by a key and boundary alone.
         if key.session_constants.is_empty() {
             boundaries.insert(key, (program.input_types().into_owned(), program.output_types().into_owned()));
         }
     }
+
     for (named_key, key) in named {
         let Some((key, (input_types, output_types))) =
             key.and_then(|key| boundaries.get(&key).map(|boundary| (key, boundary)))
@@ -1077,13 +1081,15 @@ where
     Ok(())
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Semantic identity and boundary of the named composite calls that one shared function implements, by which those
 /// calls find their function without rendering or hashing their body.
 ///
 /// The lookup assumes that named composite calls with equal keys and equal boundaries carry equal bodies, which the
 /// contract of [`NamedComposite`](ryft_core::NamedComposite) requires but cannot verify (and which does not hold
 /// across definitions with equal keys under different named axes, or in different operation families).
-/// [`plan_call_functions`] enforces it by registering no function under a key and boundary whose calls carry
+/// [`register_shared_call_functions`] enforces it by registering no function under a key and boundary whose calls carry
 /// different bodies, so those calls look up their shared function by their own body (refer to
 /// [`lower_shared_call`]).
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -1108,9 +1114,9 @@ impl NamedFunctionKey {
 
 /// Lowers a call of `callee`, whose first `capture_count` inputs are its lifted captures, to a `func.call` of the
 /// shared private function that the module holds for it, in the block of `lowering_context`, and returns the results
-/// of that call. Returns [`None`] without emitting anything when the module plans no function for the identity of
-/// `callee` (refer to [`plan_call_functions`]), when the scope of `lowering_context` inlines its calls, or when
-/// `input_values` are not the inputs of `callee`.
+/// of that call. Returns [`None`] without emitting anything when the module holds no function for the identity of
+/// `callee` (refer to [`register_shared_call_functions`]), when the scope of `lowering_context` inlines its calls, or
+/// when `input_values` are not the inputs of `callee`.
 ///
 /// The function takes the inputs of `callee` followed by the session constants that `callee` reads, so the call
 /// passes `input_values` followed by the values that the scope of `lowering_context` binds for those constants.
@@ -1185,8 +1191,8 @@ pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
     (0..output_types.len()).map(|index| Ok(operation.result(index)?.as_ref())).collect()
 }
 
-/// Named composite calls that [`plan_call_functions`] finds, grouped by the interned body region, the key, and the
-/// boundary that they share.
+/// Named composite calls that [`register_shared_call_functions`] finds, grouped by the interned body region, the key,
+/// and the boundary that they share.
 #[derive(Default)]
 struct NamedRegionCalls {
     /// Positions in [`Self::calls`] of the groups of each body region, one per key and boundary that call it.
@@ -2178,10 +2184,11 @@ mod tests {
         Err(ProgramError::InvalidArgument { message: "the program has no `call`".to_string() }.into())
     }
 
-    /// Returns the number of shared private functions that [`plan_call_functions`] plans for `program`.
+    /// Returns the number of shared private functions that [`register_shared_call_functions`] registers for
+    /// `program`.
     fn planned_function_count(program: &FlatProgram<Session>) -> Result<usize, Error> {
         let lowering_context = ProgramLoweringContext::new();
-        plan_call_functions(program, &lowering_context)?;
+        register_shared_call_functions(program, &lowering_context)?;
         Ok((0..).take_while(|index| lowering_context.function(*index).is_some()).count())
     }
 
@@ -3949,7 +3956,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions() -> Result<(), Error> {
+    fn test_register_shared_call_functions() -> Result<(), Error> {
         let callee = add_self_callee(test_vector_type(4))?;
         let module = lower_call_sum_module(vec![callee.clone(), callee])?;
 
@@ -3975,7 +3982,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_shares_structurally_identical_programs() -> Result<(), Error> {
+    fn test_register_shared_call_functions_shares_structurally_identical_programs() -> Result<(), Error> {
         // Two distinct programs (i.e., separate `Arc`s) with identical structure must still deduplicate into the same
         // single shared function as the pointer-identical case above. This is the shape produced when a transform
         // such as `grad` linearizes each of several identical blocks into its own staged program.
@@ -4003,7 +4010,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_shares_programs_with_nested_bodies() -> Result<(), Error> {
+    fn test_register_shared_call_functions_shares_programs_with_nested_bodies() -> Result<(), Error> {
         /// Builds the flat callee `f(p, x) = if p { -x } else { x }`, whose body contains a `condition` instruction.
         /// Its nested branch bodies render contextually into the callee's canonical program text, so separately
         /// constructed copies of this callee remain eligible for structural `call` deduplication.
@@ -4026,7 +4033,7 @@ mod tests {
         // With nested computations attached as regions, a callee's `condition` bodies render contextually inside its
         // canonical rendering, so two structurally identical but separately constructed callees share one structural
         // identity and merge into a single emitted function, exactly like the body-free callees of
-        // `test_plan_call_functions_shares_structurally_identical_programs`.
+        // `test_register_shared_call_functions_shares_structurally_identical_programs`.
         let first = condition_callee()?;
         let second = condition_callee()?;
         let vector_type = test_vector_type(4);
@@ -4080,7 +4087,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_shares_callees_with_constants() -> Result<(), Error> {
+    fn test_register_shared_call_functions_shares_callees_with_constants() -> Result<(), Error> {
         // An immediate constant is part of the rendering of its callee, and a captured constant names a leading input
         // of its callee, so a repeated callee that reads either is shared like any other.
         let vector_type = test_vector_type(4);
@@ -4126,7 +4133,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_passes_session_constants_to_shared_functions() -> Result<(), Error> {
+    fn test_register_shared_call_functions_passes_session_constants_to_shared_functions() -> Result<(), Error> {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -4206,7 +4213,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_distinguishes_callees_whose_calls_differ() -> Result<(), Error> {
+    fn test_register_shared_call_functions_distinguishes_callees_whose_calls_differ() -> Result<(), Error> {
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto)?])?;
         let device_mesh = DeviceMesh::new(mesh.clone(), vec![Device::new(0, 0), Device::new(1, 0)])?;
         let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
@@ -4290,7 +4297,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_distinguishes_callees_whose_literals_differ() -> Result<(), Error> {
+    fn test_register_shared_call_functions_distinguishes_callees_whose_literals_differ() -> Result<(), Error> {
         // Callees whose constant or `fill_like` literals are NaNs that differ only in sign and payload render alike,
         // so only the bits of their literals keep them from sharing one function. Each callee is called twice, and
         // every call returns the bits of the NaN of its own callee.
@@ -4330,7 +4337,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_distinguishes_callees_whose_custom_calls_differ() -> Result<(), Error> {
+    fn test_register_shared_call_functions_distinguishes_callees_whose_custom_calls_differ() -> Result<(), Error> {
         // A custom call renders a NaN attribute without its sign and payload, and it does not escape its target and
         // attribute names, so pure custom calls that differ only there render alike. Only the custom calls themselves
         // keep their callees from sharing one function, which would pass the attributes of one callee to the target of
@@ -4370,7 +4377,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_excludes_dormant_regions() -> Result<(), Error> {
+    fn test_register_shared_call_functions_excludes_dormant_regions() -> Result<(), Error> {
         let array_type = test_vector_type(4);
         let callee = |identifier| -> Result<Arc<FlatProgram<Session>>, Error> {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -4476,7 +4483,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_skips_shard_map_bodies() -> Result<(), Error> {
+    fn test_register_shared_call_functions_skips_shard_map_bodies() -> Result<(), Error> {
         // `count_calls` intentionally skips `shard_map` bodies, so a callee that occurs twice inside a `shard_map`
         // body never gets a shared `func.func private @callee_*` and both occurrences inline into the
         // `sdy.manual_computation` region.
@@ -4513,7 +4520,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_inlines_effectful_callees() -> Result<(), Error> {
+    fn test_register_shared_call_functions_inlines_effectful_callees() -> Result<(), Error> {
         // A repeated `call` callee that prints is excluded from function deduplication and inlines at every
         // call site, so both inlined prints chain onto the caller's ordered I/O token in program order, which a shared
         // token-free `func.func` could not preserve.
@@ -4555,7 +4562,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_inlines_callees_with_synthesized_guards() -> Result<(), Error> {
+    fn test_register_shared_call_functions_inlines_callees_with_synthesized_guards() -> Result<(), Error> {
         // The repeated callee is pure in the source program, but its inner conditional's mixed entry (a symbolic
         // `dimension<m>` and an exact `f64[2]` entering `[dimension<n>, f64[n]]`) gains an entry guard during lowering.
         // A shared token-free function could not order that guard, so the callee inlines at both call sites, and the
@@ -4664,7 +4671,7 @@ mod tests {
     }
 
     #[test]
-    fn test_plan_call_functions_inlines_callees_with_extent_validations() -> Result<(), Error> {
+    fn test_register_shared_call_functions_inlines_callees_with_extent_validations() -> Result<(), Error> {
         // The repeated callee is pure in the source program, but its `zero[n, n]` constructor consumes a symbolic
         // `dimension<n>` and an exact `dimension<2>`, so type inference refines it to `f64[2, 2]` and lowering
         // validates that `n = 2` at runtime. A shared token-free function could not order those validations, so the

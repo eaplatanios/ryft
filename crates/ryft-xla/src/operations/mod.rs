@@ -666,20 +666,6 @@ impl_from_for_array_operation!(AssertOperation<ArrayType>);
 impl_from_for_array_operation!(GuardOperation<ArrayType>);
 impl_from_for_array_operation!(CastOperation<ArrayType>);
 
-// TODO(eaplatanios): Review from here onwards.
-
-macro_rules! forward_lowering {
-    // Forward each variant of a homogeneous family with the family's input and output types.
-    (
-        $operation:expr, $context:expr, $input_values:expr, $input_types:expr, $output_types:expr;
-        $($variant:ident),+ $(,)?
-    ) => {
-        match $operation {
-            $(Self::$variant(operation) => operation.lower($context, $input_values, $input_types, $output_types),)+
-        }
-    };
-}
-
 impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -689,23 +675,113 @@ impl<V: Value<Type = ArrayType>> LowerableOperation for ArrayOperation<V> {
         output_types: &[ArrayType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         // `Operation::lower` validates local output placement for every variant, including this projected one.
-        // Downstream families that embed `ArrayOperation` must also reject outputs that shard a local dimension over
-        // a bound manual mesh axis.
-        forward_lowering!(
-            self, context, input_values, input_types, output_types;
-            Zero, ZeroLike, One, OneLike, Constant, FillLike, Iota, IotaLike,
-            Min, Max, Clamp, Sign, Neg, Add, Sub, SaturatingSub,
-            Mul, Div, Rem, Pow, Sqrt, Rsqrt, Abs, Sin, Cos, Tan, Tanh, Atan2, Exp, ExpM1, Log, Ln1p, LogAddExp,
-            Logistic, Erf, Floor, Ceil, Round, Not,
-            And, Or, Xor, Complex, Real, Imaginary, Conjugate, Reduce, ArgMax, ArgMin, Cumulative, Sort, Dot, RaggedDot,
-            ScaledDot, AxisIndex, ParallelReduce, ParallelVary, ParallelCast,
-            ParallelAllGather, ParallelSumScatter, ParallelPermute, ParallelBroadcast, ParallelAllToAll,
-            ParallelRaggedAllToAll, Compare, Select, Transpose, Reverse, Reshape, Broadcast, BroadcastLike, Pad,
-            Concatenate, Gather, Scatter, Slice, UpdateSlice,
-            DynamicSlice, DynamicUpdateSlice, ConvertElementType, ReducePrecision, TransferToMemory, Place, Reshard,
-            ConstrainSharding, Condition, While, Scan, StopGradient, Tag, Rematerialize, LinearCall, RngBitGenerator,
-            Dropout, Print, Assert, Guard, Cast, CustomCall, Composite, CompositeTranspose,
-        )
+        // Downstream families that embed `ArrayOperation` must also reject outputs that shard a local dimension
+        // over a bound manual mesh axis.
+        match self {
+            Self::Zero(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ZeroLike(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::One(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::OneLike(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Constant(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Iota(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::FillLike(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::IotaLike(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Min(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Max(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Clamp(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sign(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Neg(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Abs(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Add(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sub(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::SaturatingSub(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Mul(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Div(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rem(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Pow(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sqrt(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rsqrt(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sin(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cos(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Tan(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Tanh(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Atan2(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Exp(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ExpM1(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Log(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Ln1p(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LogAddExp(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Logistic(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Erf(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Floor(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Ceil(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Round(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Not(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::And(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Or(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Xor(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Complex(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Real(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Imaginary(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Conjugate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reduce(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ArgMax(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ArgMin(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cumulative(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sort(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Dot(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::RaggedDot(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ScaledDot(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::AxisIndex(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelReduce(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelVary(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelCast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelAllGather(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelSumScatter(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelPermute(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelBroadcast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelAllToAll(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelRaggedAllToAll(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Select(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Transpose(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reverse(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::BroadcastLike(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Gather(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Scatter(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Slice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::UpdateSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DynamicUpdateSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ConvertElementType(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReducePrecision(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::TransferToMemory(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Place(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reshard(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ConstrainSharding(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Condition(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::While(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Scan(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::StopGradient(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Tag(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Dropout(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Print(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CustomCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Composite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CompositeTranspose(operation) => operation.lower(context, input_values, input_types, output_types),
+        }
     }
 }
 
@@ -717,12 +793,22 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
         input_types: &[DimensionType],
         output_types: &[DimensionType],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        forward_lowering!(
-            self, context, input_values, input_types, output_types;
-            Constant, Max, Min, Add, Sub, SaturatingSub, Mul, Div, Rem, Pow,
-        )
+        match self {
+            Self::Constant(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Max(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Min(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Add(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Sub(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::SaturatingSub(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Mul(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Div(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rem(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Pow(operation) => operation.lower(context, input_values, input_types, output_types),
+        }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl Operation {
     /// Validates that this operation can consume a dimension that is derived from runtime data (i.e., one that
@@ -738,13 +824,36 @@ impl Operation {
     /// operation cannot consume such a dimension.
     pub(crate) fn validate_data_derived_dimension_support(&self) -> Result<(), Error> {
         match self {
+            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
+            // padding positions.
+            Self::Zero(_)
+            | Self::DynamicOne(_)
+            | Self::DynamicIota(_)
+            | Self::Dimension(_)
+            | Self::DimensionSize(_)
+            | Self::DimensionFromScalar(_)
+            | Self::DimensionToScalar(_)
+            | Self::ParallelAllGather(_)
+            | Self::ParallelSumScatter(_)
+            | Self::ParallelAllToAll(_)
+            | Self::Compare(_)
+            | Self::Reshape(_)
+            | Self::Broadcast(_)
+            | Self::Pad(_)
+            | Self::Concatenate(_)
+            | Self::DynamicSlice(_)
+            | Self::Condition(_)
+            | Self::While(_)
+            | Self::Scan(_)
+            | Self::Rematerialize(_)
+            | Self::LinearCall(_)
+            | Self::Call(_)
+            | Self::Assert(_)
+            | Self::Composite(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedComposite(_)
+            | Self::LiftedCompositeTranspose(_) => Ok(()),
             Self::Array(operation) => Self::validate_array_data_derived_dimensions(operation),
-            Self::RngBitGenerator(_) => {
-                Err("random generation advances state according to physical rather than logical element count")
-            }
-            Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
-            Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
             Self::ReferenceNew(_)
             | Self::ReferenceRead(_)
             | Self::ReferenceWrite(_)
@@ -752,41 +861,18 @@ impl Operation {
             | Self::ReferenceAddUpdate(_)
             | Self::ReferenceAtomicAddUpdate(_)
             | Self::ReferenceFreeze(_) => Err("references must be discharged before bounded-dynamic XLA validation"),
-            Self::Kernel(_) => Err("kernel calls must be selected before bounded-dynamic XLA validation"),
-            // Entry guards and `cast`s narrow or widen bounded-dynamic values explicitly (refer to the array arms).
-            Self::Guard(_) | Self::Cast(_) => Ok(()),
+            Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
             Self::ShardMap(_) => {
                 Err("shard-map lowering requires Shardy, which does not support bounded-dynamic tensors")
             }
-            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
-            // padding positions.
-            Self::Zero(_)
-            | Self::DynamicOne(_)
-            | Self::DynamicIota(_)
-            | Self::Dimension(_)
-            | Self::Compare(_)
-            | Self::Assert(_)
-            | Self::DimensionSize(_)
-            | Self::DimensionFromScalar(_)
-            | Self::DimensionToScalar(_)
-            | Self::Reshape(_)
-            | Self::Broadcast(_)
-            | Self::Concatenate(_)
-            | Self::Pad(_)
-            | Self::DynamicSlice(_)
-            | Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelAllToAll(_)
-            | Self::Condition(_)
-            | Self::While(_)
-            | Self::Scan(_)
-            | Self::Composite(_)
-            | Self::LinearCall(_)
-            | Self::Rematerialize(_)
-            | Self::CompositeTranspose(_)
-            | Self::LiftedComposite(_)
-            | Self::LiftedCompositeTranspose(_)
-            | Self::Call(_) => Ok(()),
+            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
+            Self::RngBitGenerator(_) => {
+                Err("random generation advances state according to physical rather than logical element count")
+            }
+            // Entry guards and `cast`s narrow or widen bounded-dynamic values explicitly (refer to the array arms).
+            Self::Guard(_) | Self::Cast(_) => Ok(()),
+            Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
+            Self::Kernel(_) => Err("kernel calls must be selected before bounded-dynamic XLA validation"),
         }
         .map_err(|reason| {
             let operation_name = self.name();
@@ -808,101 +894,53 @@ impl Operation {
         operation: &ArrayOperation<crate::values::ArrayConstant>,
     ) -> Result<(), &'static str> {
         match operation {
-            ArrayOperation::Reduce(operation) => Self::validate_reduction_data_derived_dimensions(operation.kind()),
-            ArrayOperation::Sort(operation) => Self::validate_sort_data_derived_dimensions(operation.direction()),
-            // XLA pads every input of the variadic reduction that these lower to with that input's own initial value
-            // along a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never beats a
-            // live element and ties only when every live element equals the identity, where index zero is correct.
-            // Dynamic axes that are not reduced pass through. `data_derived_padding_fixture` executes both
-            // configurations.
-            ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_) => Ok(()),
-            // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update positions,
-            // and the compiled slice pullback fixture checks non-maximum and empty logical extents on CPU and CUDA.
-            // Other window shapes, modes, and combiners retain their independent admission requirements.
-            ArrayOperation::Scatter(operation)
-                if operation.kind() == ScatterReductionKind::Add
-                    && operation.mode() == ScatterMode::PromiseInBounds
-                    && operation.unique_indices()
-                    && operation.dimensions().update_window_dimensions().is_empty() =>
-            {
-                Ok(())
-            }
-            ArrayOperation::Scatter(operation) => Self::validate_scatter_data_derived_dimensions(operation.kind()),
-            // A prefix scan mixes positions only along its scanned axis, and type inference already requires that axis
-            // to be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That
-            // reasoning is the same for every combining operator, and the prefix sum in `data_derived_padding_fixture`
-            // executes this arm with the data-derived extent on the unscanned axis.
-            ArrayOperation::Cumulative(_) => Ok(()),
-            // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
-            ArrayOperation::Dot(_) => Ok(()),
-            ArrayOperation::RaggedDot(_) => {
-                Err("group-size metadata may describe positions in bounded physical padding")
-            }
-            // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
-            ArrayOperation::ScaledDot(_) => Ok(()),
-            ArrayOperation::RngBitGenerator(_) => {
-                Err("random generation advances state according to physical rather than logical element count")
-            }
-            ArrayOperation::Dropout(_) => {
-                Err("dropout masks are drawn according to physical rather than logical extents")
-            }
-            ArrayOperation::ParallelRaggedAllToAll(_) => {
-                Err("ragged collective metadata may address physical padding positions")
-            }
-            ArrayOperation::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-            ArrayOperation::Print(_) => Err("print exposes the physical representation of its input"),
-            // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer is sliced
-            // or padded, and every axis that stays dynamic gets its logical size back.
-            ArrayOperation::Guard(_) | ArrayOperation::Cast(_) => Ok(()),
-            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
-            // padding positions.
-            ArrayOperation::Assert(_)
-            | ArrayOperation::Zero(_)
+            ArrayOperation::Zero(_)
             | ArrayOperation::ZeroLike(_)
             | ArrayOperation::One(_)
             | ArrayOperation::OneLike(_)
             | ArrayOperation::Constant(_)
-            | ArrayOperation::FillLike(_)
             | ArrayOperation::Iota(_)
+            | ArrayOperation::FillLike(_)
             | ArrayOperation::IotaLike(_)
-            | ArrayOperation::Abs(_)
+            | ArrayOperation::Min(_)
+            | ArrayOperation::Max(_)
+            | ArrayOperation::Clamp(_)
+            | ArrayOperation::Sign(_)
             | ArrayOperation::Neg(_)
+            | ArrayOperation::Abs(_)
             | ArrayOperation::Add(_)
             | ArrayOperation::Sub(_)
             | ArrayOperation::SaturatingSub(_)
             | ArrayOperation::Mul(_)
             | ArrayOperation::Div(_)
+            | ArrayOperation::Rem(_)
+            | ArrayOperation::Pow(_)
+            | ArrayOperation::Sqrt(_)
+            | ArrayOperation::Rsqrt(_)
             | ArrayOperation::Sin(_)
             | ArrayOperation::Cos(_)
             | ArrayOperation::Tan(_)
+            | ArrayOperation::Tanh(_)
             | ArrayOperation::Atan2(_)
             | ArrayOperation::Exp(_)
             | ArrayOperation::ExpM1(_)
             | ArrayOperation::Log(_)
             | ArrayOperation::Ln1p(_)
             | ArrayOperation::LogAddExp(_)
-            | ArrayOperation::Sqrt(_)
-            | ArrayOperation::Rsqrt(_)
-            | ArrayOperation::Tanh(_)
             | ArrayOperation::Logistic(_)
             | ArrayOperation::Erf(_)
-            | ArrayOperation::Pow(_)
-            | ArrayOperation::Sign(_)
             | ArrayOperation::Floor(_)
             | ArrayOperation::Ceil(_)
             | ArrayOperation::Round(_)
-            | ArrayOperation::Max(_)
-            | ArrayOperation::Min(_)
-            | ArrayOperation::Clamp(_)
-            | ArrayOperation::Rem(_)
             | ArrayOperation::Not(_)
             | ArrayOperation::And(_)
             | ArrayOperation::Or(_)
             | ArrayOperation::Xor(_)
             | ArrayOperation::Complex(_)
-            | ArrayOperation::Conjugate(_)
             | ArrayOperation::Real(_)
             | ArrayOperation::Imaginary(_)
+            | ArrayOperation::Conjugate(_)
+            | ArrayOperation::AxisIndex(_)
             | ArrayOperation::ParallelReduce(_)
             | ArrayOperation::ParallelVary(_)
             | ArrayOperation::ParallelCast(_)
@@ -911,9 +949,10 @@ impl Operation {
             | ArrayOperation::ParallelPermute(_)
             | ArrayOperation::ParallelBroadcast(_)
             | ArrayOperation::ParallelAllToAll(_)
-            | ArrayOperation::AxisIndex(_)
-            | ArrayOperation::Reverse(_)
+            | ArrayOperation::Compare(_)
+            | ArrayOperation::Select(_)
             | ArrayOperation::Transpose(_)
+            | ArrayOperation::Reverse(_)
             | ArrayOperation::Reshape(_)
             | ArrayOperation::Broadcast(_)
             | ArrayOperation::BroadcastLike(_)
@@ -924,23 +963,83 @@ impl Operation {
             | ArrayOperation::UpdateSlice(_)
             | ArrayOperation::DynamicSlice(_)
             | ArrayOperation::DynamicUpdateSlice(_)
-            | ArrayOperation::Compare(_)
-            | ArrayOperation::Select(_)
-            | ArrayOperation::Condition(_)
-            | ArrayOperation::While(_)
-            | ArrayOperation::Scan(_)
             | ArrayOperation::ConvertElementType(_)
             | ArrayOperation::ReducePrecision(_)
             | ArrayOperation::TransferToMemory(_)
             | ArrayOperation::Place(_)
             | ArrayOperation::Reshard(_)
             | ArrayOperation::ConstrainSharding(_)
+            | ArrayOperation::Condition(_)
+            | ArrayOperation::While(_)
+            | ArrayOperation::Scan(_)
             | ArrayOperation::StopGradient(_)
             | ArrayOperation::Tag(_)
             | ArrayOperation::Rematerialize(_)
+            | ArrayOperation::LinearCall(_)
+            | ArrayOperation::Assert(_)
             | ArrayOperation::Composite(_)
-            | ArrayOperation::CompositeTranspose(_)
-            | ArrayOperation::LinearCall(_) => Ok(()),
+            | ArrayOperation::CompositeTranspose(_) => {
+                // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
+                // padding positions.
+                Ok(())
+            }
+            ArrayOperation::Reduce(operation) => Self::validate_reduction_data_derived_dimensions(operation.kind()),
+            ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_) => {
+                // XLA pads every input of the variadic reduction that these lower to with that input's own initial
+                // value along a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never
+                // beats a live element and ties only when every live element equals the identity, where index zero is
+                // correct. Dynamic axes that are not reduced pass through. `data_derived_padding_fixture` executes both
+                // configurations.
+                Ok(())
+            }
+            ArrayOperation::Cumulative(_) => {
+                // A prefix scan mixes positions only along its scanned axis, and type inference already requires that
+                // axis to be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That
+                // reasoning is the same for every combining operator, and the prefix sum in
+                // `data_derived_padding_fixture` executes this arm with the data-derived extent on the unscanned axis.
+                Ok(())
+            }
+            ArrayOperation::Sort(operation) => Self::validate_sort_data_derived_dimensions(operation.direction()),
+            ArrayOperation::Dot(_) => {
+                // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
+                Ok(())
+            }
+            ArrayOperation::RaggedDot(_) => {
+                Err("group-size metadata may describe positions in bounded physical padding")
+            }
+            ArrayOperation::ScaledDot(_) => {
+                // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
+                Ok(())
+            }
+            ArrayOperation::ParallelRaggedAllToAll(_) => {
+                Err("ragged collective metadata may address physical padding positions")
+            }
+            ArrayOperation::Scatter(operation)
+                if operation.kind() == ScatterReductionKind::Add
+                    && operation.mode() == ScatterMode::PromiseInBounds
+                    && operation.unique_indices()
+                    && operation.dimensions().update_window_dimensions().is_empty() =>
+            {
+                // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update
+                // positions, and the compiled slice pullback fixture checks non-maximum and empty logical extents
+                // on CPU and CUDA. Other window shapes, modes, and combiners retain their independent admission
+                // requirements.
+                Ok(())
+            }
+            ArrayOperation::Scatter(operation) => Self::validate_scatter_data_derived_dimensions(operation.kind()),
+            ArrayOperation::RngBitGenerator(_) => {
+                Err("random generation advances state according to physical rather than logical element count")
+            }
+            ArrayOperation::Dropout(_) => {
+                Err("dropout masks are drawn according to physical rather than logical extents")
+            }
+            ArrayOperation::Print(_) => Err("print exposes the physical representation of its input"),
+            ArrayOperation::Guard(_) | ArrayOperation::Cast(_) => {
+                // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer is
+                // sliced or padded, and every axis that stays dynamic gets its logical size back.
+                Ok(())
+            }
+            ArrayOperation::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
         }
     }
 
@@ -949,21 +1048,25 @@ impl Operation {
     /// inheriting the padding rule of another kind.
     fn validate_reduction_data_derived_dimensions(kind: ReductionKind) -> Result<(), &'static str> {
         match kind {
-            // The bounded dynamic legalizer of XLA masks the padding positions with the identity of the reduction.
             ReductionKind::Sum
             | ReductionKind::Product
             | ReductionKind::Max
             | ReductionKind::Min
             | ReductionKind::Any
-            | ReductionKind::All => Ok(()),
-            // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes, so it inherits
-            // the masking contract of exactly those two reduction kinds. XLA masks the operand of each reduction with
-            // the identity of that reduction, which wipes the padding positions of the shifted exponentials before they
-            // are summed. The rank-2 arm of `data_derived_padding_fixture` executes that expansion with the
-            // data-derived extent on the kept axis, which is the admission's execution evidence.
-            ReductionKind::LogSumExp => Ok(()),
+            | ReductionKind::All => {
+                // The bounded dynamic legalizer of XLA masks the padding positions with the identity of the reduction.
+                Ok(())
+            }
             ReductionKind::Mean => {
                 Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering")
+            }
+            ReductionKind::LogSumExp => {
+                // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes, so it
+                // inherits the masking contract of exactly those two reduction kinds. XLA masks the operand of each
+                // reduction with the identity of that reduction, which wipes the padding positions of the shifted
+                // exponentials before they are summed. The rank-2 arm of `data_derived_padding_fixture` executes that
+                // expansion with the data-derived extent on the kept axis, which is the admission's execution evidence.
+                Ok(())
             }
         }
     }
@@ -973,8 +1076,10 @@ impl Operation {
     /// because ascending and descending sorts require opposite sentinels.
     fn validate_sort_data_derived_dimensions(direction: SortDirection) -> Result<(), &'static str> {
         match direction {
-            // The bounded dynamic legalizer of XLA masks the padding positions with the sentinel of the direction.
-            SortDirection::Ascending | SortDirection::Descending => Ok(()),
+            SortDirection::Ascending | SortDirection::Descending => {
+                // The bounded dynamic legalizer of XLA masks the padding positions with the sentinel of the direction.
+                Ok(())
+            }
         }
     }
 
@@ -1024,8 +1129,8 @@ impl LowerableOperation for Operation {
                     Type::Dimension(_) | Type::Reference(_) => None,
                 };
                 sharding.into_iter().flat_map(Sharding::dimensions).any(|dimension| match dimension {
-                    ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
                     ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
+                    ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
                 })
             });
             if assigns_bound_manual_axis {
@@ -1102,8 +1207,6 @@ impl LowerableOperation for Operation {
         }
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Projects the input and output types to the payload's native types and lowers it with the original MLIR values.
 fn lower_projected_operation<'b, 'c: 'b, 't: 'c, P: LowerableOperation, O: ProgramLoweringOperation>(

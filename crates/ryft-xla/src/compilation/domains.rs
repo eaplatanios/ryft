@@ -608,9 +608,11 @@ impl Session {
                 }
             }
         }
+
         if data_derived_dimensions.is_empty() {
             return Ok(());
         }
+
         // Dimension arithmetic produces fresh identities. Track them until no new data-derived dimension is found,
         // then check that each consumer keeps bounded dynamic padding unobservable.
         loop {
@@ -639,6 +641,7 @@ impl Session {
                 break;
             }
         }
+
         for region in &regions {
             for instruction in region.instructions() {
                 let consumes_data_derived_extent =
