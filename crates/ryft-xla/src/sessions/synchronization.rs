@@ -153,12 +153,6 @@ impl SessionWorkTracker {
         self.wait_for_snapshot(self.snapshot())
     }
 
-    /// Returns whether any shard still has outstanding submissions.
-    #[cfg(test)]
-    pub(super) fn has_pending_work(&self) -> bool {
-        self.shards.iter().any(|shard| !shard.lock().pending.is_empty())
-    }
-
     /// Registers a submission in the given shard.
     fn reserve_in_shard(&self, shard: usize) -> WorkReservation {
         let work = &self.shards[shard];
@@ -484,6 +478,13 @@ mod tests {
     use crate::{Error, ExecutionError};
 
     use super::{HostCopy, HostCopyCompletion, HostCopyState, PendingHostCopy, SessionWorkTracker, WorkTracker};
+
+    impl SessionWorkTracker {
+        /// Returns whether any shard still has outstanding submissions.
+        pub(in crate::sessions) fn has_pending_work(&self) -> bool {
+            self.shards.iter().any(|shard| !shard.lock().pending.is_empty())
+        }
+    }
 
     #[test]
     fn test_work_tracker_register() {

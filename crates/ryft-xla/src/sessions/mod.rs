@@ -8115,7 +8115,7 @@ pub(crate) mod tests {
             .iter()
             .filter_map(|key| cache.get(key))
             .map(|entry| match &entry.program {
-                EagerDispatchProgram::Local(program) => program.invocation().expected_input_shardings().to_vec(),
+                EagerDispatchProgram::Local(program) => program.invocation().executable_input_shardings().to_vec(),
                 EagerDispatchProgram::Remote(_) => {
                     panic!("an eager program on the local client must have an executable")
                 }

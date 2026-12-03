@@ -1798,7 +1798,7 @@ impl LowerableOperation for ExportedCallOperation {
             let hidden_input_shardings =
                 function.hidden_inputs().iter().map(|input| input.sharding().clone()).collect::<Vec<_>>();
             for (kind, shardings) in [
-                ("array argument", function.expected_input_shardings()),
+                ("array argument", function.executable_input_shardings()),
                 ("output", function.output_shardings()),
                 ("hidden input", hidden_input_shardings.as_slice()),
             ] {
@@ -1887,7 +1887,7 @@ impl LowerableOperation for ExportedCallOperation {
 
             let value = match shardy_partitioner {
                 true => context.lower_sharding_constraint(
-                    &function.expected_input_shardings()[*slot].with_unconstrained_dimensions_replicated(),
+                    &function.executable_input_shardings()[*slot].with_unconstrained_dimensions_replicated(),
                     value,
                     OpenDimensions::None,
                     &mut block,

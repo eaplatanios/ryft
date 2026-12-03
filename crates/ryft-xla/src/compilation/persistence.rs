@@ -451,6 +451,19 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
 /// them so that they decode to what they were.
 #[derive(Serialize, Deserialize)]
 pub(super) struct PersistentInvocation {
+    /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
+    /// compilation keys of the platforms that identify devices by position.
+    mesh: PersistentDeviceMesh,
+
+    /// Number of leading program inputs supplied by captures.
+    capture_count: u64,
+
+    /// Number of leading program outputs exposed in the public result.
+    output_count: u64,
+
+    /// External reference binding recipes without live reference handles.
+    reference_states: Vec<PersistentReferenceState>,
+
     /// Executable input slot for each logical input, or `None` for erased arrays.
     input_mapping: Vec<Option<u64>>,
 
@@ -466,21 +479,6 @@ pub(super) struct PersistentInvocation {
     /// Hidden extent outputs for bounded dynamic output dimensions.
     output_dimensions: Vec<PersistentBoundaryDimension>,
 
-    /// Number of leading program outputs exposed in the public result.
-    output_count: u64,
-
-    /// Number of leading program inputs supplied by captures.
-    capture_count: u64,
-
-    /// External reference binding recipes without live reference handles.
-    reference_states: Vec<PersistentReferenceState>,
-
-    /// Whether the executable requires the host runtime assertion handler.
-    requires_assertion_handler: bool,
-
-    /// Canonical runtime contracts resolved against the invoking session.
-    runtime_requirements: Vec<RuntimeRequirement>,
-
     /// Whether a native ordered I/O slot is present after the array and extent slots.
     ordered_io: bool,
 
@@ -490,9 +488,15 @@ pub(super) struct PersistentInvocation {
     /// Whether every ordered I/O occurrence is `DeviceOrderedIo`, permitting per-device execution.
     device_ordered_io: bool,
 
+    /// Whether the executable requires the host runtime assertion handler.
+    requires_assertion_handler: bool,
+
     /// Whether the executable takes the index of its target platform as its last input, which the executable of a
     /// module that was lowered for several target platforms does.
     platform_index: bool,
+
+    /// Canonical runtime contracts resolved against the invoking session.
+    runtime_requirements: Vec<RuntimeRequirement>,
 
     /// Donation flags for public inputs.
     donation_flags: Vec<bool>,
@@ -501,12 +505,12 @@ pub(super) struct PersistentInvocation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_input_layouts: Vec<bool>,
 
+    /// Array input shardings in executable order.
+    executable_input_shardings: Vec<PersistentSharding>,
+
     /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_output_layouts: Vec<bool>,
-
-    /// Array input shardings in executable order.
-    expected_input_shardings: Vec<PersistentSharding>,
 
     /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
     output_shardings: Vec<PersistentSharding>,
@@ -515,10 +519,6 @@ pub(super) struct PersistentInvocation {
     /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
     /// as the identity but commits the output.
     committed_outputs: Vec<bool>,
-
-    /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
-    /// compilation keys of the platforms that identify devices by position.
-    mesh: PersistentDeviceMesh,
 
     /// Exact execution facts for selected kernels, absent for ordinary executables.
     kernel_execution_facts: Option<Vec<u8>>,
@@ -530,31 +530,31 @@ impl PersistentInvocation {
     pub(super) fn encode(invocation: &ProgramInvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
         let boundary_mapping = invocation.boundary_mapping();
         Ok(Self {
+            mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
+            capture_count: invocation.capture_count() as u64,
+            output_count: invocation.output_count() as u64,
+            reference_states: PersistentReferenceState::encode(invocation.reference_states()),
             input_mapping: persistent_mapping(boundary_mapping.input_mapping())?,
             unread_inputs: boundary_mapping.unread_inputs().to_vec(),
             output_mapping: persistent_mapping(boundary_mapping.output_mapping())?,
             input_dimensions: PersistentBoundaryDimension::from_input_dimensions(boundary_mapping),
             output_dimensions: PersistentBoundaryDimension::from_output_dimensions(boundary_mapping),
-            output_count: invocation.output_count() as u64,
-            capture_count: invocation.capture_count() as u64,
-            reference_states: PersistentReferenceState::encode(invocation.reference_states()),
-            requires_assertion_handler: boundary_mapping.requires_assertion_handler(),
-            runtime_requirements: invocation.runtime_requirements().to_vec(),
             ordered_io: boundary_mapping.has_ordered_io(),
             unordered_io: boundary_mapping.has_unordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
+            requires_assertion_handler: boundary_mapping.requires_assertion_handler(),
             platform_index: boundary_mapping.platform_index_input_index().is_some(),
+            runtime_requirements: invocation.runtime_requirements().to_vec(),
             donation_flags: invocation.donation_flags().to_vec(),
             automatic_input_layouts: invocation.automatic_input_layouts().to_vec(),
-            automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
-            expected_input_shardings: invocation
-                .expected_input_shardings()
+            executable_input_shardings: invocation
+                .executable_input_shardings()
                 .iter()
                 .map(PersistentSharding::from)
                 .collect(),
+            automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
             output_shardings: invocation.output_shardings().iter().map(PersistentSharding::from).collect(),
             committed_outputs: invocation.committed_outputs().to_vec(),
-            mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
             kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
         })
     }
@@ -718,9 +718,9 @@ impl PersistentInvocation {
         {
             return Err(invalid("input or output sharding mesh does not match executable mesh".into()));
         }
-        let expected_input_shardings =
-            self.expected_input_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
-        if expected_input_shardings
+        let executable_input_shardings =
+            self.executable_input_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
+        if executable_input_shardings
             .iter()
             .any(|sharding| !sharding.mesh().has_same_topology(mesh.logical_mesh()))
         {
@@ -741,8 +741,8 @@ impl PersistentInvocation {
         if self.committed_outputs.len() != output_types.len() {
             return Err(invalid("output commitment metadata does not match the output count".into()));
         }
-        if expected_input_shardings.len() != boundary_mapping.input_array_count() {
-            return Err(invalid("expected input shardings do not match the executable array input count".into()));
+        if executable_input_shardings.len() != boundary_mapping.input_array_count() {
+            return Err(invalid("executable input shardings do not match the executable array input count".into()));
         }
 
         // Lowering derives the hidden final state of a reference from its input, so these hold for every lowering
@@ -751,17 +751,17 @@ impl PersistentInvocation {
             let executable_input_index = boundary_mapping.input_mapping()[input_index]
                 .ok_or_else(|| invalid("reference-state input is erased from the executable boundary".into()))?;
             let input_type = &input_types[input_index];
-            let expected_sharding = &expected_input_shardings[executable_input_index];
-            if input_type.static_shape().is_none() && !expected_sharding.is_replicated() {
+            let executable_sharding = &executable_input_shardings[executable_input_index];
+            if input_type.static_shape().is_none() && !executable_sharding.is_replicated() {
                 return Err(invalid(format!(
-                    "bounded-dynamic reference-state input {input_index} expected input sharding is not replicated",
+                    "bounded-dynamic reference-state input {input_index} executable input sharding is not replicated",
                 )));
             }
-            if expected_sharding.rank() != input_type.rank()
-                || input_type.sharding().is_some_and(|sharding| *sharding != expected_sharding.without_auto_axes())
+            if executable_sharding.rank() != input_type.rank()
+                || input_type.sharding().is_some_and(|sharding| *sharding != executable_sharding.without_auto_axes())
             {
                 return Err(invalid(format!(
-                    "reference-state input {input_index} logical sharding does not match its expected input sharding",
+                    "reference-state input {input_index} logical sharding does not match its executable input sharding",
                 )));
             }
             if let Some(output_index) = state.output_index() {
@@ -775,7 +775,7 @@ impl PersistentInvocation {
                 boundary_mapping.output_mapping()[output_index]
                     .ok_or_else(|| invalid("reference-state output is erased from the executable boundary".into()))?;
                 let output_type = &output_types[output_index];
-                if output_type.sharding().is_some_and(|sharding| *sharding != expected_sharding.without_auto_axes()) {
+                if output_type.sharding().is_some_and(|sharding| *sharding != executable_sharding.without_auto_axes()) {
                     return Err(invalid(format!(
                         "reference-state output {output_index} logical sharding does not match state input \
                          {input_index}",
@@ -790,20 +790,20 @@ impl PersistentInvocation {
         Ok(Some(
             ProgramInvocationMetadata::new(
                 compilation_options,
+                mesh,
                 input_types.into(),
+                capture_count,
                 output_types.into(),
                 output_count,
-                capture_count,
                 reference_states.into(),
                 boundary_mapping,
                 runtime_requirements.into(),
                 self.donation_flags.into(),
-                expected_input_shardings.into(),
+                executable_input_shardings.into(),
                 output_shardings.into(),
                 None,
                 self.committed_outputs.into(),
                 output_device_assignment,
-                mesh,
                 self.kernel_execution_facts,
             )
             .with_automatic_layouts(automatic_input_layouts.into(), automatic_output_layouts.into()),
@@ -878,7 +878,7 @@ impl CompiledProgram {
         let metadata = PersistentExecutableMetadata {
             schema_version: PERSISTENT_EXECUTABLE_SCHEMA_VERSION,
             compilation_options: invocation.compilation_options().encode_to_vec(),
-            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.logical_output_types()),
+            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.output_types()),
             invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
@@ -1877,10 +1877,11 @@ mod tests {
         ] {
             let invocation = ProgramInvocationMetadata::new(
                 CompilationOptions::default(),
+                mesh.clone(),
                 types.clone().into(),
+                0,
                 types.clone().into(),
                 1,
-                0,
                 [].into(),
                 boundary_mapping.clone(),
                 [].into(),
@@ -1890,7 +1891,6 @@ mod tests {
                 None,
                 [false].into(),
                 OutputDeviceAssignment::Fixed,
-                mesh.clone(),
                 None,
             );
             let persistent = PersistentInvocation::encode(&invocation, false).unwrap();
@@ -1959,12 +1959,12 @@ mod tests {
         let stored = restored.invocation();
         let original = compiled.compiled_program().invocation();
         assert_eq!(stored.input_types(), original.input_types());
-        assert_eq!(stored.logical_output_types(), original.logical_output_types());
+        assert_eq!(stored.output_types(), original.output_types());
         assert_eq!(stored.boundary_mapping(), original.boundary_mapping());
         assert_eq!(stored.runtime_requirements(), original.runtime_requirements());
         assert_eq!(stored.donation_flags(), original.donation_flags());
         assert_eq!(stored.capture_count(), original.capture_count());
-        assert_eq!(stored.expected_input_shardings(), original.expected_input_shardings());
+        assert_eq!(stored.executable_input_shardings(), original.executable_input_shardings());
         assert_eq!(stored.mesh(), original.mesh());
 
         // Reload validates the live facts before handing any native executable bytes to PJRT.
@@ -2094,7 +2094,7 @@ mod tests {
         let restored = session.load_compiled_program(&bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().automatic_input_layouts(), &[true]);
         assert_eq!(restored.invocation().automatic_output_layouts(), &[true]);
-        assert!(restored.invocation().output_types()[0].layout().is_none());
+        assert!(restored.invocation().public_output_types()[0].layout().is_none());
         assert_eq!(restored.output_types()[0].layout(), Some(&layout));
         assert_eq!(restored.output_types(), compiled.output_types());
         let values = [1f32, 2., 3., 4., 5., 6.];
@@ -2472,16 +2472,16 @@ mod tests {
                 if reason == malformed("output count 3 exceeds the complete discharged output count 2"),
         ));
 
-        // Dropping one expected sharding leaves the persisted list shorter than the executable's array input list, so
-        // no reference state input could be checked against its own expected sharding.
-        let mut truncated_expected_shardings = decode_envelope(&bytes).0;
-        assert_eq!(truncated_expected_shardings.invocation.expected_input_shardings.len(), 2);
-        truncated_expected_shardings.invocation.expected_input_shardings.pop();
-        let corrupted = corrupt(truncated_expected_shardings);
+        // Dropping one executable input sharding leaves the persisted list shorter than the executable's array input
+        // list, so no reference state input could be checked against its own sharding.
+        let mut truncated_executable_shardings = decode_envelope(&bytes).0;
+        assert_eq!(truncated_executable_shardings.invocation.executable_input_shardings.len(), 2);
+        truncated_executable_shardings.invocation.executable_input_shardings.pop();
+        let corrupted = corrupt(truncated_executable_shardings);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "expected input shardings do not match the executable array input count",
+                if reason == "executable input shardings do not match the executable array input count",
         ));
 
         let mut reordered = decode_envelope(&bytes).0;
@@ -2507,15 +2507,15 @@ mod tests {
                 if reason == "reference-state mesh does not include an addressable device of this process",
         ));
 
-        let mut mismatched_expected_sharding = decode_envelope(&bytes).0;
-        mismatched_expected_sharding.invocation.expected_input_shardings[0]
+        let mut mismatched_executable_sharding = decode_envelope(&bytes).0;
+        mismatched_executable_sharding.invocation.executable_input_shardings[0]
             .unreduced_axes
             .push("x".to_string());
-        let corrupted = corrupt(mismatched_expected_sharding);
+        let corrupted = corrupt(mismatched_executable_sharding);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "reference-state input 0 logical sharding does not match its expected input sharding",
+                if reason == "reference-state input 0 logical sharding does not match its executable input sharding",
         ));
 
         let mut mismatched_input = decode_envelope(&bytes).0;
@@ -2536,7 +2536,7 @@ mod tests {
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "reference-state input 0 logical sharding does not match its expected input sharding",
+                if reason == "reference-state input 0 logical sharding does not match its executable input sharding",
         ));
 
         let mut mismatched_output = decode_envelope(&bytes).0;
@@ -2714,8 +2714,8 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(compiled.invocation().input_types(), &[state_type.clone(), state_type.clone()]);
-        assert_eq!(compiled.invocation().logical_output_types(), &[state_type.clone(), state_type.clone()]);
-        assert_eq!(compiled.invocation().expected_input_shardings(), &[state_sharding.clone(), state_sharding]);
+        assert_eq!(compiled.invocation().output_types(), &[state_type.clone(), state_type.clone()]);
+        assert_eq!(compiled.invocation().executable_input_shardings(), &[state_sharding.clone(), state_sharding]);
         assert_eq!(compiled.invocation().mesh(), &mesh);
         assert_eq!(
             compiled.invocation().reference_states(),
@@ -2725,11 +2725,11 @@ mod tests {
             Some(bytes) => {
                 let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
                 assert_eq!(restored.invocation().input_types(), compiled.invocation().input_types());
-                assert_eq!(restored.invocation().logical_output_types(), compiled.invocation().logical_output_types());
+                assert_eq!(restored.invocation().output_types(), compiled.invocation().output_types());
                 assert_eq!(restored.invocation().reference_states(), compiled.invocation().reference_states());
                 assert_eq!(
-                    restored.invocation().expected_input_shardings(),
-                    compiled.invocation().expected_input_shardings()
+                    restored.invocation().executable_input_shardings(),
+                    compiled.invocation().executable_input_shardings()
                 );
                 assert_eq!(restored.invocation().mesh(), compiled.invocation().mesh());
             }

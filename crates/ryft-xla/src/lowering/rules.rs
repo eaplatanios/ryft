@@ -73,7 +73,7 @@ pub trait LoweringRule: Send + Sync {
 /// [`LoweringRule`]s of one module or of one session, by the name of the operation whose instructions they lower and
 /// by the name of the named composite whose calls they replace.
 #[derive(Clone)]
-pub(crate) struct LoweringRules {
+pub struct LoweringRules {
     /// Rules by the name of the operation whose instructions they lower.
     operations: Arc<HashMap<String, Arc<dyn LoweringRule>>>,
 

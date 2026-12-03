@@ -1,7 +1,7 @@
 //! Execution of compiled XLA programs through PJRT.
 //!
 //! Every [`CompiledProgram`] carries a `ProgramExecutionMetadata` that is derived once when the program is compiled or
-//! loaded. It records the physical input types, the default donation requests, the addressable devices, and, when
+//! loaded. It records the executable input types, the default donation requests, the addressable devices, and, when
 //! every output has a static type and a fixed placement, the metadata of the outputs, so that each execution only
 //! reads it.
 //!
@@ -11,7 +11,7 @@
 //! outputs from the returned buffers. Programs with external reference state execute through
 //! [`StatefulCompilationDomain::execute_statefully`], which locks the bound references in ascending identity order,
 //! submits the execution with snapshots of their states, and commits the hidden final state outputs as reference
-//! replacements. [`ExecutionArguments`] groups physical input buffers by device, and [`ExecutionError`] describes the
+//! replacements. [`ExecutionArguments`] groups input buffers by device, and [`ExecutionError`] describes the
 //! failures of this lifecycle, including those of ordered effects.
 
 use std::cell::RefCell;
@@ -172,13 +172,13 @@ pub enum ExecutionError {
 /// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
 /// physical types, device assignments, donation requests, and output placements, and instead of querying PJRT.
 pub(super) struct ProgramExecutionMetadata {
-    /// Logical input index of each physical array input, excluding hidden extent scalars and tokens.
-    physical_input_logical_indices: Vec<usize>,
+    /// Logical input index of each executable array input, excluding hidden extent scalars and tokens.
+    executable_input_logical_indices: Vec<usize>,
 
-    /// Physical array input types, including hidden extent scalars.
-    physical_input_types: Vec<ArrayType>,
+    /// Physical types of the executable array inputs, including hidden extent scalars.
+    executable_input_types: Vec<ArrayType>,
 
-    /// Physical donation request of each physical array input when the caller overrides no donation.
+    /// Donation request of each executable array input when the caller overrides no donation.
     default_donation_flags: Vec<bool>,
 
     /// Identifiers of the executable's addressable devices, in execution order.
@@ -187,12 +187,12 @@ pub(super) struct ProgramExecutionMetadata {
     /// Whether every logical input type has a static shape. Refining such inputs reduces to comparing types.
     static_inputs: bool,
 
-    /// Whether any physical array input has the zero data type (i.e., [`DataType::Zero`]) and thus needs a
+    /// Whether any executable array input has the zero data type (i.e., [`DataType::Zero`]) and thus needs a
     /// materialized carrier.
     zero_space_inputs: bool,
 
-    /// Placement of every logical output, present when every output has a static type, every output without a
-    /// physical output has the zero data type, the program runs on a single device or declares a sharding without
+    /// Placement of every logical output, present when every output has a static type, every output without an
+    /// executable output has the zero data type, the program runs on a single device or declares a sharding without
     /// `Unconstrained` dimensions for every output, which XLA must then honor, and the executable reports the memory
     /// of every output, which [`Self::new`] compares with the declared one. The outputs of such programs are built
     /// directly from the returned buffers.
@@ -206,29 +206,29 @@ pub(super) struct ProgramExecutionMetadata {
 
 impl ProgramExecutionMetadata {
     /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with the
-    /// layouts selected by the compiler when at least one public output requests an automatic layout and has a
-    /// physical output.
+    /// layouts selected by the compiler when at least one public output requests an automatic layout and has an
+    /// executable output.
     pub(super) fn new(
         executable: &LoadedExecutable<'_>,
         invocation: &ProgramInvocationMetadata,
     ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
         let input_types = invocation.input_types();
-        let output_types = invocation.logical_output_types();
+        let output_types = invocation.output_types();
         let boundary_mapping = invocation.boundary_mapping();
         let output_shardings = invocation.output_shardings();
         let mesh = invocation.mesh();
-        let physical_input_logical_indices =
+        let executable_input_logical_indices =
             boundary_mapping.select_input_entries(&(0..input_types.len()).collect::<Vec<_>>())?;
-        let mut physical_input_types = boundary_mapping.executable_input_types(input_types)?;
+        let mut executable_input_types = boundary_mapping.executable_input_types(input_types)?;
         let compiled_executable = executable.executable()?;
         let needs_input_layouts = invocation
             .automatic_input_layouts()
             .iter()
             .zip(boundary_mapping.input_mapping().iter().skip(invocation.capture_count()))
-            .any(|(&automatic, physical_index)| automatic && physical_index.is_some());
+            .any(|(&automatic, executable_index)| automatic && executable_index.is_some());
         // A plugin without the layouts extension (e.g., MPS) can pass inputs with no layout request as they are.
         // An automatic input needs the layout for relayout, and a concrete input layout needs it for validation.
-        let input_layouts = if physical_input_types.is_empty() {
+        let input_layouts = if executable_input_types.is_empty() {
             Some(Vec::new())
         } else {
             match compiled_executable.input_layouts() {
@@ -239,18 +239,18 @@ impl ProgramExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
-        let physical_output_types = boundary_mapping.executable_output_types(output_types)?;
+        let executable_output_types = boundary_mapping.executable_output_types(output_types)?;
         let mut automatic_outputs = invocation
             .automatic_output_layouts()
             .iter()
             .zip(boundary_mapping.output_mapping())
             .enumerate()
-            .filter_map(|(logical_index, (&automatic, &physical_index))| {
-                physical_index.filter(|_| automatic).map(|physical_index| (logical_index, physical_index))
+            .filter_map(|(logical_index, (&automatic, &executable_index))| {
+                executable_index.filter(|_| automatic).map(|executable_index| (logical_index, executable_index))
             })
             .peekable();
         let needs_output_layouts = automatic_outputs.peek().is_some()
-            || physical_output_types.iter().any(|array_type| array_type.layout().is_some());
+            || executable_output_types.iter().any(|array_type| array_type.layout().is_some());
         let output_layouts = if needs_output_layouts { compiled_executable.output_layouts()? } else { Vec::new() };
         let read_layout = |layouts: &[PjrtExecutableLayout<'_>], side, index: usize| -> Result<Layout, Error> {
             let layout = layouts.get(index).ok_or_else(|| {
@@ -262,10 +262,14 @@ impl ProgramExecutionMetadata {
         };
         // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
         // declared layouts, including when rebuilding the metadata of a persistent executable. Unspecified layouts
-        // impose no constraint, and tokens are excluded from these physical array type lists.
+        // impose no constraint, and tokens are excluded from these executable array type lists.
         for (side, types, layouts) in [
-            (ProgramBoundarySide::Input, physical_input_types.as_slice(), input_layouts.as_deref().unwrap_or_default()),
-            (ProgramBoundarySide::Output, physical_output_types.as_slice(), output_layouts.as_slice()),
+            (
+                ProgramBoundarySide::Input,
+                executable_input_types.as_slice(),
+                input_layouts.as_deref().unwrap_or_default(),
+            ),
+            (ProgramBoundarySide::Output, executable_output_types.as_slice(), output_layouts.as_slice()),
         ] {
             for (index, array_type) in types.iter().enumerate() {
                 if let Some(expected) = array_type.layout() {
@@ -281,9 +285,9 @@ impl ProgramExecutionMetadata {
             }
         }
         let mut resolved_output_types = None;
-        for (logical_index, physical_index) in automatic_outputs {
+        for (logical_index, executable_index) in automatic_outputs {
             let output_type = &output_types[logical_index];
-            let layout = read_layout(&output_layouts, ProgramBoundarySide::Output, physical_index)?;
+            let layout = read_layout(&output_layouts, ProgramBoundarySide::Output, executable_index)?;
             // The bounded dynamic output ABI uses SliceToDynamic and requires row-major dimension order.
             if output_type.static_shape().is_none()
                 && !matches!(&layout, Layout::Tiled(tiled)
@@ -309,7 +313,7 @@ impl ProgramExecutionMetadata {
             Some(device) => device.default_memory()?.kind()?.into_owned(),
             None => Memory::Device.placement_kind().to_string(),
         };
-        let input_memory_kinds = if physical_input_types.is_empty() {
+        let input_memory_kinds = if executable_input_types.is_empty() {
             Some(Vec::new())
         } else {
             match compiled_executable.input_memory_kinds() {
@@ -318,7 +322,7 @@ impl ProgramExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
-        let output_memory_kinds = if physical_output_types.is_empty() {
+        let output_memory_kinds = if executable_output_types.is_empty() {
             Some(Vec::new())
         } else {
             match compiled_executable.output_memory_kinds() {
@@ -328,8 +332,8 @@ impl ProgramExecutionMetadata {
             }
         };
         for (side, types, memory_kinds) in [
-            (ProgramBoundarySide::Input, physical_input_types.as_slice(), &input_memory_kinds),
-            (ProgramBoundarySide::Output, physical_output_types.as_slice(), &output_memory_kinds),
+            (ProgramBoundarySide::Input, executable_input_types.as_slice(), &input_memory_kinds),
+            (ProgramBoundarySide::Output, executable_output_types.as_slice(), &output_memory_kinds),
         ] {
             let Some(memory_kinds) = memory_kinds else {
                 continue;
@@ -355,10 +359,10 @@ impl ProgramExecutionMetadata {
                 }
             }
         }
-        // These types describe the physical executable signature, including layouts chosen for unconstrained
+        // These types describe the executable signature, including layouts chosen for unconstrained
         // logical inputs. Keep the logical declarations unchanged so they still admit other representations.
         if let Some(input_layouts) = &input_layouts {
-            for (index, array_type) in physical_input_types.iter_mut().enumerate() {
+            for (index, array_type) in executable_input_types.iter_mut().enumerate() {
                 let layout = read_layout(input_layouts, ProgramBoundarySide::Input, index)?;
                 *array_type = array_type.clone().with_layout(layout);
             }
@@ -368,7 +372,7 @@ impl ProgramExecutionMetadata {
             .collect::<Vec<_>>();
         let mut default_donation_flags = boundary_mapping.select_input_entries(logical_donation_flags.as_slice())?;
         default_donation_flags.extend(std::iter::repeat_n(false, boundary_mapping.input_dimensions().len()));
-        for (donation, input_type) in default_donation_flags.iter_mut().zip(physical_input_types.iter()) {
+        for (donation, input_type) in default_donation_flags.iter_mut().zip(executable_input_types.iter()) {
             if input_type.data_type().is_zero() {
                 *donation = false;
             }
@@ -376,10 +380,11 @@ impl ProgramExecutionMetadata {
         let addressable_device_ids =
             devices.iter().map(|device| device.id().map_err(Error::from)).collect::<Result<Arc<[_]>, _>>()?;
         let static_inputs = input_types.iter().all(|input_type| input_type.static_shape().is_some());
-        let zero_space_inputs = physical_input_types.iter().any(|input_type| input_type.data_type().is_zero());
+        let zero_space_inputs = executable_input_types.iter().any(|input_type| input_type.data_type().is_zero());
         let static_outputs = boundary_mapping.output_dimensions().is_empty()
-            && output_types.iter().zip(boundary_mapping.output_mapping()).all(|(output_type, physical_index)| {
-                output_type.static_shape().is_some() && (physical_index.is_some() || output_type.data_type().is_zero())
+            && output_types.iter().zip(boundary_mapping.output_mapping()).all(|(output_type, executable_index)| {
+                output_type.static_shape().is_some()
+                    && (executable_index.is_some() || output_type.data_type().is_zero())
             });
         // Declared shardings only fix output placement when XLA must honor them. Lowering emits no result shardings
         // when any output lacks one, so XLA chooses the placement of such outputs. Outputs whose placements record
@@ -410,8 +415,8 @@ impl ProgramExecutionMetadata {
             None
         };
         let metadata = Self {
-            physical_input_logical_indices,
-            physical_input_types,
+            executable_input_logical_indices,
+            executable_input_types,
             default_donation_flags,
             addressable_device_ids,
             static_inputs,
@@ -446,7 +451,7 @@ impl ProgramExecutionMetadata {
     }
 }
 
-/// Physical input buffers of one PJRT execution, grouped by addressable device in the order in which
+/// Input buffers of one PJRT execution, grouped by addressable device in the order in which
 /// [`LoadedExecutable::execute`] consumes them.
 pub struct ExecutionArguments {
     /// Addressable devices in the same order as [`Self::inputs_by_device`].
@@ -619,14 +624,14 @@ impl Session {
         let mut resources = Some(self.prepare_execution_resources(program)?);
         let prepared = self.prepare_compiled_execution(program, inputs, &[])?;
         let output_assignment = prepared.output_assignment;
-        let (arguments, input_fences, input_refinements, physical_output_count) = prepared.into_arguments()?;
+        let (arguments, input_fences, input_refinements, array_output_count) = prepared.into_arguments()?;
         let execution =
-            self.execute_pjrt_buffers(program, arguments, input_fences, physical_output_count, &mut resources, |_| {})?;
-        let (physical_outputs, fence) = execution.into_parts();
-        let mut physical_outputs = physical_outputs.into_iter().map(Some).collect::<Vec<_>>();
+            self.execute_pjrt_buffers(program, arguments, input_fences, array_output_count, &mut resources, |_| {})?;
+        let (executable_outputs, fence) = execution.into_parts();
+        let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
         let outputs = self.reconstruct_compiled_outputs(
             program,
-            &mut physical_outputs,
+            &mut executable_outputs,
             fence.clone(),
             0..program.logical_output_types().len(),
             output_assignment,
@@ -641,10 +646,8 @@ impl Session {
                 &outputs,
             )?;
         }
-        if physical_outputs.iter().any(Option::is_some) {
-            return Err(
-                ProgramError::MalformedProgram("executable returned an unclaimed physical output".to_string()).into()
-            );
+        if executable_outputs.iter().any(Option::is_some) {
+            return Err(ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into());
         }
         Ok(Execution::new(outputs, fence))
     }
@@ -715,7 +718,7 @@ impl Session {
         self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())
     }
 
-    /// Materializes and validates physical execution arguments without submitting the executable.
+    /// Materializes and validates execution arguments without submitting the executable.
     fn prepare_compiled_execution(
         &self,
         program: &CompiledProgram,
@@ -729,10 +732,10 @@ impl Session {
                 actual: inputs.len(),
             }));
         }
-        // An input that the executable never reads has no physical input, and the boundary mapping records it as unread
-        // (refer to `unread_logical_inputs`), so it is neither checked, nor required to hold buffers, nor waited for,
-        // whatever its data type. An erased input of the zero data type that the executable reads is not unread, and
-        // its producer is still observed below.
+        // An input that the executable never reads has no executable input, and the boundary mapping records it as
+        // unread (refer to `unread_logical_inputs`), so it is neither checked, nor required to hold buffers, nor waited
+        // for, whatever its data type. An erased input of the zero data type that the executable reads is not unread,
+        // and its producer is still observed below.
         let is_unread = |index: usize| program.invocation().boundary_mapping().is_unread_input(index);
         // Check every input, captures included, before anything observes, erases, converts, or donates it. The session
         // owns the program (refer to `Self::validate_program_owner`).
@@ -806,16 +809,16 @@ impl Session {
 
         // The runtime sharding of an input records a pending reduction over auto mesh axes, which its type omits, so
         // validation against the declared type cannot see it. Every execution path prepares its inputs here. Every
-        // logical input is admitted, also one that has no physical input (i.e., a static input of the zero data
+        // logical input is admitted, also one that has no executable input (i.e., a static input of the zero data
         // type, which is erased below), because the admission concerns the logical value and not its buffers, and an
         // eager call admits the same input alike. The executable receives such an input as its declared type states.
         // A capture that the executable never reads is not admitted.
-        for (index, (input, physical_index)) in
+        for (index, (input, executable_index)) in
             inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
         {
-            match physical_index {
-                Some(physical_index) => {
-                    let expected = &program.invocation().expected_input_shardings()[*physical_index];
+            match executable_index {
+                Some(executable_index) => {
+                    let expected = &program.invocation().executable_input_shardings()[*executable_index];
                     validate_input_reduction(input, expected, index, program.invocation().capture_count())?;
                 }
                 None if input.sharding().unreduced_axes().is_empty() || is_unread(index) => {}
@@ -830,21 +833,21 @@ impl Session {
 
         // Erased inputs of the zero data type have no buffers through which PJRT could order consumer work after their
         // producers. Observe completion before dropping those inputs, including before any consumer effects run.
-        for (index, (input, physical_index)) in
+        for (index, (input, executable_index)) in
             inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
         {
-            if physical_index.is_none() && !is_unread(index) {
+            if executable_index.is_none() && !is_unread(index) {
                 input.block_until_ready()?;
             }
         }
 
-        // Without hidden extent scalars, physical inputs are a projection of the logical inputs, which is the identity
-        // for most programs. Bounded dynamic inputs are padded to their physical bounds instead.
+        // Without hidden extent scalars, executable inputs are a projection of the logical inputs, which is the
+        // identity for most programs. Bounded dynamic inputs are padded to their bounds instead.
         let inputs = if program.invocation().boundary_mapping().input_dimensions().is_empty() {
-            if metadata.physical_input_logical_indices.iter().copied().eq(0..inputs.len()) {
+            if metadata.executable_input_logical_indices.iter().copied().eq(0..inputs.len()) {
                 inputs
             } else {
-                metadata.physical_input_logical_indices.iter().map(|&index| inputs[index].clone()).collect()
+                metadata.executable_input_logical_indices.iter().map(|&index| inputs[index].clone()).collect()
             }
         } else {
             let actual_input_types = match actual_input_types {
@@ -859,15 +862,15 @@ impl Session {
             // register entry "A bounded-dynamic input sharding does not introduce a pending reduction below the
             // bound"). Such an input is rejected here, from global facts alone, so every process rejects it alike,
             // before any input is placed.
-            for (logical_input_index, (input, physical_index)) in
+            for (logical_input_index, (input, executable_index)) in
                 inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
             {
-                let Some(physical_index) = physical_index else {
+                let Some(executable_index) = executable_index else {
                     continue;
                 };
-                let expected = &program.invocation().expected_input_shardings()[*physical_index];
+                let expected = &program.invocation().executable_input_shardings()[*executable_index];
                 let actual_shape = actual_input_types[logical_input_index].static_shape();
-                let bound_shape = metadata.physical_input_types[*physical_index].static_shape();
+                let bound_shape = metadata.executable_input_types[*executable_index].static_shape();
                 if let (Some(actual_shape), Some(bound_shape)) = (actual_shape, bound_shape)
                     && actual_shape != bound_shape
                     && !input.data_type().is_zero()
@@ -891,10 +894,10 @@ impl Session {
             let inputs = inputs
                 .into_iter()
                 .zip(program.invocation().boundary_mapping().input_mapping())
-                .map(|(input, physical_index)| match physical_index {
-                    Some(physical_index) if !input.data_type().is_zero() => self.reshard_input_if_needed(
+                .map(|(input, executable_index)| match executable_index {
+                    Some(executable_index) if !input.data_type().is_zero() => self.reshard_input_if_needed(
                         mesh,
-                        &program.invocation().expected_input_shardings()[*physical_index],
+                        &program.invocation().executable_input_shardings()[*executable_index],
                         input,
                     ),
                     _ => Ok(input),
@@ -909,19 +912,19 @@ impl Session {
             )?
         };
         let inputs = if metadata.zero_space_inputs {
-            self.materialize_zero_space_carriers(mesh, metadata.physical_input_types.as_slice(), inputs)?
+            self.materialize_zero_space_carriers(mesh, metadata.executable_input_types.as_slice(), inputs)?
         } else {
             inputs
         };
         let mut inputs =
-            self.reshard_inputs_if_needed(mesh, program.invocation().expected_input_shardings(), inputs)?;
+            self.reshard_inputs_if_needed(mesh, program.invocation().executable_input_shardings(), inputs)?;
         // A logical input without a layout constraint admits any physical representation. Match the compiled
         // signature before handing buffers to PJRT, which otherwise reads their storage in its expected order. A
         // declared layout that differs from the expected one always needs a conversion, and an input without a
         // declared layout needs one only when the buffer of one of its shards has another layout, which requires
         // observing the buffers. Either way the shards are converted on their own (refer to
         // `Self::convert_input_storage`), because the input was admitted above and keeps every logical fact.
-        for (input, physical_type) in inputs.iter_mut().zip(&metadata.physical_input_types) {
+        for (input, physical_type) in inputs.iter_mut().zip(&metadata.executable_input_types) {
             if input.data_type().is_zero() {
                 continue;
             }
@@ -967,7 +970,7 @@ impl Session {
                 program.invocation().boundary_mapping().select_input_entries(logical_donation_flags.as_slice())?;
             donation_flags
                 .extend(std::iter::repeat_n(false, program.invocation().boundary_mapping().input_dimensions().len()));
-            for (donation, input_type) in donation_flags.iter_mut().zip(metadata.physical_input_types.iter()) {
+            for (donation, input_type) in donation_flags.iter_mut().zip(metadata.executable_input_types.iter()) {
                 if input_type.data_type().is_zero() {
                     *donation = false;
                 }
@@ -979,7 +982,7 @@ impl Session {
             addressable_device_ids: Arc::clone(&metadata.addressable_device_ids),
             donation_flags,
             input_refinements,
-            physical_output_count: program.invocation().boundary_mapping().output_array_count(),
+            array_output_count: program.invocation().boundary_mapping().output_array_count(),
             output_assignment: OutputAssignment { committed, locally_assigned },
         })
     }
@@ -1079,9 +1082,9 @@ impl Session {
                         .into());
                     }
                 };
-                let physical_input_index =
+                let executable_input_index =
                     program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
-                let expected_sharding = &program.invocation().expected_input_shardings()[physical_input_index];
+                let expected_sharding = &program.invocation().executable_input_shardings()[executable_input_index];
                 let declared_type = &program.invocation().input_types()[logical_input_index];
                 let effective_type = if declared_type.sharding().is_some() {
                     declared_type.clone()
@@ -1224,7 +1227,7 @@ impl Session {
                 // inputs here releases only retry ownership, allowing ordinary inputs to remain donatable.
                 drop(inputs.take());
                 // Nothing has been submitted or published yet, so a failed projection simply releases the guards.
-                let (execution_inputs, input_fences, input_refinements, physical_output_count) =
+                let (execution_inputs, input_fences, input_refinements, array_output_count) =
                     prepared_execution.into_arguments()?;
                 let read_only_guard_storage = RefCell::new(read_only_guards);
                 let prepared_replacement_storage = RefCell::new(prepared_replacements);
@@ -1253,7 +1256,7 @@ impl Session {
                     program,
                     execution_inputs,
                     input_fences,
-                    physical_output_count,
+                    array_output_count,
                     &mut resources,
                     after_submission,
                 );
@@ -1287,8 +1290,8 @@ impl Session {
                     }));
                 }
             };
-            let (physical_outputs, fence) = execution.into_parts();
-            let mut physical_outputs = physical_outputs.into_iter().map(Some).collect::<Vec<_>>();
+            let (executable_outputs, fence) = execution.into_parts();
+            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
             debug_assert!(prepared_replacements.is_empty());
             let replacements = (|| -> Result<Vec<_>, Error> {
                 #[cfg(test)]
@@ -1301,7 +1304,7 @@ impl Session {
                 }
                 let hidden_outputs = self.reconstruct_compiled_outputs(
                     program,
-                    &mut physical_outputs,
+                    &mut executable_outputs,
                     fence.clone(),
                     program.invocation().output_count()..program.logical_output_types().len(),
                     output_assignment,
@@ -1382,7 +1385,7 @@ impl Session {
                 }
                 let public_outputs = self.reconstruct_compiled_outputs(
                     program,
-                    &mut physical_outputs,
+                    &mut executable_outputs,
                     fence,
                     0..program.invocation().output_count(),
                     output_assignment,
@@ -1393,11 +1396,10 @@ impl Session {
                     program.output_types(),
                     &public_outputs,
                 )?;
-                if physical_outputs.iter().any(Option::is_some) {
-                    return Err(ProgramError::MalformedProgram(
-                        "executable returned an unclaimed physical output".to_string(),
-                    )
-                    .into());
+                if executable_outputs.iter().any(Option::is_some) {
+                    return Err(
+                        ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
+                    );
                 }
                 validate_runtime_outputs(program.output_types(), &public_outputs)?;
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
@@ -1412,13 +1414,13 @@ impl Session {
         }
     }
 
-    /// Submits at the common physical boundary and transposes array outputs, retaining hidden effect tokens in the
+    /// Submits at the common executable boundary and transposes array outputs, retaining hidden effect tokens in the
     /// active scope. No scope lock is held across PJRT, which may execute callbacks inline on this thread.
     ///
     /// # Parameters
     ///
     ///   - `program`: Compiled program to execute.
-    ///   - `arguments`: Physical array inputs grouped by device, to which this function appends the hidden effect
+    ///   - `arguments`: Executable array inputs grouped by device, to which this function appends the hidden effect
     ///     tokens of ordered programs and then the platform index of programs lowered for several platforms.
     ///   - `input_fences`: Execution fences of the inputs that are pending or failed. The fence that this function
     ///     returns and passes to `after_submission` joins them with the completion of the execution, so that the
@@ -1428,7 +1430,7 @@ impl Session {
     ///     not submitted when one of them failed. An effect therefore never observes an input that failed (e.g., one
     ///     whose value comparison across processes failed), and the failure is recorded in the effect scope, so that
     ///     its barrier reports it. Programs without effects never wait for them.
-    ///   - `array_output_count`: Number of physical array outputs that every device returns.
+    ///   - `array_output_count`: Number of executable array outputs that every device returns.
     ///   - `resources`: Prepared invocation resources. This function takes them at the PJRT handoff so the caller
     ///     can release any reference guards before dropping the resources after an earlier failure.
     ///   - `after_submission`: Callback that runs synchronously on this thread, exactly once, with the fence of the
@@ -1686,14 +1688,14 @@ impl Session {
 
     /// Pads bounded-dynamic inputs to static executable storage and appends their logical extents. An executable
     /// compiled for bounded dynamic shapes takes every such input with its static bound shape, followed by a scalar
-    /// input for each logical extent, and this function produces those physical inputs in that order. Each extent
+    /// input for each logical extent, and this function produces those executable inputs in that order. Each extent
     /// scalar is uploaded replicated over `mesh`, on which the executable receives it, and not on the devices of its
     /// input. An input of the zero data type is not placed before this point, and its devices may be ones that each
     /// process chose on its own, which an explicit upload would then name as if every process knew them.
     ///
     /// Every bounded input takes one of three paths:
     ///
-    ///   - An input whose actual shape equals its physical bound is passed through as it is.
+    ///   - An input whose actual shape equals its bound is passed through as it is.
     ///   - A smaller input is padded on its devices with zeros after its last element along every axis, by applying
     ///     [`Pad`] to it through this session. The padding is an ordinary eager operation, so its compiled program is
     ///     cached by the session per input type and padding amounts, no data moves through the host, and the padded
@@ -1720,8 +1722,8 @@ impl Session {
     ) -> Result<Vec<Array>, Error> {
         assert_eq!(declared_types.len(), inputs.len());
         assert_eq!(actual_types.len(), inputs.len());
-        let physical_types = boundary_mapping.executable_input_types(declared_types)?;
-        let mut physical_inputs = boundary_mapping.select_input_entries(inputs.as_slice())?;
+        let executable_input_types = boundary_mapping.executable_input_types(declared_types)?;
+        let mut executable_inputs = boundary_mapping.select_input_entries(inputs.as_slice())?;
         for logical_input_index in 0..inputs.len() {
             if !boundary_mapping
                 .input_dimensions()
@@ -1730,8 +1732,8 @@ impl Session {
             {
                 continue;
             }
-            let physical_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
-            let physical_type = &physical_types[physical_input_index];
+            let executable_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
+            let physical_type = &executable_input_types[executable_input_index];
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
                 message: format!("bounded-dynamic executable input {logical_input_index} has no static upper shape"),
             })?;
@@ -1816,7 +1818,7 @@ impl Session {
             // The operation runs in this session, which executes the program and is not necessarily the session of
             // the input.
             let input = input.clone().with_session(self)?;
-            physical_inputs[physical_input_index] =
+            executable_inputs[executable_input_index] =
                 input.pad(&zero, vec![0i64; rank].as_slice(), padding.as_slice(), vec![0usize; rank].as_slice())?;
         }
 
@@ -1833,30 +1835,31 @@ impl Session {
             let extent_type =
                 ArrayType::scalar(DataType::I32).with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))?;
             let extent_scalar = Array::from_host_buffer(self, extent_type, mesh.clone(), None, extent.to_ne_bytes())?;
-            physical_inputs.push(extent_scalar);
+            executable_inputs.push(extent_scalar);
         }
-        assert_eq!(physical_inputs.len(), boundary_mapping.input_array_count());
-        Ok(physical_inputs)
+        assert_eq!(executable_inputs.len(), boundary_mapping.input_array_count());
+        Ok(executable_inputs)
     }
 
-    /// Materializes private carriers of false predicates for inputs of the zero data type that remain in the physical
+    /// Materializes private carriers of false predicates for inputs of the zero data type that remain in the
     /// executable signature, currently because their declared type contains dynamic dimensions. Static inputs of the
     /// zero data type are erased before this point and never allocate a carrier.
     ///
     /// Each carrier is allocated at the *physical* type of the input (i.e., its type padded to its bounds) from
-    /// `physical_input_types`, not at the runtime type of the value. The compiled module declares the `i1` argument at
-    /// the bounds and the hidden extent scalar transports the logical size, so an input of the zero data type that is
-    /// smaller than its bounds must still hand PJRT a buffer of the bounded shape. Each carrier is built on `mesh`, on
-    /// which the executable receives it, and not on the devices of the input, which may be elsewhere because an input
-    /// of the zero data type is not placed before this point. The carrier is built only after the input completes.
+    /// `executable_input_types`, not at the runtime type of the value. The compiled module declares the `i1` argument
+    /// at the bounds and the hidden extent scalar transports the logical size, so an input of the zero data type that
+    /// is smaller than its bounds must still hand PJRT a buffer of the bounded shape. Each carrier is built on `mesh`,
+    /// on which the executable receives it, and not on the devices of the input, which may be elsewhere because an
+    /// input of the zero data type is not placed before this point. The carrier is built only after the input
+    /// completes.
     fn materialize_zero_space_carriers(
         &self,
         mesh: &DeviceMesh,
-        physical_input_types: &[ArrayType],
+        executable_input_types: &[ArrayType],
         inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
-        assert_eq!(physical_input_types.len(), inputs.len());
-        physical_input_types
+        assert_eq!(executable_input_types.len(), inputs.len());
+        executable_input_types
             .iter()
             .zip(inputs)
             .map(|(physical_type, input)| {
@@ -1871,7 +1874,7 @@ impl Session {
             .collect()
     }
 
-    /// Reconstructs selected logical outputs from one submitted execution's physical buffers. The outputs are
+    /// Reconstructs selected logical outputs from one submitted execution's output buffers. The outputs are
     /// [committed](Array::is_committed) when the assignment records a committed public input. The arrays that the
     /// program captures never commit them. The outputs that `ProgramInvocationMetadata::committed_outputs` flags
     /// (e.g., the public outputs of a program that requests a placement explicitly or of a function compiled for a
@@ -1882,7 +1885,7 @@ impl Session {
     fn reconstruct_compiled_outputs(
         &self,
         program: &CompiledProgram,
-        physical_outputs: &mut [Option<Vec<Buffer<'static>>>],
+        executable_outputs: &mut [Option<Vec<Buffer<'static>>>],
         fence: ExecutionFence,
         logical_indices: impl IntoIterator<Item = usize>,
         assignment: OutputAssignment,
@@ -1898,11 +1901,11 @@ impl Session {
                 .into_iter()
                 .map(|logical_index| {
                     let buffers = match invocation.boundary_mapping().output_mapping()[logical_index] {
-                        Some(physical_index) => {
-                            physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
+                        Some(executable_index) => {
+                            executable_outputs.get_mut(executable_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
-                                    "physical output {physical_index} for logical output {logical_index} is missing or \
-                                     was claimed twice",
+                                    "executable output {executable_index} for logical output {logical_index} is \
+                                     missing or was claimed twice",
                                 ))
                             })?
                         }
@@ -1926,12 +1929,12 @@ impl Session {
             .iter()
             .filter(|dimension| logical_indices.contains(&dimension.logical_output_index()))
         {
-            let physical_output_index = output_dimension.executable_output_index();
-            let physical_output =
-                physical_outputs.get_mut(physical_output_index).and_then(Option::take).ok_or_else(|| {
+            let executable_output_index = output_dimension.executable_output_index();
+            let executable_output =
+                executable_outputs.get_mut(executable_output_index).and_then(Option::take).ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
-                        "physical output {physical_output_index} for runtime extent of output {} axis {} is missing \
-                         or was claimed twice",
+                        "executable output {executable_output_index} for runtime extent of output {} axis {} is \
+                         missing or was claimed twice",
                         output_dimension.logical_output_index(),
                         output_dimension.axis(),
                     ))
@@ -1941,7 +1944,7 @@ impl Session {
                 scalar_type.clone(),
                 None,
                 invocation.mesh().clone(),
-                physical_output,
+                executable_output,
             )?
             .with_execution_fence(fence.clone());
             let bytes = scalar.copy_to_host_bytes()?;
@@ -1964,7 +1967,7 @@ impl Session {
             .map(|logical_index| {
                 let output_type = &program.logical_output_types()[logical_index];
                 match invocation.boundary_mapping().output_mapping()[logical_index] {
-                    Some(physical_index) => {
+                    Some(executable_index) => {
                         let dimensions = output_type
                             .shape()
                             .dimensions()
@@ -1991,9 +1994,9 @@ impl Session {
                             output_type,
                             Some(invocation.output_shardings()[logical_index].clone()),
                             invocation.mesh().clone(),
-                            physical_outputs.get_mut(physical_index).and_then(Option::take).ok_or_else(|| {
+                            executable_outputs.get_mut(executable_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
-                                    "physical output {physical_index} for logical output {logical_index} is \
+                                    "executable output {executable_index} for logical output {logical_index} is \
                                      missing or was claimed twice",
                                 ))
                             })?,
@@ -2074,12 +2077,12 @@ pub(crate) fn validate_committed_input_devices(
 }
 
 /// Validates that `input`, the input at `index` of an execution whose first `capture_count` inputs are captures, can
-/// enter the executable at the `expected` sharding of its physical input. A reshard moves shards but never completes a
-/// pending reduction, so the unreduced axes of the runtime sharding of `input` and their kind must be those of
-/// `expected`. Types record a pending reduction over explicit and manual mesh axes, and input validation compares
-/// it (refer to [`validate_input_type`]). They omit one over auto mesh axes (refer to [`ArrayType::with_sharding`]),
-/// so an executable that was compiled for the type of such an input expects it reduced, and nothing could carry the
-/// reduction across its boundary. Such an input is rejected with [`ExecutionError::UnreducedAutoAxisInput`] or
+/// enter the executable at the `expected` sharding of its executable input. A reshard moves shards but never completes
+/// a pending reduction, so the unreduced axes of the runtime sharding of `input` and their kind must be those of
+/// `expected`. Types record a pending reduction over explicit and manual mesh axes, and input validation compares it
+/// (refer to [`validate_input_type`]). They omit one over auto mesh axes (refer to [`ArrayType::with_sharding`]), so an
+/// executable that was compiled for the type of such an input expects it reduced, and nothing could carry the reduction
+/// across its boundary. Such an input is rejected with [`ExecutionError::UnreducedAutoAxisInput`] or
 /// [`ExecutionError::UnreducedAutoAxisCapture`] instead. An input without a pending reduction, which is the common
 /// case, costs one branch. Compilation applies the same rule to every array that a function captures, through
 /// [`validate_capture_reduction`].
@@ -2205,22 +2208,22 @@ struct OutputAssignment {
     locally_assigned: bool,
 }
 
-/// Fully materialized physical inputs and logical refinements prepared before PJRT submission.
+/// Fully materialized executable inputs and logical refinements prepared before PJRT submission.
 struct PreparedExecution {
-    /// Fully materialized physical arrays in physical input order.
+    /// Fully materialized arrays in executable input order.
     inputs: Vec<Array>,
 
     /// Addressable devices in executable order.
     addressable_device_ids: Arc<[DeviceId]>,
 
-    /// Effective physical donation request for every input.
+    /// Effective donation request for every executable input.
     donation_flags: Vec<bool>,
 
     /// Runtime refinements established from the unmaterialized logical inputs.
     input_refinements: <ArrayType as CoreType>::Refinements,
 
-    /// Physical output count expected from every addressable device.
-    physical_output_count: usize,
+    /// Number of array outputs expected from every addressable device.
+    array_output_count: usize,
 
     /// Placement derived from logical inputs before preparing their buffers.
     output_assignment: OutputAssignment,
@@ -2229,7 +2232,7 @@ struct PreparedExecution {
 impl PreparedExecution {
     /// Consumes the materialized arrays into PJRT arguments grouped by device, and returns them together with the
     /// execution fences of those arrays (i.e., of the public inputs and the captures) that are pending or failed, the
-    /// input refinements, and the physical output count.
+    /// input refinements, and the array output count.
     ///
     /// An execution fence of an input can carry the failure of work that no buffer of the input depends on (e.g., of a
     /// storage conversion or of an effect of its producer), which PJRT therefore cannot order the execution after, so
@@ -2251,7 +2254,7 @@ impl PreparedExecution {
             self.addressable_device_ids,
             self.donation_flags.as_slice(),
         )?;
-        Ok((arguments, input_fences, self.input_refinements, self.physical_output_count))
+        Ok((arguments, input_fences, self.input_refinements, self.array_output_count))
     }
 }
 
@@ -3503,8 +3506,8 @@ mod tests {
             session.compilation_key(donated_lowered.lowered_program()).unwrap(),
         );
 
-        // Boolean values retain physical `i1` inputs and outputs while the identity over the zero data type has an
-        // empty physical signature. Their retained logical metadata also keeps their compilation identities distinct.
+        // Boolean values retain executable `i1` inputs and outputs while the identity over the zero data type has an
+        // empty executable signature. Their retained logical metadata also keeps their compilation identities distinct.
         let boolean_type = input_type.clone().with_data_type(DataType::Boolean);
         let boolean_staged: StagedFunction<Session, Type, Type> =
             stage::<_, ArrayType, ArrayType>(|input| input, boolean_type, Options::new(mesh.clone()))
@@ -3866,7 +3869,7 @@ mod tests {
         let zero_type = ArrayType::new_static(DataType::Zero, [2]);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5)).unwrap());
         // Exercise both the ordinary input projection and the branch that materializes bounded inputs. The failed
-        // producer belongs to an erased input of the zero data type, so no physical input buffer can carry its failure.
+        // producer belongs to an erased input of the zero data type, so no input buffer can carry its failure.
         for value_type in
             [ArrayType::new_static(DataType::F32, [2]), ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))]
         {
@@ -4025,7 +4028,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
 
         // Supply buffers in a different layout from the executable's, with no layout declared on the input type.
-        let expected = compiled.execution_metadata().physical_input_types[0].layout().unwrap();
+        let expected = compiled.execution_metadata().executable_input_types[0].layout().unwrap();
         let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let layout = if expected == &row_major { column_major } else { row_major }.to_pjrt().unwrap();
@@ -4082,7 +4085,7 @@ mod tests {
         // Supply row shards in column-major order, which differs from the executable's, with no layout declared on the
         // input type, whose sharding does not record the split along the auto axis `x`. Each shard is converted on its
         // own, so the input keeps the split instead of being uploaded again as replicated.
-        let expected = compiled.execution_metadata().physical_input_types[0].layout().unwrap();
+        let expected = compiled.execution_metadata().executable_input_types[0].layout().unwrap();
         assert_eq!(expected, &Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])).to_pjrt().unwrap();
         let buffers = client
@@ -4291,7 +4294,7 @@ mod tests {
                 .unwrap();
             let options = Options::new(mesh.clone()).with_input_shardings(vec![pending.clone()]);
             let compiled = session.compile_program(&session.lower_program(&program, 0, &options).unwrap()).unwrap();
-            assert_ne!(compiled.execution_metadata().physical_input_types[0].layout(), Some(&column_major));
+            assert_ne!(compiled.execution_metadata().executable_input_types[0].layout(), Some(&column_major));
             let shards = mesh
                 .devices()
                 .iter()
@@ -4312,7 +4315,7 @@ mod tests {
             let prepared = session.prepare_compiled_execution(&compiled, vec![input.clone()], &[]).unwrap();
             let converted = &prepared.inputs[0];
             assert_eq!(converted.sharding(), &pending);
-            assert_eq!(converted.layout(), compiled.execution_metadata().physical_input_types[0].layout());
+            assert_eq!(converted.layout(), compiled.execution_metadata().executable_input_types[0].layout());
             assert_eq!(
                 converted.addressable_shards().map(|shard| shard.copy_to_host_bytes().unwrap()).collect::<Vec<_>>(),
                 contributions.iter().map(|values| values_to_bytes(values.as_slice())).collect::<Vec<_>>(),
@@ -4336,7 +4339,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_prepare_compiled_execution_admits_inputs_without_physical_inputs() {
+    fn test_session_prepare_compiled_execution_admits_inputs_without_executable_inputs() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         for device_count in [1, 2] {
@@ -4360,7 +4363,7 @@ mod tests {
                     .unwrap()
             };
 
-            // An input of the zero data type has no physical input, but it is admitted like one that has one, so
+            // An input of the zero data type has no executable input, but it is admitted like one that has one, so
             // a pending sum over an auto axis is rejected as an eager call of the same function rejects it, rather than
             // returned with its reduction state erased.
             let pending = input(&replicated.clone().with_unreduced_axes(["d"]).unwrap());
@@ -4400,7 +4403,7 @@ mod tests {
         let options = Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
-        let expected = compiled.execution_metadata().physical_input_types[0].layout().unwrap().clone();
+        let expected = compiled.execution_metadata().executable_input_types[0].layout().unwrap().clone();
         assert_eq!(expected, Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
 
         // The first row shard is ready in column-major order, and the second one is still pending in the row-major
@@ -5437,8 +5440,9 @@ mod tests {
         assert_eq!(inputs.len(), 2);
         assert_eq!(inputs[0], zero);
 
-        let physical_types = boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap();
-        let carriers = session.materialize_zero_space_carriers(&mesh, &physical_types, inputs).unwrap();
+        let executable_input_types =
+            boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap();
+        let carriers = session.materialize_zero_space_carriers(&mesh, &executable_input_types, inputs).unwrap();
         assert_eq!(carriers[0].data_type(), DataType::Boolean);
         assert_eq!(carriers[0].shape().as_slice(), &[3]);
         assert_eq!(carriers[1].data_type(), DataType::I32);

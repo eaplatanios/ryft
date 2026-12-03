@@ -199,7 +199,7 @@ impl TypedProgram for LoweredProgram {
 
     #[inline]
     fn output_types(&self) -> Cow<'_, [Type]> {
-        Cow::Owned(self.invocation().output_types().iter().cloned().map(Into::into).collect())
+        Cow::Owned(self.invocation().public_output_types().iter().cloned().map(Into::into).collect())
     }
 }
 
@@ -252,7 +252,7 @@ impl CompiledProgram {
     /// # Errors
     ///
     /// Returns [`ProgramError::UnsupportedOperation`] when `program` has no target identity. Errors from reading
-    /// or validating the executable's physical boundary are propagated.
+    /// or validating the executable's boundary are propagated.
     pub(super) fn new(
         program: &LoweredProgram,
         executable: LoadedExecutable<'static>,
@@ -367,9 +367,7 @@ impl CompiledProgram {
     /// Returns the resolved logical output types, including hidden final reference states.
     #[inline]
     pub(crate) fn logical_output_types(&self) -> &[ArrayType] {
-        self.resolved_output_types
-            .as_deref()
-            .unwrap_or_else(|| self.invocation_metadata.logical_output_types())
+        self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation_metadata.output_types())
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
@@ -431,7 +429,7 @@ impl CompiledProgram {
         // An independently loaded executable recreates its dimension variables, and `ArrayType` equality compares
         // their identities, so boundaries that are not equal are compared through their canonical encoding.
         let input_types = self.invocation_metadata.input_types.as_ref();
-        let output_types = self.invocation_metadata.output_types();
+        let output_types = self.invocation_metadata.public_output_types();
         self.invocation_metadata.capture_count == 0
             && !self.requires_stateful_call()
             && ((input_types == inputs && output_types == outputs)
@@ -466,35 +464,39 @@ impl TypedProgram for CompiledProgram {
 
 /// Owned invocation contract shared by lowered and compiled artifacts.
 ///
+/// Each list of this contract that has one entry per input or per output covers the whole logical boundary of the
+/// program, unless its name or its documentation says otherwise. The inputs are the captures followed by the public
+/// inputs, and the outputs are the public outputs followed by the hidden final reference states. The exceptions are
+/// [`Self::public_output_types`], the donation flags, and the automatic layout requests, which cover only the public
+/// part, and the executable input shardings, which are in executable order. The inherent accessors of
+/// [`LoweredProgram`] and [`CompiledProgram`] that have the same names return only the public part.
+///
 /// A compiled artifact can also be loaded independently of its source, so StableHLO text and live constant bindings
 /// belong only to the lowering.
 #[derive(Clone, Debug)]
 pub struct ProgramInvocationMetadata {
-    /// Effective PJRT compilation options, including SPMD partition count.
+    /// Effective PJRT compilation options, including the SPMD partition count.
     compilation_options: CompilationOptions,
 
-    /// Effective program input types, with captures first.
+    /// Concrete mesh against which the module was lowered.
+    mesh: DeviceMesh,
+
+    /// Effective types of all logical inputs, with the captures first and the public inputs after them.
     input_types: Arc<[ArrayType]>,
 
-    /// Effective program output types after applying output sharding overrides.
-    output_types: Arc<[ArrayType]>,
-
-    /// Public inputs for which the executable chooses the layout, or empty for no requests.
-    automatic_input_layouts: Arc<[bool]>,
-
-    /// Public outputs whose runtime types expose the layout chosen by the executable, or empty for no requests.
-    automatic_output_layouts: Arc<[bool]>,
-
-    /// Number of leading program outputs exposed through the structured public function output.
-    output_count: usize,
-
-    /// Number of leading program inputs supplied by the staged capture table and
+    /// Number of leading logical inputs supplied by the staged capture table and
     /// [`LoweredProgram::session_constants`].
     capture_count: usize,
 
-    /// Binding recipes for external reference states in canonical source order.
-    ///
-    /// Flat input positions are derived from each binding's source and [`Self::capture_count`].
+    /// Effective types of all logical outputs after applying output sharding overrides, with the public outputs first
+    /// and the hidden final reference states after them.
+    output_types: Arc<[ArrayType]>,
+
+    /// Number of leading logical outputs exposed through the structured public function output.
+    output_count: usize,
+
+    /// Binding recipes for external reference states in canonical source order. Flat input positions are derived from
+    /// each binding's source and [`Self::capture_count`].
     reference_states: Arc<[ExternalReferenceBinding]>,
 
     /// Mapping from the logical boundary to the executable boundary shared by StableHLO and PJRT.
@@ -503,11 +505,19 @@ pub struct ProgramInvocationMetadata {
     /// Canonical runtime contracts resolved against the invoking session.
     runtime_requirements: Arc<[RuntimeRequirement]>,
 
-    /// Donation declarations for public inputs. Captures are never donatable.
+    /// Donation declaration of each public input. Captures are never donatable.
     donation_flags: Arc<[bool]>,
 
-    /// Effective sharding expected for every executable array input, including materialized captures first.
-    expected_input_shardings: Arc<[Sharding]>,
+    /// Whether the executable chooses the layout of each public input, or empty for no requests.
+    automatic_input_layouts: Arc<[bool]>,
+
+    /// Effective sharding expected for each executable array input, in executable order, with the materialized
+    /// captures first.
+    executable_input_shardings: Arc<[Sharding]>,
+
+    /// Whether the runtime type of each public output exposes the layout chosen by the executable, or empty for no
+    /// requests.
+    automatic_output_layouts: Arc<[bool]>,
 
     /// Runtime placement of every logical output over all mesh axes, including the auto mesh axes that output types
     /// never record. It also covers the hidden final reference states after the public outputs. The placement of an
@@ -515,21 +525,19 @@ pub struct ProgramInvocationMetadata {
     /// resolves its placement over auto mesh axes from the executable.
     output_shardings: Arc<[Sharding]>,
 
-    /// Whether lowering left each program output open over auto mesh axes, so that the compiler chooses its placement
+    /// Whether lowering left each logical output open over auto mesh axes, so that the compiler chooses its placement
     /// over them, as JAX does for outputs without `out_shardings`. Compiled programs have `None` here.
     open_outputs: Option<Arc<[bool]>>,
 
-    /// Whether executions commit each program output to its devices whatever the commitment of their inputs (refer to
+    /// Whether executions commit each logical output to its devices whatever the commitment of their inputs (refer to
     /// [`Self::committed_outputs`]).
     committed_outputs: Arc<[bool]>,
 
     /// Whether this invocation takes output assignment from the caller or names its devices explicitly.
     output_device_assignment: OutputDeviceAssignment,
 
-    /// Concrete mesh against which the module was lowered.
-    mesh: DeviceMesh,
-
-    /// Exact live execution facts for selected kernels, absent for ordinary executables.
+    /// Configuration key of the live execution facts that selected kernels were compiled against, absent for a
+    /// program without selected kernels.
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
@@ -539,59 +547,59 @@ impl ProgramInvocationMetadata {
     /// # Parameters
     ///
     ///   - `compilation_options`: Exact options that PJRT compiles the module with.
+    ///   - `mesh`: Device mesh that the program is compiled for and executes on.
     ///   - `input_types`: Effective flat input types, starting with the lowered captures.
+    ///   - `capture_count`: Number of leading inputs that are lowered captures.
     ///   - `output_types`: Flat output types, including the hidden final reference states.
     ///   - `output_count`: Number of public outputs.
-    ///   - `capture_count`: Number of leading inputs that are lowered captures.
     ///   - `reference_states`: External reference states of the program.
     ///   - `boundary_mapping`: Mapping between the logical boundary and the executable's input and output slots.
     ///   - `runtime_requirements`: Runtime contracts that executions of the program need.
     ///   - `donation_flags`: Donation declaration of each public input.
-    ///   - `expected_input_shardings`: Sharding that each executable array input must have at the call boundary.
+    ///   - `executable_input_shardings`: Sharding that each executable array input must have at the call boundary.
     ///   - `output_shardings`: Runtime placement of each output.
     ///   - `open_outputs`: Whether the compiler chooses the placement of each output over auto mesh axes, for a
     ///     lowering, or [`None`] for a compiled program, whose output shardings are resolved.
     ///   - `committed_outputs`: Whether executions commit each output whatever the commitment of their inputs.
     ///   - `output_device_assignment`: Whether this invocation takes output assignment from the caller.
-    ///   - `mesh`: Device mesh that the program is compiled for and executes on.
     ///   - `kernel_execution_facts`: Configuration key of the live execution facts when the module embeds kernels.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         compilation_options: CompilationOptions,
+        mesh: DeviceMesh,
         input_types: Arc<[ArrayType]>,
+        capture_count: usize,
         output_types: Arc<[ArrayType]>,
         output_count: usize,
-        capture_count: usize,
         reference_states: Arc<[ExternalReferenceBinding]>,
         boundary_mapping: MlirProgramBoundaryMapping,
         runtime_requirements: Arc<[RuntimeRequirement]>,
         donation_flags: Arc<[bool]>,
-        expected_input_shardings: Arc<[Sharding]>,
+        executable_input_shardings: Arc<[Sharding]>,
         output_shardings: Arc<[Sharding]>,
         open_outputs: Option<Arc<[bool]>>,
         committed_outputs: Arc<[bool]>,
         output_device_assignment: OutputDeviceAssignment,
-        mesh: DeviceMesh,
         kernel_execution_facts: Option<Vec<u8>>,
     ) -> Self {
         Self {
             compilation_options,
+            mesh,
             input_types,
-            output_types,
-            automatic_input_layouts: Arc::default(),
-            automatic_output_layouts: Arc::default(),
-            output_count,
             capture_count,
+            output_types,
+            output_count,
             reference_states,
             boundary_mapping,
             runtime_requirements,
             donation_flags,
-            expected_input_shardings,
+            automatic_input_layouts: Arc::default(),
+            executable_input_shardings,
+            automatic_output_layouts: Arc::default(),
             output_shardings,
             open_outputs,
             committed_outputs,
             output_device_assignment,
-            mesh,
             kernel_execution_facts,
         }
     }
@@ -603,47 +611,22 @@ impl ProgramInvocationMetadata {
         self
     }
 
-    /// Returns the public input flags requesting a compiler-selected layout, or an empty slice for no requests.
-    pub(crate) fn automatic_input_layouts(&self) -> &[bool] {
-        &self.automatic_input_layouts
-    }
-
-    /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
-    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
-        &self.automatic_output_layouts
-    }
-
     /// Returns the effective PJRT compilation options of the program.
     #[inline]
     pub fn compilation_options(&self) -> &CompilationOptions {
         &self.compilation_options
     }
 
-    /// Returns the effective program input types, with captures first.
+    /// Returns the device mesh that the program is compiled for and executes on.
+    #[inline]
+    pub fn mesh(&self) -> &DeviceMesh {
+        &self.mesh
+    }
+
+    /// Returns the effective types of all logical inputs, with the captures first and the public inputs after them.
     #[inline]
     pub(crate) fn input_types(&self) -> &[ArrayType] {
         &self.input_types
-    }
-
-    /// Returns the declared types of the flattened public outputs, including leaves of zero size erased from the
-    /// executable ABI and excluding the hidden final state outputs appended by reference discharge. After compilation,
-    /// [`CompiledProgram::output_types`] reports the layouts the executable chose for automatic layout requests.
-    #[inline]
-    pub fn output_types(&self) -> &[ArrayType] {
-        &self.output_types[..self.output_count]
-    }
-
-    /// Returns the types of the flattened logical outputs of the program, which are the public outputs from
-    /// [`Self::output_types`] followed by the hidden final state outputs appended by reference discharge.
-    #[inline]
-    pub(crate) fn logical_output_types(&self) -> &[ArrayType] {
-        &self.output_types
-    }
-
-    /// Returns the number of leading program outputs exposed through the structured public function output.
-    #[inline]
-    pub(crate) fn output_count(&self) -> usize {
-        self.output_count
     }
 
     /// Returns the number of leading program inputs supplied by the staged capture table, followed by the hidden
@@ -651,6 +634,27 @@ impl ProgramInvocationMetadata {
     #[inline]
     pub(crate) fn capture_count(&self) -> usize {
         self.capture_count
+    }
+
+    /// Returns the types of the flattened logical outputs of the program, which are the public outputs from
+    /// [`Self::public_output_types`] followed by the hidden final state outputs appended by reference discharge.
+    #[inline]
+    pub(crate) fn output_types(&self) -> &[ArrayType] {
+        &self.output_types
+    }
+
+    /// Returns the declared types of the flattened public outputs, including leaves of zero size erased from the
+    /// executable ABI and excluding the hidden final state outputs appended by reference discharge. After compilation,
+    /// [`CompiledProgram::output_types`] reports the layouts the executable chose for automatic layout requests.
+    #[inline]
+    pub fn public_output_types(&self) -> &[ArrayType] {
+        &self.output_types[..self.output_count]
+    }
+
+    /// Returns the number of leading program outputs exposed through the structured public function output.
+    #[inline]
+    pub(crate) fn output_count(&self) -> usize {
+        self.output_count
     }
 
     /// Returns the binding recipes for external reference states in canonical source order, whose final states are
@@ -679,10 +683,16 @@ impl ProgramInvocationMetadata {
         &self.donation_flags
     }
 
-    /// Returns the effective sharding expected for every executable array input, including materialized captures first.
+    /// Returns the public input flags requesting a compiler-selected layout, or an empty slice for no requests.
+    pub(crate) fn automatic_input_layouts(&self) -> &[bool] {
+        &self.automatic_input_layouts
+    }
+
+    /// Returns the effective sharding expected for each executable array input, in executable order, with the
+    /// materialized captures first.
     #[inline]
-    pub(crate) fn expected_input_shardings(&self) -> &[Sharding] {
-        &self.expected_input_shardings
+    pub(crate) fn executable_input_shardings(&self) -> &[Sharding] {
+        &self.executable_input_shardings
     }
 
     /// Returns the sharding with which the program receives each of its inputs, in logical order with captures first,
@@ -700,11 +710,16 @@ impl ProgramInvocationMetadata {
                     return None;
                 }
                 Some(match executable_index {
-                    Some(index) => self.expected_input_shardings[*index].clone(),
+                    Some(index) => self.executable_input_shardings[*index].clone(),
                     None => CallOperation::declared_input_sharding(input_type, self.mesh.logical_mesh()),
                 })
             })
             .collect()
+    }
+
+    /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
+    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
     }
 
     /// Returns the runtime placement of every logical output over all mesh axes, including the auto mesh axes that
@@ -744,18 +759,13 @@ impl ProgramInvocationMetadata {
         self.output_device_assignment
     }
 
-    /// Returns the device mesh that the program is compiled for and executes on.
-    #[inline]
-    pub fn mesh(&self) -> &DeviceMesh {
-        &self.mesh
-    }
-
-    /// Returns the execution facts that selected kernels were compiled against, or [`None`] for a program without
-    /// selected kernels.
+    /// Returns the configuration key of the live execution facts that selected kernels were compiled against, or
+    /// [`None`] for a program without selected kernels.
     #[inline]
     pub(crate) fn kernel_execution_facts(&self) -> Option<&[u8]> {
         self.kernel_execution_facts.as_deref()
     }
+
     /// Returns the flat input index of each of the external `reference_states` of a program, after validating the
     /// states against the logical signature of the program. Lowering admits reference states by these rules, and
     /// loading a persisted executable checks them again, because executions trust them.
@@ -766,7 +776,7 @@ impl ProgramInvocationMetadata {
     ///   - `input_types`: Effective flat input types of the program, starting with its lowered captures.
     ///   - `capture_count`: Number of leading inputs that are lowered captures.
     ///   - `output_count`: Number of public outputs.
-    ///   - `all_output_count`: Number of outputs, including the hidden final reference states.
+    ///   - `logical_output_count`: Number of outputs, including the hidden final reference states.
     ///
     /// # Errors
     ///
@@ -780,12 +790,12 @@ impl ProgramInvocationMetadata {
         input_types: &[ArrayType],
         capture_count: usize,
         output_count: usize,
-        all_output_count: usize,
+        logical_output_count: usize,
     ) -> Result<Vec<usize>, Error> {
         let unsupported = |reason: String| Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason });
-        if output_count > all_output_count {
+        if output_count > logical_output_count {
             return Err(ProgramError::MalformedProgram(format!(
-                "output count {output_count} exceeds the complete discharged output count {all_output_count}",
+                "output count {output_count} exceeds the complete discharged output count {logical_output_count}",
             ))
             .into());
         }
@@ -802,7 +812,7 @@ impl ProgramInvocationMetadata {
         if !reference_states
             .iter()
             .filter_map(ExternalReferenceBinding::output_index)
-            .eq(output_count..all_output_count)
+            .eq(output_count..logical_output_count)
         {
             return Err(ProgramError::MalformedProgram(
                 "hidden discharged outputs must be covered exactly once by mutated external state".to_string(),
@@ -853,11 +863,15 @@ impl ProgramInvocationMetadata {
     pub(super) fn incompatible_field(&self, other: &Self) -> Option<&'static str> {
         // Structurally equal boundary types have equal canonical encodings, so only unequal ones pay for encoding both.
         let equal_boundary_types = self.input_types == other.input_types && self.output_types == other.output_types;
-        if !equal_boundary_types
+        if self.mesh != other.mesh {
+            Some("device mesh")
+        } else if !equal_boundary_types
             && canonical_boundary_types(&self.input_types, &self.output_types)
                 != canonical_boundary_types(&other.input_types, &other.output_types)
         {
             Some("boundary types")
+        } else if self.capture_count != other.capture_count {
+            Some("capture count")
         } else if self.output_count != other.output_count {
             Some("output count")
         } else if self.reference_states != other.reference_states {
@@ -870,18 +884,14 @@ impl ProgramInvocationMetadata {
             Some("donation flags")
         } else if self.automatic_input_layouts != other.automatic_input_layouts {
             Some("automatic input layouts")
+        } else if self.executable_input_shardings != other.executable_input_shardings {
+            Some("input shardings")
         } else if self.automatic_output_layouts != other.automatic_output_layouts {
             Some("automatic output layouts")
-        } else if self.capture_count != other.capture_count {
-            Some("capture count")
-        } else if self.expected_input_shardings != other.expected_input_shardings {
-            Some("input shardings")
         } else if !self.has_compatible_output_shardings(other) {
             Some("output shardings")
         } else if self.committed_outputs != other.committed_outputs {
             Some("committed outputs")
-        } else if self.mesh != other.mesh {
-            Some("device mesh")
         } else if self.kernel_execution_facts != other.kernel_execution_facts {
             Some("kernel execution facts")
         } else {
@@ -991,7 +1001,7 @@ impl RemoteEagerProgram {
     pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
         let program = lowered.invocation();
         let boundary_mapping = &program.boundary_mapping;
-        let output_types = &program.output_types[..program.output_count];
+        let output_types = program.public_output_types();
         if boundary_mapping.has_effects() || output_types.iter().any(|r#type| r#type.static_shape().is_none()) {
             return Err(ProgramError::UnsupportedOperation {
                 message: "eager operations on a remote singleton require static outputs and no effects".to_string(),
@@ -1238,8 +1248,8 @@ mod tests {
         };
         let capture = |output_index| ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, output_index);
         let input = |output_index| ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, output_index);
-        let indices = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], all_output_count: usize| {
-            ProgramInvocationMetadata::reference_state_input_indices(states, input_types, 1, 1, all_output_count)
+        let indices = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], logical_output_count: usize| {
+            ProgramInvocationMetadata::reference_state_input_indices(states, input_types, 1, 1, logical_output_count)
         };
         let types = [scalar.clone(), scalar.clone()];
 
@@ -1310,7 +1320,9 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let current = ProgramInvocationMetadata {
             compilation_options: CompilationOptions::default(),
+            mesh,
             input_types: [].into(),
+            capture_count: 0,
             output_types: [].into(),
             output_count: 0,
             reference_states: [].into(),
@@ -1318,14 +1330,12 @@ mod tests {
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
             automatic_input_layouts: [].into(),
+            executable_input_shardings: [].into(),
             automatic_output_layouts: [].into(),
-            capture_count: 0,
-            expected_input_shardings: [].into(),
             output_shardings: [].into(),
+            open_outputs: None,
             committed_outputs: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
-            open_outputs: None,
-            mesh,
             kernel_execution_facts: None,
         };
         assert_eq!(current.incompatible_field(&current), None);
@@ -1347,7 +1357,7 @@ mod tests {
         );
         assert_eq!(
             current.incompatible_field(&ProgramInvocationMetadata {
-                expected_input_shardings: [sharding.clone()].into(),
+                executable_input_shardings: [sharding.clone()].into(),
                 ..current.clone()
             }),
             Some("input shardings"),
@@ -1400,7 +1410,9 @@ mod tests {
         let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
         let current = ProgramInvocationMetadata {
             compilation_options: CompilationOptions::default(),
+            mesh,
             input_types: [].into(),
+            capture_count: 0,
             output_types: [].into(),
             output_count: 0,
             reference_states: [].into(),
@@ -1408,14 +1420,12 @@ mod tests {
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
             automatic_input_layouts: [].into(),
+            executable_input_shardings: [].into(),
             automatic_output_layouts: [].into(),
-            capture_count: 0,
-            expected_input_shardings: [].into(),
             output_shardings: [].into(),
+            open_outputs: None,
             committed_outputs: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
-            open_outputs: None,
-            mesh,
             kernel_execution_facts: None,
         };
         let replacement =

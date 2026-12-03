@@ -268,7 +268,6 @@ use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, Adaptive
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
-use crate::lowering::rules::LoweringRules;
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
 /// Array IR tracer retained by the experimental stateful XLA program.
@@ -1024,12 +1023,6 @@ where
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
         call_staged_in_context::<In, Out, C, Path>(&self.function, context, inputs)
-    }
-
-    /// Consumes this facade and returns its array IR staged artifact for verification within the crate.
-    #[cfg(test)]
-    pub(crate) fn into_inner(self) -> CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>> {
-        self.function
     }
 }
 
@@ -2299,6 +2292,7 @@ mod tests {
     use crate::lowering::programs::{
         CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
     };
+    use crate::lowering::rules::LoweringRules;
     use crate::sessions::tests::{
         domain_mesh, read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
         two_device_mesh,
@@ -2312,6 +2306,17 @@ mod tests {
     };
 
     use super::*;
+
+    impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> StagedFunction<In, Out>
+    where
+        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    {
+        /// Consumes this facade and returns its array IR staged artifact for verification within the crate.
+        pub(crate) fn into_inner(self) -> CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>> {
+            self.function
+        }
+    }
 
     /// Returns the number of runtime captures of the staged program of `function` and the number of distinct arrays
     /// that its session constants hold, which is how a function holds a capture whose type records nothing beyond

@@ -283,11 +283,8 @@ impl LoweredProgram {
                 schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
                 module,
                 compilation_options,
-                signature: PersistentArraySignature::encode(
-                    invocation.input_types(),
-                    invocation.logical_output_types(),
-                )
-                .into_canonical(),
+                signature: PersistentArraySignature::encode(invocation.input_types(), invocation.output_types())
+                    .into_canonical(),
                 invocation: PersistentInvocation::encode(invocation, positional_devices)?,
                 identity,
             };

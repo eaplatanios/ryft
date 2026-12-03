@@ -225,7 +225,7 @@ struct ExportedFunctionRecord {
     device_count: u64,
 
     /// Sharding with which the module receives each array input, in executable order.
-    expected_input_shardings: Vec<PersistentSharding>,
+    executable_input_shardings: Vec<PersistentSharding>,
 
     /// Placement of each logical output over all mesh axes.
     output_shardings: Vec<PersistentSharding>,
@@ -312,8 +312,8 @@ impl ExportedFunctionRecord {
             platform_index: boundary_mapping.platform_index_input_index().is_some(),
             mesh: PersistentLogicalMesh::from(function.mesh()),
             device_count: function.device_count() as u64,
-            expected_input_shardings: function
-                .expected_input_shardings()
+            executable_input_shardings: function
+                .executable_input_shardings()
                 .iter()
                 .map(PersistentSharding::from)
                 .collect(),
@@ -541,7 +541,7 @@ impl ExportedFunctionRecord {
         let decode_shardings = |shardings: Vec<PersistentSharding>| {
             shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>().map_err(rewrap)
         };
-        let expected_input_shardings = decode_shardings(self.expected_input_shardings)?;
+        let executable_input_shardings = decode_shardings(self.executable_input_shardings)?;
         let output_shardings = decode_shardings(self.output_shardings)?;
         let hidden_input_shardings =
             decode_shardings(self.hidden_inputs.into_iter().map(|hidden_input| hidden_input.sharding).collect())?;
@@ -549,14 +549,14 @@ impl ExportedFunctionRecord {
             .iter()
             .chain(&output_types)
             .filter_map(ArrayType::sharding)
-            .chain(&expected_input_shardings)
+            .chain(&executable_input_shardings)
             .chain(&output_shardings)
             .chain(&hidden_input_shardings)
             .any(|sharding| sharding.mesh() != &mesh)
         {
             return Err(malformed(format!("a sharding is not over the logical mesh `{mesh}`")));
         }
-        if expected_input_shardings.len() != boundary_mapping.input_array_count() {
+        if executable_input_shardings.len() != boundary_mapping.input_array_count() {
             return Err(malformed("the input shardings do not match the array inputs of the module".to_string()));
         }
         if output_shardings.len() != output_types.len()
@@ -655,7 +655,7 @@ impl ExportedFunctionRecord {
             self.platforms,
             mesh,
             device_count,
-            expected_input_shardings,
+            executable_input_shardings,
             output_shardings,
             automatic_input_layouts,
             automatic_output_layouts,

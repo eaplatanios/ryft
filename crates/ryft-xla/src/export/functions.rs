@@ -147,7 +147,7 @@ pub struct ExportedFunction {
     device_count: usize,
 
     /// Sharding with which the module receives each array input, in executable order.
-    expected_input_shardings: Vec<Sharding>,
+    executable_input_shardings: Vec<Sharding>,
 
     /// Placement of each logical output over all mesh axes.
     output_shardings: Vec<Sharding>,
@@ -206,7 +206,7 @@ impl ExportedFunction {
         platforms: Vec<String>,
         mesh: LogicalMesh,
         device_count: usize,
-        expected_input_shardings: Vec<Sharding>,
+        executable_input_shardings: Vec<Sharding>,
         output_shardings: Vec<Sharding>,
         automatic_input_layouts: Vec<bool>,
         automatic_output_layouts: Vec<bool>,
@@ -231,7 +231,7 @@ impl ExportedFunction {
             platforms,
             mesh,
             device_count,
-            expected_input_shardings,
+            executable_input_shardings,
             output_shardings,
             automatic_input_layouts,
             automatic_output_layouts,
@@ -316,7 +316,7 @@ impl ExportedFunction {
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
         self.boundary_mapping.input_mapping()[self.hidden_inputs.len()..]
             .iter()
-            .map(|index| index.map(|index| self.expected_input_shardings[index].clone()))
+            .map(|index| index.map(|index| self.executable_input_shardings[index].clone()))
             .collect()
     }
 
@@ -462,8 +462,8 @@ impl ExportedFunction {
 
     /// Returns the sharding with which the module receives each array input, in executable order.
     #[inline]
-    pub(crate) fn expected_input_shardings(&self) -> &[Sharding] {
-        &self.expected_input_shardings
+    pub(crate) fn executable_input_shardings(&self) -> &[Sharding] {
+        &self.executable_input_shardings
     }
 
     /// Returns whether the compiler chooses the placement of each logical output over auto mesh axes.
@@ -661,7 +661,7 @@ impl ExportedFunction {
             let expected = self
                 .shardy_partitioner
                 .then(|| {
-                    self.expected_input_shardings[index]
+                    self.executable_input_shardings[index]
                         .with_unconstrained_dimensions_replicated()
                         .lower(OpenDimensions::None, location)
                         .map(|attribute| attribute.to_string())
@@ -1099,7 +1099,7 @@ impl Session {
         let module = module.serialize_stable_hlo_portable_artifact(&stable_hlo_version, true)?;
         Ok(ExportedFunction::new(
             invocation.input_types().to_vec(),
-            invocation.output_types().to_vec(),
+            invocation.public_output_types().to_vec(),
             StructurePaths::new(staged.input_structure()),
             StructurePaths::new(staged.output_structure()),
             hidden_inputs,
@@ -1108,7 +1108,7 @@ impl Session {
             platforms,
             invocation.mesh().logical_mesh().clone(),
             device_count,
-            invocation.expected_input_shardings().to_vec(),
+            invocation.executable_input_shardings().to_vec(),
             invocation.output_shardings().to_vec(),
             invocation.automatic_input_layouts().to_vec(),
             invocation.automatic_output_layouts().to_vec(),
@@ -1213,20 +1213,20 @@ impl Session {
         resolve_shardy_debug_options(self.client(), &mut compilation_options);
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
+            mesh.clone(),
             exported.logical_input_types().into(),
+            exported.hidden_input_count(),
             exported.output_types().into(),
             exported.output_types().len(),
-            exported.hidden_input_count(),
             Arc::new([]),
             exported.boundary_mapping().clone(),
             Arc::clone(&runtime_requirements),
             exported.donation_flags().into(),
-            exported.expected_input_shardings().into(),
+            exported.executable_input_shardings().into(),
             exported.output_shardings().into(),
             Some(exported.open_outputs().into()),
             exported.committed_outputs().into(),
             exported.output_device_assignment(),
-            mesh.clone(),
             None,
         )
         .with_automatic_layouts(exported.automatic_input_layouts().into(), exported.automatic_output_layouts().into());

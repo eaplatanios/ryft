@@ -242,7 +242,7 @@ impl Session {
             options.output_shardings(),
             ProgramBoundarySide::Output,
         )?;
-        validate_output_types(&declared_output_types, lowered_program.invocation().output_types())?;
+        validate_output_types(&declared_output_types, lowered_program.invocation().public_output_types())?;
         Ok(lowered_program)
     }
 
@@ -552,23 +552,23 @@ impl Session {
                 *donation = false;
             }
         }
-        let expected_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
+        let executable_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
+            options.mesh().clone(),
             inputs.types.into(),
+            lowered_capture_count,
             outputs.types.into(),
             output_count,
-            lowered_capture_count,
             reference_states.into(),
             boundary_mapping,
             lowered_module.runtime_requirements().into(),
             donation_flags.into(),
-            expected_input_shardings.into(),
+            executable_input_shardings.into(),
             outputs.shardings.into(),
             Some(outputs.open.into()),
             outputs.committed.into(),
             outputs.device_assignment,
-            options.mesh().clone(),
             self.kernel_execution_facts(program, options.mesh(), target_platform)?,
         )
         .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
@@ -1695,7 +1695,7 @@ mod tests {
         .unwrap();
         let lowered = staged.lower(&session).unwrap();
         assert_eq!(
-            lowered.lowered_program().invocation().output_types()[0].sharding().unwrap().to_string(),
+            lowered.lowered_program().invocation().public_output_types()[0].sharding().unwrap().to_string(),
             "{mesh<['x'=2:auto]>, [{}]}",
         );
         assert_eq!(
@@ -4029,7 +4029,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().public_output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}) -> ",
@@ -4588,7 +4588,7 @@ mod tests {
         // The hidden input uses the retained runtime sharding without creating another logical array.
         let statistics = session.array_statistics();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
-        assert_eq!(lowered.invocation().expected_input_shardings(), &[sharding]);
+        assert_eq!(lowered.invocation().executable_input_shardings(), &[sharding]);
         assert_eq!(session.array_statistics(), statistics);
 
         let foreign_client = other_cpu_client(2);
@@ -4661,7 +4661,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().public_output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<i1> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
