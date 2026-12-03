@@ -5583,7 +5583,7 @@ mod tests {
         assert_eq!(executed(&foreign, 1), Err(foreign_message));
         assert_eq!(executed(&empty, 1), Err("input array #0 has no addressable shard for device 0".to_string()));
         let nothing = Ok((Shape::new(vec![Dimension::Static(0), Dimension::Static(4)]), Vec::new()));
-        // A call requires of a capture what an execution requires of it (refer to `EagerCallDecision::unread_captures`),
+        // A call requires of a capture what an execution requires of it (refer to `PreparedEagerCall::unread_captures`),
         // so the two agree for every capture and length.
         let results = [executed(&foreign, 0), called(&foreign, 0), executed(&empty, 0), called(&empty, 0)];
         assert_eq!(results, [nothing.clone(), nothing.clone(), nothing.clone(), nothing.clone()]);

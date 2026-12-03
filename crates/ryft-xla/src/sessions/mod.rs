@@ -131,7 +131,7 @@ use crate::lowering::programs::{
     RegionReadAnalysis, merge_requested_placement,
 };
 use crate::lowering::rules::{LoweringRule, LoweringRules};
-use crate::operations::calls::{CallEagerExtension, EagerCallDecision};
+use crate::operations::calls::{CallEagerExtension, PreparedEagerCall};
 use crate::operations::debugging::print_runtime_provider;
 use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
 use crate::sessions::platforms::client_for_plugin;
@@ -701,12 +701,12 @@ impl Session {
     /// Returns whether a value that is computed from the array inputs `inputs` and the captured arrays `captures` lives
     /// on devices that this process chose on its own (i.e., [`Array::is_locally_assigned`] returns `true`), which is
     /// decided by what selected those devices. This is the one rule of every eager application, including eager calls
-    /// of compiled functions (refer to `CallEagerExtension::eager_decision`), so that a later transfer of the value to
-    /// another process is planned as a shared transfer whenever every process takes part in it. The value is locally
-    /// assigned only when everything that could have selected its devices was itself locally assigned, which errs in
-    /// the safe direction: a value that is wrongly marked as shared costs a transfer plan in which every process takes
-    /// part, while a value that is wrongly marked as locally assigned is placed by each process on its own, so that a
-    /// process that holds no part of it never sends its data to the others.
+    /// of compiled functions, so that a later transfer of the value to another process is planned as a shared transfer
+    /// whenever every process takes part in it. The value is locally assigned only when everything that could have
+    /// selected its devices was itself locally assigned, which errs in the safe direction: a value that is wrongly
+    /// marked as shared costs a transfer plan in which every process takes part, while a value that is wrongly marked
+    /// as locally assigned is placed by each process on its own, so that a process that holds no part of it never sends
+    /// its data to the others.
     ///
     ///   - When a boundary named the devices (i.e., `named` is set because a call of a function that names devices or
     ///     a live placement request of a region of the operation names devices, whether or not it was needed to select
@@ -1508,18 +1508,16 @@ impl Context for Session {
             });
         }
 
-        // A call takes its placement decision, which states where the call runs, which inputs it admits and where
-        // they move, whether its inputs commit its outputs, and whether its devices were chosen by this process
-        // alone (refer to `CallEagerExtension::eager_decision`). Nothing below derives any of these facts again
-        // for a call.
-        let decision = match &operation {
+        // Prepare the call once. Later steps use its admitted and placed inputs, selected mesh, output commitment,
+        // and local assignment.
+        let prepared_call = match &operation {
             Operation::Call(call) => Some(
-                call.eager_decision(self, inputs, regions.region(0)?)
+                call.prepare_eager_call(self, inputs, regions.region(0)?)
                     .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?,
             ),
             _ => None,
         };
-        let inputs = decision.as_ref().map_or(inputs, EagerCallDecision::inputs);
+        let inputs = prepared_call.as_ref().map_or(inputs, PreparedEagerCall::inputs);
         let has_regions = regions.region_count() > 0;
 
         let mut array_inputs = inputs
@@ -1602,18 +1600,15 @@ impl Context for Session {
             .flat_map(|(_, region)| region.constants.iter().cloned())
             .collect::<Vec<_>>();
 
-        // The arrays that the regions of an operation own and use take part in its placement like array inputs do
-        // (refer to `OwnedSessionConstantsAnalysis`), as JAX evaluates the equations of a `lax.cond` or of a
-        // `checkpoint` body with the constants that they use as inputs. A constant that only dead instructions use
-        // is not used.
-        // A constant of the callee of a call nested in a region belongs to that call, which never runs where the
-        // arrays that its callee closes over are nor commits its outputs because of them (refer to
-        // `CallEagerExtension::eager_decision`), and neither do the arrays that the callee of this application closes
-        // over if it is a call, so execution places all of them on the devices of the application (refer to
-        // `placed_constant`). A zero-iteration scan or a composite replaced on this platform contributes no arrays
-        // from its body. Eager dispatch uses the primal region's output types to make the same decision for the
-        // operation being bound. Each region caches its own constants per platform. Reference admission above already
-        // queried the platform and determined whether lowering omits the operation's regions.
+        // The arrays that the regions of an operation own and use take part in its placement like array inputs do.
+        // A constant that only dead instructions use is not used. A constant of the callee of a call nested in a region
+        // belongs to that call, which never runs where the arrays that its callee closes over are nor commits its
+        // outputs because of them, and neither do the arrays that the callee of this application closes over if it is a
+        // call, so execution places all of them on the devices of the application. A zero-iteration scan or a composite
+        // replaced on this platform contributes no arrays from its body. Eager dispatch uses the primal region's output
+        // types to make the same decision for the operation being bound. Each region caches its own constants per
+        // platform. Reference admission above already queried the platform and determined whether lowering omits
+        // the operation's regions.
         let captures = if is_call || omits_own_regions {
             Vec::new()
         } else {
@@ -1957,8 +1952,8 @@ impl Context for Session {
 
         // What selected the devices decides whether this process alone chose them (refer to
         // `Self::assigns_placement_locally`), so this is decided before the moved inputs replace the original ones.
-        let locally_assigned = match &decision {
-            Some(decision) => decision.locally_assigned(),
+        let locally_assigned = match &prepared_call {
+            Some(prepared) => prepared.locally_assigned(),
             None => self.assigns_placement_locally(&array_inputs, &captures, named, moved_array_inputs.is_some()),
         };
 
@@ -2161,13 +2156,13 @@ impl Context for Session {
         // An ordinary operation runs on the mesh of its first array input. If that mesh is anonymous, an input
         // that names explicit axes on the same devices supplies the logical mesh for lowering. Without array inputs,
         // a committed capture decides where it runs. An operation whose regions request devices runs on those devices.
-        // A call whose callee names devices or that has no array inputs runs on the mesh of its decision. Other calls
-        // use the first array input the callee reads after the decision has placed the inputs.
-        let call_mesh = match (&operation, &decision) {
-            (Operation::Call(call), Some(decision)) if call.mesh().is_some() || array_inputs.is_empty() => {
-                Some(decision.mesh())
+        // A call whose callee names devices or has no array inputs uses its prepared mesh. Other calls use the
+        // placement of the first prepared array input that the callee reads.
+        let call_mesh = match (&operation, &prepared_call) {
+            (Operation::Call(call), Some(prepared)) if call.mesh().is_some() || array_inputs.is_empty() => {
+                Some(prepared.mesh())
             }
-            (Operation::Call(_), Some(decision)) if let Some(unread) = decision.unread_captures() => Some(
+            (Operation::Call(_), Some(prepared)) if let Some(unread) = prepared.unread_captures() => Some(
                 inputs
                     .iter()
                     .enumerate()
@@ -2175,7 +2170,7 @@ impl Context for Session {
                         Value::Array(array) if unread.get(index) != Some(&true) => Some(array.mesh()),
                         _ => None,
                     })
-                    .unwrap_or(decision.mesh()),
+                    .unwrap_or(prepared.mesh()),
             ),
             _ => None,
         };
@@ -2209,7 +2204,7 @@ impl Context for Session {
 
         let compiled = match self.state.eager_dispatch_cache.get(&query as &dyn EagerDispatchKeyView) {
             Some(compiled) => {
-                // The decision of a call has admitted its inputs already.
+                // Call preparation already admitted its inputs.
                 if !is_call {
                     self.validate_input_placement(array_inputs.as_slice(), captures.as_slice())?;
                 }
@@ -2227,7 +2222,7 @@ impl Context for Session {
                     .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
                 match entry {
                     SpecializationCacheEntry::Occupied(compiled) => {
-                        // The decision of a call has admitted its inputs already.
+                        // Call preparation already admitted its inputs.
                         if !is_call {
                             self.validate_input_placement(array_inputs.as_slice(), captures.as_slice())?;
                         }
@@ -2256,8 +2251,8 @@ impl Context for Session {
                         // (e.g., a call that a program transform created leaves the residuals that the transform added
                         // where they are, rather than gathering them to the placement of their traced types). Either
                         // way the call returns what that execution returns. A capture that the callee never reads has
-                        // no input to place (refer to `EagerCallDecision::unread_captures`).
-                        let unread_captures = decision.as_ref().and_then(EagerCallDecision::unread_captures);
+                        // no input to place.
+                        let unread_captures = prepared_call.as_ref().and_then(PreparedEagerCall::unread_captures);
                         let is_unread = |index: usize| unread_captures.is_some_and(|unread| unread[index]);
                         let input_placements = match (&operation, &callee_input_types) {
                             (Operation::Call(call), Some(declared)) => Some(
@@ -2280,13 +2275,11 @@ impl Context for Session {
 
                         // An input override is the placement with which an input arrives, including a pending
                         // reduction over auto mesh axes that it states, which an executable keeps for an input
-                        // sharding and drops for a runtime placement, because no runtime value of a program carries one
-                        // (refer to `receivable_input_sharding`). The executable of a call whose callee has input
-                        // overrides therefore declares every input as a direct execution of its callee does: an input
-                        // with an override at that override, and every other input at its eager placement, or as its
-                        // declared type places it (refer to `CallOperation::declared_input_sharding`), which the
-                        // admission of the call has made free of such reductions (refer to
-                        // `CallEagerExtension::eager_decision`).
+                        // sharding and drops for a runtime placement, because no runtime value of a program carries
+                        // one. The executable of a call whose callee has input overrides therefore declares every input
+                        // as a direct execution of its callee does: an input with an override at that override, and
+                        // every other input at its eager placement, or as its declared type places it, which the
+                        // admission of the call has made free of such reductions.
                         let input_shardings = match (&operation, &callee_input_types, &input_placements, input_mesh) {
                             (Operation::Call(call), Some(declared), Some(placements), Some(mesh))
                                 if (0..inputs.len()).any(|index| call.input_sharding(index).is_some()) =>
@@ -2377,7 +2370,7 @@ impl Context for Session {
                         };
 
                         // Adding the instruction has inferred the output types, so type errors are reported before
-                        // placement errors. The decision of a call has admitted its inputs already.
+                        // placement errors. Call preparation already admitted its inputs.
                         if !is_call {
                             self.validate_input_placement(array_inputs.as_slice(), captures.as_slice())?;
                         }
@@ -2461,7 +2454,7 @@ impl Context for Session {
 
                         // A capture that the callee of a call never reads has no input in an executable of the
                         // callee, so it has none in the program of the call either, which would otherwise require its
-                        // buffers for passing it on (refer to `EagerCallDecision::unread_captures`). The inputs of
+                        // buffers for passing it on (refer to `PreparedEagerCall::unread_captures`). The inputs of
                         // the program are the array inputs of the application, in order.
                         let options = match unread_captures {
                             Some(_) => options.with_unread_inputs(
@@ -2486,15 +2479,11 @@ impl Context for Session {
         // Execution produces outputs that belong to this session, so chained eager operations and transforms over them
         // keep executing in the same session and effect scope. Arrays of session constants precede the inputs. The
         // outputs are committed when the mesh was chosen on purpose, when an array that this application captures is
-        // committed, as JAX commits the output of an eager operation on a committed array, or when the program runs on
-        // more than one device (refer to `Array::commit_if`). Capture order and cache hits preserve that commitment.
-        // An operation with regions also commits its outputs when a region requests a placement (refer to
-        // `ProgramInvocationMetadata::committed_outputs`), as an execution of a compiled function commits them and as
-        // JAX commits the output of a `lax.cond` whose branches place their values. The outputs of a call are committed
-        // exactly as its decision states (refer to `CallEagerExtension::eager_decision`), so that neither the mesh of
-        // this session nor a capture commits them. The commitment of the outputs of an operation without regions
-        // follows its inputs alone, even when the operation is itself a placement request (e.g., a sharding
-        // constraint).
+        // committed. Capture order and cache hits preserve that commitment. An operation with regions also commits its
+        // outputs when a region requests a placement, as an execution of a compiled function commits them. For a call,
+        // preparation records the output commitment independently of the session mesh and the captures. An operation
+        // without regions commits its outputs according to its inputs alone, even when it is itself a placement request
+        // (e.g., a sharding constraint).
         let mut logical_inputs = compiled
             .constants
             .iter()
@@ -2508,8 +2497,8 @@ impl Context for Session {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let committed = match &decision {
-            Some(decision) => decision.committed(),
+        let committed = match &prepared_call {
+            Some(prepared) => prepared.committed(),
             None => session_mesh.is_some() || self.commits_placement(&array_inputs, &captures),
         };
 
