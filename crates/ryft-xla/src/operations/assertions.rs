@@ -584,12 +584,14 @@ impl RuntimeExtension for AssertionRuntime {}
 /// # Parameters
 ///
 ///   - `declared_types`: Declared output types, which consume one extent input per dynamic axis, in axis order.
+///   - `dynamic_axis_count`: Number of dynamic axes across `declared_types`.
 ///   - `input_values`: Compact extent inputs of the declared dynamic axes.
 ///   - `input_types`: Dimension types of `input_values`.
 ///   - `output_types`: Refined output types, which must have the ranks of `declared_types`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
     declared_types: &[ArrayType],
+    dynamic_axis_count: usize,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[Type],
     output_types: &[ArrayType],
@@ -598,7 +600,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<Option<ValueRef<'b, 'c, 't>>, Error> {
-    let checks = output_extent_checks(declared_types, input_types, output_types)?;
+    let checks = output_extent_checks(declared_types, dynamic_axis_count, input_types, output_types)?;
     check_count!("input", input_values, input_types.len(), ProgramError);
 
     let mut checked = Vec::new();
@@ -640,19 +642,16 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
 /// check covers one extent input of a declared dynamic axis whose refined output extent its own type does not prove,
 /// and consists of its index among the `input_types` of the extent inputs, the declared identity of its axis, and the
 /// refined extent. Control-flow lowering uses the same checks to decide whether to thread an assertion token.
+/// `dynamic_axis_count` is the number of dynamic axes across `declared_types`.
 pub(crate) fn output_extent_checks<'o>(
     declared_types: &'o [ArrayType],
+    dynamic_axis_count: usize,
     input_types: &[Type],
     output_types: &[ArrayType],
 ) -> Result<Vec<(usize, &'o DimensionVariable, usize)>, Error> {
     check_count!("output", output_types, declared_types.len(), ProgramError);
 
-    let dynamic_count = declared_types
-        .iter()
-        .flat_map(|r#type| r#type.shape().dimensions())
-        .filter_map(Dimension::variable)
-        .count();
-    check_count!("input", input_types, dynamic_count, ProgramError);
+    check_count!("input", input_types, dynamic_axis_count, ProgramError);
 
     let mut checks = Vec::new();
     let dimensions = declared_types
@@ -730,15 +729,13 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
     Ok(())
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Lowers runtime assertions that `values`, whose actual types are `actual_types`, satisfy the relationships that
 /// `declared_types` express, and returns whether it emitted any. Every occurrence of a declared dimension identity
 /// (e.g., an array axis or a first-class dimension member) is observed as an `i64` extent, which is static when its
-/// actual type fixes it and read at runtime otherwise, and an assertion requires each occurrence to equal the first. A
-/// declared static extent whose actual dimension is symbolic is asserted to be that extent. Pairs that are both static
-/// were already checked when the instruction was typed and emit nothing. Actual dimensions with proven equal extents
-/// share one observation even across different values. The assertions advance only the ordered assertion chain.
+/// actual type fixes it and read at runtime otherwise, and an assertion requires each occurrence to equal the first.
+/// A declared static extent whose actual dimension is symbolic is asserted to be that extent. Pairs that are both
+/// static were already checked when the instruction was typed and emit nothing. Actual dimensions with proven equal
+/// extents share one observation even across different values. The assertions advance only the ordered assertion chain.
 ///
 /// # Parameters
 ///
@@ -839,7 +836,7 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
 
                         let expected = lower_index_constant(expected, block, location)?;
                         let message =
-                            format!("input dimension `{}` must have the declared extent {site}", actual.dimension());
+                            format!("input dimension `{}` must have the declared extent {}", actual.dimension(), site);
                         lower_check(expected, value, message, effect_tokens, block)?;
                     }
                     (None, _, _) => {}
@@ -903,29 +900,9 @@ pub(crate) fn lower_type_relationship_checks<'b, 'c: 'b, 't: 'c>(
     Ok(checked)
 }
 
-/// Makes every returned value depend on all the supplied value producers and the optional assertion token. A single
-/// barrier carries tensors and tokens together, so even conversions of otherwise unchanged values follow the check,
-/// and a cast that carries a proof cannot discard the dependencies of its witnesses. The original effect token remains
-/// the current token of the ordered effect chain, and the barrier only supplies dependencies to its value consumers.
-pub(crate) fn lower_dependency_barrier<'b, 'c: 'b, 't: 'c>(
-    values: &[ValueRef<'b, 'c, 't>],
-    assertion_token: Option<ValueRef<'b, 'c, 't>>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-    if values.is_empty() || (values.len() == 1 && assertion_token.is_none()) {
-        return Ok(values.to_vec());
-    }
-
-    let inputs = values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
-    let barrier = block.append_operation(stable_hlo::optimization_barrier(&inputs, location)?)?;
-
-    (0..values.len()).map(|index| Ok(barrier.result(index)?.as_ref())).collect()
-}
-
-/// Emits an assertion with a literal message and named observations. Bounded element reports carry logical
-/// extents. Diagnostic buffers retain their element types, except that one-bit and other sub-byte integers widen to
-/// byte-wide integers of the same signedness, so every observation reaches the callback without a lossy conversion.
+/// Emits an assertion with a literal message and named observations. Bounded element reports carry logical extents.
+/// Diagnostic buffers retain their element types, except that one-bit and other sub-byte integers widen to byte-wide
+/// integers of the same signedness, so every observation reaches the callback without a lossy conversion.
 #[allow(clippy::too_many_arguments)]
 fn lower_assert<'b, 'c: 'b, 't: 'c>(
     message: &str,
@@ -959,11 +936,9 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
             DataType::U1 | DataType::U2 | DataType::U4 => DataType::U8,
             _ => continue,
         };
-
         let tensor_type = input_type.clone().with_data_type(carrier).lower(mlir_context, location)?;
         let converted = block.append_operation(stable_hlo::convert(*value, tensor_type, location)?)?;
         *value = converted.result(0)?.as_ref();
-
         if data_type == DataType::I1 {
             let signed = block.append_operation(stable_hlo::negate(*value, location)?)?;
             *value = signed.result(0)?.as_ref();
@@ -975,15 +950,14 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
             arguments.push(input_values[0].widen_dimension_to_i64(axis, block, location)?);
         }
 
-        // XLA custom calls require static physical carriers, and the separately captured logical extents exclude
-        // padding.
+        // XLA custom calls require static physical carriers, and the separately captured logical extents
+        // exclude padding.
         for (value, input_type) in arguments.iter_mut().zip(input_types) {
             let data_type = match input_type.data_type() {
                 DataType::I1 | DataType::I2 | DataType::I4 => DataType::I8,
                 DataType::U1 | DataType::U2 | DataType::U4 => DataType::U8,
                 data_type => data_type,
             };
-
             *value = input_type.clone().with_data_type(data_type).lower_padded_physical_storage(
                 *value,
                 PhysicalStoragePadding::Constant(0.0),
@@ -996,6 +970,8 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
 
     assertion.lower(arguments[0], &arguments[1..], effect_tokens, block, location)
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Lowers a [`GuardOperation`] instruction by emitting its check with [`lower_guard`], making every output depend on
 /// the check, and converting each input's shape with [`TypeLoweringExtension::lower_cast`]. The conversions
@@ -1023,14 +999,26 @@ fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         location,
     )?;
 
-    let values =
-        lower_dependency_barrier(input_values, context.effect_tokens().ordered_assertion(), &mut block, location)?;
+    // Each output must depend on every guard input and the current assertion, including outputs whose types are
+    // unchanged. The barrier supplies those value dependencies while the original assertion token stays current.
+    let assertion_token = context.effect_tokens().ordered_assertion();
+    let barrier = if !input_values.is_empty() && (input_values.len() > 1 || assertion_token.is_some()) {
+        let operands = input_values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
+        Some(block.append_operation(stable_hlo::optimization_barrier(&operands, location)?)?)
+    } else {
+        None
+    };
 
-    values
+    input_values
         .iter()
         .zip(input_types)
         .zip(output_types)
-        .map(|((&value, input_type), output_type)| {
+        .enumerate()
+        .map(|(index, ((&input, input_type), output_type))| {
+            let value = match &barrier {
+                Some(barrier) => barrier.result(index)?.as_ref(),
+                None => input,
+            };
             input_type.lower_cast(value, output_type, &mut block, mlir_context, location)
         })
         .collect()
@@ -3546,6 +3534,7 @@ mod tests {
         let mut effect_tokens = EffectTokens::default();
         let validation = lower_output_extent_validation(
             &declared_types,
+            2,
             &[input, input],
             &[symbolic.clone(), symbolic.clone()],
             &output_types,
@@ -3579,6 +3568,7 @@ mod tests {
         let input = block.argument(0)?.as_ref();
         let validation = lower_output_extent_validation(
             &declared_types[..1],
+            1,
             &[input],
             &[exact],
             &output_types[..1],
@@ -3594,6 +3584,7 @@ mod tests {
         assert_eq!(
             lower_output_extent_validation(
                 &declared_types,
+                2,
                 &[input],
                 &[symbolic.clone(), symbolic],
                 &output_types,
@@ -3873,43 +3864,6 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_dependency_barrier() -> Result<(), Error> {
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [
-            ArrayType::new_static(DataType::F32, [2]).lower(&mlir_context, location)?,
-            ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?,
-        ];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref()];
-
-        // Nothing and a single value without a token have no dependencies to add.
-        assert!(lower_dependency_barrier(&[], None, &mut block, location)?.is_empty());
-        assert!(lower_dependency_barrier(&values[..1], None, &mut block, location)? == values[..1]);
-        assert!(block.operations()?.next().is_none());
-
-        // Otherwise one barrier carries the values and the token together, and only the values are returned.
-        let token = EffectTokens::default().get_or_create(EffectClass::OrderedAssertion, &mut block, location)?;
-        assert_eq!(lower_dependency_barrier(&values[..1], Some(token), &mut block, location)?.len(), 1);
-        assert_eq!(lower_dependency_barrier(&values, None, &mut block, location)?.len(), 2);
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<2xf32>, %arg1: tensor<i64>) {
-                    %0 = stablehlo.after_all  : !stablehlo.token
-                    %1:2 = stablehlo.optimization_barrier %arg0, %0 : tensor<2xf32>, !stablehlo.token
-                    %2:2 = stablehlo.optimization_barrier %arg0, %arg1 : tensor<2xf32>, tensor<i64>
-                    return
-                  }
-                }
-            "},
-        );
-        Ok(())
-    }
-
-    #[test]
     fn test_output_extent_checks() -> Result<(), Error> {
         // Of the three dynamic axes, only `n` needs a check. Its symbolic extent input does not prove the refined
         // extent 3, the exact extent input of `p` proves its refined extent 5, and `q` remains dynamic.
@@ -3933,9 +3887,13 @@ mod tests {
             Type::from(DimensionType::from(Dimension::Static(5))),
             Type::from(q.clone()),
         ];
-        assert_eq!(output_extent_checks(&declared_types, &input_types, &output_types)?, vec![(0, &n.to_variable(), 3)]);
         assert_eq!(
-            output_extent_checks(&declared_types, &input_types[..2], &output_types).map_err(|error| error.to_string()),
+            output_extent_checks(&declared_types, 3, &input_types, &output_types)?,
+            vec![(0, &n.to_variable(), 3)]
+        );
+        assert_eq!(
+            output_extent_checks(&declared_types, 3, &input_types[..2], &output_types)
+                .map_err(|error| error.to_string()),
             Err("invalid number of inputs; expected 3 but got 2".to_string()),
         );
         Ok(())

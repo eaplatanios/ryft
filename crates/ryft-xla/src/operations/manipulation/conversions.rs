@@ -10,7 +10,7 @@ use ryft_mlir::{
 };
 
 use crate::lowering::sharding::OpenDimensions;
-use crate::operations::assertions::{lower_dependency_barrier, lower_type_relationship_checks};
+use crate::operations::assertions::lower_type_relationship_checks;
 use crate::operations::broadcast_scalar_like;
 use crate::operations::comparisons::ComparisonDirectionLoweringExtension;
 use crate::operations::extrema::FloatExtremumForm;
@@ -751,14 +751,21 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOp
         )?;
     }
 
-    let values = lower_dependency_barrier(
-        input_values,
-        if operation.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None },
-        &mut lowering_context.block(),
-        lowering_context.location(),
-    )?;
+    let assertion_token =
+        if operation.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None };
+    let mut value = input_values[0];
+    if input_values.len() > 1 || assertion_token.is_some() {
+        // The conversion uses only the payload, so put it in one barrier with its witnesses to retain their producers
+        // as dependencies. A checked cast also passes the current assertion token to the barrier, which orders the
+        // converted value after preceding assertions without advancing their token chain.
+        let operands = input_values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
+        value = lowering_context
+            .block()
+            .append_operation(stable_hlo::optimization_barrier(&operands, lowering_context.location())?)?
+            .result(0)?
+            .as_ref();
+    }
 
-    let value = values[0];
     let input_type = &input_types[0].clone().into();
     let output_type = &output_types[0].clone().into();
     let value = input_type.lower_cast(

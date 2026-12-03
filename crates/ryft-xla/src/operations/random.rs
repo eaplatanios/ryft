@@ -65,19 +65,21 @@ impl LowerableOperation for RngBitGeneratorOperation<Type> {
             }));
         }
 
-        let expected_input_count = 1 + self
+        let dynamic_axis_count = self
             .output_type()
             .shape()
             .dimensions()
             .iter()
             .filter(|dimension| matches!(dimension, Dimension::Dynamic(_)))
             .count();
+        let expected_input_count = 1 + dynamic_axis_count;
 
         check_count!("input", input_values, expected_input_count, ProgramError);
         check_count!("input", input_types, expected_input_count, ProgramError);
 
         lower_output_extent_validation(
             std::slice::from_ref(self.output_type()),
+            dynamic_axis_count,
             &input_values[1..],
             &input_types[1..],
             std::slice::from_ref(bits_type),

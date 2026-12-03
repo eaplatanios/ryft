@@ -176,7 +176,8 @@ where
                 .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
                 .collect::<Result<Vec<_>, _>>()?;
 
-            if !output_extent_checks(declared_types, &input_types[extent_offset..], &output_types)?.is_empty() {
+            let extent_types = &input_types[extent_offset..];
+            if !output_extent_checks(declared_types, dynamic_count, extent_types, &output_types)?.is_empty() {
                 return Ok(classes.union(EffectClasses::single(EffectClass::OrderedAssertion)));
             }
         }

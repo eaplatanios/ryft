@@ -118,6 +118,7 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
         // itself.
         let validation = lower_output_extent_validation(
             self.output_types(),
+            dynamic_output_dimension_count,
             output_extents,
             &input_types[array_input_count..],
             &refined_output_types,
