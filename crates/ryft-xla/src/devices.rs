@@ -9,13 +9,14 @@
 //! [`Session::devices`](crate::Session::devices) and
 //! [`Session::addressable_devices`](crate::Session::addressable_devices) rather than constructing them.
 
+use std::borrow::Cow;
 use std::ffi::{c_int, c_void};
 use std::sync::OnceLock;
 
 use libloading::Library;
 
 use ryft_core::{Device, Memory};
-use ryft_pjrt::extensions::ffi::{FfiError, FfiStream};
+use ryft_pjrt::extensions::ffi::{FfiBuffer, FfiCallFrame, FfiError, FfiStream};
 use ryft_pjrt::{Device as PjrtDevice, Memory as PjrtMemory};
 
 use crate::{ArrayError, Error, FromPjrt};
@@ -191,7 +192,7 @@ impl DeviceDriver {
     /// `stream` must be the stream of the current FFI invocation of a plugin of this driver, and each source of a
     /// non-zero number of bytes must be a device allocation of at least that many bytes that stays valid until this
     /// function returns.
-    pub(crate) unsafe fn copy_to_host(
+    unsafe fn copy_to_host(
         self,
         stream: FfiStream,
         sources: &[(*mut c_void, usize)],
@@ -242,6 +243,96 @@ struct DriverEntryPoints {
 
     /// Loaded library, which must outlive the entry points above.
     _library: Library,
+}
+
+/// Memory holding the input buffers of an XLA FFI invocation.
+#[derive(Copy, Clone)]
+pub(crate) enum FfiBufferMemory {
+    /// Host buffers that the callback can read directly.
+    Host,
+
+    /// Device buffers that the callback reads through its device driver and the invocation's stream.
+    Device(DeviceDriver, FfiStream),
+}
+
+impl FfiBufferMemory {
+    /// Obtains the invocation stream for `driver`, or selects host memory when no driver is supplied.
+    pub(crate) fn from_call_frame(
+        call_frame: &FfiCallFrame<'_>,
+        driver: Option<DeviceDriver>,
+    ) -> Result<Self, FfiError> {
+        match driver {
+            Some(driver) => Ok(Self::Device(driver, call_frame.context()?.stream()?)),
+            None => Ok(Self::Host),
+        }
+    }
+
+    /// Reads one input, borrowing host bytes or copying device bytes. Empty inputs need no data pointer. A null pointer
+    /// for a non-empty input produces `null_error`.
+    ///
+    /// # Safety
+    ///
+    /// `byte_count` must fit in `isize`. If the pointer is non-null, `buffer` must hold at least `byte_count`
+    /// initialized and readable bytes in this memory. Host bytes must stay immutable until the borrow ends. Device
+    /// bytes and the stream for this driver must belong to the same invocation and remain valid through the copy.
+    pub(crate) unsafe fn read_array<'a>(
+        self,
+        buffer: &'a FfiBuffer<'_>,
+        byte_count: usize,
+        null_error: impl FnOnce() -> FfiError,
+    ) -> Result<Cow<'a, [u8]>, FfiError> {
+        if byte_count == 0 {
+            return Ok(Cow::Borrowed(&[]));
+        }
+
+        // SAFETY: The descriptor remains valid for the lifetime of the buffer view.
+        let data = unsafe { buffer.data() };
+        if data.is_null() {
+            return Err(null_error());
+        }
+
+        match self {
+            Self::Host => {
+                // SAFETY: The caller guarantees the readable, immutable range, and the result is tied to `buffer`.
+                Ok(Cow::Borrowed(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count) }))
+            }
+            Self::Device(driver, stream) => {
+                // SAFETY: The caller guarantees the device address, count, and invocation stream.
+                let mut bytes = unsafe { driver.copy_to_host(stream, &[(data, byte_count)]) }?;
+                Ok(Cow::Owned(
+                    bytes.pop().ok_or_else(|| FfiError::internal("the device read returned no operand bytes"))?,
+                ))
+            }
+        }
+    }
+
+    /// Copies validated inputs into host vectors in input order, synchronizing once for a batch of device buffers.
+    ///
+    /// # Safety
+    ///
+    /// Each non-empty source must point to a readable, initialized allocation in this memory for its stated byte
+    /// count, which must fit in `isize`. Host sources must stay immutable during the read. Device sources and the
+    /// stream for this driver must belong to the same invocation and remain valid through the copy.
+    pub(crate) unsafe fn read_arrays(self, sources: &[(*mut c_void, usize)]) -> Result<Vec<Vec<u8>>, FfiError> {
+        match self {
+            Self::Host => Ok(sources
+                .iter()
+                .map(|&(data, byte_count)| {
+                    if byte_count == 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: The caller guarantees the readable, immutable range during the copy.
+                        unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count).to_vec() }
+                    }
+                })
+                .collect()),
+            Self::Device(driver, stream) => {
+                // SAFETY: The caller guarantees each device address and count and the validity of the
+                // invocation stream.
+                unsafe { driver.copy_to_host(stream, sources) }
+            }
+        }
+    }
 }
 
 /// Entry point that enqueues a copy from device to host, with the device address type of its driver.
