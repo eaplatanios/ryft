@@ -1706,6 +1706,7 @@ fn element_offset(index: &[usize], dimensions: &[i64]) -> Result<usize, FfiError
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, AndOperation, Array as CoreArray, ArrayIrBatch, ArrayIrValue, ArrayOperation,
         ArrayReferenceDischarge, Assert, BatchAxis, BatchableOperation, BatchingContext, CompareOperation, Context,
@@ -1722,8 +1723,6 @@ mod tests {
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
     use ryft_pjrt::{ExecutionDeviceInputs, Program};
 
-    #[cfg(feature = "rocm-10")]
-    use crate::Platform;
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
     use crate::operations::debugging::ensure_print_handler_is_registered;
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
@@ -1735,6 +1734,9 @@ mod tests {
         Array, Constant, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session,
         stage,
     };
+
+    #[cfg(feature = "rocm-10")]
+    use crate::Platform;
 
     use super::*;
 
