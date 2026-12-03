@@ -385,6 +385,43 @@ where
     }
 }
 
+impl<Payload> OperationProvider<Type, ZeroOperation<Type>> for Operation<Payload>
+where
+    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+{
+    type Operation = Self;
+
+    #[inline]
+    fn provide(request: ZeroOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
+        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
+    }
+}
+
+impl<Payload> OperationProvider<Type, OneOperation<Type>> for Operation<Payload>
+where
+    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+{
+    type Operation = Self;
+
+    #[inline]
+    fn provide(request: OneOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
+        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
+    }
+}
+
+impl<Payload> OperationProvider<Type, AddOperation<Type>> for Operation<Payload>
+where
+    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+{
+    type Operation = Self;
+
+    #[inline]
+    fn provide(request: AddOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
+        // Generic cotangent addition requests the dense array member without adding a second Add conversion.
+        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
+    }
+}
+
 impl<Payload> From<ArrayOperation<Payload::Projected>> for Operation<Payload>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
@@ -525,7 +562,12 @@ impl_from_for_array_ir_operation!(DimensionRemOperation);
 impl_from_for_array_ir_operation!(DimensionMinOperation);
 impl_from_for_array_ir_operation!(DimensionMaxOperation);
 
-// TODO(eaplatanios): Review from here onwards.
+// Array IR operations whose generic capabilities bind them through any context lift into the array member exactly as
+// they do in the core array IR family.
+impl_from_for_array_ir_operation!(SelectOperation<Type>);
+impl_from_for_array_ir_operation!(StopGradientOperation<Type>);
+impl_from_for_array_ir_operation!(TagOperation<Type>);
+impl_from_for_array_ir_operation!(PrintOperation<Type>);
 
 macro_rules! impl_from_for_array_operation {
     // Generates the conversions of homogeneous array operations through the canonical projected member family.
@@ -547,58 +589,59 @@ impl_from_for_array_operation!(OneLikeOperation<ArrayType>);
 impl_from_for_array_operation!(ConstantOperation<Array>);
 impl_from_for_array_operation!(FillLikeOperation<ArrayType>);
 impl_from_for_array_operation!(IotaLikeOperation<ArrayType>);
-impl_from_for_array_operation!(AbsOperation<ArrayType>);
+impl_from_for_array_operation!(MinOperation<ArrayType>);
+impl_from_for_array_operation!(MaxOperation<ArrayType>);
+impl_from_for_array_operation!(ClampOperation<ArrayType>);
+impl_from_for_array_operation!(SignOperation<ArrayType>);
 impl_from_for_array_operation!(NegOperation<ArrayType>);
+impl_from_for_array_operation!(AbsOperation<ArrayType>);
 impl_from_for_array_operation!(AddOperation<ArrayType>);
 impl_from_for_array_operation!(SubOperation<ArrayType>);
 impl_from_for_array_operation!(SaturatingSubOperation<ArrayType>);
 impl_from_for_array_operation!(MulOperation<ArrayType>);
 impl_from_for_array_operation!(DivOperation<ArrayType>);
+impl_from_for_array_operation!(RemOperation<ArrayType>);
+impl_from_for_array_operation!(PowOperation<ArrayType>);
+impl_from_for_array_operation!(SqrtOperation<ArrayType>);
+impl_from_for_array_operation!(RsqrtOperation<ArrayType>);
 impl_from_for_array_operation!(SinOperation<ArrayType>);
 impl_from_for_array_operation!(CosOperation<ArrayType>);
 impl_from_for_array_operation!(TanOperation<ArrayType>);
+impl_from_for_array_operation!(TanhOperation<ArrayType>);
 impl_from_for_array_operation!(Atan2Operation<ArrayType>);
 impl_from_for_array_operation!(ExpOperation<ArrayType>);
 impl_from_for_array_operation!(ExpM1Operation<ArrayType>);
 impl_from_for_array_operation!(LogOperation<ArrayType>);
 impl_from_for_array_operation!(Ln1pOperation<ArrayType>);
 impl_from_for_array_operation!(LogAddExpOperation<ArrayType>);
-impl_from_for_array_operation!(SqrtOperation<ArrayType>);
-impl_from_for_array_operation!(RsqrtOperation<ArrayType>);
-impl_from_for_array_operation!(TanhOperation<ArrayType>);
 impl_from_for_array_operation!(LogisticOperation<ArrayType>);
 impl_from_for_array_operation!(ErfOperation<ArrayType>);
-impl_from_for_array_operation!(PowOperation<ArrayType>);
-impl_from_for_array_operation!(SignOperation<ArrayType>);
 impl_from_for_array_operation!(FloorOperation<ArrayType>);
 impl_from_for_array_operation!(CeilOperation<ArrayType>);
 impl_from_for_array_operation!(RoundOperation<ArrayType>);
-impl_from_for_array_operation!(MaxOperation<ArrayType>);
-impl_from_for_array_operation!(MinOperation<ArrayType>);
-impl_from_for_array_operation!(ClampOperation<ArrayType>);
-impl_from_for_array_operation!(RemOperation<ArrayType>);
 impl_from_for_array_operation!(NotOperation<ArrayType>);
 impl_from_for_array_operation!(AndOperation<ArrayType>);
 impl_from_for_array_operation!(OrOperation<ArrayType>);
 impl_from_for_array_operation!(XorOperation<ArrayType>);
 impl_from_for_array_operation!(ComplexOperation<ArrayType>);
-impl_from_for_array_operation!(ConjugateOperation<ArrayType>);
 impl_from_for_array_operation!(RealOperation<ArrayType>);
 impl_from_for_array_operation!(ImaginaryOperation<ArrayType>);
-impl_from_for_array_operation!(DotOperation);
-impl_from_for_array_operation!(RaggedDotOperation);
-impl_from_for_array_operation!(ScaledDotOperation);
+impl_from_for_array_operation!(ConjugateOperation<ArrayType>);
 impl_from_for_array_operation!(ReduceOperation);
 impl_from_for_array_operation!(ArgMaxOperation);
 impl_from_for_array_operation!(ArgMinOperation);
 impl_from_for_array_operation!(CumulativeOperation);
 impl_from_for_array_operation!(SortOperation);
+impl_from_for_array_operation!(DotOperation);
+impl_from_for_array_operation!(RaggedDotOperation);
+impl_from_for_array_operation!(ScaledDotOperation);
+impl_from_for_array_operation!(AxisIndexOperation);
 impl_from_for_array_operation!(ParallelReduceOperation);
 impl_from_for_array_operation!(ParallelVaryOperation);
 impl_from_for_array_operation!(ParallelCastOperation);
 impl_from_for_array_operation!(ParallelPermuteOperation);
 impl_from_for_array_operation!(ParallelBroadcastOperation);
-impl_from_for_array_operation!(AxisIndexOperation);
+impl_from_for_array_operation!(SelectOperation<ArrayType>);
 impl_from_for_array_operation!(TransposeOperation);
 impl_from_for_array_operation!(ReshapeOperation);
 impl_from_for_array_operation!(BroadcastOperation);
@@ -609,7 +652,6 @@ impl_from_for_array_operation!(SliceOperation);
 impl_from_for_array_operation!(UpdateSliceOperation);
 impl_from_for_array_operation!(DynamicSliceOperation);
 impl_from_for_array_operation!(DynamicUpdateSliceOperation);
-impl_from_for_array_operation!(SelectOperation<ArrayType>);
 impl_from_for_array_operation!(ConvertElementTypeOperation<ArrayType>);
 impl_from_for_array_operation!(ReducePrecisionOperation<ArrayType>);
 impl_from_for_array_operation!(TransferToMemoryOperation);
@@ -624,47 +666,7 @@ impl_from_for_array_operation!(AssertOperation<ArrayType>);
 impl_from_for_array_operation!(GuardOperation<ArrayType>);
 impl_from_for_array_operation!(CastOperation<ArrayType>);
 
-impl<Payload> OperationProvider<Type, ZeroOperation<Type>> for Operation<Payload>
-where
-    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-{
-    type Operation = Self;
-
-    fn provide(request: ZeroOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
-        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
-    }
-}
-
-impl<Payload> OperationProvider<Type, OneOperation<Type>> for Operation<Payload>
-where
-    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-{
-    type Operation = Self;
-
-    fn provide(request: OneOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
-        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
-    }
-}
-
-// Generic cotangent addition requests the dense array member without adding a second Add conversion.
-impl<Payload> OperationProvider<Type, AddOperation<Type>> for Operation<Payload>
-where
-    Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-{
-    type Operation = Self;
-
-    #[inline]
-    fn provide(request: AddOperation<Type>, input_types: &[&Type]) -> Result<Self, ProgramError> {
-        Ok(ArrayIrOperation::<Payload::Projected>::provide(request, input_types)?.into())
-    }
-}
-
-// Array IR operations whose generic capabilities bind them through any context lift into the array member exactly as
-// they do in the core array IR family.
-impl_from_for_array_ir_operation!(SelectOperation<Type>);
-impl_from_for_array_ir_operation!(StopGradientOperation<Type>);
-impl_from_for_array_ir_operation!(TagOperation<Type>);
-impl_from_for_array_ir_operation!(PrintOperation<Type>);
+// TODO(eaplatanios): Review from here onwards.
 
 macro_rules! forward_lowering {
     // Forward each variant of a homogeneous family with the family's input and output types.
