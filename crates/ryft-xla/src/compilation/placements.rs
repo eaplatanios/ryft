@@ -241,7 +241,8 @@ pub(crate) fn placed_constant(
 ///
 /// # Errors
 ///
-/// Returns [`ExecutionError::UnreducedAutoAxisCapture`] for such a capture.
+/// Returns [`ExecutionError::UnreducedAutoAxisCapture`](crate::ExecutionError::UnreducedAutoAxisCapture) for such a
+/// capture.
 pub(crate) fn admit_capture(sharding: &Sharding, index: usize, capture_count: usize) -> Result<(), Error> {
     let expected = receivable_input_sharding(sharding.clone())?;
     validate_capture_reduction(sharding, &expected, index, capture_count).map_err(Error::Execution)
@@ -536,7 +537,8 @@ pub(super) fn requests_placement(
 /// Regions that lowering never reaches (e.g., the rule regions of composites, the transpose region of a `linear_call`,
 /// a body that a backend implementation replaces, or the body of a scan whose length admits no iteration) are not
 /// checked, because they are not part of the compiled program. Entry points that lower a program without compiling it
-/// for a device mesh (e.g., [`ProgramLoweringExtension::to_rendered_mlir`]) know no devices
+/// for a device mesh (e.g.,
+/// [`ProgramLoweringExtension::to_rendered_mlir`](crate::ProgramLoweringExtension::to_rendered_mlir)) know no devices
 /// and do not run it.
 ///
 /// # Errors

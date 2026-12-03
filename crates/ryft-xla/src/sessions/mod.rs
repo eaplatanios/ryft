@@ -126,7 +126,7 @@ use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
 use crate::compilation::placements::{imported_constant, placed_constant};
-use crate::compilation::programs::EagerDispatchProgram;
+use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
     RegionReadAnalysis, merge_requested_placement,
@@ -2491,9 +2491,9 @@ impl Context for Session {
                             None => options,
                         };
 
-                        let (program, constants) =
+                        let (dispatch, constants) =
                             self.prepare_eager_program(&program, &options, &session_constants)?;
-                        producer.insert(EagerDispatchEntry { program, constants: constants.into(), mesh, outputs })
+                        producer.insert(EagerDispatchEntry { dispatch, constants: constants.into(), mesh, outputs })
                     }
                 }
             }
@@ -2528,13 +2528,13 @@ impl Context for Session {
 
         logical_inputs.extend(array_inputs);
 
-        let mut arrays = match &compiled.program {
-            EagerDispatchProgram::Local(program) => self.execute_program(program, logical_inputs),
-            EagerDispatchProgram::Remote(program) => program.execute(self, &logical_inputs),
+        let mut arrays = match &compiled.dispatch {
+            EagerDispatch::Local(program) => self.execute_program(program, logical_inputs),
+            EagerDispatch::Remote(outputs) => outputs.reconstruct(self, &logical_inputs),
         }
         .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?
         .into_iter()
-        .zip(compiled.program.logical_committed_outputs());
+        .zip(compiled.dispatch.logical_committed_outputs());
 
         compiled
             .outputs
@@ -3212,8 +3212,9 @@ impl DefaultMesh {
 /// region's eager dispatch transform namespace.
 #[derive(Clone, Debug, PartialEq)]
 struct DispatchRegion {
-    /// Key of the region in the eager dispatch cache, whose session and host constants keep no storage alive (refer
-    /// to [`RetainedArray::without_storage`] and [`HostConstant::without_storage`]).
+    /// Key of the region in the eager dispatch cache, whose session and host constants keep no storage alive. Refer to
+    /// [`RetainedArray::without_storage`] and [`HostConstant::without_storage`](crate::HostConstant::without_storage)
+    /// for more information.
     key: RegionKey<Constant, Operation>,
 
     /// Distinct session constants of the region and its emitted computation descendants, in the order in which
@@ -3306,12 +3307,15 @@ enum EagerDispatchOutput {
 }
 
 /// Entry of a session's eager dispatch cache for one [`EagerDispatchKey`]. It holds everything that is needed to
-/// execute an eager operation application again without rebuilding or lowering its program (i.e., the compiled
-/// program, the retained arrays that it takes as hidden inputs, and how its outputs are assembled).
+/// execute an eager operation application again without rebuilding or lowering its program (i.e., how this process
+/// takes part in the application, the retained arrays that its program takes as hidden inputs, and how its outputs
+/// are assembled).
 #[derive(Clone)]
 struct EagerDispatchEntry {
-    /// Program of the eager application for this process.
-    program: EagerDispatchProgram,
+    /// How this process takes part in the eager application. This is the compiled program that the process submits
+    /// to its own devices, or, when the application runs on a single device that another process owns, the description
+    /// of the outputs that this process reconstructs without submitting anything.
+    dispatch: EagerDispatch,
 
     /// Positions, among the session constants of the regions of the application (refer to [`DispatchRegion`]), of
     /// the constants whose arrays, placed where the program receives them (refer to `placed_constant`), the compiled
@@ -8114,9 +8118,9 @@ pub(crate) mod tests {
             .keys()
             .iter()
             .filter_map(|key| cache.get(key))
-            .map(|entry| match &entry.program {
-                EagerDispatchProgram::Local(program) => program.invocation().executable_input_shardings().to_vec(),
-                EagerDispatchProgram::Remote(_) => {
+            .map(|entry| match &entry.dispatch {
+                EagerDispatch::Local(program) => program.invocation().executable_input_shardings().to_vec(),
+                EagerDispatch::Remote(_) => {
                     panic!("an eager program on the local client must have an executable")
                 }
             })

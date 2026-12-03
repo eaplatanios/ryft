@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_core::{
     ArrayType, CallOperation, DeviceMesh, ExternalReferenceBinding, Memory, ProgramError, Sharding, TypedProgram,
 };
@@ -931,6 +933,7 @@ impl ProgramInvocationMetadata {
         // Structurally equal boundary types have equal canonical encodings, so only unequal ones pay for encoding both.
         let equal_boundary_types = self.logical_input_types == other.logical_input_types
             && self.logical_output_types == other.logical_output_types;
+
         if self.mesh != other.mesh {
             Some("device mesh")
         } else if !equal_boundary_types
@@ -956,7 +959,18 @@ impl ProgramInvocationMetadata {
             Some("input shardings")
         } else if self.automatic_output_layouts != other.automatic_output_layouts {
             Some("automatic output layouts")
-        } else if !self.has_compatible_output_shardings(other) {
+        } else if (self.logical_open_outputs.is_some() || other.logical_open_outputs.is_some())
+            && (self.logical_output_shardings.len() != other.logical_output_shardings.len()
+                || self.logical_output_shardings.iter().zip(other.logical_output_shardings.iter()).enumerate().any(
+                    |(index, (sharding, other_sharding))| {
+                        sharding != other_sharding
+                            && self.logical_open_outputs.as_ref().is_none_or(|open| open.get(index) != Some(&true))
+                            && other.logical_open_outputs.as_ref().is_none_or(|open| open.get(index) != Some(&true))
+                    },
+                ))
+        {
+            // The two programs place an output that neither of them leaves open differently, and at least one
+            // of them is a lowering.
             Some("output shardings")
         } else if self.logical_committed_outputs != other.logical_committed_outputs {
             Some("committed outputs")
@@ -965,25 +979,6 @@ impl ProgramInvocationMetadata {
         } else {
             None
         }
-    }
-
-    /// Returns whether the two programs place the outputs that neither of them leaves open the same way, as
-    /// [`Self::incompatible_field`] describes.
-    fn has_compatible_output_shardings(&self, other: &Self) -> bool {
-        if self.logical_open_outputs.is_none() && other.logical_open_outputs.is_none() {
-            return true;
-        }
-        let is_open = |open_outputs: Option<&[bool]>, index: usize| {
-            open_outputs.is_some_and(|open_outputs| open_outputs.get(index).copied().unwrap_or(false))
-        };
-        self.logical_output_shardings.len() == other.logical_output_shardings.len()
-            && self.logical_output_shardings.iter().zip(other.logical_output_shardings.iter()).enumerate().all(
-                |(index, (sharding, other_sharding))| {
-                    is_open(self.logical_open_outputs.as_deref(), index)
-                        || is_open(other.logical_open_outputs.as_deref(), index)
-                        || sharding == other_sharding
-                },
-            )
     }
 
     /// Validates that `replacement` preserves this program's complete invocation contract, naming the first
@@ -1002,14 +997,12 @@ impl ProgramInvocationMetadata {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// A hidden input that binds an original IR constant to the array supplied to the executable.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionConstantBinding {
-    /// Original constant as it appears in the IR. A retained array is kept without its storage (refer to
-    /// [`SessionConstant::without_storage`]), so that it is independent of its buffers and cached placements, and a
-    /// host constant is kept whole, because exporting the program reads its host value.
+    /// Original constant as it appears in the IR. A retained array is kept without its storage, so that it is
+    /// independent of its buffers and cached placements, and a host constant is kept whole, because exporting the
+    /// program reads its host value.
     source: SessionConstant,
 
     /// Retained array at the placement where the executable receives this input.
@@ -1041,7 +1034,7 @@ impl SessionConstantBinding {
 }
 
 /// How an invocation resolves the ownership of its fixed execution mesh.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OutputDeviceAssignment {
     /// The staged function names its devices, which every process shares.
@@ -1051,8 +1044,29 @@ pub(crate) enum OutputDeviceAssignment {
     FromCaller,
 }
 
-/// Plans a pure, statically shaped eager output on a process that owns no device of its singleton mesh.
-pub(crate) struct RemoteEagerProgram {
+/// Describes how this process participates in an eager program execution.
+#[derive(Clone)]
+pub(crate) enum EagerDispatch {
+    /// This process loads an executable and submits it to its local devices.
+    Local(Arc<CompiledProgram>),
+
+    /// This process reconstructs remote outputs of a singleton without submitting device work.
+    Remote(Arc<RemoteEagerOutputs>),
+}
+
+impl EagerDispatch {
+    /// Returns the outputs committed by the lowering independently of the actual inputs.
+    pub(crate) fn logical_committed_outputs(&self) -> &[bool] {
+        match self {
+            Self::Local(program) => program.invocation().logical_committed_outputs(),
+            Self::Remote(program) => &program.logical_committed_outputs,
+        }
+    }
+}
+
+/// Describes the outputs of a pure, statically shaped eager operation on a process that owns no device of its
+/// singleton mesh. Such a process submits nothing and only reconstructs the outputs as arrays without local buffers.
+pub(crate) struct RemoteEagerOutputs {
     /// Expected runtime sharding for each logical input, with `None` for unread inputs.
     logical_input_shardings: Vec<Option<Sharding>>,
 
@@ -1066,7 +1080,7 @@ pub(crate) struct RemoteEagerProgram {
     logical_committed_outputs: Arc<[bool]>,
 }
 
-impl RemoteEagerProgram {
+impl RemoteEagerOutputs {
     /// Builds a description using the same invocation contract that the owner compiles.
     pub(super) fn new(lowered: &LoweredProgram) -> Result<Self, Error> {
         let program = lowered.invocation();
@@ -1078,6 +1092,7 @@ impl RemoteEagerProgram {
             }
             .into());
         }
+
         // Erased zero arrays have a sharding and can carry a failed producer. Only unread inputs have no dependency.
         let logical_input_shardings = program.logical_input_shardings();
         let outputs = output_types
@@ -1087,6 +1102,7 @@ impl RemoteEagerProgram {
                 OutputArrayMetadata::new(r#type.clone(), Some(sharding.clone()), &program.mesh, &[])
             })
             .collect::<Result<_, _>>()?;
+
         Ok(Self {
             logical_input_shardings,
             capture_count: program.capture_count,
@@ -1095,14 +1111,10 @@ impl RemoteEagerProgram {
         })
     }
 
-    /// Returns the explicit commitment flags of the lowering.
-    fn logical_committed_outputs(&self) -> &[bool] {
-        &self.logical_committed_outputs
-    }
-
     /// Reconstructs outputs with no local buffers, preserving producer dependencies of the admitted inputs.
-    pub(crate) fn execute(&self, session: &Session, inputs: &[Array]) -> Result<Vec<Array>, Error> {
+    pub(crate) fn reconstruct(&self, session: &Session, inputs: &[Array]) -> Result<Vec<Array>, Error> {
         debug_assert_eq!(inputs.len(), self.logical_input_shardings.len());
+
         let mut fences = Vec::new();
         for (index, (input, sharding)) in inputs.iter().zip(&self.logical_input_shardings).enumerate() {
             if let Some(sharding) = sharding {
@@ -1110,32 +1122,14 @@ impl RemoteEagerProgram {
                 fences.extend(input.execution_fence().cloned());
             }
         }
+
         let fence = ExecutionFence::join(fences);
+
         Ok(self
             .outputs
             .iter()
             .map(|metadata| Array::from_execution_output(session, metadata, Vec::new(), fence.clone()))
             .collect())
-    }
-}
-
-/// How this process participates in an eager operation.
-#[derive(Clone)]
-pub(crate) enum EagerDispatchProgram {
-    /// This process loads an executable and submits it to its local devices.
-    Local(Arc<CompiledProgram>),
-
-    /// This process reconstructs remote outputs of a singleton without submitting device work.
-    Remote(Arc<RemoteEagerProgram>),
-}
-
-impl EagerDispatchProgram {
-    /// Returns the outputs committed by the lowering independently of the actual inputs.
-    pub(crate) fn logical_committed_outputs(&self) -> &[bool] {
-        match self {
-            Self::Local(program) => program.invocation().logical_committed_outputs(),
-            Self::Remote(program) => program.logical_committed_outputs(),
-        }
     }
 }
 

@@ -32,8 +32,8 @@ use crate::compilation::placements::{
     validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
-    CompiledProgram, EagerDispatchProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
-    RemoteEagerProgram, SessionConstantBinding,
+    CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
+    RemoteEagerOutputs, SessionConstantBinding,
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::lowering::programs::{
@@ -266,7 +266,7 @@ impl Session {
         program: &FlatProgram<Session>,
         options: &Options,
         session_constants: &[SessionConstant],
-    ) -> Result<(EagerDispatchProgram, Vec<usize>), ProgramError> {
+    ) -> Result<(EagerDispatch, Vec<usize>), ProgramError> {
         let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
         let target = self.target()?;
 
@@ -292,10 +292,10 @@ impl Session {
             options.mesh().devices(),
             [device] if device.process_index() != target.process_index()
         ) {
-            RemoteEagerProgram::new(&lowered).map(|program| EagerDispatchProgram::Remote(Arc::new(program)))
+            RemoteEagerOutputs::new(&lowered).map(|outputs| EagerDispatch::Remote(Arc::new(outputs)))
         } else {
             let lowered = lowered.with_target_identity(target)?;
-            self.compilation_cache().compile(self, &lowered).map(EagerDispatchProgram::Local)
+            self.compilation_cache().compile(self, &lowered).map(EagerDispatch::Local)
         }?;
         Ok((program, constants))
     }
