@@ -502,13 +502,15 @@ impl<'o> PreparedEagerCall<'o> {
         // where it runs, including an input that the callee returns as it is. Arrays produced by the same program, or
         // cloned from one array, share their mesh allocation, so the common case of inputs on one mesh only compares
         // pointers, as the inputs of other eager operations do.
-        let shares_mesh = |mesh: &DeviceMesh, other: &DeviceMesh| std::ptr::eq(mesh, other) || mesh == other;
-        let read_arrays = || prepared.iter().enumerate().filter_map(|(index, input)| read_array(unread, index, input));
-        let mut prepared_arrays = read_arrays();
-        let first_mesh = prepared_arrays.next().map(Array::mesh);
+        let prepared_arrays = prepared.iter().enumerate().filter_map(|(index, input)| read_array(unread, index, input));
+        let mut remaining_arrays = prepared_arrays.clone();
+        let first_mesh = remaining_arrays.next().map(Array::mesh);
         let moves = match first_mesh {
-            Some(first_mesh) if !prepared_arrays.all(|other| shares_mesh(other.mesh(), first_mesh)) => {
-                let arrays = read_arrays().cloned().collect::<Vec<_>>();
+            Some(first_mesh)
+                if !remaining_arrays
+                    .all(|other| std::ptr::eq(first_mesh, other.mesh()) || first_mesh == other.mesh()) =>
+            {
+                let arrays = prepared_arrays.cloned().collect::<Vec<_>>();
                 let moved = session.place_uncommitted_inputs(&arrays, &[], None)?;
                 let moves = moved.is_some();
                 let arrays = match moved {
