@@ -797,9 +797,8 @@ impl Session {
         // validation against the declared type cannot see it. Every execution path prepares its inputs here. Every
         // logical input is admitted, also one that has no physical input (i.e., a static input of the zero data
         // type, which is erased below), because the admission concerns the logical value and not its buffers, and an
-        // eager call admits the same input alike (refer to `CallEagerExtension::prepare_eager_call`). The executable
-        // receives such an input as its declared type states. A capture that the executable never reads is not
-        // admitted.
+        // eager call admits the same input alike. The executable receives such an input as its declared type states.
+        // A capture that the executable never reads is not admitted.
         for (index, (input, physical_index)) in
             inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
         {
@@ -842,13 +841,13 @@ impl Session {
                 None => inputs.iter().map(|input| input.r#type().into_owned()).collect(),
             };
             // Place every input on the sharding with which the executable receives it before padding it, as an eager
-            // call does (refer to `CallEagerExtension::prepare_eager_call`), because padding an input that arrives split
-            // unevenly would compile that uneven split. Inputs of the zero data type carry no payload to pad, and
-            // `Self::materialize_zero_space_carriers` builds their carriers on the receiving placement. Placing first
-            // would also introduce a pending reduction that the receiving sharding has and an input below its bound
-            // does not, which padding then refuses (refer to the register entry "A bounded-dynamic input sharding does
-            // not introduce a pending reduction below the bound"). Such an input is rejected here, from global facts
-            // alone, so every process rejects it alike, before any input is placed.
+            // call does, because padding an input that arrives split unevenly would compile that uneven split. Inputs
+            // of the zero data type carry no payload to pad, and `Self::materialize_zero_space_carriers` builds their
+            // carriers on the receiving placement. Placing first would also introduce a pending reduction that the
+            // receiving sharding has and an input below its bound does not, which padding then refuses (refer to the
+            // register entry "A bounded-dynamic input sharding does not introduce a pending reduction below the
+            // bound"). Such an input is rejected here, from global facts alone, so every process rejects it alike,
+            // before any input is placed.
             for (logical_input_index, (input, physical_index)) in
                 inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
             {
@@ -2032,8 +2031,7 @@ pub(super) fn flatten_device_assignment(assignment: &ryft_pjrt::DeviceAssignment
 /// client of `session`, where [`None`] marks an input that is not an array. The buffers of an array of another client
 /// must never reach PJRT, and nothing else tells them apart, because two clients can number their devices alike, so
 /// that the mesh, the sharding, and the layout of such an array can match those that a call expects. This is the client
-/// admission of every call boundary: of an execution (refer to `Session::prepare_compiled_execution`) and of an eager
-/// call (refer to `CallEagerExtension::prepare_eager_call`), so that they reject such an array alike.
+/// admission of every call boundary: of an execution and of an eager call, so that they reject such an array alike.
 pub(crate) fn validate_input_clients<'a>(
     session: &Session,
     inputs: impl IntoIterator<Item = Option<&'a Array>>,

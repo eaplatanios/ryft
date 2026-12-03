@@ -286,6 +286,15 @@ impl Value {
         }
     }
 
+    /// Returns the array member of this value, or [`None`] for a dimension or reference.
+    #[inline]
+    pub fn as_array(&self) -> Option<&Array> {
+        match self {
+            Self::Array(array) => Some(array),
+            Self::Dimension(_) | Self::Reference(_) => None,
+        }
+    }
+
     /// Converts this value into the session-free [`ArrayIrValue`] representation over XLA arrays, which drops the
     /// sessions of dimension and reference members. Used to delegate host-side semantics (e.g., reference handles and
     /// predicates) to the generic [`ArrayIrValue`] implementations in `ryft-core`.
@@ -488,10 +497,8 @@ impl ValueProjection<ArrayType> for Value {
     where
         ArrayType: 'v,
     {
-        match self {
-            Self::Array(value) => Ok(value),
-            other => Err(TypeError::invalid(format!("expected array type but got {} type", other.kind()))),
-        }
+        self.as_array()
+            .ok_or_else(|| TypeError::invalid(format!("expected array type but got {} type", self.kind())))
     }
 
     #[inline]
@@ -1338,6 +1345,19 @@ mod tests {
         assert!(same_session(Value::Array(array).session(), &session));
         assert!(same_session(dimension(&session, 3).session(), &session));
         assert!(same_session(Value::Reference(reference).session(), &session));
+    }
+
+    #[test]
+    fn test_value_as_array() -> Result<(), Error> {
+        let client = execution_client();
+        let session = Session::builder().client(client).build()?;
+        let mesh = mesh_on(client, 0);
+        let array = array(&session, &mesh, DataType::F32, &[1.0f32], &[]);
+        let reference = Reference::new(ArrayReference::new(array.clone()), session.clone());
+        assert_eq!(Value::Array(array.clone()).as_array(), Some(&array));
+        assert_eq!(dimension(&session, 3).as_array(), None);
+        assert_eq!(Value::Reference(reference).as_array(), None);
+        Ok(())
     }
 
     #[test]

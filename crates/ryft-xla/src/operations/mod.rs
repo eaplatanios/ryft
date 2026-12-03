@@ -1149,8 +1149,8 @@ pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringR
 /// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of a
 /// static shape that no region which lowering emits for `target_platform` reads, refer to
 /// [`RegionLoweringExtension::used_captures`] and `ProgramLoweringExtension::to_mlir`), or [`None`] when the callee
-/// has no such capture. An eager application of the call (refer to `CallEagerExtension::prepare_eager_call`) requires
-/// nothing of such a capture, as an execution of the callee requires nothing of it. The flags depend on the callee,
+/// has no such capture. An eager application of the call requires nothing of such a capture, as an execution of the
+/// callee requires nothing of it. The flags depend on the callee,
 /// the number of its captures, and the platform alone, so they are derived once for each of them and retained with
 /// the callee, and repeated applications only look them up.
 pub(crate) fn cached_unread_lifted_captures(

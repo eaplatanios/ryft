@@ -7150,7 +7150,7 @@ mod tests {
         // record. Every entry point that runs the call on the inputs themselves agrees with an execution of the
         // callee, which rejects inputs committed to different devices and inputs of another client, including
         // partial evaluation, which may forward an input through the call only where the call provably returns it
-        // unchanged (refer to `CallEagerExtension::prepare_eager_call`).
+        // unchanged.
         let pair_type = vector_type.clone();
         let pair_callee: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
             |pair| pair,
@@ -7245,7 +7245,7 @@ mod tests {
         // the interpretation rule of the call, partial evaluation, which may forward the input through the call, a
         // `jit` caller, which is specialized for the input, and the interpretation of a caller that drops the output
         // of the call), because a call admits its inputs before, and independently of, any decision to move one of
-        // them (refer to `CallEagerExtension::prepare_eager_call`).
+        // them.
         let pending_sum = |mesh: &DeviceMesh| {
             let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1).with_unreduced_axes(["x"]).unwrap();
             let r#type = vector_type.clone().with_sharding(sharding.without_auto_axes()).unwrap();

@@ -131,7 +131,7 @@ use crate::lowering::programs::{
     RegionReadAnalysis, merge_requested_placement,
 };
 use crate::lowering::rules::{LoweringRule, LoweringRules};
-use crate::operations::calls::{CallEagerExtension, PreparedEagerCall};
+use crate::operations::calls::{CallOperationExtension, PreparedEagerCall};
 use crate::operations::debugging::print_runtime_provider;
 use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
 use crate::sessions::platforms::client_for_plugin;
@@ -1512,7 +1512,7 @@ impl Context for Session {
         // and local assignment.
         let prepared_call = match &operation {
             Operation::Call(call) => Some(
-                call.prepare_eager_call(self, inputs, regions.region(0)?)
+                PreparedEagerCall::for_call(call, self, inputs, regions.region(0)?)
                     .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?,
             ),
             _ => None,

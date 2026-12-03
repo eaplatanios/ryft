@@ -463,10 +463,9 @@ pub(super) fn validate_even_sharding(
 ///
 /// This is the one owner of the rule. Compiled functions record it in
 /// [`committed_outputs`](crate::compilation::programs::ProgramInvocationMetadata::committed_outputs) so that
-/// `.executable().execute` commits by it. Eager call preparation reads it for the mesh on which the call runs (refer
-/// to `CallEagerExtension::prepare_eager_call`). This gives `.call`, interpretation, and calls derived by eager JVP,
-/// eager VJP, and `vmap` the same output commitment as direct execution. A call nested in a compiled caller does not
-/// read it, because the executable of its caller decides.
+/// `.executable().execute` commits by it. Eager call preparation reads it for the mesh on which the call runs. This
+/// gives `.call`, interpretation, and calls derived by eager JVP, eager VJP, and `vmap` the same output commitment as
+/// direct execution. A call nested in a compiled caller does not read it, because the executable of its caller decides.
 pub(crate) fn commits_public_outputs(mesh: &DeviceMesh, function_mesh: bool, requests_placement: bool) -> bool {
     requests_placement || mesh.devices().len() > 1 || function_mesh && mesh.logical_mesh().is_named()
 }
