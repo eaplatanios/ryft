@@ -641,6 +641,49 @@ impl<T: ArrayMemberType> CallOperation<T> {
         Ok(variation)
     }
 
+    /// Returns `output_types` with every array output varying along the manual mesh axes of `variation`, which are
+    /// those along which the inputs of a call vary beyond the callee input types, or `output_types` unchanged when
+    /// `variation` is [`None`]. An output without a sharding becomes replicated over the mesh of `variation`. Backends
+    /// also use this function for the operations that call functions whose bodies are not programs (e.g., the calls of
+    /// exported functions in `ryft-xla`), so that their outputs vary as those of a [`CallOperation`] do.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] for an array output whose sharding is over another mesh than that of `variation`.
+    pub fn vary_output_types(
+        output_types: Vec<T>,
+        variation: Option<(LogicalMesh, BTreeSet<String>)>,
+    ) -> Result<Vec<T>, TypeError>
+    where
+        T: From<ArrayType>,
+    {
+        let Some((mesh, axes)) = variation else {
+            return Ok(output_types);
+        };
+
+        output_types
+            .into_iter()
+            .enumerate()
+            .map(|(index, r#type)| {
+                let Ok(array_type) = r#type.as_array_type() else {
+                    return Ok(r#type);
+                };
+                let mut sharding = match array_type.sharding() {
+                    None => Sharding::replicated(mesh.clone(), array_type.rank()),
+                    Some(sharding) if sharding.mesh() == &mesh => sharding.clone(),
+                    Some(_) => {
+                        return Err(TypeError::invalid(format!(
+                            "`{CALL_OPERATION_NAME}` output #{index} has type {array_type}, which cannot vary along \
+                             the manual mesh axes {axes:?} of mesh `{mesh}` along which its inputs vary",
+                        )));
+                    }
+                };
+                sharding.extend_varying_manual_axes(axes.iter().cloned())?;
+                Ok(T::from(array_type.clone().with_sharding(sharding)?))
+            })
+            .collect()
+    }
+
     /// Returns the effective boundary sharding of callee input `index`, an input of type `actual` for a callee input of
     /// type `declared`, which is where an execution of the callee places that input. This is the sharding override of
     /// the input when the callee has one, which replaces its declared sharding. Otherwise, for a call of a function
@@ -1675,31 +1718,7 @@ impl<T: ArrayMemberType + From<ArrayType>> Operation for CallOperation<T> {
             Err(_) => output_types,
         };
 
-        let Some((mesh, axes)) = variation else {
-            return Ok(output_types);
-        };
-
-        output_types
-            .into_iter()
-            .enumerate()
-            .map(|(index, r#type)| {
-                let Ok(array_type) = r#type.as_array_type() else {
-                    return Ok(r#type);
-                };
-                let mut sharding = match array_type.sharding() {
-                    None => Sharding::replicated(mesh.clone(), array_type.rank()),
-                    Some(sharding) if sharding.mesh() == &mesh => sharding.clone(),
-                    Some(_) => {
-                        return Err(TypeError::invalid(format!(
-                            "`{CALL_OPERATION_NAME}` output #{index} has type {array_type}, which cannot vary along \
-                             the manual mesh axes {axes:?} of mesh `{mesh}` along which its inputs vary",
-                        )));
-                    }
-                };
-                sharding.extend_varying_manual_axes(axes.iter().cloned())?;
-                Ok(T::from(array_type.clone().with_sharding(sharding)?))
-            })
-            .collect()
+        Self::vary_output_types(output_types, variation)
     }
 
     #[inline]
@@ -3232,8 +3251,14 @@ impl RegionPlacementRequests {
 /// `n`, `m`, and `m`, where `m` is defined inside the callee. The first result forwards `n`, and the other two share
 /// one fresh caller identity. Another call receives a different identity for `m`, even though its diagnostic name can
 /// remain `m`.
+///
+/// Backends use these bindings for the operations that call functions whose bodies are not programs (e.g., the calls
+/// of exported functions in `ryft-xla`), so that their results are typed as those of a [`CallOperation`]. Such an
+/// operation creates its bindings once, includes them in its equality and hashing, infers its output types with
+/// [`Self::instantiated`], reports [`Self::definitions`] as the identities that it defines, and renames them with
+/// [`Self::renamed`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CallTypeBindings<T: Type> {
+pub struct CallTypeBindings<T: Type> {
     /// Formal input namespace used when instantiating forwarded result identities.
     inputs: Arc<[T]>,
 
@@ -3247,7 +3272,7 @@ impl<T: Type> CallTypeBindings<T> {
     /// # Errors
     ///
     /// Returns a type error when a result type cannot preserve its structure under identity renaming.
-    fn fresh(inputs: &[T], outputs: &[T]) -> Result<Option<Self>, TypeError> {
+    pub fn fresh(inputs: &[T], outputs: &[T]) -> Result<Option<Self>, TypeError> {
         if !outputs
             .iter()
             .flat_map(Type::identities)
@@ -3310,7 +3335,7 @@ impl<T: Type> CallTypeBindings<T> {
     }
 
     /// Returns the caller-owned identities defined by this call, once each in result occurrence order.
-    fn definitions(&self) -> Vec<T::Identity> {
+    pub fn definitions(&self) -> Vec<T::Identity> {
         let mut definitions = Vec::new();
         for (_, identity) in self.outputs.iter().flat_map(Type::identities) {
             if !self.inputs.iter().flat_map(Type::identities).any(|(_, input)| input == identity)
@@ -3328,7 +3353,7 @@ impl<T: Type> CallTypeBindings<T> {
     /// # Errors
     ///
     /// Returns the input-scope correspondence or type-renaming error when the call signature is incompatible.
-    fn instantiated(&self, inputs: &[T]) -> Result<Vec<T>, TypeError> {
+    pub fn instantiated(&self, inputs: &[T]) -> Result<Vec<T>, TypeError> {
         if self.inputs.as_ref() == inputs {
             return Ok(self.outputs.to_vec());
         }
@@ -3355,7 +3380,7 @@ impl<T: Type> CallTypeBindings<T> {
     /// # Errors
     ///
     /// Returns a type error when local names are not fresh, forwarded names change, or result structure differs.
-    fn renaming(&self, inputs: &[T], callee_outputs: &[T]) -> Result<TypeIdentityRenaming<T::Identity>, TypeError> {
+    pub fn renaming(&self, inputs: &[T], callee_outputs: &[T]) -> Result<TypeIdentityRenaming<T::Identity>, TypeError> {
         let outputs = self.instantiated(inputs)?;
         let renaming = T::derive_identity_renaming(callee_outputs, &outputs)?;
         for (_, identity) in callee_outputs.iter().flat_map(Type::identities) {
@@ -3387,7 +3412,7 @@ impl<T: Type> CallTypeBindings<T> {
     /// # Errors
     ///
     /// Returns an identity conflict or type-renaming error.
-    fn renamed(&self, renaming: &TypeIdentityRenaming<T::Identity>) -> Result<Self, TypeError> {
+    pub fn renamed(&self, renaming: &TypeIdentityRenaming<T::Identity>) -> Result<Self, TypeError> {
         let mut owned = TypeIdentityRenaming::new();
         for (source, target) in renaming.replacements() {
             if !self.inputs.iter().flat_map(Type::identities).any(|(_, input)| input == source) {

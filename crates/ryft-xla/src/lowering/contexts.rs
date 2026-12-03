@@ -12,7 +12,7 @@ use ryft_core::{
 use ryft_mlir::dialects::func;
 use ryft_mlir::{AttributeRef, Block, BlockRef, Context as MlirContext, Location, LocationRef, ValueRef};
 
-use crate::arrays::retained::RetainedArrayIdentity;
+use crate::arrays::retained::SessionConstant;
 use crate::lowering::effects::EffectTokens;
 use crate::lowering::operations::ProgramLoweringOperation;
 use crate::lowering::programs::{ProgramInlineLoweringExtension, RegionReadAnalysis};
@@ -20,7 +20,7 @@ use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::lowering::sharding::{OpenDimensions, ShardingExtension};
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
-use crate::{Constant, Error, Operation, RetainedArray, RuntimeRequirement, Type, normalize_runtime_requirements};
+use crate::{Constant, Error, Operation, RuntimeRequirement, Type, normalize_runtime_requirements};
 
 /// Context in which the instructions of a program of the operation family `O` are lowered to StableHLO, which
 /// [`LowerableOperation::lower`](crate::LowerableOperation::lower) receives. A lowering context holds what lowering
@@ -54,10 +54,10 @@ pub struct LoweringContext<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type> = O
     /// a scope that clears this are inlined.
     shares_functions: bool,
 
-    /// Position of each retained array within the session constant suffix of [`Self::captured_values`]. The suffix
+    /// Position of each session constant within the session constant suffix of [`Self::captured_values`]. The suffix
     /// holds hidden entry inputs followed by bufferless placeholders for arrays passed only to unread instruction
     /// inputs. Entering an `sdy.manual_computation` clears these bindings because its body is isolated.
-    session_constant_indices: Rc<HashMap<RetainedArrayIdentity, usize>>,
+    session_constant_indices: Rc<HashMap<SessionConstant, usize>>,
 
     /// Hidden capture inputs of the function that is being lowered, in capture-table order, which end with the
     /// values of the session constants of this scope.
@@ -121,12 +121,12 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     #[inline]
     pub(crate) fn with_session_constants<'a>(
         mut self,
-        session_constants: impl IntoIterator<Item = &'a RetainedArray>,
+        session_constants: impl IntoIterator<Item = &'a SessionConstant>,
     ) -> Self {
         let indices = session_constants
             .into_iter()
             .enumerate()
-            .map(|(index, constant)| (constant.identity().clone(), index))
+            .map(|(index, constant)| (constant.clone(), index))
             .collect();
         self.session_constant_indices = Rc::new(indices);
         self
@@ -444,10 +444,10 @@ impl<'b, 'c: 'b, 't: 'c, O: CoreOperation<Type = Type>> LoweringContext<'b, 'c, 
     ///
     /// Returns [`LoweringError::UnboundSessionConstant`] when this scope binds no value for `constant`.
     #[inline]
-    pub(crate) fn lower_session_constant(&self, constant: &RetainedArray) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    pub(crate) fn lower_session_constant(&self, constant: &SessionConstant) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let values = self.session_constant_values();
         self.session_constant_indices
-            .get(constant.identity())
+            .get(constant)
             .copied()
             .filter(|_| values.len() == self.session_constant_indices.len())
             .map(|index| values[index])
@@ -1210,8 +1210,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh};
     use crate::{
-        ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session, TracedProgram, Tracer,
-        Type, trace,
+        ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, RuntimeError, Session,
+        TracedProgram, Tracer, Type, trace,
     };
 
     use super::*;
@@ -1243,8 +1243,8 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
-        let first = RetainedArray::new(&f32_scalar(&session, &mesh, 1.0));
-        let second = RetainedArray::new(&f32_scalar(&session, &mesh, 2.0));
+        let first = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 1.0)));
+        let second = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 2.0)));
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
@@ -1265,7 +1265,8 @@ mod tests {
         // constants of its scope. Its effect tokens start out unset, even when those of its scope are set.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
-        let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
+        let constant =
+            SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0)));
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
@@ -1336,7 +1337,8 @@ mod tests {
     fn test_lowering_context_enter_manual_region_isolates_session_constants() {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
-        let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
+        let constant =
+            SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0)));
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
@@ -1377,8 +1379,8 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
-        let first = RetainedArray::new(&f32_scalar(&session, &mesh, 1.0));
-        let second = RetainedArray::new(&f32_scalar(&session, &mesh, 2.0));
+        let first = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 1.0)));
+        let second = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 2.0)));
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
@@ -1401,8 +1403,8 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
-        let first = RetainedArray::new(&f32_scalar(&session, &mesh, 1.0));
-        let second = RetainedArray::new(&f32_scalar(&session, &mesh, 2.0));
+        let first = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 1.0)));
+        let second = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 2.0)));
         let context = MlirContext::new();
         let location = context.unknown_location();
         let tensor_type = ArrayType::scalar(DataType::F32).lower(&context, location).unwrap();
@@ -1417,7 +1419,7 @@ mod tests {
 
         // A constant that the scope does not bind is unreachable, and so is every constant in a scope whose capture
         // table cannot hold the session constants (e.g., a shared private function).
-        let unbound = RetainedArray::new(&f32_scalar(&session, &mesh, 3.0));
+        let unbound = SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, 3.0)));
         assert_eq!(
             lowering_context.lower_session_constant(&unbound),
             Err(Error::Lowering(LoweringError::UnboundSessionConstant { constant: unbound.to_string() })),

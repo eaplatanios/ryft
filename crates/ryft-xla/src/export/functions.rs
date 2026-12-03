@@ -7,7 +7,8 @@
 
 // TODO(eaplatanios): Review this module.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 use ryft_core::{
     Array as CoreArray, ArrayType, CallOperation, Cast, CompositeCallContext, Context, ContextProjection,
@@ -17,21 +18,24 @@ use ryft_core::{
     composite,
 };
 use ryft_mlir::dialects::func::FuncOperationRef;
+use ryft_mlir::dialects::shardy;
 use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
 use ryft_mlir::{
-    Attribute, Block, Context as MlirContext, DialectHandle, Function, HasCallableArgumentAndResultAttributes, Module,
-    OpRef, Operation as MlirOperation, StringRef, SymbolTable,
+    ArrayAttributeRef, Attribute, AttributeRef, Block, Context as MlirContext, DialectHandle, DictionaryAttributeRef,
+    Function, HasCallableArgumentAndResultAttributes, Module, OpRef, Operation as MlirOperation, StringRef,
+    SymbolTable, WalkOrder, WalkResult,
 };
 use ryft_pjrt::BufferType;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
+use crate::arrays::retained::SessionConstant;
 use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
     Array, ArrayTypeLoweringExtension, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME, Error,
-    ExecutableFunction, ExportedCallOperation, LogicalMeshExtension, LoweredProgram, MlirProgram,
+    ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension, LoweredProgram, MlirProgram,
     MlirProgramBoundaryMapping, OpenDimensions, Operation, Options, ProgramInvocationMetadata, RuntimeRequirement,
     SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
 };
@@ -102,7 +106,10 @@ impl ExportOptions {
 ///
 /// The hidden inputs of an exported function are the values of the arrays that the staged function captures, followed
 /// by those of the session constants that its lowering binds, which the module takes before the public inputs. The
-/// exported function holds them on the host, and loading uploads them once with their recorded shardings.
+/// exported function holds each of them on the host as a [`HostConstant`], with its recorded sharding. Loading uploads
+/// them once onto the mesh that it loads the function for, and a call of the function inside a trace passes them as
+/// host constants of the caller, which the caller receives as hidden inputs of its own (refer to
+/// [`crate::ExportedCallOperation`]).
 ///
 /// Every exported function satisfies the invariants that deserialization validates (refer to
 /// [`ExportedFunction::deserialize`]), because export derives it from a lowering and deserialization rejects any
@@ -121,11 +128,8 @@ pub struct ExportedFunction {
     /// Node and leaf paths of the parameter structure of the public outputs.
     output_structure: StructurePaths,
 
-    /// Dense row-major host value of each hidden input, whose type records only its data type and shape.
-    hidden_inputs: Vec<CoreArray>,
-
-    /// Sharding over the logical mesh with which loading places each hidden input.
-    hidden_input_shardings: Vec<Sharding>,
+    /// Host value and recorded sharding of each hidden input.
+    hidden_inputs: Vec<HostConstant>,
 
     /// Mapping between the logical values and the slots of the entry function of the module.
     boundary_mapping: MlirProgramBoundaryMapping,
@@ -181,6 +185,10 @@ pub struct ExportedFunction {
     /// Exported function that computes the vector-Jacobian product of this function, if it was exported with a
     /// positive VJP order (refer to [`ExportOptions::with_vjp_order`]).
     vjp: Option<Arc<ExportedFunction>>,
+
+    /// Mesh axes that the shardings of the module name, which are collected the first time that they are needed
+    /// (refer to [`Self::module_shardings`]) and shared by the clones of this function.
+    module_shardings: Arc<OnceLock<ExportedModuleShardings>>,
 }
 
 impl ExportedFunction {
@@ -192,8 +200,7 @@ impl ExportedFunction {
         output_types: Vec<ArrayType>,
         input_structure: StructurePaths,
         output_structure: StructurePaths,
-        hidden_inputs: Vec<CoreArray>,
-        hidden_input_shardings: Vec<Sharding>,
+        hidden_inputs: Vec<HostConstant>,
         boundary_mapping: MlirProgramBoundaryMapping,
         runtime_requirements: Vec<RuntimeRequirement>,
         platforms: Vec<String>,
@@ -219,7 +226,6 @@ impl ExportedFunction {
             input_structure,
             output_structure,
             hidden_inputs,
-            hidden_input_shardings,
             boundary_mapping,
             runtime_requirements,
             platforms,
@@ -238,6 +244,7 @@ impl ExportedFunction {
             stable_hlo_version,
             module,
             vjp,
+            module_shardings: Arc::default(),
         }
     }
 
@@ -277,19 +284,12 @@ impl ExportedFunction {
         self.hidden_inputs.len()
     }
 
-    /// Returns the dense row-major host value of each hidden input, in the order in which the module takes them. The
-    /// types of these values record only their data types and shapes (refer to [`Self::hidden_input_shardings`] for
-    /// their placements).
+    /// Returns the hidden inputs, in the order in which the module takes them. Each holds its dense row-major host
+    /// value and the sharding over the logical mesh with which loading places it, which is the sharding with which
+    /// the module receives it.
     #[inline]
-    pub fn hidden_inputs(&self) -> &[CoreArray] {
+    pub fn hidden_inputs(&self) -> &[HostConstant] {
         &self.hidden_inputs
-    }
-
-    /// Returns the sharding over the logical mesh with which loading places each hidden input, which is the sharding
-    /// with which the module receives it.
-    #[inline]
-    pub fn hidden_input_shardings(&self) -> &[Sharding] {
-        &self.hidden_input_shardings
     }
 
     /// Returns the platforms that the module was lowered for, in the order in which the platform index selects them.
@@ -385,8 +385,9 @@ impl ExportedFunction {
     /// [`ExportedCallOperation`] in the array IR context whose [`ArrayType`] projection `inputs` belong to (refer to
     /// [`crate::operations::calls`]), as [`StagedFunction::call`] does for staged functions. The call runs eagerly on
     /// the [`Array`]s of a [`Session`], is staged into a function that a session compiles, and composes with the
-    /// transforms that the operation supports. Use [`Self::call_in_context`] for a function without public inputs,
-    /// because no input exists from which to recover the context.
+    /// transforms that the operation supports. A function with bounded dynamic shapes accepts inputs whose extents are
+    /// static or bounded dynamic within the bounds of its input types. Use [`Self::call_in_context`] for a function
+    /// without public inputs, because no input exists from which to recover the context.
     ///
     /// When this function holds its VJP (refer to [`Self::vjp`]), the operation is called through a [`composite`] whose
     /// reverse mode rule keeps the public inputs of the call as its residuals and calls the exported VJP with them and
@@ -417,8 +418,8 @@ impl ExportedFunction {
     ///
     /// # Errors
     ///
-    /// Returns an error that wraps [`ExportError::UnsupportedDynamicCall`] for a function with bounded dynamic shapes,
-    /// and the errors of binding the operation in `context` (e.g., for inputs whose types are not the exported ones).
+    /// Returns the errors of creating the operation (refer to [`ExportedCallOperation::new`]) and of binding it in
+    /// `context` (e.g., for inputs whose shapes do not instantiate the exported input types).
     pub fn call_in_context<C>(
         &self,
         context: &C,
@@ -500,6 +501,23 @@ impl ExportedFunction {
     #[inline]
     pub(super) fn module(&self) -> &[u8] {
         &self.module
+    }
+
+    /// Returns the mesh axes that the shardings of the module name and whether the module holds a manual
+    /// computation, which decide whether a call of this function can appear inside a manual region. The module is
+    /// deserialized and inspected only the first time, because the result does not depend on the caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of deserializing and inspecting the module.
+    pub(crate) fn module_shardings(&self) -> Result<&ExportedModuleShardings, Error> {
+        if let Some(shardings) = self.module_shardings.get() {
+            return Ok(shardings);
+        }
+
+        let mlir_context = Self::mlir_context()?;
+        let shardings = ExportedModuleShardings::from_module(&self.deserialize_module(&mlir_context)?)?;
+        Ok(self.module_shardings.get_or_init(|| shardings))
     }
 
     /// Creates an MLIR context with the dialects that the modules of exported functions use. Deserialization loads the
@@ -693,7 +711,9 @@ impl ExportedFunction {
     }
 
     /// Calls `function` with the flat public `inputs` in `context` (refer to [`Self::call`]), through a composite with
-    /// a reverse mode rule that calls the VJP of `function` when `function` holds one.
+    /// a reverse mode rule that calls the VJP of `function` when `function` holds one. The hidden inputs of `function`
+    /// are lifted as host constants in the context that binds the [`ExportedCallOperation`], which takes them before
+    /// the public inputs.
     fn call_flat_in_context<C>(
         function: &Arc<Self>,
         context: &C,
@@ -705,15 +725,32 @@ impl ExportedFunction {
     {
         type RuleTracer = CustomRuleTracer<Constant, Operation>;
 
-        /// Binds `operation` with `inputs` in the context of the rule that `inputs` belong to.
-        fn bind(operation: &ExportedCallOperation, inputs: &[RuleTracer]) -> Result<Vec<RuleTracer>, ProgramError> {
-            let context = inputs.first().ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?.domain();
-            context.bind(operation.clone(), Vec::new(), inputs)
+        /// Binds `operation` in `context` with the hidden inputs of its function, lifted in `context`, followed by
+        /// `inputs`.
+        fn bind<C: Context<Type = Type, Constant = Constant>>(
+            operation: ExportedCallOperation,
+            context: &C,
+            inputs: &[C::Value],
+        ) -> Result<Vec<C::Value>, ProgramError>
+        where
+            C::Operation: From<ExportedCallOperation>,
+        {
+            let hidden_inputs = operation.function().hidden_inputs().iter();
+            let inputs = hidden_inputs
+                .map(|input| context.lift(Constant::Host(input.clone())))
+                .chain(inputs.iter().cloned().map(Ok))
+                .collect::<Result<Vec<_>, _>>()?;
+            context.bind(operation, Vec::new(), inputs.as_slice())
+        }
+
+        /// Returns the context of the rule that `inputs` belong to.
+        fn rule_context(inputs: &[RuleTracer]) -> Result<<RuleTracer as CoreValue>::Domain, ProgramError> {
+            Ok(inputs.first().ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?.domain())
         }
 
         let operation = ExportedCallOperation::new(function.clone())?;
         let Some(vjp) = function.vjp.clone() else {
-            return context.bind(operation, Vec::new(), inputs.as_slice());
+            return bind(operation, context, inputs.as_slice());
         };
 
         // The forward rule calls the function through this composite again, rather than binding the operation, so
@@ -722,7 +759,7 @@ impl ExportedFunction {
         // The cotangents that the exported VJP returns have the types of the exported inputs, so they are cast to the
         // cotangent types of the inputs of the call, whose shardings can differ.
         let function = function.clone();
-        composite(move |inputs: Vec<RuleTracer>| bind(&operation, &inputs))
+        composite(move |inputs: Vec<RuleTracer>| bind(operation.clone(), &rule_context(&inputs)?, &inputs))
             .with_name(EXPORTED_CALL_OPERATION_NAME)
             .with_vjp(
                 move |inputs: Vec<RuleTracer>| {
@@ -837,6 +874,88 @@ impl ExportedFunction {
     }
 }
 
+/// Mesh axes that the shardings of the module of an exported function name, and whether that module holds a manual
+/// computation, which decide whether a call of the function can appear inside a manual region (refer to
+/// [`ExportedFunction::module_shardings`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExportedModuleShardings {
+    /// Mesh axes that a sharding of the module names, in a dimension or as a replicated or an unreduced axis.
+    axes: BTreeSet<String>,
+
+    /// Whether the module holds an `sdy.manual_computation`.
+    has_manual_computation: bool,
+}
+
+impl ExportedModuleShardings {
+    /// Collects the mesh axes that the shardings in the attributes of the operations of `module` name (e.g., the
+    /// `sdy.sharding` attributes of function arguments and results, sharding constraints, and the boundary shardings of
+    /// manual computations), and whether `module` holds a manual computation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExportError::MalformedArtifact`] for an axis name that is not valid UTF-8 and the errors of reading
+    /// the attributes of the module.
+    pub(crate) fn from_module(module: &Module<'_, '_>) -> Result<Self, Error> {
+        /// Adds the mesh axes that the shardings inside `attribute` name to `axes`, looking through arrays and
+        /// dictionaries of attributes.
+        fn collect(attribute: AttributeRef<'_, '_>, axes: &mut BTreeSet<String>) -> Result<(), Error> {
+            if let Some(sharding) = attribute.cast::<shardy::TensorShardingAttributeRef>() {
+                let dimension_axes = sharding.dim_shardings().into_iter().flat_map(|dimension| dimension.axes());
+                for axis in dimension_axes.chain(sharding.replicated_axes()).chain(sharding.unreduced_axes()) {
+                    let name = axis.name();
+                    let name = name.as_str().map_err(|_| ExportError::MalformedArtifact {
+                        reason: "a mesh axis name is not valid UTF-8".to_string(),
+                    })?;
+                    axes.insert(name.to_string());
+                }
+            } else if let Some(shardings) = attribute.cast::<shardy::TensorShardingPerValueAttributeRef>() {
+                for sharding in shardings.shardings() {
+                    collect(sharding.as_ref(), axes)?;
+                }
+            } else if let Some(array) = attribute.cast::<ArrayAttributeRef>() {
+                for element in array.elements() {
+                    collect(element?, axes)?;
+                }
+            } else if let Some(dictionary) = attribute.cast::<DictionaryAttributeRef>() {
+                for element in dictionary.elements() {
+                    collect(element.attribute()?, axes)?;
+                }
+            }
+            Ok(())
+        }
+
+        let mut shardings = Self::default();
+        let mut result = Ok(());
+        module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
+            shardings.has_manual_computation |= operation.name().as_str() == Ok("sdy.manual_computation");
+            for attribute in operation.attributes() {
+                result = attribute
+                    .attribute()
+                    .map_err(Error::from)
+                    .and_then(|attribute| collect(attribute, &mut shardings.axes));
+                if result.is_err() {
+                    return WalkResult::Interrupt;
+                }
+            }
+            WalkResult::Advance
+        });
+        result?;
+        Ok(shardings)
+    }
+
+    /// Returns the mesh axes that the shardings of the module name.
+    #[inline]
+    pub(crate) fn axes(&self) -> &BTreeSet<String> {
+        &self.axes
+    }
+
+    /// Returns whether the module holds an `sdy.manual_computation`.
+    #[inline]
+    pub(crate) fn has_manual_computation(&self) -> bool {
+        self.has_manual_computation
+    }
+}
+
 impl Session {
     /// Exports `staged` for the platforms of `options` (refer to the [module documentation](crate::export)). The
     /// function is lowered with the options that it retained when it was staged, for the mesh of those options, and
@@ -895,7 +1014,7 @@ impl Session {
         if captures.iter().any(|capture| matches!(capture, Value::Reference(_))) {
             return Err(ExportError::UnsupportedReferenceState.into());
         }
-        let mut hidden_arrays = captures
+        let hidden_arrays = captures
             .iter()
             .filter_map(|capture| match capture {
                 Value::Array(array) => Some(array.clone()),
@@ -927,31 +1046,39 @@ impl Session {
         }
 
         // The hidden inputs are the staged captures followed by the session constants of the lowering, as for the
-        // functions that a session compiles (refer to `CompilationDomain::compile`). Each is read back to the host, and
-        // it is placed as the module receives it, or as its declared type places it when the module never reads it.
-        hidden_arrays.extend(
-            lowered
-                .session_constants()
-                .iter()
-                .map(|binding| binding.input().to_array(self))
-                .collect::<Result<Vec<_>, _>>()?,
-        );
-        if hidden_arrays.len() != invocation.capture_count() {
+        // functions that a session compiles (refer to `CompilationDomain::compile`). Each array is read back to the
+        // host, whereas a host constant (e.g., a hidden input of an exported function that `staged` calls) already
+        // holds its host value and its digest. Each is placed as the module receives it, or as its declared type places
+        // it when the module never reads it.
+        let read_back = |array: &Array| -> Result<(CoreArray, [u8; 32]), Error> {
+            let value = array.copy_to_host()?;
+            let digest = Sha256::digest(value.storage_bytes()).into();
+            Ok((value, digest))
+        };
+        let mut hidden_values = hidden_arrays.iter().map(read_back).collect::<Result<Vec<_>, Error>>()?;
+        for binding in lowered.session_constants() {
+            hidden_values.push(match binding.source() {
+                SessionConstant::Retained(_) => read_back(&binding.input().to_array(self)?)?,
+                SessionConstant::Host(constant) => (constant.array().clone(), *constant.digest()),
+            });
+        }
+        if hidden_values.len() != invocation.capture_count() {
             return Err(ProgramError::MalformedProgram(format!(
                 "the lowering takes {} hidden input(s), but the function has {} capture(s) and session constant(s)",
                 invocation.capture_count(),
-                hidden_arrays.len(),
+                hidden_values.len(),
             ))
             .into());
         }
-        let input_shardings = invocation.input_shardings();
-        let hidden_inputs = hidden_arrays.iter().map(Array::copy_to_host).collect::<Result<Vec<_>, Error>>()?;
-        let hidden_input_shardings = invocation.input_types()[..hidden_inputs.len()]
-            .iter()
-            .zip(input_shardings)
-            .map(|(r#type, sharding)| {
-                sharding
-                    .unwrap_or_else(|| CallOperation::declared_input_sharding(r#type, invocation.mesh().logical_mesh()))
+        let hidden_inputs = hidden_values
+            .into_iter()
+            .zip(invocation.input_types())
+            .zip(invocation.input_shardings())
+            .map(|(((value, digest), r#type), sharding)| {
+                let sharding = sharding.unwrap_or_else(|| {
+                    CallOperation::declared_input_sharding(r#type, invocation.mesh().logical_mesh())
+                });
+                HostConstant::new(value, r#type.clone(), sharding, digest)
             })
             .collect();
 
@@ -976,7 +1103,6 @@ impl Session {
             StructurePaths::new(staged.input_structure()),
             StructurePaths::new(staged.output_structure()),
             hidden_inputs,
-            hidden_input_shardings,
             invocation.boundary_mapping().clone(),
             invocation.runtime_requirements().to_vec(),
             platforms,
@@ -1145,14 +1271,13 @@ impl Session {
             .hidden_inputs()
             .iter()
             .zip(hidden_types)
-            .zip(exported.hidden_input_shardings())
-            .map(|((input, r#type), sharding)| {
+            .map(|(input, r#type)| {
                 let array = Array::from_host_buffer(
                     self,
                     r#type.clone(),
                     mesh.clone(),
-                    Some(sharding.clone()),
-                    input.storage_bytes(),
+                    Some(input.sharding().clone()),
+                    input.array().storage_bytes(),
                 )?;
                 Ok(Value::Array(array))
             })
@@ -1301,9 +1426,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        CompilationTracer, DataType, Device, Dimension, DimensionBounds, DimensionVariable, Max, MeshAxis,
-        MeshAxisType, Parameter, Print, Reduce, ReductionKind, ReferenceRead, ReferenceType, Shape, ShardingDimension,
-        Sin, StagedFunction as CoreStagedFunction,
+        CompilationTracer, ConstrainSharding, DataType, Device, Dimension, DimensionBounds, DimensionVariable, Max,
+        MeshAxis, MeshAxisType, Parameter, Print, Reduce, ReductionKind, ReferenceRead, ReferenceType, Shape,
+        ShardMapOptions, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, shard_map,
     };
     use ryft_macros::Parameterized;
     use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
@@ -1358,6 +1483,79 @@ mod tests {
                 }
             "},
         );
+    }
+
+    #[test]
+    fn test_exported_function_module_shardings() {
+        let client = cpu_client(4);
+        let mesh = domain_mesh(client, "x", 4);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
+
+        // The module of a replicated function names no mesh axis.
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() * input,
+            input_type.clone(),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![replicated.clone()])
+                .with_output_shardings(vec![replicated.clone()]),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_eq!(exported.module_shardings().unwrap(), &ExportedModuleShardings::default());
+
+        // The module of a function that is split over `x` names that axis at its boundary. The shardings are also read
+        // from the module of a function that was deserialized.
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() * input,
+            input_type.clone(),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![split.clone()])
+                .with_output_shardings(vec![split.clone()]),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        let shardings =
+            ExportedModuleShardings { axes: BTreeSet::from(["x".to_string()]), has_manual_computation: false };
+        assert_eq!(exported.module_shardings().unwrap(), &shardings);
+        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        assert_eq!(exported.module_shardings().unwrap(), &shardings);
+
+        // The module of a replicated function that constrains a value inside its body names the axes of the constraint.
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| (input.clone() * input).constrain_sharding(&split).unwrap(),
+            input_type.clone(),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![replicated.clone()])
+                .with_output_shardings(vec![replicated]),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_eq!(exported.module_shardings().unwrap(), &shardings);
+
+        // The module of a function that maps over the shards of a manual axis holds a manual computation.
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
+        let replicated = Sharding::replicated(manual_mesh.clone(), 1);
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| {
+                shard_map(
+                    |local_input| Ok(local_input.sin()?),
+                    input,
+                    manual_mesh.clone(),
+                    replicated.clone(),
+                    replicated.clone(),
+                    ShardMapOptions::new(),
+                )
+                .unwrap()
+            },
+            input_type,
+            Options::new(mesh),
+        )
+        .unwrap();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert!(exported.module_shardings().unwrap().has_manual_computation());
     }
 
     #[test]
@@ -1676,11 +1874,11 @@ mod tests {
         assert_eq!(exported.flat_input_structure(), vec![Placeholder]);
         assert_eq!(exported.input_shardings().len(), 1);
         assert_eq!(exported.hidden_input_count(), 1);
-        assert_eq!(exported.hidden_inputs()[0].elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(exported.hidden_input_shardings(), [Sharding::replicated(mesh.logical_mesh().clone(), 1)]);
+        assert_eq!(exported.hidden_inputs()[0].array().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(exported.hidden_inputs()[0].sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
 
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
-        assert_eq!(exported.hidden_inputs()[0].elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(exported.hidden_inputs()[0].array().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
         let loaded: ExecutableFunction<ArrayType, ArrayType> =
             session.load_exported_function(&exported, &mesh, &Placeholder, Placeholder).unwrap();
         let compiled = session.compile_staged_function(staged).unwrap();
@@ -1725,8 +1923,8 @@ mod tests {
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
-        assert_eq!(exported.hidden_inputs()[0].elements::<f32>().unwrap(), values);
-        assert_eq!(exported.hidden_input_shardings(), [sharding]);
+        assert_eq!(exported.hidden_inputs()[0].array().elements::<f32>().unwrap(), values);
+        assert_eq!(exported.hidden_inputs()[0].sharding(), &sharding);
 
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
         let devices = mesh.devices().iter().rev().cloned().collect::<Vec<Device>>();

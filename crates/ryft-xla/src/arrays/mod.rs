@@ -65,7 +65,7 @@ pub mod statistics;
 pub mod transfers;
 
 pub use placement::{PlaceInput, Placeable, PlacementOptions, SessionPlacementRequestParameter};
-pub use retained::RetainedArray;
+pub use retained::{HostConstant, RetainedArray};
 pub use shards::{ArrayShard, ArrayShardStorage, ShardDescriptor, ShardIndex, ShardLayout};
 pub use statistics::{ArrayStatistics, LiveArray};
 

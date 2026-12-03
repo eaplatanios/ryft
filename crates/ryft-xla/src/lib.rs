@@ -34,7 +34,7 @@ pub mod types;
 pub mod values;
 
 pub use arrays::{
-    Array, ArrayError, ArrayShard, ArrayShardStorage, ArrayStatistics, LiveArray, PlaceInput, Placeable,
+    Array, ArrayError, ArrayShard, ArrayShardStorage, ArrayStatistics, HostConstant, LiveArray, PlaceInput, Placeable,
     PlacementOptions, RetainedArray, SessionPlacementRequestParameter, ShardDescriptor, ShardIndex, ShardLayout,
     block_until_ready, ready,
 };

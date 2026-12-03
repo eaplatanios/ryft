@@ -43,7 +43,11 @@
 //! The hidden inputs are the arrays that the staged function captures, followed by the session constants that its
 //! lowering binds, as for the functions that a session compiles. Their dense row-major bytes are stored as payload
 //! sections rather than as constants of the module, which would grow the module, repeat the data in the body of each
-//! platform, and turn sharded data into literals of the full array.
+//! platform, and turn sharded data into literals of the full array. An exported function holds each of them on the
+//! host as a [`HostConstant`](crate::HostConstant), with its recorded sharding and its digest, which deserialization
+//! computes once while it validates the payload. A call of the function inside another function passes them to the
+//! caller as host constants, which lowering turns into hidden inputs of the caller rather than into literals, and
+//! exporting that caller records their host values as hidden inputs of its own without reading them back from devices.
 //!
 //! # Calling Convention
 //!
@@ -189,9 +193,6 @@ pub enum ExportError {
          partition dynamic shapes"
     )]
     UnsupportedDynamicMultiDevice { device_count: usize },
-
-    #[error("cannot call an exported function with bounded dynamic shapes inside another function")]
-    UnsupportedDynamicCall,
 
     #[error(
         "the function was exported for the logical mesh `{expected}`, but it is called in a module whose mesh is \

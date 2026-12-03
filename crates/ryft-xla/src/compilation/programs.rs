@@ -9,7 +9,7 @@ use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 
 use crate::arrays::metadata::ArrayOutputPlan;
-use crate::arrays::retained::RetainedArrayIdentity;
+use crate::arrays::retained::SessionConstant;
 use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
 use crate::compilation::keys::canonical_boundary_types;
@@ -945,24 +945,30 @@ impl ProgramInvocationMetadata {
 /// A hidden input that binds an original IR constant to the array supplied to the executable.
 #[derive(Clone, Debug)]
 pub(crate) struct SessionConstantBinding {
-    /// Original constant's identity and declared type, independent of its buffers and cached placements.
-    source_identity: RetainedArrayIdentity,
+    /// Original constant as it appears in the IR. A retained array is kept without its storage (refer to
+    /// [`SessionConstant::without_storage`]), so that it is independent of its buffers and cached placements, and a
+    /// host constant is kept whole, because exporting the program reads its host value.
+    source: SessionConstant,
 
     /// Retained array at the placement where the executable receives this input.
     input: RetainedArray,
 }
 
 impl SessionConstantBinding {
-    /// Binds `source_identity` to the retained array `input` that supplies its executable buffers.
+    /// Binds `source` to the retained array `input` that supplies its executable buffers.
     #[inline]
-    pub(super) fn new(source_identity: RetainedArrayIdentity, input: RetainedArray) -> Self {
-        Self { source_identity, input }
+    pub(super) fn new(source: &SessionConstant, input: RetainedArray) -> Self {
+        let source = match source {
+            SessionConstant::Retained(_) => source.without_storage(),
+            SessionConstant::Host(_) => source.clone(),
+        };
+        Self { source, input }
     }
 
-    /// Returns the identity of the original constant as it appears in the IR.
+    /// Returns the original constant as it appears in the IR (refer to [`Self::new`]).
     #[inline]
-    pub(super) fn source_identity(&self) -> &RetainedArrayIdentity {
-        &self.source_identity
+    pub(crate) fn source(&self) -> &SessionConstant {
+        &self.source
     }
 
     /// Returns the array that supplies the executable buffers.

@@ -8,9 +8,9 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, Atom, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext,
-    EffectClass, EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation, Instruction,
-    Layout, LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
+    ArrayType, AtomId, BroadcastOperation, CallOperation, DataType, DeviceMesh, Dimension, EagerContext, EffectClass,
+    EffectClasses, ErasedOperation, ExternalReferenceBinding, FlatProgram, GuardOperation, Instruction, Layout,
+    LogicalMesh, Memory, MeshAxisType, Parameterized, PlaceOperation, PlacementRequest, Program, ProgramError,
     Region as CoreRegion, RegionId, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement,
     SCAN_OPERATION_NAME, ScanOperation, Shape, Sharding, ShardingDimension, StopGradientOperation, TagOperation,
     TransferToMemoryOperation, Type as CoreType, Typed, TypedProgram, UnreducedKind, Value,
@@ -24,6 +24,7 @@ use ryft_mlir::{
 };
 
 use crate::arrays::host::ReductionChange;
+use crate::arrays::retained::SessionConstant;
 use crate::devices::MemoryExtension;
 use crate::lowering::contexts::{
     InstructionLoweringRuleContext, LoweringContext, PrivateFunction, PrivateFunctionBody, PrivateFunctionProgram,
@@ -43,7 +44,7 @@ use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::calls::{NamedFunctionKey, register_shared_call_functions};
 use crate::{
     CompilationError, Constant, Error, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide,
-    RetainedArray, RuntimeRequirement, ToPjrt, Type, normalize_runtime_requirements,
+    RuntimeRequirement, ToPjrt, Type, normalize_runtime_requirements,
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
@@ -2564,11 +2565,11 @@ enum InputAlias {
 /// the constants first appear among the emitted region atoms, so every process assigns the same input slots.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ProgramSessionConstants {
-    /// Arrays supplied as hidden entry inputs after the lifted captures.
-    inputs: Vec<RetainedArray>,
+    /// Constants supplied as hidden entry inputs after the lifted captures.
+    inputs: Vec<SessionConstant>,
 
-    /// Statically shaped arrays passed only to unread instruction inputs. Lowering supplies a bufferless value.
-    forwarded: Vec<RetainedArray>,
+    /// Statically shaped constants passed only to unread instruction inputs. Lowering supplies a bufferless value.
+    forwarded: Vec<SessionConstant>,
 }
 
 impl ProgramSessionConstants {
@@ -2580,7 +2581,7 @@ impl ProgramSessionConstants {
         regions: impl IntoIterator<Item = RegionRef<'r, Constant, O>>,
         mut analysis: RegionReadAnalysis<'_>,
     ) -> Self {
-        /// Strongest use observed across all occurrences of a retained array.
+        /// Strongest use observed across all occurrences of a session constant.
         enum Usage {
             Unused,
             Forwarded,
@@ -2591,23 +2592,23 @@ impl ProgramSessionConstants {
         let mut constants = Vec::new();
         for region in regions {
             let mut has_session_constants = false;
-            for atom in region.atoms() {
-                if let Atom::Constant(Constant::Session(constant)) = atom {
-                    has_session_constants = true;
-                    indices.entry(constant.identity()).or_insert_with(|| {
-                        let index = constants.len();
-                        constants.push((constant, Usage::Unused));
-                        index
-                    });
-                }
+            for constant in region.atoms().iter().filter_map(|atom| atom.as_constant()?.session_constant()) {
+                has_session_constants = true;
+                indices.entry(constant.clone()).or_insert_with(|| {
+                    let index = constants.len();
+                    constants.push((constant, Usage::Unused));
+                    index
+                });
             }
 
             if has_session_constants {
                 // Region IDs are local to their arena. The caller can supply regions from different programs.
                 analysis.unread_call_inputs.clear();
                 region.visit_atom_reads(&mut analysis, |id, is_live| {
-                    if let Some(Atom::Constant(Constant::Session(constant))) = region.atoms().get(id.index()) {
-                        let usage = &mut constants[indices[&constant.identity()]].1;
+                    if let Some(constant) =
+                        region.atoms().get(id.index()).and_then(|atom| atom.as_constant()?.session_constant())
+                    {
+                        let usage = &mut constants[indices[&constant]].1;
                         if is_live {
                             *usage = Usage::Read;
                         } else if matches!(usage, Usage::Unused) {
@@ -2622,8 +2623,8 @@ impl ProgramSessionConstants {
         let mut forwarded = Vec::new();
         for (constant, usage) in constants {
             match usage {
-                Usage::Forwarded if constant.r#type().static_shape().is_some() => forwarded.push(constant.clone()),
-                _ => inputs.push(constant.clone()),
+                Usage::Forwarded if constant.r#type().static_shape().is_some() => forwarded.push(constant),
+                _ => inputs.push(constant),
             }
         }
 
@@ -2631,35 +2632,41 @@ impl ProgramSessionConstants {
     }
 
     /// Returns the session constants of a module that binds all of `constants` (e.g., those of a program on each of
-    /// the platforms that the module is lowered for). An array that is a hidden input anywhere is a hidden input, and
-    /// the arrays that are only passed on everywhere stay so. Each group keeps the order of first occurrence.
+    /// the platforms that the module is lowered for). A constant that is a hidden input anywhere is a hidden input, and
+    /// the constants that are only passed on everywhere stay so. Each group keeps the order of first occurrence.
     pub(crate) fn union(constants: impl IntoIterator<Item = Self>) -> Self {
         let constants = constants.into_iter().collect::<Vec<_>>();
         let mut seen = HashSet::new();
         let inputs = constants
             .iter()
             .flat_map(|constants| &constants.inputs)
-            .filter(|array| seen.insert(array.identity()))
+            .filter(|constant| seen.insert(*constant))
             .cloned()
             .collect();
         let forwarded = constants
             .iter()
             .flat_map(|constants| &constants.forwarded)
-            .filter(|array| seen.insert(array.identity()))
+            .filter(|constant| seen.insert(*constant))
             .cloned()
             .collect();
         Self { inputs, forwarded }
     }
 
-    /// Returns the arrays to supply as hidden inputs, in first-occurrence order.
+    /// Returns the constants to supply as hidden inputs, in first-occurrence order.
     #[inline]
-    pub(crate) fn inputs(&self) -> &[RetainedArray] {
+    pub(crate) fn inputs(&self) -> &[SessionConstant] {
         &self.inputs
     }
 
-    /// Returns the arrays to supply as hidden inputs, in first-occurrence order.
+    /// Returns the statically shaped constants passed only to unread instruction inputs, in first-occurrence order.
     #[inline]
-    pub(crate) fn into_inputs(self) -> Vec<RetainedArray> {
+    pub(crate) fn forwarded(&self) -> &[SessionConstant] {
+        &self.forwarded
+    }
+
+    /// Returns the constants to supply as hidden inputs, in first-occurrence order.
+    #[inline]
+    pub(crate) fn into_inputs(self) -> Vec<SessionConstant> {
         self.inputs
     }
 }
@@ -2731,7 +2738,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     /// for an output of `condition`, `scan`, or `while`, whose regions are not followed, so [`entry_output_shardings`]
     /// gives it its declared sharding or an entry output override. For a bufferless output that is also its final
     /// placement, because the compiler has no output buffer from which to report a placement along auto axes. An output
-    /// that is an entry input is placed where that input enters the program. An output that returns a [`RetainedArray`]
+    /// that is an entry input is placed where that input enters the program. An output that returns a session constant
     /// is placed as the hidden input that supplies it, whose sharding `constant_sharding` returns.
     ///
     /// Operations that return the value of an input together with its placement are followed back to that input, so
@@ -2753,7 +2760,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     /// [`CallOperation`]). Other operations that return a value equal to an input are not followed, because they
     /// change its placement (e.g., `reshard` and `constrain_sharding`) or because the compiler is free to place their
     /// outputs differently (e.g., the `optimization_barrier` of rematerialization).
-    fn output_sharding_sources<F: Fn(&RetainedArray) -> Sharding>(
+    fn output_sharding_sources<F: Fn(&SessionConstant) -> Sharding>(
         &self,
         output_count: usize,
         constant_sharding: F,
@@ -2943,22 +2950,22 @@ where
     }
 
     #[inline]
-    fn output_sharding_sources<F: Fn(&RetainedArray) -> Sharding>(
+    fn output_sharding_sources<F: Fn(&SessionConstant) -> Sharding>(
         &self,
         output_count: usize,
         constant_sharding: F,
     ) -> Vec<Option<OutputShardingSource>> {
         /// Returns the source of the sharding of each output of `region`, which
         /// [`ProgramLoweringAnalysisExtension::output_sharding_sources`] describes, with
-        /// [`OutputShardingSource::Input`] naming an input of `region`. An output that returns a [`RetainedArray`] has
-        /// the placement of that array, which enters the executable as a hidden input with that placement, and which
+        /// [`OutputShardingSource::Input`] naming an input of `region`. An output that returns a session constant has
+        /// the placement of its array, which enters the executable as a hidden input with that placement, and which
         /// has no buffer whose placement the compiler could report when it has the zero data type. The placements of
         /// the callee regions of `call`s are computed once per callee and memoized in `callee_sources`, because
         /// repeated calls share their callee region. The inputs of `region` and the producer of each of its values,
         /// together with the position of that value among the outputs of its producer, are indexed once, so that
         /// following an output back to an input costs one lookup per step rather than a scan of the inputs or of the
         /// outputs of an instruction.
-        fn region_output_sharding_sources<O: ProgramLoweringOperation, F: Fn(&RetainedArray) -> Sharding>(
+        fn region_output_sharding_sources<O: ProgramLoweringOperation, F: Fn(&SessionConstant) -> Sharding>(
             region: RegionRef<'_, Constant, O>,
             constant_sharding: &F,
             callee_sources: &mut HashMap<RegionId, Rc<[Option<OutputShardingSource>]>>,
@@ -2980,8 +2987,10 @@ where
                 let mut value_id = output_id;
                 loop {
                     let Some((instruction_index, output_index)) = producers[value_id.index()] else {
-                        if let Some(Constant::Session(constant)) = region.atoms()[value_id.index()].as_constant() {
-                            return Some(OutputShardingSource::Determined(constant_sharding(constant)));
+                        if let Some(constant) =
+                            region.atoms()[value_id.index()].as_constant().and_then(Constant::session_constant)
+                        {
+                            return Some(OutputShardingSource::Determined(constant_sharding(&constant)));
                         }
 
                         return input_positions[value_id.index()].map(OutputShardingSource::Input);
@@ -4717,8 +4726,9 @@ mod tests {
     };
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt,
-        Operation, Options, PlacementOptions, PrintCapture, Session, StagedFunction, ThroughSession, TracedProgram,
-        Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace, trace_with_context,
+        Operation, Options, PlacementOptions, PrintCapture, RetainedArray, Session, StagedFunction, ThroughSession,
+        TracedProgram, Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace,
+        trace_with_context,
     };
 
     use super::*;
@@ -7939,8 +7949,8 @@ mod tests {
                 RegionReadAnalysis::new(None, LoweringRules::builtin())
             ),
             ProgramSessionConstants {
-                inputs: vec![unreferenced.clone()],
-                forwarded: vec![first.clone(), mixed.clone(), last.clone()],
+                inputs: vec![unreferenced.clone().into()],
+                forwarded: vec![first.clone().into(), mixed.clone().into(), last.clone().into()],
             },
         );
         assert_eq!(
@@ -7948,7 +7958,10 @@ mod tests {
                 entry.emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter),
                 RegionReadAnalysis::new(None, LoweringRules::builtin())
             ),
-            ProgramSessionConstants { inputs: vec![mixed, unreferenced], forwarded: vec![first, last] },
+            ProgramSessionConstants {
+                inputs: vec![mixed.into(), unreferenced.into()],
+                forwarded: vec![first.into(), last.into()],
+            },
         );
     }
 
@@ -7958,7 +7971,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let [first, second, third] =
-            [1.0, 2.0, 3.0].map(|value| RetainedArray::new(&f32_scalar(&session, &mesh, value)));
+            [1.0, 2.0, 3.0].map(|value| SessionConstant::from(RetainedArray::new(&f32_scalar(&session, &mesh, value))));
 
         // An array that is a hidden input anywhere is a hidden input, even where another group only passes it on,
         // and each array is kept once, in the order of its first occurrence.
@@ -8005,7 +8018,10 @@ mod tests {
                 program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
             let constants =
                 ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin()));
-            assert_eq!(constants.inputs, [&scalar, &first, &second, &copy].map(RetainedArray::new));
+            assert_eq!(
+                constants.inputs,
+                [&scalar, &first, &second, &copy].map(|array| RetainedArray::new(array).into())
+            );
             assert!(constants.forwarded.is_empty());
 
             // One array declared with one type twice is one constant, and declared with two types (e.g., by a function
@@ -8028,7 +8044,10 @@ mod tests {
             );
             assert_eq!(
                 ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin())),
-                ProgramSessionConstants { inputs: vec![declared, RetainedArray::new(&first)], forwarded: vec![] },
+                ProgramSessionConstants {
+                    inputs: vec![declared.into(), RetainedArray::new(&first).into()],
+                    forwarded: vec![],
+                },
             );
 
             let captures = constants.inputs.iter().map(|constant| constant.r#type().into_owned()).collect::<Vec<_>>();
@@ -8087,7 +8106,7 @@ mod tests {
         let regions = live.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
         assert_eq!(
             ProgramSessionConstants::from_regions(regions, RegionReadAnalysis::new(None, LoweringRules::builtin())),
-            ProgramSessionConstants { inputs: vec![constant], forwarded: vec![] }
+            ProgramSessionConstants { inputs: vec![constant.into()], forwarded: vec![] }
         );
     }
 
@@ -8102,7 +8121,7 @@ mod tests {
         let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
         let program = named_square_program_with_session_constant(&constant);
         let lowering_rules = test_lowering_rules();
-        for (platform, expected) in [("cuda", vec![]), ("cpu", vec![constant])] {
+        for (platform, expected) in [("cuda", vec![]), ("cpu", vec![constant.into()])] {
             let regions =
                 program.entry_region_ref().emitted_regions(Some(platform), &lowering_rules, CallTraversal::Enter);
             assert_eq!(
@@ -8466,7 +8485,7 @@ mod tests {
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let output = builder.add_constant(Constant::Session(constant.clone()));
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![], vec![Placeholder]).unwrap();
-        let session_constants = ProgramSessionConstants { inputs: vec![constant], forwarded: vec![] };
+        let session_constants = ProgramSessionConstants { inputs: vec![constant.into()], forwarded: vec![] };
         assert_eq!(
             ProgramLoweringAnalysisExtension::entry_boundary(
                 &[(None, &program)],

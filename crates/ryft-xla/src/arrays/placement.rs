@@ -11166,8 +11166,8 @@ mod tests {
         let reference = reference.place(&request, None).map_err(|error| error.to_string());
         let whole_value = Err(format!(
             "the reference `Array` backend stores a whole value in one buffer, so it cannot materialize the shard \
-             layout of `{output_type}` for it: strided layout stride 8 on axis 0 is smaller than the 16-byte span occupied by \
-             more minor axes and may alias array elements",
+             layout of `{output_type}` for it: strided layout stride 8 on axis 0 is smaller than the 16-byte span \
+             occupied by more minor axes and may alias array elements",
         ));
         if reference != whole_value {
             disagreements.push(format!("per-shard layout, reference: {reference:?} != {whole_value:?}"));
@@ -12484,9 +12484,9 @@ mod tests {
             PlaceOperation::new(target, None).infer_output_types(&[r#type.clone()], &[]).unwrap().remove(0)
         };
 
-        // The array keeps its logical mesh and its sharding without its pending reduction along `x`, which one device
-        // completes, and, without a memory in the target, its memory, on its own device and on another device. That is
-        // the type that the type rule of a device target records, so the output can be reduced no further and `exp`
+        // On its own device and on another device, the array keeps its logical mesh, its sharding without its pending
+        // reduction along `x`, which one device completes, and its memory unless the target names one. That is the
+        // type that the type rule of a device target records, so the output can be reduced no further and `exp`
         // applies to it, and it is how a bare device destination of `Session::place` places the array.
         let output = place(PlacementRequest::from(mesh.devices()[0]), &input).unwrap();
         assert_eq!(output.r#type().as_ref(), &replicated_type);
@@ -12518,8 +12518,8 @@ mod tests {
         // as a bare device destination of `Session::place` gathers it.
         let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
         let output = place(PlacementRequest::from(mesh.devices()[0]), &input).unwrap();
-        assert_eq!(output.mesh().devices(), &mesh.devices()[..1]);
-        assert!(output.sharding().is_replicated());
+        assert_eq!(output.mesh(), &DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap());
+        assert_eq!(output.sharding(), &Sharding::replicated(LogicalMesh::single_device(), 1));
         assert!(output.is_committed());
         assert_eq!(output.shards().len(), 1);
         assert_eq!(output.shards()[0].copy_to_host_bytes().unwrap(), bytes);

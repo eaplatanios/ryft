@@ -1771,7 +1771,7 @@ fn definition_from_body(
                         Atom::Constant(Constant::Boolean(value)) => {
                             Atom::Constant(ArrayIrValue::Array(Array::scalar(*value)?))
                         }
-                        Atom::Constant(Constant::Captured(_) | Constant::Session(_)) => {
+                        Atom::Constant(Constant::Captured(_) | Constant::Session(_) | Constant::Host(_)) => {
                             return Err(ProgramError::MalformedProgram(
                                 "kernel body cannot capture an external XLA value".to_owned(),
                             ));

@@ -10,6 +10,7 @@ use ryft_mlir::{
     Operation as MlirOperation, Size as MlirSize, TensorTypeRef, Type as MlirType, Value as MlirValue, ValueRef,
 };
 
+use crate::arrays::retained::SessionConstant;
 use crate::lowering::LoweringError;
 use crate::lowering::contexts::LoweringContext;
 use crate::lowering::types::{
@@ -203,6 +204,10 @@ impl ArrayLiteralLoweringExtension for ArrayConstant {
                 message: format!("session constant `{value}` cannot be materialized as a literal"),
             }
             .into()),
+            Self::Host(value) => Err(ProgramError::Concretization {
+                message: format!("host constant `{value}` cannot be materialized as a literal"),
+            }
+            .into()),
             Self::Boolean(value) => Array::scalar(*value)?.lower_attribute(tensor_type, mlir_context),
         }
     }
@@ -286,7 +291,8 @@ impl Constant {
     {
         match self {
             Constant::Captured(value) => value.lower(context.captured_values()),
-            Constant::Session(value) => context.lower_session_constant(value),
+            Constant::Session(value) => context.lower_session_constant(&SessionConstant::Retained(value.clone())),
+            Constant::Host(value) => context.lower_session_constant(&SessionConstant::Host(value.clone())),
             Constant::Dimension(value) => value.lower(block, location),
             Constant::Boolean(value) => {
                 ArrayConstant::Boolean(*value).lower_constant(block, context.mlir_context(), location)
@@ -799,7 +805,7 @@ mod tests {
         let captured_values = [block.argument(0).unwrap().as_ref(), block.argument(1).unwrap().as_ref()];
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), block.as_ref(), location.as_ref())
-                .with_session_constants(std::slice::from_ref(&retained))
+                .with_session_constants(&[SessionConstant::from(retained.clone())])
                 .with_captured_values(&captured_values);
         let mut block_ref = block.as_ref();
         let mut lower = |constant: Constant| constant.lower(&lowering_context, &mut block_ref, location).unwrap();

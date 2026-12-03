@@ -16,18 +16,19 @@ use std::time::Instant;
 use ryft_core::{
     ArrayOperation, ArrayType, CallOperation, CapturePlacement, CompilationCacheDomain, CompilationDomain, Device,
     DeviceMesh, DimensionFromScalarOperation, DispatchInputs, DispatchKeyDifference, ExternalReferenceBinding,
-    FlatProgram, OperationPayloadProjection, ProgramError, SHARD_MAP_OPERATION_NAME, Sharding, ShardingError,
-    StagedProgram, Type as CoreType, Typed, TypedProgram,
+    FlatProgram, Operation as CoreOperation, OperationPayloadProjection, ProgramError, SHARD_MAP_OPERATION_NAME,
+    Sharding, ShardingError, StagedProgram, Type as CoreType, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::OptionOverride;
 
 use crate::arrays::host::validate_mesh_devices;
+use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
 use crate::compilation::options::{Options, jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
-    placed_constant, receivable_input_sharding, requests_placement, resolve_output_shardings, runtime_output_sharding,
+    receivable_input_sharding, requests_placement, resolve_output_shardings, runtime_output_sharding,
     validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
@@ -264,7 +265,7 @@ impl Session {
         &self,
         program: &FlatProgram<Session>,
         options: &Options,
-        session_constants: &[RetainedArray],
+        session_constants: &[SessionConstant],
     ) -> Result<(EagerDispatchProgram, Vec<usize>), ProgramError> {
         let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
         let target = self.target()?;
@@ -272,16 +273,16 @@ impl Session {
         // Record the first application slot of each hidden input's source constant.
         let mut slots = HashMap::with_capacity(session_constants.len());
         for (slot, constant) in session_constants.iter().enumerate() {
-            slots.entry(constant.identity()).or_insert(slot);
+            slots.entry(constant).or_insert(slot);
         }
         let constants = lowered
             .session_constants()
             .iter()
             .map(|binding| {
-                let source_identity = binding.source_identity();
-                slots.get(source_identity).copied().ok_or_else(|| {
+                let source = binding.source();
+                slots.get(source).copied().ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
-                        "lowered session constant `{source_identity}` comes from no session constant of the eager application",
+                        "lowered session constant `{source}` comes from no session constant of the eager application",
                     ))
                 })
             })
@@ -589,6 +590,11 @@ impl Session {
         let mut data_derived_dimensions = HashSet::new();
         for region in &regions {
             for instruction in region.instructions() {
+                // The dimensions that an exported function defines in its outputs are computed by that function, so a
+                // call derives them from data, like `dimension_from_scalar`.
+                if let Operation::ExportedCall(operation) = instruction.operation() {
+                    data_derived_dimensions.extend(operation.defined_type_identities().iter().cloned());
+                }
                 if let Some(operation) = instruction.operation().projected_payload::<DimensionFromScalarOperation>() {
                     // A static output defines no identity and is checked against its extent.
                     let Some(variable) = operation.output_type().variable() else {
@@ -806,14 +812,11 @@ impl Session {
             }
         }
 
-        // The placed array of each constant supplies its buffers and its runtime sharding.
+        // The placed array of each constant supplies its buffers and its runtime sharding. A host constant is uploaded
+        // onto the mesh of the program first, once for every program on that mesh (refer to `HostConstant::uploaded`).
         let session_constants = constants
-            .into_iter()
-            .map(|source| {
-                let source_identity = source.identity().clone();
-                let input = placed_constant(self, &source, options.mesh())?.unwrap_or(source);
-                Ok(SessionConstantBinding::new(source_identity, input))
-            })
+            .iter()
+            .map(|source| Ok(SessionConstantBinding::new(source, source.placed(self, options.mesh())?)))
             .collect::<Result<Vec<_>, Error>>()?;
 
         let unread_logical_inputs = program.unread_logical_inputs(
@@ -840,12 +843,7 @@ impl Session {
                     input.validate_client(self.client())?;
                     admit_capture(input.sharding(), index, lowered_capture_count)?;
                     let description = format!("retained array #{constant_index}");
-                    Some(capture_sharding(
-                        &description,
-                        binding.source_identity().declared_type(),
-                        input.sharding(),
-                        mesh,
-                    )?)
+                    Some(capture_sharding(&description, &binding.source().r#type(), input.sharding(), mesh)?)
                 } else {
                     let index = index - lowered_capture_count;
                     if let Some(sharding) = options.input_shardings().and_then(|shardings| shardings.get(index)) {
@@ -955,10 +953,10 @@ impl Session {
         let constant_shardings = inputs
             .session_constants
             .iter()
-            .map(|binding| (binding.source_identity(), binding.input().sharding()))
+            .map(|binding| (binding.source(), binding.input().sharding()))
             .collect::<HashMap<_, _>>();
         let sharding_sources =
-            program.output_sharding_sources(output_count, |constant| constant_shardings[constant.identity()].clone());
+            program.output_sharding_sources(output_count, |constant| constant_shardings[constant].clone());
         let program_input_shardings = inputs.shardings[..inputs.source_capture_count]
             .iter()
             .chain(&inputs.shardings[inputs.capture_count()..])
@@ -1282,7 +1280,8 @@ fn validate_output_types(declared: &[Type], actual: &[ArrayType]) -> Result<(), 
 /// `linear_call`, or a body that a backend implementation of a named composite replaces for the target) are skipped,
 /// so that they cannot change how the rest of the program is compiled. First-class atoms of dimension type are ignored
 /// because they lower to ordinary scalars. Only dynamically shaped *array* types make the lowered module unacceptable
-/// to the Shardy partitioner.
+/// to the Shardy partitioner. The module of an exported function that a region calls is imported into the lowered
+/// module, so its types count too, even when the call has static inputs and outputs.
 fn has_only_static_array_types(
     program: &FlatProgram<Session>,
     target_platform: Option<&str>,
@@ -1299,6 +1298,16 @@ fn has_only_static_array_types(
                 // firing first. A dynamically shaped referent counts as dynamic so that partitioner selection and its
                 // guards stay correct even for programs whose only dynamic type is a reference referent.
                 Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
+            }) && region.instructions().iter().all(|instruction| match instruction.operation() {
+                Operation::ExportedCall(operation) => {
+                    let function = operation.function();
+                    function
+                        .input_types()
+                        .iter()
+                        .chain(function.output_types())
+                        .all(|r#type| r#type.static_shape().is_some())
+                }
+                _ => true,
             })
         })
 }
@@ -2259,7 +2268,7 @@ mod tests {
         let array =
             Array::from_host_buffer(&session, zero_type.clone(), mesh.clone(), Some(sharded.clone()), []).unwrap();
         let retained = RetainedArray::new(&array).with_declared_type(zero_type.clone());
-        let source_identity = retained.identity().clone();
+        let source = SessionConstant::from(retained.clone());
         let callee = {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let output = builder.add_constant(Constant::Session(retained.clone()));
@@ -2302,7 +2311,7 @@ mod tests {
         let replicated = Sharding::replicated(singleton.logical_mesh().clone(), 1);
         let lowered = session.lower_program(&program, 0, &Options::new(singleton)).unwrap();
         let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
-        assert_eq!(binding.source_identity(), &source_identity);
+        assert_eq!(binding.source(), &source);
         assert_eq!(binding.input().sharding(), &replicated);
         assert_eq!(lowered.invocation().output_shardings(), &[replicated.clone(), replicated]);
     }
@@ -2323,8 +2332,8 @@ mod tests {
 
         let lowered = session.lower_program(&program, 0, &Options::new(array.mesh().clone())).unwrap();
         let [first, second] = lowered.session_constants() else { panic!("expected two hidden inputs") };
-        assert_eq!(first.source_identity(), uncommitted.identity());
-        assert_eq!(second.source_identity(), committed.identity());
+        assert_eq!(first.source(), &SessionConstant::from(uncommitted.clone()));
+        assert_eq!(second.source(), &SessionConstant::from(committed.clone()));
         // Both inputs share the same committed placement, but their source identities have separate slots.
         assert_eq!(first.input(), second.input());
         let (_, captures) = CompilationDomain::compile(&session, &lowered).unwrap();

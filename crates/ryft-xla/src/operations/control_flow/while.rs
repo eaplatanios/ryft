@@ -477,10 +477,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, AddOperation, AssertOperation, BatchAxis, Compare, CompareOperation, Dimension, DimensionBounds,
-        DimensionSizeOperation, DimensionType, DimensionVariable, DynamicBroadcastOperation, Error as CoreError,
-        FlatProgram, MeshAxisType, NegOperation, OneLikeOperation, Placeholder, PrintOperation, ProgramBuilder, Shape,
-        Sharding, ShardingDimension, SubOperation, WhileOptions, batch, r#while,
+        Add, AddOperation, Array as CoreArray, ArrayOperation, AssertOperation, BatchAxis, Compare, CompareOperation,
+        ComparisonDirection, ConstantOperation, Context, Dimension, DimensionBounds, DimensionSizeOperation,
+        DimensionType, DimensionVariable, DynamicBroadcastOperation, Error as CoreError, FlatProgram, MeshAxisType,
+        NegOperation, OneLikeOperation, OneOperation, Placeholder, PrintOperation, ProgramBuilder, Shape, Sharding,
+        ShardingDimension, SubOperation, WhileOptions, batch, r#while,
     };
     use ryft_mlir::{Context as MlirContext, Location};
 
@@ -493,7 +494,7 @@ mod tests {
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
     use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
-    use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
+    use crate::sessions::tests::{domain_mesh, f32_scalar, program_array, read_first_shard, replicated_scalar_type};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
 
@@ -751,6 +752,47 @@ mod tests {
                 }
             "},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_while_operation_lower_execution() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // Loop `state = state + 1` while `state < 3`, starting from `0`.
+        let condition = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let state = builder.add_input(scalar_type.clone().into());
+            let literal = CoreArray::from_elements(scalar_type.clone(), &[3.0f32])?;
+            let limit = builder.add_instruction(ConstantOperation::new(literal), Vec::new(), vec![], None)?[0];
+            let predicate = builder.add_instruction(
+                Operation::Array(ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan))),
+                Vec::new(),
+                vec![state, limit],
+                None,
+            )?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![predicate],
+                vec![Placeholder; 1],
+                vec![Placeholder; 1],
+            )?
+        };
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let state = builder.add_input(scalar_type.clone().into());
+            let one = builder.add_instruction(OneOperation::new(scalar_type.clone()), Vec::new(), vec![], None)?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![state, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![next], vec![Placeholder; 1], vec![Placeholder; 1])?
+        };
+        let operation = Operation::While(WhileOperation::new());
+
+        let outputs =
+            session.bind(operation, vec![condition, body], &[Value::Array(f32_scalar(&session, &mesh, 0.0))])?;
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![3.0]);
         Ok(())
     }
 

@@ -34,7 +34,8 @@ use ryft_core::{
 };
 use ryft_macros::Parameter;
 
-use crate::{Array, RetainedArray, Session};
+use crate::arrays::retained::SessionConstant;
+use crate::{Array, HostConstant, RetainedArray, Session};
 
 /// Type of an XLA [`Value`], which is the [`ArrayIrType`] of `ryft-core` used as it is. XLA defines its own values,
 /// constants, and operations, but it adds no types of its own, so this alias only gives the type universe of
@@ -706,12 +707,21 @@ impl std::ops::BitXor for Value {
 }
 
 /// Constant payload stored in the atom table of a staged XLA [`CoreProgram`](ryft_core::Program). Staged XLA programs
-/// keep four kinds of constants apart, and this sum is the staged counterpart of the eager [`ArrayIrValue`] universe:
+/// keep five kinds of constants apart, and this sum is the staged counterpart of the eager [`ArrayIrValue`] universe.
+/// The first three kinds are arrays that an executable receives when it runs, so that their data stays out of the
+/// program, and the last two are immediate values that the program stores itself:
 ///
 ///   - **Captured Runtime Values:** Array buffers and external references stay in the surrounding compiled function's
 ///     capture table, while the program stores only a lifetime-free [`CaptureReference`] carrying its index and
 ///     structural [`Type`]. This keeps runtime storage out of literal IR payloads. A captured reference remains
 ///     metadata only and must be validated and discharged before ordinary XLA lowering.
+///   - **Session Arrays:** A [`RetainedArray`] is a handle to an array that is retained for a trace whose capture table
+///     cannot hold runtime arrays (e.g., the body of a rematerialized function or of a composite). Lowering turns it
+///     into a hidden executable input, as it does for a capture.
+///   - **Host Arrays:** A [`HostConstant`] is a host array that is uploaded where a program that reads it is compiled
+///     or applied, rather than when it is traced (e.g., a hidden input of an
+///     [`ExportedFunction`](crate::ExportedFunction) that a trace calls). Lowering turns it into a hidden executable
+///     input, exactly like a session array, so its data never becomes a literal of the module of the program.
 ///   - **Immediate First-Class Dimensions:** A [`DimensionValue`] is a checked host integer, so embedding it costs
 ///     nothing and it lowers to a scalar `stablehlo.constant`. Unlike a capture reference, it also stays usable inside
 ///     a nested region, most importantly a `shard_map` manual computation, which owns no capture table of its own. That
@@ -721,12 +731,11 @@ impl std::ops::BitXor for Value {
 ///     of comparing two first-class dimensions with known extents) is stored in the program itself, so that it stays
 ///     concrete through array projection, logical composition, and assertion folding without requiring a captured
 ///     device buffer. Like an immediate dimension, it also stays usable inside nested regions, which own no capture
-///     table. Booleans are the only array elements with an immediate form because predicates are the only array values
-///     that host-side reasoning produces. Nothing in tracing computes, for example, a known `F32` scalar on the host,
-///     so every other array constant is a capture or a session array.
-///   - **Session Arrays:** A [`RetainedArray`] is a handle to an array that is retained for a trace whose capture table
-///     cannot hold runtime arrays (e.g., the body of a rematerialized function or of a composite). Lowering turns it
-///     into a hidden executable input, as it does for a capture.
+///     table. A host array does not serve here, because tracing never reads its value and lowering passes it as a
+///     hidden input rather than as a literal that the compiler can fold. Booleans are the only array elements with an
+///     immediate form because predicates are the only array values that host-side reasoning produces. Nothing in
+///     tracing computes, for example, a known `F32` scalar on the host, so every other array constant is a capture,
+///     a session array, or a host array.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
 pub enum Constant {
     /// Reference to a value held in the surrounding compiled function's capture table.
@@ -735,11 +744,28 @@ pub enum Constant {
     /// Handle that retains an array.
     Session(RetainedArray),
 
+    /// Host array that is uploaded where a program that reads it is compiled or applied.
+    Host(HostConstant),
+
     /// Immediate checked host-side first-class dimension extent.
     Dimension(DimensionValue),
 
     /// Immediate scalar Boolean predicate.
     Boolean(bool),
+}
+
+impl Constant {
+    /// Returns this constant as a [`SessionConstant`] when lowering passes it to executables as a hidden input (i.e.,
+    /// when it is a [`Constant::Session`] or a [`Constant::Host`]).
+    #[inline]
+    pub(crate) fn session_constant(&self) -> Option<SessionConstant> {
+        match self {
+            Self::Captured(_) => None,
+            Self::Session(value) => Some(SessionConstant::Retained(value.clone())),
+            Self::Host(value) => Some(SessionConstant::Host(value.clone())),
+            Self::Dimension(_) | Self::Boolean(_) => None,
+        }
+    }
 }
 
 impl Display for Constant {
@@ -748,6 +774,7 @@ impl Display for Constant {
         match self {
             Self::Captured(value) => Display::fmt(value, formatter),
             Self::Session(value) => Display::fmt(value, formatter),
+            Self::Host(value) => Display::fmt(value, formatter),
             Self::Dimension(value) => Display::fmt(value, formatter),
             Self::Boolean(value) => Display::fmt(value, formatter),
         }
@@ -762,6 +789,7 @@ impl Typed for Constant {
         match self {
             Self::Captured(value) => value.r#type(),
             Self::Session(value) => Cow::Owned(Type::Array(value.r#type().into_owned())),
+            Self::Host(value) => Cow::Owned(Type::Array(value.r#type().into_owned())),
             Self::Dimension(value) => Cow::Owned(Type::Dimension(value.r#type().into_owned())),
             Self::Boolean(_) => Cow::Owned(ArrayType::scalar(DataType::Boolean).into()),
         }
@@ -785,6 +813,7 @@ impl CoreValue for Constant {
         match self {
             Self::Captured(value) => Ok(Self::Captured(value.rename_type_identities(renaming)?)),
             Self::Session(value) => Ok(Self::Session(value.rename_type_identities(renaming)?)),
+            Self::Host(value) => Ok(Self::Host(value.clone())),
             Self::Dimension(value) => Ok(Self::Dimension(value.rename_type_identities(renaming)?)),
             Self::Boolean(value) => Ok(Self::Boolean(*value)),
         }
@@ -794,7 +823,7 @@ impl CoreValue for Constant {
     fn capture_index(&self) -> Option<usize> {
         match self {
             Self::Captured(value) => Some(value.index()),
-            Self::Session(_) | Self::Dimension(_) | Self::Boolean(_) => None,
+            Self::Session(_) | Self::Host(_) | Self::Dimension(_) | Self::Boolean(_) => None,
         }
     }
 }
@@ -820,6 +849,7 @@ impl CaptureConstant for Constant {
         match self {
             Self::Captured(value) => Self::Captured(value.map_capture_index(map)),
             Self::Session(value) => Self::Session(value.clone()),
+            Self::Host(value) => Self::Host(value.clone()),
             Self::Dimension(value) => Self::Dimension(value.clone()),
             Self::Boolean(value) => Self::Boolean(*value),
         }
@@ -847,7 +877,7 @@ impl AssertionValue for Constant {
             Self::Captured(_) => Err(ProgramError::Concretization {
                 message: "cannot read an assertion observation from a captured constant reference".to_owned(),
             }),
-            Self::Session(_) => Err(ProgramError::Concretization {
+            Self::Session(_) | Self::Host(_) => Err(ProgramError::Concretization {
                 message: "cannot read an assertion observation from a session constant handle".to_owned(),
             }),
         }
@@ -861,7 +891,7 @@ impl AssertionValue for Constant {
             Self::Captured(_) => Err(ProgramError::Concretization {
                 message: "cannot read an assertion array from a captured constant reference".to_owned(),
             }),
-            Self::Session(_) => Err(ProgramError::Concretization {
+            Self::Session(_) | Self::Host(_) => Err(ProgramError::Concretization {
                 message: "cannot read an assertion array from a session constant handle".to_owned(),
             }),
         }
@@ -877,6 +907,7 @@ impl ValueProjection<ArrayType> for Constant {
         match value {
             ArrayConstant::Captured(value) => Self::Captured(ValueProjection::<ArrayType>::from_projected(value)),
             ArrayConstant::Session(value) => Self::Session(value),
+            ArrayConstant::Host(value) => Self::Host(value),
             ArrayConstant::Boolean(value) => Self::Boolean(value),
         }
     }
@@ -894,6 +925,7 @@ impl ValueProjection<ArrayType> for Constant {
         match self {
             Self::Captured(value) => value.into_projected().map(ArrayConstant::Captured),
             Self::Session(value) => Ok(ArrayConstant::Session(value)),
+            Self::Host(value) => Ok(ArrayConstant::Host(value)),
             Self::Boolean(value) => Ok(ArrayConstant::Boolean(value)),
             Self::Dimension(_) => Err(TypeError::invalid("expected array type but got dimension type")),
         }
@@ -917,6 +949,7 @@ impl ValueProjection<DimensionType> for Constant {
         match self {
             Self::Captured(_) => Err(TypeError::invalid("expected an immediate dimension but got a captured value")),
             Self::Session(_) => Err(TypeError::invalid("expected an immediate dimension but got a session array")),
+            Self::Host(_) => Err(TypeError::invalid("expected an immediate dimension but got a host array")),
             Self::Boolean(_) => Err(TypeError::invalid("expected a dimension but got a Boolean array")),
             Self::Dimension(value) => Ok(value),
         }
@@ -927,6 +960,7 @@ impl ValueProjection<DimensionType> for Constant {
         match self {
             Self::Captured(_) => Err(TypeError::invalid("expected an immediate dimension but got a captured value")),
             Self::Session(_) => Err(TypeError::invalid("expected an immediate dimension but got a session array")),
+            Self::Host(_) => Err(TypeError::invalid("expected an immediate dimension but got a host array")),
             Self::Boolean(_) => Err(TypeError::invalid("expected a dimension but got a Boolean array")),
             Self::Dimension(value) => Ok(value),
         }
@@ -955,9 +989,9 @@ impl From<bool> for Constant {
 }
 
 /// Array constants retained by staged XLA programs. Captures refer to the enclosing capture table, session constants
-/// refer to arrays that their handles retain, and Boolean literals preserve dimension comparison proofs without
-/// allocating device storage or introducing a capture. Projection onto [`ArrayType`] is the identity and preserves
-/// every representation unchanged.
+/// refer to arrays that their handles retain, host constants hold host arrays that are uploaded where they are used,
+/// and Boolean literals preserve dimension comparison proofs without allocating device storage or introducing a
+/// capture. Projection onto [`ArrayType`] is the identity and preserves every representation unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
 pub enum ArrayConstant {
     /// A reference to array data in the enclosing capture table.
@@ -965,6 +999,10 @@ pub enum ArrayConstant {
 
     /// A handle that retains array data, which [`RetainedArray`] describes.
     Session(RetainedArray),
+
+    /// A host array that is uploaded where a program that reads it is compiled or applied, which [`HostConstant`]
+    /// describes.
+    Host(HostConstant),
 
     /// An immediate scalar Boolean predicate.
     Boolean(bool),
@@ -976,6 +1014,7 @@ impl Display for ArrayConstant {
         match self {
             Self::Captured(value) => Display::fmt(value, formatter),
             Self::Session(value) => Display::fmt(value, formatter),
+            Self::Host(value) => Display::fmt(value, formatter),
             Self::Boolean(value) => Display::fmt(value, formatter),
         }
     }
@@ -989,6 +1028,7 @@ impl Typed for ArrayConstant {
         match self {
             Self::Captured(value) => value.r#type(),
             Self::Session(value) => value.r#type(),
+            Self::Host(value) => value.r#type(),
             Self::Boolean(_) => Cow::Owned(ArrayType::scalar(DataType::Boolean)),
         }
     }
@@ -1011,6 +1051,7 @@ impl CoreValue for ArrayConstant {
         match self {
             Self::Captured(value) => Ok(Self::Captured(value.rename_type_identities(renaming)?)),
             Self::Session(value) => Ok(Self::Session(value.rename_type_identities(renaming)?)),
+            Self::Host(value) => Ok(Self::Host(value.clone())),
             Self::Boolean(value) => Ok(Self::Boolean(*value)),
         }
     }
@@ -1019,7 +1060,7 @@ impl CoreValue for ArrayConstant {
     fn capture_index(&self) -> Option<usize> {
         match self {
             Self::Captured(value) => Some(value.index()),
-            Self::Session(_) | Self::Boolean(_) => None,
+            Self::Session(_) | Self::Host(_) | Self::Boolean(_) => None,
         }
     }
 }
@@ -1030,6 +1071,7 @@ impl CaptureConstant for ArrayConstant {
         match self {
             Self::Captured(value) => Self::Captured(value.map_capture_index(map)),
             Self::Session(value) => Self::Session(value.clone()),
+            Self::Host(value) => Self::Host(value.clone()),
             Self::Boolean(value) => Self::Boolean(*value),
         }
     }
@@ -1040,7 +1082,7 @@ impl Concretizable<bool> for ArrayConstant {
     fn concretize(&self) -> Result<bool, ProgramError> {
         match self {
             Self::Captured(value) => value.concretize(),
-            Self::Session(_) => Err(ProgramError::Concretization {
+            Self::Session(_) | Self::Host(_) => Err(ProgramError::Concretization {
                 message: "cannot extract a concrete boolean from a session constant handle".to_string(),
             }),
             Self::Boolean(value) => Ok(*value),
@@ -1053,7 +1095,7 @@ impl AssertionValue for ArrayConstant {
     fn assertion_observation(&self) -> Result<String, ProgramError> {
         match self {
             Self::Captured(value) => value.assertion_observation(),
-            Self::Session(_) => Err(ProgramError::Concretization {
+            Self::Session(_) | Self::Host(_) => Err(ProgramError::Concretization {
                 message: "cannot inspect a session constant assertion observation before execution".to_owned(),
             }),
             Self::Boolean(value) => Ok(value.to_string()),
@@ -1064,7 +1106,7 @@ impl AssertionValue for ArrayConstant {
     fn assertion_array(&self) -> Result<Option<CoreArray>, ProgramError> {
         match self {
             Self::Captured(value) => value.assertion_array(),
-            Self::Session(_) => Err(ProgramError::Concretization {
+            Self::Session(_) | Self::Host(_) => Err(ProgramError::Concretization {
                 message: "cannot inspect a session constant assertion array before execution".to_owned(),
             }),
             Self::Boolean(value) => Ok(Some(CoreArray::scalar(*value)?)),

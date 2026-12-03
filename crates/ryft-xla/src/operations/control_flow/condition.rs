@@ -149,12 +149,12 @@ mod tests {
 
     use ryft_core::{
         Add, AddOperation, ArrayOperation, AssertOperation, BatchAxis, BatchedProgram, CompareOperation,
-        ComparisonDirection, CompositeTransposeOperation, Condition, DataType, Dimension, DimensionBounds,
-        DimensionSizeOperation, DimensionType, DimensionVariable, DynamicBroadcastOperation, Error as CoreError,
-        GuardOperation, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, OneOperation, Placeholder,
-        PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, ReduceOperation, ReductionKind, ScanOperation,
-        Shape, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, SubOperation,
-        TransposedProgramCotangent, WhileOperation, ZeroOperation, batch,
+        ComparisonDirection, CompositeTransposeOperation, Condition, Context, DataType, Dimension, DimensionBounds,
+        DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, DynamicBroadcastOperation,
+        Error as CoreError, GuardOperation, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation,
+        OneOperation, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, ReduceOperation,
+        ReductionKind, ScanOperation, Shape, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension,
+        StaticShape, SubOperation, TransposedProgramCotangent, Typed, WhileOperation, ZeroOperation, batch,
     };
     use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
@@ -169,7 +169,10 @@ mod tests {
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
     use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
-    use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
+    use crate::sessions::tests::{
+        boolean_scalar, domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, replicated_scalar_type,
+        replicated_vector_type,
+    };
     use crate::tests::{
         PrintCaptureExecution, execution_client, replicated_array, test_compilation_options, values_to_bytes,
     };
@@ -637,6 +640,61 @@ mod tests {
     }
 
     #[test]
+    fn test_condition_operation_lower_execution_forwards_dimension_inputs() -> Result<(), Error> {
+        // Both branches broadcast a scalar to the extent of a first-class dimension input, and both predicate values
+        // share one compiled program.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let extent = DimensionValue::constant(3)?;
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        let branch = |negate: bool| {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let extent = builder.add_input(extent.r#type().into_owned().into());
+            let scalar = builder.add_input(scalar_type.clone().into());
+            let scalar = if negate {
+                builder.add_instruction(NegOperation::new(), Vec::new(), vec![scalar], None).unwrap()[0]
+            } else {
+                scalar
+            };
+            let output = builder
+                .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![scalar, extent], None)
+                .unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+        let operation = Operation::Condition(ConditionOperation::new());
+        let scalar = f32_scalar(&session, &mesh, 2.0);
+
+        let true_outputs = session.bind(
+            operation.clone(),
+            [branch(false), branch(true)],
+            &[
+                Value::Array(boolean_scalar(&session, &mesh, true)),
+                Value::Dimension(crate::Dimension::new(extent.clone(), session.clone())),
+                Value::Array(scalar.clone()),
+            ],
+        )?;
+        assert_eq!(program_array(&true_outputs[0]).shape(), StaticShape::new(vec![3]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&true_outputs[0])), vec![2.0; 3]);
+
+        let false_outputs = session.bind(
+            operation,
+            [branch(false), branch(true)],
+            &[
+                Value::Array(boolean_scalar(&session, &mesh, false)),
+                Value::Dimension(crate::Dimension::new(extent, session.clone())),
+                Value::Array(scalar),
+            ],
+        )?;
+        assert_eq!(read_first_shard::<f32>(client, program_array(&false_outputs[0])), vec![-2.0; 3]);
+        assert_eq!(session.cached_program_count(), 1, "both branch selections must share one compiled executable");
+        Ok(())
+    }
+
+    #[test]
     fn test_condition_operation_lower_returns_branch_effect_tokens() -> Result<(), Error> {
         // A print inside one condition branch makes the lowered `stablehlo.if` return the branch's final effect
         // token as one extra trailing result. Both branches capture the entry token implicitly, the effectful branch
@@ -763,6 +821,45 @@ mod tests {
                 }
             "#},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_execution() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let vector_type = replicated_vector_type(&mesh, 4);
+
+        let doubled = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 1], vec![Placeholder; 1])?
+        };
+        let squared = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone().into());
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 1], vec![Placeholder; 1])?
+        };
+        let operation = Operation::Condition(ConditionOperation::new());
+
+        let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        let true_outputs = session.bind(
+            operation.clone(),
+            [doubled.clone(), squared.clone()],
+            &[Value::Array(boolean_scalar(&session, &mesh, true)), Value::Array(input.clone())],
+        )?;
+        assert_eq!(read_first_shard::<f32>(client, program_array(&true_outputs[0])), vec![2.0, 4.0, 6.0, 8.0]);
+
+        let false_outputs = session.bind(
+            operation,
+            [doubled, squared],
+            &[Value::Array(boolean_scalar(&session, &mesh, false)), Value::Array(input)],
+        )?;
+        assert_eq!(read_first_shard::<f32>(client, program_array(&false_outputs[0])), vec![1.0, 4.0, 9.0, 16.0]);
+        assert_eq!(session.cached_program_count(), 1, "both predicate values must share one compiled executable");
         Ok(())
     }
 
@@ -968,6 +1065,43 @@ mod tests {
             )?,
             vec![MixedValue::Array(vec![11.0, 22.0, 33.0], vec![3])],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_condition_operation_lower_execution_eagerly_converts_refined_static_branch_inputs() -> Result<(), Error> {
+        // Eager compilation attaches the branches as provided. Their bounded `f32[rows]` input type is refined by the
+        // static `f32[4]` input, so the eagerly executed output takes the refined static type rather than the bounded
+        // branch output type.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8))?);
+        let branch_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
+        let branch = |squares: bool| {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(branch_type.clone().into());
+            let output = if squares {
+                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0]
+            } else {
+                builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0]
+            };
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 1], vec![Placeholder; 1])
+                .unwrap()
+        };
+
+        let outputs = session.bind(
+            Operation::Condition(ConditionOperation::new()),
+            [branch(false), branch(true)],
+            &[
+                Value::Array(boolean_scalar(&session, &mesh, false)),
+                Value::Array(f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])),
+            ],
+        )?;
+        assert_eq!(program_array(&outputs[0]).shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![1.0, 4.0, 9.0, 16.0]);
         Ok(())
     }
 

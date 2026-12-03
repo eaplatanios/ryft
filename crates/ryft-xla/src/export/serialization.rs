@@ -15,7 +15,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, Sharding};
+use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, Sharding, Type as CoreType};
 use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_minimum_version};
 
 use crate::compilation::persistence::{
@@ -25,8 +25,8 @@ use crate::compilation::persistence::{
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::{
-    ArrayTypeExtension, Error, MlirProgramBoundaryMapping, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement,
-    normalize_runtime_requirements,
+    ArrayTypeExtension, Error, HostConstant, MlirProgramBoundaryMapping, ORDERED_IO_RUNTIME_IDENTIFIER,
+    RuntimeRequirement, normalize_runtime_requirements,
 };
 
 use super::ExportError;
@@ -60,7 +60,7 @@ impl ExportedFunction {
         })?;
         let mut payload = self.module().to_vec();
         for input in self.hidden_inputs() {
-            payload.extend_from_slice(input.storage_bytes());
+            payload.extend_from_slice(input.array().storage_bytes());
         }
         payload.extend_from_slice(vjp.as_deref().unwrap_or_default());
         Ok(PersistentEnvelope::write(EXPORT_MAGIC, record.as_slice(), payload.as_slice()))
@@ -276,16 +276,15 @@ impl ExportedFunctionRecord {
         let hidden_inputs = function
             .hidden_inputs()
             .iter()
-            .zip(function.hidden_input_shardings())
-            .map(|(input, sharding)| {
-                let bytes = input.storage_bytes();
+            .map(|input| {
+                let size = input.array().storage_bytes().len() as u64;
                 let hidden_input = PersistentHiddenInput {
-                    sharding: PersistentSharding::from(sharding),
+                    sharding: PersistentSharding::from(input.sharding()),
                     offset,
-                    size: bytes.len() as u64,
-                    digest: hex::encode(Sha256::digest(bytes)),
+                    size,
+                    digest: hex::encode(input.digest()),
                 };
-                offset += bytes.len() as u64;
+                offset += size;
                 hidden_input
             })
             .collect();
@@ -382,10 +381,11 @@ impl ExportedFunctionRecord {
                 .into());
             }
             let bytes = &payload[offset..end];
-            if hex::encode(Sha256::digest(bytes)) != hidden_input.digest {
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            if hex::encode(digest) != hidden_input.digest {
                 return Err(malformed(format!("hidden input {index} does not have the recorded digest")));
             }
-            hidden_bytes.push(bytes);
+            hidden_bytes.push((bytes, digest));
         }
         let vjp = match &self.vjp {
             Some(section) => {
@@ -570,7 +570,7 @@ impl ExportedFunctionRecord {
         // Each hidden input has a static type whose dense size is the size of its bytes, which encode valid elements
         // of its data type, and the type records the placement of its sharding without its auto mesh axes.
         let mut hidden_inputs = Vec::with_capacity(hidden_input_count);
-        for (index, (bytes, sharding)) in hidden_bytes.into_iter().zip(&hidden_input_shardings).enumerate() {
+        for (index, ((bytes, digest), sharding)) in hidden_bytes.into_iter().zip(hidden_input_shardings).enumerate() {
             let r#type = &input_types[index];
             if r#type.static_shape().is_none() {
                 return Err(malformed(format!("hidden input {index} has the type `{type}`, which is not static")));
@@ -586,9 +586,9 @@ impl ExportedFunctionRecord {
                 return Err(malformed(format!("the sharding of hidden input {index} does not match its type")));
             }
             let value_type = ArrayType::new(r#type.data_type(), r#type.shape().clone());
-            hidden_inputs.push(CoreArray::new(value_type, bytes.to_vec()).map_err(|error| {
-                malformed(format!("hidden input {index} is not a value of type `{type}`: {error}"))
-            })?);
+            let value = CoreArray::new(value_type, bytes.to_vec())
+                .map_err(|error| malformed(format!("hidden input {index} is not a value of type `{type}`: {error}")))?;
+            hidden_inputs.push(HostConstant::new(value, r#type.clone(), sharding, digest));
         }
 
         // Flags have one entry per output or public input, so hidden inputs are never donated.
@@ -602,7 +602,10 @@ impl ExportedFunctionRecord {
         }
 
         // The VJP runs where the function runs, takes the public inputs followed by the output cotangents, and returns
-        // the input cotangents, with the static shapes and the data types of those values.
+        // the input cotangents, with the shapes and the data types of those values. The VJP is deserialized on its own,
+        // so its bounded dynamic dimensions have identities of their own, and its shapes are compared with those of
+        // the function up to a renaming of these identities. Each signature must instantiate the other as a whole, so
+        // that the two have the same bounds and share their dimensions among the same values.
         if let Some(vjp) = &vjp {
             let tangent_types = |types: &[ArrayType]| {
                 types
@@ -614,16 +617,28 @@ impl ExportedFunctionRecord {
             let expected_input_types =
                 public_input_types.iter().cloned().chain(tangent_types(&output_types)?).collect::<Vec<_>>();
             let expected_output_types = tangent_types(public_input_types)?;
-            let same_values = |actual: &[ArrayType], expected: &[ArrayType]| {
-                actual.len() == expected.len()
-                    && actual.iter().zip(expected).all(|(actual, expected)| {
-                        actual.data_type() == expected.data_type() && actual.shape() == expected.shape()
-                    })
+            let values = |input_types: &[ArrayType], output_types: &[ArrayType]| {
+                input_types
+                    .iter()
+                    .chain(output_types)
+                    .map(|r#type| ArrayType::new(r#type.data_type(), r#type.shape().clone()))
+                    .collect::<Vec<_>>()
             };
+            let instantiates = |declared: &[ArrayType], actual: &[ArrayType]| {
+                ArrayType::derive_identity_renaming(declared, actual)
+                    .and_then(|renaming| {
+                        declared.iter().map(|r#type| r#type.rename_identities(&renaming)).collect::<Result<Vec<_>, _>>()
+                    })
+                    .is_ok_and(|renamed| renamed == actual)
+            };
+            let actual_values = values(vjp.input_types(), vjp.output_types());
+            let expected_values = values(&expected_input_types, &expected_output_types);
             if vjp.platforms() != self.platforms.as_slice()
                 || vjp.mesh() != &mesh
-                || !same_values(vjp.input_types(), &expected_input_types)
-                || !same_values(vjp.output_types(), &expected_output_types)
+                || vjp.input_types().len() != expected_input_types.len()
+                || vjp.output_types().len() != expected_output_types.len()
+                || !instantiates(&actual_values, &expected_values)
+                || !instantiates(&expected_values, &actual_values)
             {
                 return Err(malformed("the VJP does not match the function".to_string()));
             }
@@ -635,7 +650,6 @@ impl ExportedFunctionRecord {
             self.input_structure,
             self.output_structure,
             hidden_inputs,
-            hidden_input_shardings,
             boundary_mapping,
             runtime_requirements,
             self.platforms,
@@ -691,7 +705,10 @@ struct PersistentHiddenInput {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use ryft_core::{DataType, Dimension, Placeholder, Reduce, ReductionKind, Shape, ShardingDimension, Sin};
+    use ryft_core::{
+        DataType, Dimension, DimensionBounds, DimensionVariable, Placeholder, Reduce, ReductionKind, Shape,
+        ShardingDimension, Sin,
+    };
     use serde_json::Value as JsonValue;
 
     use crate::export::tests::{add_capture_function, sine_function};
@@ -718,6 +735,20 @@ mod tests {
         });
         let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
         PersistentEnvelope::write(EXPORT_MAGIC, envelope.record(), module)
+    }
+
+    /// Returns `bytes`, an envelope of an exported function with a VJP, with `vjp` in place of its serialized VJP and
+    /// with the VJP size and digest of its record updated.
+    fn with_vjp(bytes: &[u8], vjp: &[u8]) -> Vec<u8> {
+        let bytes = with_record(bytes, |record| {
+            record["vjp"]["size"] = JsonValue::from(vjp.len());
+            record["vjp"]["digest"] = JsonValue::from(hex::encode(Sha256::digest(vjp)));
+        });
+        let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
+        let record = serde_json::from_slice::<JsonValue>(envelope.record()).unwrap();
+        let offset = record["vjp"]["offset"].as_u64().unwrap() as usize;
+        let payload = [&envelope.payload()[..offset], vjp].concat();
+        PersistentEnvelope::write(EXPORT_MAGIC, envelope.record(), &payload)
     }
 
     /// Returns the module of `bytes`, an envelope of an exported function without hidden inputs.
@@ -970,7 +1001,7 @@ mod tests {
         assert_eq!(record["hidden_inputs"][0]["offset"], JsonValue::from(module_size));
         assert_eq!(record["hidden_inputs"][0]["size"], JsonValue::from(16));
         assert_eq!(payload_size, module_size + 16);
-        assert_eq!(envelope.payload()[module_size..], exported.hidden_inputs()[0].storage_bytes()[..]);
+        assert_eq!(envelope.payload()[module_size..], exported.hidden_inputs()[0].array().storage_bytes()[..]);
 
         // Hidden inputs that end early are truncated, and bytes after them, other contents, another location, or a
         // size other than that of the type are malformed.
@@ -1062,18 +1093,40 @@ mod tests {
         .unwrap();
         let sum = session.export_staged_function(&sum, &ExportOptions::new().with_vjp_order(1)).unwrap();
         let other_vjp = sum.vjp().unwrap().serialize().unwrap();
-        let mut payload = envelope.payload()[..module_size].to_vec();
-        payload.extend_from_slice(&other_vjp);
-        let other = with_record(&bytes, |record| {
-            record["vjp"]["size"] = JsonValue::from(other_vjp.len());
-            record["vjp"]["digest"] = JsonValue::from(hex::encode(Sha256::digest(&other_vjp)));
-        });
-        let other = PersistentEnvelope::write(
-            EXPORT_MAGIC,
-            PersistentEnvelope::read(EXPORT_MAGIC, &other).unwrap().unwrap().record(),
-            &payload,
+        assert_eq!(malformed(&with_vjp(&bytes, &other_vjp)), "the VJP does not match the function");
+    }
+
+    #[test]
+    fn test_exported_function_deserialize_with_bounded_dynamic_vjps() {
+        // The function and its VJP are deserialized with separate dimension identities, and the VJP matches the
+        // function when its dimensions are those of the function up to these identities.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let export = |upper_bound: usize| {
+            let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(upper_bound)).unwrap());
+            let staged = stage::<_, ArrayType, ArrayType>(
+                |input| input.clone() + input,
+                ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)])),
+                Options::new(mesh.clone()),
+            )
+            .unwrap();
+            session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap()
+        };
+        let bytes = export(8).serialize().unwrap();
+        let restored = ExportedFunction::deserialize(&bytes).unwrap();
+        let vjp = restored.vjp().unwrap();
+        assert_eq!(vjp.input_types().len(), 2);
+        assert_eq!(vjp.output_types().len(), 1);
+
+        // The VJP of a function whose dimension has other bounds does not match.
+        let other_vjp = export(16).vjp().unwrap().serialize().unwrap();
+        assert_eq!(
+            ExportedFunction::deserialize(&with_vjp(&bytes, &other_vjp)).map(|_| ()),
+            Err(Error::Export(ExportError::MalformedArtifact {
+                reason: "the VJP does not match the function".to_string(),
+            })),
         );
-        assert_eq!(malformed(&other), "the VJP does not match the function");
     }
 
     #[test]

@@ -6,7 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use ryft_core::{
-    ArrayType, Device, DeviceMesh, Parameter, ProgramError, Sharding, Type, TypeError, TypeIdentityRenaming, Typed,
+    Array as CoreArray, ArrayType, Device, DeviceMesh, Parameter, ProgramError, Sharding, Type, TypeError,
+    TypeIdentityRenaming, Typed,
 };
 use ryft_macros::Parameter;
 use ryft_pjrt::{Client, ExecutionFence};
@@ -16,6 +17,7 @@ use crate::arrays::metadata::ArrayMetadata;
 use crate::arrays::shards::{ArrayShard, ShardContribution};
 use crate::arrays::transfers::PlacementPlanningView;
 use crate::arrays::{Array, ArrayError, ArrayParts};
+use crate::compilation::placements::placed_constant;
 use crate::{Error, Session};
 
 /// Storage of an [`Array`] that is kept alive without the [`Session`] of that array, so that staged
@@ -594,6 +596,284 @@ impl Hash for RetainedArrayIdentity {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.components().hash(state);
+    }
+}
+
+/// Host array that staged programs hold as a constant (i.e., a [`Constant::Host`](crate::Constant::Host)), which is
+/// uploaded where a program that reads it is compiled or applied rather than when it is traced. The hidden inputs of an
+/// [`ExportedFunction`](crate::ExportedFunction) take this form, because a call of that function inside a trace has no
+/// [`Session`] to upload them with, and yet it must pass them to the function as arrays rather than embed their data in
+/// the module of the caller as literals. Like the array of a [`RetainedArray`], lowering turns every distinct host
+/// constant of a program into a hidden input of its executable, so that compiled executables depend only on the
+/// type of the constant and never on its data.
+///
+/// # Logical Identity
+///
+/// Two host constants are equal when their values have the same SHA-256 digest and they have the same declared type and
+/// the same recorded sharding. None of these depends on the devices or the buffers of a process, so every process of a
+/// distributed program decides alike whether two host constants are equal, as the identity of a program and its cache
+/// keys require. The same data that two exported functions hold (e.g., the weights that a function and its exported
+/// Vector-Jacobian Program, or VJP, both capture) is therefore one constant, and one hidden input, of a program that
+/// calls both. The declared type is static, so renaming the identities of types leaves a host constant unchanged.
+///
+/// # Uploads
+///
+/// A host constant owns a cache of its uploads, which its clones share and which lives as long as any of them. An
+/// upload is keyed by the PJRT client, the device mesh, and the sharding that it is made for, and it is kept as an
+/// uncommitted [`RetainedArray`], which refers to no [`Session`], so that the cache never keeps a session alive and
+/// creates no cycle with the caches of a session. The compilation of a program that reads a host constant uploads it
+/// onto the mesh of the program, with its recorded sharding re-expressed over that mesh, so every program on one mesh
+/// shares one upload, and lifting it in a [`Session`] uploads it in the same way. The lock of the cache is held while
+/// an upload runs, so that requests of one upload from several threads upload the data once, and an upload never takes
+/// that lock itself. A failed upload is not cached.
+#[derive(Clone, Parameter)]
+pub struct HostConstant {
+    /// Value, identity, and uploads of this host constant, which its clones share.
+    payload: Arc<HostConstantPayload>,
+}
+
+impl HostConstant {
+    /// Creates a host constant that holds `array`, whose type records only its data type and shape, as a value of the
+    /// static `declared_type`, recorded with `sharding`. `digest` must be the SHA-256 digest of the storage bytes of
+    /// `array` (i.e., the digest that the serialization of an exported function records), which the caller has already
+    /// computed (e.g., to validate the bytes), so that the data is hashed once.
+    #[inline]
+    pub(crate) fn new(array: CoreArray, declared_type: ArrayType, sharding: Sharding, digest: [u8; 32]) -> Self {
+        Self {
+            payload: Arc::new(HostConstantPayload {
+                array: Some(array),
+                declared_type,
+                sharding,
+                digest,
+                uploads: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Returns a handle of this constant that is equal to it but keeps neither its value nor its uploads alive,
+    /// for keys of caches that must not keep host data alive after the programs that hold the constant are released.
+    /// It cannot be uploaded.
+    #[inline]
+    pub(crate) fn without_storage(&self) -> Self {
+        Self {
+            payload: Arc::new(HostConstantPayload {
+                array: None,
+                declared_type: self.payload.declared_type.clone(),
+                sharding: self.payload.sharding.clone(),
+                digest: self.payload.digest,
+                uploads: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Returns the dense row-major host value of this constant, whose type records only its data type and shape.
+    #[inline]
+    pub fn array(&self) -> &CoreArray {
+        // Only the handles that `Self::without_storage` returns lack a value, and those never leave the cache keys
+        // of this crate.
+        self.payload.array.as_ref().unwrap()
+    }
+
+    /// Returns the recorded [`Sharding`] of this constant, over the logical mesh of the function that recorded it.
+    #[inline]
+    pub fn sharding(&self) -> &Sharding {
+        &self.payload.sharding
+    }
+
+    /// Returns the SHA-256 digest of the storage bytes of the value of this constant.
+    #[inline]
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.payload.digest
+    }
+
+    /// Returns this constant uploaded onto `mesh` by `session`, with its recorded sharding re-expressed over the
+    /// logical mesh of `mesh`, as an uncommitted [`RetainedArray`]. The upload is made once for each client, mesh,
+    /// and sharding, and every clone of this constant shares it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ShardingError`](ryft_core::ShardingError) when `mesh` does not have the topology of the mesh of the
+    /// recorded sharding, and the errors of [`Array::from_host_buffer`].
+    pub(crate) fn uploaded(&self, session: &Session, mesh: &DeviceMesh) -> Result<RetainedArray, Error> {
+        let HostConstantPayload { array, declared_type, sharding, uploads, .. } = self.payload.as_ref();
+        let sharding = sharding.with_mesh(mesh.logical_mesh().clone())?;
+        let key = (std::ptr::from_ref(session.client()).addr(), mesh.clone(), sharding.clone());
+        let mut uploads = uploads.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(uploaded) = uploads.get(&key) {
+            return Ok(uploaded.clone());
+        }
+
+        // The declared type records the placement of the recorded sharding without its auto mesh axes, if any,
+        // which is re-expressed over the same mesh as the sharding.
+        let r#type = match declared_type.sharding() {
+            Some(type_sharding) => {
+                declared_type.clone().with_sharding(type_sharding.with_mesh(mesh.logical_mesh().clone())?)?
+            }
+            None => declared_type.clone(),
+        };
+
+        let bytes = array.as_ref().unwrap().storage_bytes();
+        let uploaded = Array::from_host_buffer(session, r#type, mesh.clone(), Some(sharding), bytes)?;
+        let uploaded = RetainedArray::new(&uploaded.with_committed(false));
+        uploads.insert(key, uploaded.clone());
+
+        Ok(uploaded)
+    }
+}
+
+impl Debug for HostConstant {
+    #[inline]
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Show the fields that identify host constants. The value itself can be arbitrarily large.
+        formatter
+            .debug_struct("HostConstant")
+            .field("type", &self.payload.declared_type)
+            .field("sharding", &self.payload.sharding)
+            .field("digest", &hex::encode(self.payload.digest))
+            .finish()
+    }
+}
+
+impl Display for HostConstant {
+    #[inline]
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "host:{}", self.payload.declared_type)
+    }
+}
+
+impl PartialEq for HostConstant {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let (left, right) = (self.payload.as_ref(), other.payload.as_ref());
+        left.digest == right.digest && left.declared_type == right.declared_type && left.sharding == right.sharding
+    }
+}
+
+impl Eq for HostConstant {}
+
+impl Hash for HostConstant {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.payload.digest.hash(state);
+        self.payload.declared_type.hash(state);
+        self.payload.sharding.hash(state);
+    }
+}
+
+impl Typed for HostConstant {
+    type Type = ArrayType;
+
+    #[inline]
+    fn r#type(&self) -> Cow<'_, ArrayType> {
+        Cow::Borrowed(&self.payload.declared_type)
+    }
+}
+
+/// Shared value, identity, and uploads of a [`HostConstant`].
+struct HostConstantPayload {
+    /// Dense row-major host value, whose type records only its data type and shape, or [`None`] for a handle that
+    /// [`HostConstant::without_storage`] returned.
+    array: Option<CoreArray>,
+
+    /// Static logical type of the constant, including its memory.
+    declared_type: ArrayType,
+
+    /// Sharding with which the constant was recorded, over the logical mesh of the function that recorded it.
+    sharding: Sharding,
+
+    /// SHA-256 digest of the storage bytes of [`Self::array`].
+    digest: [u8; 32],
+
+    /// Uploads of the constant, keyed by the address of their PJRT client, their device mesh, and their sharding.
+    /// Refer to [`HostConstant::uploaded`] for more information.
+    uploads: Mutex<HashMap<(usize, DeviceMesh, Sharding), RetainedArray>>,
+}
+
+/// Constant of a staged program whose array lowering passes to the executable of the program as a hidden input
+/// (i.e., a session constant), which is either a [`RetainedArray`] or a [`HostConstant`]. Lowering, compilation, eager
+/// dispatch, and the calls of shared private functions treat both alike, and they differ only in where the array that
+/// supplies the hidden input comes from. Equality and hashing are those of the constants themselves, so a constant
+/// identifies its hidden input.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum SessionConstant {
+    /// Array that a trace retained, which already lives on devices.
+    Retained(RetainedArray),
+
+    /// Host array that is uploaded where the program is compiled or applied.
+    Host(HostConstant),
+}
+
+impl SessionConstant {
+    /// Returns the [`Sharding`] of the array of this constant, which is the runtime sharding of a retained array and
+    /// the recorded sharding of a host constant.
+    #[inline]
+    pub(crate) fn sharding(&self) -> &Sharding {
+        match self {
+            Self::Retained(constant) => constant.sharding(),
+            Self::Host(constant) => constant.sharding(),
+        }
+    }
+
+    /// Returns this constant without the storage that cache keys must not keep alive. Refer to
+    /// [`RetainedArray::without_storage`] and [`HostConstant::without_storage`] for more information.
+    #[inline]
+    pub(crate) fn without_storage(&self) -> Self {
+        match self {
+            Self::Retained(constant) => Self::Retained(constant.without_storage()),
+            Self::Host(constant) => Self::Host(constant.without_storage()),
+        }
+    }
+
+    /// Returns the array of this constant placed where the executable of a program that `session` compiles for `mesh`
+    /// receives it. A retained array is placed as [`placed_constant`] describes, and a host constant is first uploaded
+    /// onto `mesh` (using [`HostConstant::uploaded`]) and then placed in the same way, which hands out the upload as
+    /// its placement onto the devices of `mesh`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the upload and of [`placed_constant`].
+    pub(crate) fn placed(&self, session: &Session, mesh: &DeviceMesh) -> Result<RetainedArray, Error> {
+        let source = match self {
+            Self::Retained(constant) => Cow::Borrowed(constant),
+            Self::Host(constant) => Cow::Owned(constant.uploaded(session, mesh)?),
+        };
+        Ok(placed_constant(session, &source, mesh)?.unwrap_or_else(|| source.into_owned()))
+    }
+}
+
+impl Display for SessionConstant {
+    #[inline]
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retained(constant) => Display::fmt(constant, formatter),
+            Self::Host(constant) => Display::fmt(constant, formatter),
+        }
+    }
+}
+
+impl Typed for SessionConstant {
+    type Type = ArrayType;
+
+    #[inline]
+    fn r#type(&self) -> Cow<'_, ArrayType> {
+        match self {
+            Self::Retained(constant) => constant.r#type(),
+            Self::Host(constant) => constant.r#type(),
+        }
+    }
+}
+
+impl From<RetainedArray> for SessionConstant {
+    #[inline]
+    fn from(value: RetainedArray) -> Self {
+        Self::Retained(value)
+    }
+}
+
+impl From<HostConstant> for SessionConstant {
+    #[inline]
+    fn from(value: HostConstant) -> Self {
+        Self::Host(value)
     }
 }
 
@@ -1353,5 +1633,54 @@ mod tests {
         let r#type = replicated_scalar_type(&mesh, DataType::F32);
         let array = Array::from_host_buffer(&session, r#type.clone(), None, None, 1f32.to_ne_bytes()).unwrap();
         assert_eq!(RetainedArray::new(&array).r#type().into_owned(), r#type);
+    }
+
+    #[test]
+    fn test_host_constant_eq() {
+        // Host constants are equal when their digests, declared types, and recorded shardings are, whatever their
+        // values are held by, and a handle without storage is equal to the constant that it was made from.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("y", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let constant = |digest: u8, sharding: &Sharding| {
+            let array = CoreArray::from_logical_bytes(r#type.clone(), &values_to_bytes(&[1f32, 2.0])).unwrap();
+            HostConstant::new(array, r#type.clone(), sharding.clone(), [digest; 32])
+        };
+        let sharding = Sharding::replicated(mesh, 1);
+        let first = constant(0, &sharding);
+        assert_eq!(first, constant(0, &sharding));
+        assert_eq!(hash_of(&first), hash_of(&constant(0, &sharding)));
+        assert_eq!(first, first.without_storage());
+        assert_eq!(hash_of(&first), hash_of(&first.without_storage()));
+        assert_ne!(first, constant(1, &sharding));
+        assert_ne!(first, constant(0, &Sharding::replicated(other_mesh, 1)));
+        assert_eq!(first.to_string(), "host:f32[2]");
+    }
+
+    #[test]
+    fn test_host_constant_uploaded() {
+        // A host constant is uploaded once for each mesh and sharding, with its recorded sharding re-expressed over the
+        // mesh that it is uploaded onto, and every clone of it shares the upload, which is not committed.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = domain_mesh(client, "x", 2);
+        let reversed = DeviceMesh::new(mesh.logical_mesh().clone(), mesh.devices().iter().rev().copied().collect());
+        let reversed = reversed.unwrap();
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let array = CoreArray::from_logical_bytes(r#type.clone(), &values_to_bytes(&[1f32, 2.0])).unwrap();
+        let constant = HostConstant::new(array, r#type, split, [0; 32]);
+        let upload = constant.uploaded(&session, &mesh).unwrap();
+        assert_eq!(constant.clone().uploaded(&session, &mesh).unwrap(), upload);
+        assert!(!upload.is_committed());
+        assert_eq!(upload.sharding(), constant.sharding());
+        let reversed_upload = constant.uploaded(&session, &reversed).unwrap();
+        assert_ne!(reversed_upload, upload);
+        assert_eq!(reversed_upload.mesh(), &reversed);
+        let values = reversed_upload.to_array(&session).unwrap().copy_to_host().unwrap();
+        assert_eq!(values.elements::<f32>().unwrap(), vec![1.0, 2.0]);
+
+        // A mesh with other axes than the mesh of the recorded sharding cannot receive it.
+        assert!(constant.uploaded(&session, &domain_mesh(client, "y", 2)).is_err());
     }
 }

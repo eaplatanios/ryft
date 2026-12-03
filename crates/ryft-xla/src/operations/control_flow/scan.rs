@@ -752,13 +752,13 @@ mod tests {
     use ryft_core::{
         Add, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, AssertOperation, BatchAxis, BatchedProgram, CompositeTransposeOperation,
-        ConditionOperation, ConstantOperation, ConvertElementType, Device, DeviceMesh, DimensionBounds,
+        ConditionOperation, ConstantOperation, Context, ConvertElementType, Device, DeviceMesh, DimensionBounds,
         DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, EffectClass, Error as CoreError,
-        LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, Placeholder,
-        PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, RandomAlgorithm, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions, ShardMapBoundary,
-        ShardMapOperation, Sharding, ShardingDimension, TracingContext, TransposedProgramCotangent, TypeError,
-        WhileOperation, ZeroOperation, batch, scan,
+        LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, OneOperation,
+        Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, RandomAlgorithm,
+        ReferenceNewOperation, ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions,
+        ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StaticShape, TracingContext,
+        TransposedProgramCotangent, TypeError, WhileOperation, ZeroOperation, batch, scan,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
@@ -773,9 +773,11 @@ mod tests {
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
     use crate::operations::debugging::PrintCapture;
-    use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
+    use crate::sessions::tests::{
+        domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, replicated_scalar_type,
+    };
     use crate::tests::{
-        execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
+        cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, CompiledFunction, FromPjrt, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions,
@@ -1104,6 +1106,70 @@ mod tests {
                 }
             "},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // Scan body `(index, carry) -> (carry + 1, carry + 1)` with only a carry. The first output is the next carry
+        // and the second is the stacked output of each step, so scanning 4 steps from `0` yields the cumulative sums
+        // `[1, 2, 3, 4]`.
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let one = builder.add_instruction(OneOperation::new(scalar_type.clone()), Vec::new(), vec![], None)?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![next, next],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
+        };
+        let scan = ScanOperation::new(1, 4);
+
+        let outputs = session.bind(Operation::Scan(scan), [body], &[Value::Array(f32_scalar(&session, &mesh, 0.0))])?;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![4.0]);
+        assert_eq!(program_array(&outputs[1]).shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[1])), vec![1.0, 2.0, 3.0, 4.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_stacked_inputs() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = ArrayType::scalar(DataType::F32);
+
+        // Cumulative sum scan body `(index, carry, x) -> (carry + x, carry + x)` over the stacked input `[1, 2, 3, 4]`
+        // starting from carry `0`. The final carry is the total `10` and the stacked outputs of the steps are the
+        // running sums `[1, 3, 6, 10]`. The declared types of the body carry no metadata and are refined by the
+        // concrete input types, which carry normalized shardings, so the scan binds eagerly despite the metadata
+        // mismatch.
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let x = builder.add_input(scalar_type.clone().into());
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, x], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])?
+        };
+        let scan = ScanOperation::new(1, 4);
+
+        let carry = f32_scalar(&session, &mesh, 0.0);
+        let xs = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        let outputs = session.bind(Operation::Scan(scan), vec![body], &[Value::Array(carry), Value::Array(xs)])?;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![10.0]);
+        assert_eq!(program_array(&outputs[1]).shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[1])), vec![1.0, 3.0, 6.0, 10.0]);
         Ok(())
     }
 
@@ -1910,6 +1976,50 @@ mod tests {
     }
 
     #[test]
+    fn test_scan_operation_lower_execution_passes_slice_indices() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = ArrayType::scalar(DataType::I64);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let index = builder.add_input(scalar_type.clone().into());
+            builder.add_input(scalar_type.clone().into());
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![index, index],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?
+        };
+
+        // The carry records the last visited index, and stacked outputs retain slice order even when visits reverse.
+        // Check the same contract for looped lowering, partially unrolled lowering with and without remaining
+        // iterations after the loop, and fully unrolled lowering.
+        for (reverse, unroll, last_index) in [
+            (false, 1, 3),
+            (true, 1, 0),
+            (false, 2, 3),
+            (true, 2, 0),
+            (false, 3, 3),
+            (true, 3, 0),
+            (false, 4, 3),
+            (true, 4, 0),
+            (false, 8, 3),
+            (true, 8, 0),
+            (false, usize::MAX, 3),
+            (true, usize::MAX, 0),
+        ] {
+            let initial =
+                Array::from_host_buffer(&session, scalar_type.clone(), mesh.clone(), None, (-1i64).to_ne_bytes())?;
+            let scan = ScanOperation::new(1, 4).with_reverse(reverse).with_unroll(unroll)?;
+            let outputs = session.bind(Operation::Scan(scan), [body.clone()], &[Value::Array(initial)])?;
+            assert_eq!(read_first_shard::<i64>(client, program_array(&outputs[0])), vec![last_index]);
+            assert_eq!(read_first_shard::<i64>(client, program_array(&outputs[1])), vec![0, 1, 2, 3]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_scan_operation_lower_unroll_counter_does_not_overflow() -> Result<(), Error> {
         // A length of `i64::MAX` with an unroll factor of three leaves one remaining iteration. At the final loop
         // condition, adding two to its counter, which is `i64::MAX - 1`, would wrap and incorrectly continue the loop.
@@ -2250,6 +2360,45 @@ mod tests {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_dynamic_length_of_a_dimension_input() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+        let length_type = DimensionType::new("length", DimensionBounds::new(0, Some(9))?);
+        let length = DimensionValue::new(length_type.clone(), 3)?;
+
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let one = builder.add_instruction(OneOperation::new(scalar_type.clone()), Vec::new(), vec![], None)?[0];
+            let next = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, one], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![next],
+                vec![Placeholder, Placeholder],
+                vec![Placeholder],
+            )?
+        };
+        // An unroll factor that does not divide the runtime length runs the remaining iterations in a second loop, and
+        // factors beyond the length's upper bound are clamped to it.
+        for unroll in [1, 2, 4, usize::MAX] {
+            let scan = ScanOperation::new(1, length_type.simplified_dimension()).with_unroll(unroll)?;
+            let outputs = session.bind(
+                Operation::Scan(scan),
+                [body.clone()],
+                &[
+                    Value::Array(f32_scalar(&session, &mesh, 0.0)),
+                    Value::Dimension(crate::Dimension::new(length.clone(), session.clone())),
+                ],
+            )?;
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![3.0]);
         }
         Ok(())
     }
@@ -3071,6 +3220,46 @@ mod tests {
             )?;
             assert_eq!(module, expected, "length {length}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_sharded_stacked_inputs() -> Result<(), Error> {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build()?;
+        let scalar_type = ArrayType::scalar(DataType::F32);
+
+        // The cumulative sum scan of `test_scan_operation_lower_execution_stacked_inputs`, but with the stacked input
+        // sharded over the scanned leading axis of a mesh with 2 devices. SPMD compilation of the operation handles the
+        // slicing across shards, and the inferred scan output types leave shardings unspecified, so the outputs come
+        // back replicated over the mesh.
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let carry = builder.add_input(scalar_type.clone().into());
+            let x = builder.add_input(scalar_type.clone().into());
+            let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![carry, x], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum, sum], vec![Placeholder; 3], vec![Placeholder; 2])?
+        };
+        let scan = ScanOperation::new(1, 4);
+
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let xs_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let xs = Array::from_host_buffer(
+            &session,
+            xs_type,
+            mesh.clone(),
+            Some(sharding),
+            values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
+        )?;
+        let carry = f32_scalar(&session, &mesh, 0.0);
+        let outputs = session.bind(Operation::Scan(scan), vec![body], &[Value::Array(carry), Value::Array(xs)])?;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![10.0]);
+        assert_eq!(program_array(&outputs[1]).shape(), StaticShape::new(vec![4]));
+        assert_eq!(program_array(&outputs[1]).sharding(), &Sharding::replicated(mesh.logical_mesh().clone(), 1));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[1])), vec![1.0, 3.0, 6.0, 10.0]);
         Ok(())
     }
 

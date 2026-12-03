@@ -543,7 +543,12 @@ impl Operation {
             Self::ShardMap(_) => {
                 Err("shard-map lowering requires Shardy, which does not support bounded-dynamic tensors")
             }
-            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
+            Self::ExportedCall(_) => {
+                // An exported call passes each bounded dynamic input with its padding set to zeros, as executions of
+                // the exported function receive it, and with its logical extents, which the exported module applies
+                // before it computes anything.
+                Ok(())
+            }
             Self::RngBitGenerator(_) => {
                 Err("random generation advances state according to physical rather than logical element count")
             }
@@ -2931,8 +2936,9 @@ mod tests {
             Err(ProgramError::UnsupportedOperation { message })
                 if message == "`reference_freeze` cannot replace the reference transforms at input 0",
         ));
+        let add = Operation::<Constant>::from(AddOperation::<ArrayType>::new());
         assert!(matches!(
-            Operation::<Constant>::from(AddOperation::<ArrayType>::new()).with_reference_access_transforms(0, Vec::new()),
+            add.with_reference_access_transforms(0, Vec::new()),
             Err(ProgramError::UnsupportedOperation { message })
                 if message == "`add` cannot replace the reference transforms at input 0",
         ));
@@ -3802,14 +3808,15 @@ mod tests {
                 DataType::F32,
                 vec![2],
             )?,
-            indoc! {r#"
+            indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2xf32>) -> tensor<2xf32> {
-                    %0 = stablehlo.tanh %arg0 {result_accuracy = #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<2xf32>
+                    %0 = stablehlo.tanh %arg0 {result_accuracy = \
+                        #stablehlo.result_accuracy<mode = #stablehlo.result_accuracy_mode<HIGHEST>>} : tensor<2xf32>
                     return %0 : tensor<2xf32>
                   }
                 }
-            "#},
+            "},
         );
         let tolerance = Tolerance::new(1e-6, 0.0, 2)?;
         assert_eq!(
@@ -3818,14 +3825,16 @@ mod tests {
                 DataType::F16,
                 vec![2],
             )?,
-            indoc! {r#"
+            indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2xf16>) -> tensor<2xf16> {
-                    %0 = stablehlo.exponential %arg0 {result_accuracy = #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf16>
+                    %0 = stablehlo.exponential %arg0 {result_accuracy = \
+                        #stablehlo.result_accuracy<atol = 9.9999999999999995E-7, ulps = 2, mode = \
+                        #stablehlo.result_accuracy_mode<TOLERANCE>>} : tensor<2xf16>
                     return %0 : tensor<2xf16>
                   }
                 }
-            "#},
+            "},
         );
         Ok(())
     }
