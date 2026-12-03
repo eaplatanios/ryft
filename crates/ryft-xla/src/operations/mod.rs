@@ -651,6 +651,107 @@ where
     }
 }
 
+impl LowerableOperation for Operation {
+    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+        &self,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
+        input_values: &[ValueRef<'b, 'c, 't>],
+        input_types: &[Type],
+        output_types: &[Type],
+    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // Every variant, including the projected array operations, has its local output placement validated here
+        // exactly once. A nested `shard_map` instead validates its boundary shardings against the enclosing manual
+        // axes itself, reporting the more specific `ShardMapError::ShardingNamesEnclosingManualAxis`.
+        if !matches!(self, Self::ShardMap(_)) {
+            // Manual dimension ownership belongs to region boundaries. Local collectives may change manual variation.
+            // Reject bound manual axes on local output types because sharding constraint lowering would strip them.
+            // Only array outputs carry placement.
+            let bound_manual_axes = context.bound_manual_axes();
+            let assigns_bound_manual_axis = output_types.iter().any(|output_type| {
+                let sharding = match output_type {
+                    Type::Array(output_type) => output_type.sharding(),
+                    Type::Dimension(_) | Type::Reference(_) => None,
+                };
+                sharding.into_iter().flat_map(Sharding::dimensions).any(|dimension| match dimension {
+                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
+                    ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
+                })
+            });
+            if assigns_bound_manual_axis {
+                let operation_name = self.name();
+                return Err(ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "`{operation_name}` cannot assign bound manual mesh axes to local output dimensions",
+                    ),
+                }
+                .into());
+            }
+        }
+
+        match self {
+            Self::Zero(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::DynamicOne(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::DynamicIota(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::Array(operation) => {
+                lower_projected_operation(context, operation, input_values, input_types, output_types)
+            }
+            Self::Dimension(operation) => {
+                lower_projected_operation(context, operation, input_values, input_types, output_types)
+            }
+            Self::DimensionSize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionFromScalar(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionToScalar(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceNew(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceRead(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceWrite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceSwap(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceAddUpdate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ReferenceAtomicAddUpdate(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::ReferenceFreeze(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ParallelAllGather(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelSumScatter(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelAllToAll(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::ParallelRaggedAllToAll(operation) => {
+                operation.lower_in_parent(context, input_values, input_types, output_types)
+            }
+            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Condition(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::While(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Scan(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ExportedCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CustomCall(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
+            Self::Composite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CompositeTranspose(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LiftedComposite(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LiftedCompositeTranspose(operation) => {
+                operation.lower(context, input_values, input_types, output_types)
+            }
+            Self::Kernel(operation) => operation.lower(context, input_values, input_types, output_types),
+        }
+    }
+}
+
 impl<Payload> OperationProvider<Type, ZeroOperation<Type>> for Operation<Payload>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
@@ -1075,107 +1176,6 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-impl LowerableOperation for Operation {
-    fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-        &self,
-        context: &mut LoweringContext<'b, 'c, 't, O>,
-        input_values: &[ValueRef<'b, 'c, 't>],
-        input_types: &[Type],
-        output_types: &[Type],
-    ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        // Every variant, including the projected array operations, has its local output placement validated here
-        // exactly once. A nested `shard_map` instead validates its boundary shardings against the enclosing
-        // manual axes itself, reporting the more specific `ShardMapError::ShardingNamesEnclosingManualAxis`.
-        if !matches!(self, Self::ShardMap(_)) {
-            // Manual dimension ownership belongs to region boundaries. Local collectives may change manual
-            // variation. Reject bound manual axes on local output types because sharding constraint lowering would
-            // strip them. Only array outputs carry placement.
-            let bound_manual_axes = context.bound_manual_axes();
-            let assigns_bound_manual_axis = output_types.iter().any(|output_type| {
-                let sharding = match output_type {
-                    Type::Array(output_type) => output_type.sharding(),
-                    Type::Dimension(_) | Type::Reference(_) => None,
-                };
-                sharding.into_iter().flat_map(Sharding::dimensions).any(|dimension| match dimension {
-                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => false,
-                    ShardingDimension::Sharded(axes) => axes.iter().any(|axis| bound_manual_axes.contains(axis)),
-                })
-            });
-            if assigns_bound_manual_axis {
-                let operation_name = self.name();
-                return Err(ProgramError::UnsupportedOperation {
-                    message: format!(
-                        "`{operation_name}` cannot assign bound manual mesh axes to local output dimensions"
-                    ),
-                }
-                .into());
-            }
-        }
-
-        match self {
-            Self::Zero(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
-            Self::DynamicOne(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
-            Self::DynamicIota(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
-            Self::Array(operation) => {
-                lower_projected_operation(context, operation, input_values, input_types, output_types)
-            }
-            Self::Dimension(operation) => {
-                lower_projected_operation(context, operation, input_values, input_types, output_types)
-            }
-            Self::DimensionSize(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DimensionFromScalar(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DimensionToScalar(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceNew(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceRead(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceWrite(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceSwap(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceAddUpdate(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ReferenceAtomicAddUpdate(operation) => {
-                operation.lower(context, input_values, input_types, output_types)
-            }
-            Self::ReferenceFreeze(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ParallelAllGather(operation) => {
-                operation.lower_in_parent(context, input_values, input_types, output_types)
-            }
-            Self::ParallelSumScatter(operation) => {
-                operation.lower_in_parent(context, input_values, input_types, output_types)
-            }
-            Self::ParallelAllToAll(operation) => {
-                operation.lower_in_parent(context, input_values, input_types, output_types)
-            }
-            Self::ParallelRaggedAllToAll(operation) => {
-                operation.lower_in_parent(context, input_values, input_types, output_types)
-            }
-            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Condition(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::While(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Scan(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ExportedCall(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::CustomCall(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
-            Self::Composite(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::CompositeTranspose(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::LiftedComposite(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::LiftedCompositeTranspose(operation) => {
-                operation.lower(context, input_values, input_types, output_types)
-            }
-            Self::Kernel(operation) => operation.lower(context, input_values, input_types, output_types),
-        }
-    }
-}
 
 /// Projects the input and output types to the payload's native types and lowers it with the original MLIR values.
 fn lower_projected_operation<'b, 'c: 'b, 't: 'c, P: LowerableOperation, O: ProgramLoweringOperation>(
