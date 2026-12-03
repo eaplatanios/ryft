@@ -1,6 +1,6 @@
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, CustomCallOperation, EagerContext, EffectClass,
+    ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, CustomCallOperation, Dimension, EagerContext, EffectClass,
     EffectClasses, FlatProgram, GuardOperation, IotaOperation, MeshAxisType, OneOperation, Operation as CoreOperation,
     Parameterized, Program, ProgramError, RngBitGeneratorOperation, SCAN_OPERATION_NAME, ScanOperation, Typed,
     TypedProgram, WHILE_OPERATION_NAME, WhileOperation, ZeroOperation,
@@ -15,7 +15,7 @@ use crate::lowering::programs::{CallTraversal, ProgramInlineLoweringExtension, R
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::sharding::OpenDimensions;
 use crate::lowering::types::lower_to_static_shape;
-use crate::operations::assertions::{lower_guard, validates_output_extents};
+use crate::operations::assertions::{lower_guard, output_extent_checks};
 use crate::{Constant, Error, LoweringContext, LoweringError, ProgramLoweringOperation, Type};
 
 pub mod condition;
@@ -75,16 +75,15 @@ impl<O: CoreOperation<Type = Type>> LoweringContext<'_, '_, '_, O> {
 /// Returns the [`EffectClasses`] whose tokens lowering `program` threads, which are its source effect classes, plus
 /// [`EffectClass::OrderedAssertion`] when lowering synthesizes an assertion anywhere in it, at any depth. Lowering
 /// synthesizes the input relationship guard of a nested `condition`, `while`, or `scan` whose inputs leave
-/// relationships of its region inputs unproven, which [`lower_region_guard`] emits. It also synthesizes the validation
-/// of the extent inputs that a dynamic array constructor (i.e., `zero`, `one`, or `iota`), a random bit generator,
-/// or a custom call consumes for output axes that type inference refined to static extents, which
-/// [`validates_output_extents`] detects. A region that contains such an assertion must thread its tokens out, in the
-/// order of [`EffectClassesExtension::threaded_token_classes`], even when its source program is pure, so that later
-/// assertions and I/O follow it. A region input guard joins its assertion token into the ordered I/O chain, and every
-/// assertion advances the ordered assertion chain. Only the regions that lowering emits for no target platform are
-/// searched (refer to [`RegionLoweringExtension::emitted_regions`]), which omits only what lowering omits on every
-/// platform, so an assertion in the body of a scan that admits no iteration adds no token, while one in a body that
-/// the implementation of a named composite replaces only on some platform still adds one.
+/// relationships of its region inputs unproven, which [`lower_region_guard`] emits. For a dynamic array constructor
+/// (i.e., `zero`, `one`, or `iota`), a random bit generator, or a custom call, lowering also validates any extent input
+/// whose output axis was refined to a static extent that the input type does not already prove. A region that contains
+/// such an assertion must thread its tokens out, in the order of [`EffectClassesExtension::threaded_token_classes`],
+/// even when its source program is pure, so that later assertions and I/O follow it. A region input guard joins its
+/// assertion token into the ordered I/O chain, and every assertion advances the ordered assertion chain. Only the
+/// regions that lowering emits for no target platform are searched, which omits only what lowering omits on every
+/// platform, so an assertion in the body of a scan that admits no iteration adds no token, while one in a body
+/// that the implementation of a named composite replaces only on some platform still adds one.
 pub(crate) fn lowered_effect_classes<ProgramInput, ProgramOutput, O: ProgramLoweringOperation>(
     program: &Program<Constant, O, ProgramInput, ProgramOutput>,
 ) -> Result<EffectClasses, Error>
@@ -157,9 +156,27 @@ where
                     .map(|custom_call| (custom_call.output_types(), output_types()))
             };
 
-            if let Some((declared, outputs)) = extent_signature
-                && validates_output_extents(declared, &input_types, &outputs)?
-            {
+            let Some((declared_types, output_types)) = extent_signature else {
+                continue;
+            };
+
+            let dynamic_count = declared_types
+                .iter()
+                .flat_map(|r#type| r#type.shape().dimensions())
+                .filter_map(Dimension::variable)
+                .count();
+
+            // Homogeneous constructors can produce arrays without taking explicit extent inputs.
+            let Some(extent_offset) = input_types.len().checked_sub(dynamic_count) else {
+                continue;
+            };
+
+            let output_types = output_types
+                .iter()
+                .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
+                .collect::<Result<Vec<_>, _>>()?;
+
+            if !output_extent_checks(declared_types, &input_types[extent_offset..], &output_types)?.is_empty() {
                 return Ok(classes.union(EffectClasses::single(EffectClass::OrderedAssertion)));
             }
         }
@@ -399,10 +416,9 @@ mod tests {
 
     use ryft_core::{
         AddOperation, ArrayOperation, AtomId, CallOperation, CompareOperation, ComparisonDirection, CompositeJvpRule,
-        CompositeOperation, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionFromScalarOperation,
-        DimensionType, DimensionValue, DimensionVariable, Error as CoreError, LogicalMesh, MeshAxis, Placeholder,
-        PrintOperation, ProgramBuilder, RandomAlgorithm, Shape, ShardMapBoundary, Sharding, ShardingDimension,
-        ZeroLikeOperation,
+        CompositeOperation, DataType, Device, DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionType,
+        DimensionValue, DimensionVariable, Error as CoreError, LogicalMesh, MeshAxis, Placeholder, PrintOperation,
+        ProgramBuilder, RandomAlgorithm, Shape, ShardMapBoundary, Sharding, ShardingDimension, ZeroLikeOperation,
     };
     use ryft_mlir::{Location, Operation as MlirOperation, Value as MlirValue};
     use ryft_pjrt::{Client, Program as PjrtProgram};
@@ -689,6 +705,30 @@ mod tests {
                 "{name}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowered_effect_classes_skips_proven_and_dynamic_output_extents() -> Result<(), Error> {
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(9))?);
+        let declared_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.clone().into()]));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let symbolic = builder.add_input(DimensionType::from(extent).into());
+        let exact = builder.add_constant(Constant::Dimension(DimensionValue::constant(3)?));
+        let zero = Operation::from(ZeroOperation::new(declared_type.clone()));
+        let dynamic = builder.add_instruction(zero.clone(), Vec::new(), vec![symbolic], None)?[0];
+        let refined = builder.add_instruction(zero, Vec::new(), vec![exact], None)?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![dynamic, refined],
+            vec![Placeholder],
+            vec![Placeholder; 2],
+        )?;
+
+        assert_eq!(
+            program.output_types(),
+            vec![declared_type.into(), ArrayType::new_static(DataType::F32, [3]).into()]
+        );
+        assert_eq!(lowered_effect_classes(&program)?, EffectClasses::NONE);
         Ok(())
     }
 

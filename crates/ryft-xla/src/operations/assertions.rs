@@ -636,42 +636,43 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
     Ok(validation)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns `true` if lowering an operation whose complete output signature declares `declared_types` emits runtime
-/// assertions that validate its extent inputs, as [`lower_output_extent_validation`] does. Such assertions are effects
-/// that lowering synthesizes, because the operation itself declares none, so the enclosing scopes must thread their
-/// tokens, as [`lowered_effect_classes`](crate::operations::control_flow::lowered_effect_classes) reports. An
-/// instruction with fewer inputs than the declared dynamic axes does not size them with extent inputs (e.g., a
-/// homogeneous array constructor), so lowering validates nothing for it.
-///
-/// # Parameters
-///
-///   - `declared_types`: Declared output types, which consume one extent input per dynamic axis, in axis order.
-///   - `input_types`: Types of all instruction inputs, which end with the extent inputs of the declared dynamic axes.
-///   - `output_types`: Refined output types, which correspond to `declared_types`.
-pub(crate) fn validates_output_extents(
-    declared_types: &[ArrayType],
+/// Returns the checks that [`lower_output_extent_validation`] emits before deduplicating them by input value. Each
+/// check covers one extent input of a declared dynamic axis whose refined output extent its own type does not prove,
+/// and consists of its index among the `input_types` of the extent inputs, the declared identity of its axis, and the
+/// refined extent. Control-flow lowering uses the same checks to decide whether to thread an assertion token.
+pub(crate) fn output_extent_checks<'o>(
+    declared_types: &'o [ArrayType],
     input_types: &[Type],
-    output_types: &[Type],
-) -> Result<bool, Error> {
+    output_types: &[ArrayType],
+) -> Result<Vec<(usize, &'o DimensionVariable, usize)>, Error> {
+    check_count!("output", output_types, declared_types.len(), ProgramError);
+
     let dynamic_count = declared_types
         .iter()
         .flat_map(|r#type| r#type.shape().dimensions())
         .filter_map(Dimension::variable)
         .count();
+    check_count!("input", input_types, dynamic_count, ProgramError);
 
-    let Some(extent_offset) = input_types.len().checked_sub(dynamic_count) else {
-        return Ok(false);
-    };
-
-    let output_types = output_types
+    let mut checks = Vec::new();
+    let dimensions = declared_types
         .iter()
-        .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
-        .collect::<Result<Vec<_>, _>>()?;
+        .zip(output_types)
+        .flat_map(|(declared, output)| declared.shape().dimensions().iter().zip(output.shape().dimensions()))
+        .filter_map(|(declared, output)| declared.variable().map(|variable| (variable, output)));
+    for ((variable, output), (index, input_type)) in dimensions.zip(input_types.iter().enumerate()) {
+        let input_type = <&DimensionType>::try_from(input_type)?;
+        if let Dimension::Static(extent) = *output
+            && input_type.extent() != Some(extent)
+        {
+            checks.push((index, variable, extent));
+        }
+    }
 
-    Ok(!output_extent_checks(declared_types, &input_types[extent_offset..], &output_types)?.is_empty())
+    Ok(checks)
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Lowers the runtime check of a [`GuardOperation`] over `values`, whose actual types are `actual_types`, against
 /// the guard's `declared_types` using [`lower_type_relationship_checks`].
@@ -922,42 +923,6 @@ pub(crate) fn lower_dependency_barrier<'b, 'c: 'b, 't: 'c>(
     let barrier = block.append_operation(stable_hlo::optimization_barrier(&inputs, location)?)?;
 
     (0..values.len()).map(|index| Ok(barrier.result(index)?.as_ref())).collect()
-}
-
-/// Returns the checks that [`lower_output_extent_validation`] emits before deduplicating them by input value. Each
-/// check covers one extent input of a declared dynamic axis whose refined output extent its own type does not prove,
-/// and consists of its index among the `input_types` of the extent inputs, the declared identity of its axis, and the
-/// refined extent.
-fn output_extent_checks<'o>(
-    declared_types: &'o [ArrayType],
-    input_types: &[Type],
-    output_types: &[ArrayType],
-) -> Result<Vec<(usize, &'o DimensionVariable, usize)>, Error> {
-    check_count!("output", output_types, declared_types.len(), ProgramError);
-
-    let dynamic_count = declared_types
-        .iter()
-        .flat_map(|r#type| r#type.shape().dimensions())
-        .filter_map(Dimension::variable)
-        .count();
-    check_count!("input", input_types, dynamic_count, ProgramError);
-
-    let mut checks = Vec::new();
-    let dimensions = declared_types
-        .iter()
-        .zip(output_types)
-        .flat_map(|(declared, output)| declared.shape().dimensions().iter().zip(output.shape().dimensions()))
-        .filter_map(|(declared, output)| declared.variable().map(|variable| (variable, output)));
-    for ((variable, output), (index, input_type)) in dimensions.zip(input_types.iter().enumerate()) {
-        let input_type = <&DimensionType>::try_from(input_type)?;
-        if let Dimension::Static(extent) = *output
-            && input_type.extent() != Some(extent)
-        {
-            checks.push((index, variable, extent));
-        }
-    }
-
-    Ok(checks)
 }
 
 /// Emits an assertion with a literal message and named observations. Bounded element reports carry logical
@@ -1725,7 +1690,8 @@ mod tests {
     use crate::operations::debugging::ensure_print_handler_is_registered;
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
     use crate::tests::{
-        cpu_client, execution_client, replicated_array, session_with_print_capture, test_compilation_options,
+        cpu_client, execution_client, ffi_buffer, replicated_array, session_with_print_capture,
+        test_compilation_options,
     };
     use crate::{
         Array, Constant, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session,
@@ -1790,20 +1756,6 @@ mod tests {
             Ok(()) => Ok(()),
             Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => Err(message),
             Err(error) => panic!("unexpected error while executing `{configuration}` with {observations:?}: {error}"),
-        }
-    }
-
-    /// Returns an XLA FFI buffer descriptor of `r#type` and `dimensions` over `bytes`. The descriptor points into
-    /// `bytes` and `dimensions`, so callers keep both alive while any view of it is in use.
-    fn ffi_buffer(r#type: FfiBufferType, bytes: &[u8], dimensions: &[i64]) -> XLA_FFI_Buffer {
-        XLA_FFI_Buffer {
-            struct_size: size_of::<XLA_FFI_Buffer>(),
-            extension_start: std::ptr::null_mut(),
-            // SAFETY: Converting a buffer type to its C enumeration value reads no memory.
-            data_type: unsafe { r#type.to_c_api() },
-            data: bytes.as_ptr().cast_mut().cast(),
-            rank: dimensions.len() as i64,
-            dimensions: dimensions.as_ptr(),
         }
     }
 
@@ -3660,32 +3612,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validates_output_extents() -> Result<(), Error> {
-        let bounds = DimensionBounds::positive(Some(8))?;
-        let declared_types = vec![ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![DimensionType::new("n", bounds).simplified_dimension()]),
-        )];
-        let symbolic = Type::from(DimensionType::new("m", bounds));
-        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
-        let refined = vec![Type::from(ArrayType::new_static(DataType::F32, [3]))];
-        let unrefined = vec![Type::from(declared_types[0].clone())];
-
-        // A symbolic extent input of an axis that type inference refined to a static extent needs a runtime check, also
-        // when other instruction inputs precede the extent inputs.
-        assert!(validates_output_extents(&declared_types, std::slice::from_ref(&symbolic), &refined)?);
-        assert!(validates_output_extents(&declared_types, &[refined[0].clone(), symbolic.clone()], &refined)?);
-
-        // An exact extent input already proves the refined extent, and axes that remain dynamic need no check.
-        assert!(!validates_output_extents(&declared_types, &[exact], &refined)?);
-        assert!(!validates_output_extents(&declared_types, &[symbolic], &unrefined)?);
-
-        // An instruction without extent inputs does not size its dynamic axes with them.
-        assert!(!validates_output_extents(&declared_types, &[], &refined)?);
-        Ok(())
-    }
-
-    #[test]
     fn test_lower_guard() -> Result<(), Error> {
         // `[dimension<n>, f64[n]]` entered with a symbolic `dimension<m>` and an exact `f64[2]` needs one runtime
         // check.
@@ -4640,7 +4566,8 @@ mod tests {
     #[test]
     fn test_scalar_predicate() -> Result<(), FfiError> {
         for (byte, expected) in [(0u8, false), (1, true)] {
-            let buffer = ffi_buffer(FfiBufferType::Predicate, &[byte], &[]);
+            let bytes = [byte];
+            let buffer = ffi_buffer(FfiBufferType::Predicate, &bytes, &[]);
             assert_eq!(scalar_predicate(&ffi_buffer_view(&buffer)?, FfiBufferMemory::Host), Ok(expected),);
         }
         for (r#type, dimensions) in [(FfiBufferType::U8, &[][..]), (FfiBufferType::Predicate, &[1][..])] {

@@ -597,7 +597,7 @@ mod tests {
     use crate::sessions::runtimes::RuntimeRegistry;
     use crate::sessions::tests::{domain_mesh, f64_vector, read_first_shard};
     use crate::tests::{
-        PrintCaptureExecution, cpu_client, execution_client, replicated_array, session_with_print_capture,
+        PrintCaptureExecution, cpu_client, execution_client, ffi_buffer, replicated_array, session_with_print_capture,
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
@@ -654,18 +654,6 @@ mod tests {
             .iter()
             .map(|output| Ok(values_from_bytes::<f64>(output.copy_to_host(None)?.r#await()?.as_slice())))
             .collect()
-    }
-
-    /// Returns an XLA FFI buffer descriptor of `r#type` and `dimensions` over `bytes`.
-    fn ffi_buffer(r#type: FfiBufferType, bytes: &[u8], dimensions: &[i64]) -> XLA_FFI_Buffer {
-        XLA_FFI_Buffer {
-            struct_size: size_of::<XLA_FFI_Buffer>(),
-            extension_start: std::ptr::null_mut(),
-            data_type: unsafe { r#type.to_c_api() },
-            data: bytes.as_ptr().cast_mut().cast(),
-            rank: dimensions.len() as i64,
-            dimensions: dimensions.as_ptr(),
-        }
     }
 
     #[test]

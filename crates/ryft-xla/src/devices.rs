@@ -385,7 +385,7 @@ mod tests {
 
     use ryft_pjrt::extensions::ffi::{FfiBufferType, XLA_FFI_Buffer};
 
-    use crate::tests::{cpu_client, execution_client};
+    use crate::tests::{cpu_client, execution_client, ffi_buffer};
 
     use super::*;
 
@@ -441,15 +441,7 @@ mod tests {
     fn test_ffi_buffer_memory() -> Result<(), FfiError> {
         let storage = [7u8, 9];
         let dimensions = [2];
-        let descriptor = XLA_FFI_Buffer {
-            struct_size: size_of::<XLA_FFI_Buffer>(),
-            extension_start: std::ptr::null_mut(),
-            // SAFETY: Conversion to the C enum neither reads nor writes the buffer.
-            data_type: unsafe { FfiBufferType::U8.to_c_api() },
-            data: storage.as_ptr().cast_mut().cast(),
-            rank: 1,
-            dimensions: dimensions.as_ptr(),
-        };
+        let descriptor = ffi_buffer(FfiBufferType::U8, &storage, &dimensions);
 
         // SAFETY: The descriptor, extent, and storage outlive the view.
         let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }?;
@@ -460,7 +452,8 @@ mod tests {
         assert!(matches!(bytes, Cow::Borrowed(bytes) if std::ptr::eq(bytes, storage.as_slice())));
 
         let empty_dimensions = [0];
-        let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), dimensions: empty_dimensions.as_ptr(), ..descriptor };
+        let empty =
+            XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &empty_dimensions) };
 
         // SAFETY: The empty descriptor and its extent outlive the view.
         let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;

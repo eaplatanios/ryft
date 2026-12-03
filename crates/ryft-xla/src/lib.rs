@@ -99,7 +99,7 @@ pub(crate) mod tests {
     };
     use ryft_pjrt::extensions::ffi::{
         FfiAttribute, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
-        FfiOutput, FfiScalar, FfiTypeId, FfiUserData, XLA_FFI_Handler,
+        FfiOutput, FfiScalar, FfiTypeId, FfiUserData, XLA_FFI_Buffer, XLA_FFI_Handler,
     };
     use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
     use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, ExecutionContext, NamedValue, load_cpu_plugin};
@@ -483,6 +483,20 @@ pub(crate) mod tests {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
         hasher.finish()
+    }
+
+    /// Returns an XLA FFI buffer descriptor of `r#type` and `dimensions` over `bytes`. The descriptor points into
+    /// `bytes` and `dimensions`, so callers keep both alive while any view of it is in use.
+    pub(super) fn ffi_buffer(r#type: FfiBufferType, bytes: &[u8], dimensions: &[i64]) -> XLA_FFI_Buffer {
+        XLA_FFI_Buffer {
+            struct_size: size_of::<XLA_FFI_Buffer>(),
+            extension_start: std::ptr::null_mut(),
+            // SAFETY: Converting a buffer type to its C enumeration value reads no memory.
+            data_type: unsafe { r#type.to_c_api() },
+            data: bytes.as_ptr().cast_mut().cast(),
+            rank: dimensions.len() as i64,
+            dimensions: dimensions.as_ptr(),
+        }
     }
 
     /// Name of the XLA custom call target registered by [`ensure_add_one_handler_registered`]. It names an elementwise
