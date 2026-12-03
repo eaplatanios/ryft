@@ -212,8 +212,6 @@ impl TypedProgram for LoweredProgram {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Loaded PJRT executable plus the metadata required to invoke it safely. Compilation retains the [`LoweredProgram`]'s
 /// input and output types, captures, reference bindings, and executable boundary mapping alongside a reusable execution
 /// plan. This flat artifact exposes the public program input and output types through [`TypedProgram`], excluding
@@ -231,8 +229,8 @@ pub struct CompiledProgram {
     /// Invocation contract with output shardings resolved by the executable.
     invocation_metadata: ProgramInvocationMetadata,
 
-    /// Logical output types with the layouts chosen by this executable, including hidden outputs. Present only
-    /// when an executable output requested an automatic layout.
+    /// Logical output types with the layouts chosen for this executable, including hidden outputs. This is present
+    /// only if the executable output requested an automatic layout.
     resolved_output_types: Option<Arc<[ArrayType]>>,
 
     /// Identity of the target and of the compiler that this program was compiled for.
@@ -241,13 +239,15 @@ pub struct CompiledProgram {
     /// Wall-clock duration of the PJRT compilation request, if retained by the artifact.
     compilation_duration: Option<Duration>,
 
-    /// Shared lazy analysis result, retaining both successful queries and their original failures.
+    /// Shared lazy compilation analysis result, retaining both successful queries and their original failures.
     compilation_analysis: Arc<OnceLock<Result<CompilationAnalysis, Error>>>,
 
-    /// Execution metadata that does not depend on runtime values, computed once when the program is compiled or
-    /// loaded.
+    /// Execution metadata that does not depend on runtime values, computed once when the program is compiled
+    /// or loaded.
     execution_plan: Arc<ProgramExecutionPlan>,
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl CompiledProgram {
     /// Creates the compiled program of `program` from the `executable` that the backend compiled for it. The
