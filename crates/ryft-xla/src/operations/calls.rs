@@ -790,6 +790,62 @@ enum CallProgramKeyPayload {
     ExportedCall(ExportedCallOperation),
 }
 
+/// Semantic identity and boundary of the named composite calls that one shared function implements, by which those
+/// calls find their function without rendering or hashing their body. The lookup assumes that named composite calls
+/// with equal keys and equal boundaries carry equal bodies, which the contract of
+/// [`NamedComposite`](ryft_core::NamedComposite) requires but cannot verify (and which does not hold across definitions
+/// with equal keys under different named axes, or in different operation families). [`register_shared_call_functions`]
+/// enforces it by registering no function under a key and boundary whose calls carry different bodies, so those calls
+/// look up their shared function by their own body.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct NamedFunctionKey {
+    /// Semantic identity of the calls.
+    key: CompositeKey,
+
+    /// Input types of the calls.
+    input_types: Vec<Type>,
+
+    /// Output types of the calls.
+    output_types: Vec<Type>,
+}
+
+impl NamedFunctionKey {
+    /// Creates the key of the named composite calls of `key` at the boundary with the provided types.
+    #[inline]
+    pub(crate) fn new(key: CompositeKey, input_types: Vec<Type>, output_types: Vec<Type>) -> Self {
+        Self { key, input_types, output_types }
+    }
+}
+
+/// Named composite calls that [`register_shared_call_functions`] finds, grouped by the interned body region, the key,
+/// and the boundary that they share.
+#[derive(Default)]
+struct NamedRegionCalls {
+    /// Positions in [`Self::calls`] of the groups of each body region, one per key and boundary that call it.
+    index: HashMap<RegionId, Vec<usize>>,
+
+    /// Body regions in first-occurrence order.
+    calls: Vec<NamedRegionCall>,
+}
+
+/// Named composite calls that share one interned body region, one key, and one boundary.
+struct NamedRegionCall {
+    /// Body region of the calls.
+    region: RegionId,
+
+    /// Semantic identity of the calls.
+    composite: CompositeKey,
+
+    /// Input types of the calls.
+    input_types: Vec<Type>,
+
+    /// Output types of the calls.
+    output_types: Vec<Type>,
+
+    /// Number of calls.
+    count: usize,
+}
+
 /// Registers the shared private functions of `program` with `context` before lowering the program. A callee gets a
 /// function when it occurs at least twice (per [`CallProgramKey`] identity) and lowering introduces no effects. This
 /// also applies to a named composite whose body is emitted for the target platform. The pass walks the whole program
@@ -1078,44 +1134,12 @@ where
     Ok(())
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Semantic identity and boundary of the named composite calls that one shared function implements, by which those
-/// calls find their function without rendering or hashing their body.
-///
-/// The lookup assumes that named composite calls with equal keys and equal boundaries carry equal bodies, which the
-/// contract of [`NamedComposite`](ryft_core::NamedComposite) requires but cannot verify (and which does not hold
-/// across definitions with equal keys under different named axes, or in different operation families).
-/// [`register_shared_call_functions`] enforces it by registering no function under a key and boundary whose calls carry
-/// different bodies, so those calls look up their shared function by their own body (refer to
-/// [`lower_shared_call`]).
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct NamedFunctionKey {
-    /// Semantic identity of the calls.
-    key: CompositeKey,
-
-    /// Input types of the calls.
-    input_types: Vec<Type>,
-
-    /// Output types of the calls.
-    output_types: Vec<Type>,
-}
-
-impl NamedFunctionKey {
-    /// Creates the key of the named composite calls of `key` at the boundary with the provided types.
-    #[inline]
-    pub(crate) fn new(key: CompositeKey, input_types: Vec<Type>, output_types: Vec<Type>) -> Self {
-        Self { key, input_types, output_types }
-    }
-}
-
 /// Emits a `func.call` to the shared private function of `callee` in the block of `context` and returns its results.
 /// The first `capture_count` inputs of `callee` are its lifted captures. Returns [`None`] without emitting anything
-/// when the module holds no function for the identity of `callee` (refer to [`register_shared_call_functions`]), when
-/// the scope of `context` inlines its calls, or when `input_values` are not the inputs of `callee`.
-///
-/// The function takes the inputs of `callee` followed by the session constants that `callee` reads, so the call
-/// passes `input_values` followed by the values that the scope of `context` binds for those constants.
+/// when the module holds no function for the identity of `callee`, when the scope of `context` inlines its calls,
+/// or when `input_values` are not the inputs of `callee`. The function takes the inputs of `callee` followed by the
+/// session constants that `callee` reads, so the call passes `input_values` followed by the values that the scope of
+/// `context` binds for those constants.
 ///
 /// # Errors
 ///
@@ -1152,6 +1176,8 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
         .map(Some)
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Calls the shared private `func.func` named `symbol` with the provided operands, which must match its inputs, and
 /// returns its results, typed by `output_types`.
 pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
@@ -1182,36 +1208,8 @@ pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
         },
         location,
     )?)?;
+
     (0..output_types.len()).map(|index| Ok(operation.result(index)?.as_ref())).collect()
-}
-
-/// Named composite calls that [`register_shared_call_functions`] finds, grouped by the interned body region, the key,
-/// and the boundary that they share.
-#[derive(Default)]
-struct NamedRegionCalls {
-    /// Positions in [`Self::calls`] of the groups of each body region, one per key and boundary that call it.
-    index: HashMap<RegionId, Vec<usize>>,
-
-    /// Body regions in first-occurrence order.
-    calls: Vec<NamedRegionCall>,
-}
-
-/// Named composite calls that share one interned body region, one key, and one boundary.
-struct NamedRegionCall {
-    /// Body region of the calls.
-    region: RegionId,
-
-    /// Semantic identity of the calls.
-    composite: CompositeKey,
-
-    /// Input types of the calls.
-    input_types: Vec<Type>,
-
-    /// Output types of the calls.
-    output_types: Vec<Type>,
-
-    /// Number of calls.
-    count: usize,
 }
 
 /// Caches the unread static array inputs of an eager callee for its capture count, public-input pruning policy, and
