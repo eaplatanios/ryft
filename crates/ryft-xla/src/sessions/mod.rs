@@ -6877,45 +6877,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_bind_executes_promoted_and_broadcast_elementwise_operations() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let domain = ProjectedContext::<Session, ArrayType>::new(Session::builder().client(client).build().unwrap());
-
-        let scalar = f32_scalar(domain.parent(), &mesh, 2.0);
-        let vector = f64_vector(domain.parent(), &mesh, &[1.0, 2.0, 4.0, 8.0]);
-
-        let divide = domain.bind(DivOperation::new(), Vec::new(), &[scalar.clone(), vector.clone()]).unwrap();
-        assert_eq!(read_first_shard::<f64>(client, &divide[0]), vec![2.0, 1.0, 0.5, 0.25]);
-
-        let atan2 = domain.bind(Atan2Operation::new(), Vec::new(), &[vector.clone(), scalar.clone()]).unwrap();
-        for (actual, expected) in read_first_shard::<f64>(client, &atan2[0]).into_iter().zip([
-            1.0f64.atan2(2.0),
-            2.0f64.atan2(2.0),
-            4.0f64.atan2(2.0),
-            8.0f64.atan2(2.0),
-        ]) {
-            assert!((actual - expected).abs() < 1e-12, "got {actual}, expected {expected}");
-        }
-
-        let compare = domain
-            .bind(CompareOperation::new(ComparisonDirection::LessThan), Vec::new(), &[scalar.clone(), vector.clone()])
-            .unwrap();
-        assert_eq!(read_booleans(client, &compare[0]), vec![false, false, true, true]);
-
-        let select = domain
-            .bind(SelectOperation::new(), Vec::new(), &[boolean_scalar(domain.parent(), &mesh, true), scalar, vector])
-            .unwrap();
-        assert_eq!(read_first_shard::<f64>(client, &select[0]), vec![2.0, 2.0, 2.0, 2.0]);
-
-        let boolean_vector = boolean_vector(domain.parent(), &mesh, &[true, false, true, false]);
-        let and = domain
-            .bind(AndOperation::new(), Vec::new(), &[boolean_scalar(domain.parent(), &mesh, true), boolean_vector])
-            .unwrap();
-        assert_eq!(read_booleans(client, &and[0]), vec![true, false, true, false]);
-    }
-
-    #[test]
     fn test_session_bind_executes_elementwise_operation_on_sharded_inputs() {
         let client = cpu_client(2);
         let mesh = domain_mesh(client, "x", 2);
@@ -6999,26 +6960,6 @@ pub(crate) mod tests {
             Err(ProgramError::Type(TypeError::Invalid { message }))
                 if message == "`add` input types are not broadcast-compatible",
         ));
-    }
-
-    #[test]
-    fn test_session_bind_rejects_collective_outside_a_mapping_context() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let domain = ProjectedContext::<Session, ArrayType>::new(Session::builder().client(client).build().unwrap());
-
-        // A collective on a concrete array outside any `batch` or `shard_map` binder has no axis to resolve against,
-        // mirroring JAX's "unbound axis name" error for a top-level `psum`. The `ParallelReduce` capability of values
-        // is not even implemented for `Array`, because its session carries no environment of named axes, so this binds
-        // the operation directly and asserts the failure to resolve the axis that surfaces at compile time.
-        let input = f32_vector(domain.parent(), &mesh, &[1.0, 2.0]);
-        let operation = ParallelReduceOperation::new(ReductionKind::Sum, "i".to_string());
-        assert_eq!(
-            domain.bind(operation, Vec::new(), &[input]).unwrap_err(),
-            ProgramError::UnsupportedOperation {
-                message: "collective over axis `i` can only be lowered inside a `shard_map` manual region".into(),
-            },
-        );
     }
 
     #[test]

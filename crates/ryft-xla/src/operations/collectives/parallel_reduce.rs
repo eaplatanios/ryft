@@ -221,8 +221,9 @@ mod tests {
     use ryft_core::{
         Array as CoreArray, Batch, BatchAxis, BatchAxisSpecification, ConditionOperation, Context, Device, DeviceMesh,
         Differentiate, Dimension, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Operation as CoreOperation,
-        ParallelReduce, Placeholder, ProgramBuilder, Reduce, Shape, ShardMapBoundary, ShardMapOptions, Sharding,
-        ShardingDimension, StagingContext, Typed, Value, ValueProjection, auto_axes, shard_map,
+        ParallelReduce, Placeholder, ProgramBuilder, ProjectedContext, Reduce, Shape, ShardMapBoundary,
+        ShardMapOptions, Sharding, ShardingDimension, StagingContext, Typed, Value, ValueProjection, auto_axes,
+        shard_map,
     };
     use ryft_mlir::{Context as MlirContext, Location};
     use ryft_pjrt::{BufferType, Program};
@@ -232,7 +233,8 @@ mod tests {
     use crate::operations::Operation;
     use crate::operations::collectives::tests::execute_shard_map_on_cpu;
     use crate::operations::tests::execute_parallel_reduce_on_cpu;
-    use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
+    use crate::sessions::tests::{domain_mesh, f32_vector};
+    use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayTracer, Constant, ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions,
         Session, TracedProgram, Type, trace_with_context,
@@ -971,6 +973,25 @@ mod tests {
                             binding",
             ),
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_reduce_operation_lower_rejects_applications_outside_of_shard_maps() -> Result<(), Error> {
+        // An eager reduction outside of any `shard_map` has no manual axis to resolve its axis against, as a top-level
+        // `psum` fails in JAX with an unbound axis name. `Array` does not implement the `ParallelReduce` capability,
+        // because its session carries no named axes, so the operation is bound directly.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let domain = ProjectedContext::<Session, ArrayType>::new(Session::builder().client(client).build()?);
+        let input = f32_vector(domain.parent(), &mesh, &[1.0, 2.0]);
+        let operation = ParallelReduceOperation::new(ReductionKind::Sum, "i".to_string());
+        assert_eq!(
+            domain.bind(operation, Vec::new(), &[input]).unwrap_err(),
+            ProgramError::UnsupportedOperation {
+                message: "collective over axis `i` can only be lowered inside a `shard_map` manual region".into(),
+            },
+        );
         Ok(())
     }
 }
