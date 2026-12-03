@@ -200,7 +200,7 @@ mod tests {
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{shard_map_module, static_sharded_array_type, test_manual_mesh};
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::operations::collectives::tests::execute_shard_map_on_cpu;
     use crate::operations::tests::execute_inputs_on_cpu_devices;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
@@ -477,7 +477,7 @@ mod tests {
                 .with_output_shardings(vec![replicated, sharded.clone()]),
         )?;
         // Recovering the dimension residual in the tangent body checks its bounds with a runtime assertion.
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let executable = client
             .compile(&Program::Mlir { bytecode: program.into_bytes() }, &test_compilation_options(client, Some(4)))?;
         let inputs = [1.0f32, 2.0, 3.0, 4.0];

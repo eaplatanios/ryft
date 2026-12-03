@@ -492,7 +492,7 @@ mod tests {
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
-    use crate::operations::debugging::{PrintCapture, ensure_print_handler_registered};
+    use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
     use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
@@ -1075,7 +1075,7 @@ mod tests {
         };
         let (unbounded, bounded) = (program(None)?, program(Some(2))?);
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         for (program, input, expected, expected_lines) in [
             (&unbounded, -1.0, -1.0, vec!["condition: -1.0"]),
             (
@@ -1572,7 +1572,7 @@ mod tests {
         // A module-level pass runs every print of a module that spans several devices on its first device only,
         // including the prints in the condition and body regions of a loop, so each evaluation prints one line.
         let (client, mesh) = two_device_mesh(MeshAxisType::Explicit)?;
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let scalar_sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let vector_sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
         let scalar_type = ArrayType::scalar(DataType::F32).with_sharding(scalar_sharding.clone())?;

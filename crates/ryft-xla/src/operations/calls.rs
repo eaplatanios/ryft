@@ -179,6 +179,7 @@ impl LowerableOperation for CallOperation<Type> {
                 .entry_region_ref()
                 .unread_lifted_captures(capture_count, &mut context.program().read_analysis()),
         };
+
         let input_values = input_values
             .iter()
             .zip(input_types)
@@ -188,7 +189,9 @@ impl LowerableOperation for CallOperation<Type> {
                 if unread.as_deref().is_some_and(|unread| unread.get(index).copied().unwrap_or(false)) {
                     return actual.lower_i64_splat(0, &mut context.block(), context.location());
                 }
+
                 let declared = &context.regions()[0].interface().input_types()[index];
+
                 // The callee receives the input as its entry function holds an argument that arrives at the boundary
                 // sharding, with the reduction state over auto mesh axes that an override may state completed (refer to
                 // `Sharding::without_auto_reduction_axes`). An input is a value of the caller, which never carries such
@@ -200,59 +203,59 @@ impl LowerableOperation for CallOperation<Type> {
                 else {
                     return Ok(value);
                 };
+
                 lower_boundary_constraint(context, value, r#type, &sharding.without_auto_reduction_axes())
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let output_values = {
-            let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-            let regions = context.replace_regions(Vec::new());
-            let [callee] = regions.as_slice() else { unreachable!("validated call region count") };
 
-            // An input whose type refines the callee input type (e.g., with a static extent for a bounded dynamic one)
-            // enters the callee at the type of the callee input, and an output leaves it at the refined type of the
-            // call (refer to `CallOperation::validate_input_types`). Neither conversion checks anything, because the
-            // call has accepted its inputs and the callee computes its outputs from them. Only shapes are converted. A
-            // difference in sharding alone (i.e., in placement, or in manual variation that a call in a `shard_map`
-            // body passes on to its outputs) lowers to nothing, because the call accepts only inputs whose values the
-            // callee input types describe.
-            let callee_input_types = callee.input_types();
-            let input_values = input_values
-                .iter()
-                .zip(input_types.iter().zip(callee_input_types.iter()))
-                .map(|(&value, (r#type, declared))| match r#type == declared {
-                    true => Ok(value),
-                    false => r#type.lower_cast(value, declared, &mut block, mlir_context, location),
-                })
-                .collect::<Result<Vec<_>, Error>>()?;
-            // Pure callees can share a private function. Effectful callees inline and thread the caller's tokens.
-            let capture_count = self.capture_count();
-            let output_values = if let Some(outputs) = lower_shared_call(context, callee, capture_count, &input_values)?
-            {
-                outputs
-            } else {
-                if input_values.len() < capture_count {
-                    // The first missing capture is the next unbound input in the lifted prefix.
-                    return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_values.len() }));
-                }
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
+        let regions = context.replace_regions(Vec::new());
+        let [callee] = regions.as_slice() else { unreachable!("validated call region count") };
 
-                // The call's lifted capture count identifies its prefix independently of nested capture namespaces.
-                // The callee binds those inputs and inherits the caller's session constants.
-                let mut captured_values = input_values[..capture_count].to_vec();
-                captured_values.extend_from_slice(context.session_constant_values());
-                let caller_captured_values = context.replace_captured_values(captured_values.into());
-                let outputs = callee.lower_inline(context, &input_values);
-                context.replace_captured_values(caller_captured_values);
-                outputs?
-            };
-            output_values
-                .into_iter()
-                .zip(callee.output_types().iter().zip(output_types))
-                .map(|(value, (declared, r#type))| match declared == r#type {
-                    true => Ok(value),
-                    false => declared.lower_cast(value, r#type, &mut block, mlir_context, location),
-                })
-                .collect::<Result<Vec<_>, Error>>()?
+        // An input whose type refines the callee input type (e.g., with a static extent for a bounded dynamic one)
+        // enters the callee at the type of the callee input, and an output leaves it at the refined type of the call
+        // (refer to `CallOperation::validate_input_types`). Neither conversion checks anything, because the call has
+        // accepted its inputs and the callee computes its outputs from them. Only shapes are converted. A difference in
+        // sharding alone (i.e., in placement, or in manual variation that a call in a `shard_map` body passes on to its
+        // outputs) lowers to nothing, because the call accepts only inputs whose values the callee input types
+        // describe.
+        let callee_input_types = callee.input_types();
+        let input_values = input_values
+            .iter()
+            .zip(input_types.iter().zip(callee_input_types.iter()))
+            .map(|(&value, (r#type, declared))| match r#type == declared {
+                true => Ok(value),
+                false => r#type.lower_cast(value, declared, &mut block, mlir_context, location),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        // Pure callees can share a private function. Effectful callees inline and thread the caller's tokens.
+        let capture_count = self.capture_count();
+        let output_values = if let Some(outputs) = lower_shared_call(context, callee, capture_count, &input_values)? {
+            outputs
+        } else {
+            if input_values.len() < capture_count {
+                // The first missing capture is the next unbound input in the lifted prefix.
+                return Err(Error::Lowering(LoweringError::MissingCapturedConstant { index: input_values.len() }));
+            }
+
+            // The call's lifted capture count identifies its prefix independently of nested capture namespaces.
+            // The callee binds those inputs and inherits the caller's session constants.
+            let mut captured_values = input_values[..capture_count].to_vec();
+            captured_values.extend_from_slice(context.session_constant_values());
+            let caller_captured_values = context.replace_captured_values(captured_values.into());
+            let outputs = callee.lower_inline(context, &input_values);
+            context.replace_captured_values(caller_captured_values);
+            outputs?
         };
+        let output_values = output_values
+            .into_iter()
+            .zip(callee.output_types().iter().zip(output_types))
+            .map(|(value, (declared, r#type))| match declared == r#type {
+                true => Ok(value),
+                false => declared.lower_cast(value, r#type, &mut block, mlir_context, location),
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
         output_values
             .into_iter()
             .zip(output_types)
@@ -412,6 +415,7 @@ impl CallEagerExtension for CallOperation<Type> {
                 Value::Dimension(_) | Value::Reference(_) => None,
             }
         }
+
         // TODO(eaplatanios): Skip the public inputs that the callee never reads as well (refer to
         // `Options::with_keep_unused`), which an execution of the compiled callee no longer admits or moves. The call
         // would have to record whether its callee keeps unused inputs.
@@ -430,6 +434,7 @@ impl CallEagerExtension for CallOperation<Type> {
         validate_input_clients(session, read_arrays, self.capture_count())?;
         let interface = callee.interface();
         let declared = interface.input_types();
+
         // Admission is decided here, once, from the inputs as they arrive and before any of them moves, whether or not
         // the application moves it, so that an eager call, which runs a program of its own rather than the executable
         // of the callee, still rejects what that executable rejects. A pending reduction that a type records is judged
@@ -447,7 +452,9 @@ impl CallEagerExtension for CallOperation<Type> {
                 }
             }
         }
+
         let public_arrays = inputs.iter().skip(self.capture_count()).filter_map(array);
+
         // The mesh commits the outputs for being named only when the application runs on it because the function was
         // compiled for it, and not when it is where the inputs of the application are (refer to
         // `commits_public_outputs`).
@@ -455,6 +462,7 @@ impl CallEagerExtension for CallOperation<Type> {
             public_arrays.clone().any(Array::is_committed)
                 || commits_public_outputs(mesh, function_mesh, self.has_placement_requests(callee_requests))
         };
+
         // The call records its mesh when it is staged, for no target, so whether it still names devices is read for the
         // platform of this session, as the pruning of a compiled caller reads it (refer to `Self::names_devices`).
         let names_devices = || callee_requests().has_requests(false);
@@ -475,6 +483,7 @@ impl CallEagerExtension for CallOperation<Type> {
                     validate_committed_input_devices(array, index, mesh)?;
                 }
             }
+
             // Check the values' types before an override changes their sharding, including any reduction state.
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             self.validate_input_types(declared, &types)?;
@@ -488,6 +497,7 @@ impl CallEagerExtension for CallOperation<Type> {
                     None => Ok(input.clone()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+
             return Ok(EagerCallDecision {
                 inputs: Cow::Owned(placed),
                 mesh: Cow::Owned(mesh.clone()),
@@ -512,6 +522,7 @@ impl CallEagerExtension for CallOperation<Type> {
                         let devices = array.mesh().devices().iter().map(Device::to_string).collect::<Vec<_>>();
                         format!("[{}]", devices.join(", "))
                     };
+
                     return Err(ProgramError::InvalidArgument {
                         message: format!(
                             "public input #{index} is committed to devices {}, but public input #{first_index} \
@@ -524,6 +535,7 @@ impl CallEagerExtension for CallOperation<Type> {
                 }
             }
         }
+
         let mesh = match first_committed {
             Some((_, committed)) => Cow::Borrowed(committed.mesh()),
             None => match public_arrays.clone().next() {
@@ -566,6 +578,7 @@ impl CallEagerExtension for CallOperation<Type> {
                                 *array = replacements.next().expect("one replacement for each array input").clone();
                             }
                         }
+
                         moved
                     }
                     None => arrays,
@@ -575,6 +588,7 @@ impl CallEagerExtension for CallOperation<Type> {
             }
             _ => false,
         };
+
         let public_arrays = prepared.iter().skip(self.capture_count()).filter_map(array);
         let locally_assigned = session.assigns_placement_locally(public_arrays, &[], false, moves);
 
@@ -588,6 +602,7 @@ impl CallEagerExtension for CallOperation<Type> {
                 prepared.to_mut()[index] = Value::Array(placed);
             }
         }
+
         let committed = committed(&mesh, false);
         Ok(EagerCallDecision { inputs: prepared, mesh, committed, locally_assigned, unread_captures })
     }
@@ -596,6 +611,7 @@ impl CallEagerExtension for CallOperation<Type> {
         if let Some(sharding) = self.boundary_input_sharding(index, &array.r#type(), declared) {
             return Some(sharding.into_owned());
         }
+
         let keeps_placement = self.keeps_input_placements() && array.relocatable_type().is_none();
         (self.derived_input_shardings().is_some() || keeps_placement).then(|| array.sharding().clone())
     }
@@ -604,7 +620,7 @@ impl CallEagerExtension for CallOperation<Type> {
 /// Structural identity of a flat callee program attached behind a `call`, used to deduplicate repeated nested
 /// programs into shared private `func.func`s at lowering time.
 ///
-/// Eligible programs (refer to [`supports_structural_deduplication`]) are keyed by their canonical rendering, their
+/// Eligible programs (refer to [`Self::for_program`]) are keyed by their canonical rendering, their
 /// complete flat input/output signature, and the payloads whose rendering does not identify them, which the key
 /// compares by value (refer to [`CallProgramKeyPayload`]). Type inference is deterministic and attached regions (i.e.,
 /// control-flow bodies, composite programs, and nested `call` callees) render contextually inside their instructions,
@@ -642,6 +658,156 @@ pub(crate) struct CallProgramKey {
     session_constants: Vec<usize>,
 }
 
+impl CallProgramKey {
+    /// Returns the key of `program`, a flat callee whose first `capture_count` inputs are its lifted captures, or
+    /// [`None`] when `program` is not eligible for structural deduplication and therefore always inlines.
+    ///
+    /// A program is eligible only when its key captures the full semantics needed to safely share a private function.
+    /// That holds for programs with constants and for programs with any of the operations whose payloads the key
+    /// compares by value (refer to [`CallProgramKeyPayload`]). A [`CaptureReference`](ryft_core::CaptureReference)
+    /// renders its position among the lifted captures of the callee, which are leading inputs of the shared function.
+    /// A session constant is an input of the shared function as well (refer to [`lower_shared_call`]). `shard_map`
+    /// remains outside this deduplication path because its lowering owns a separate outlined boundary.
+    fn for_program<O: ProgramLoweringOperation>(
+        program: &FlatProgram<EagerContext<Constant, O>>,
+        capture_count: usize,
+    ) -> Option<Self> {
+        let eligible = program.regions().iter().all(|region| {
+            region
+                .instructions()
+                .iter()
+                .all(|instruction| instruction.operation().projected_payload::<ShardMapOperation>().is_none())
+        });
+
+        eligible.then(|| Self::new(program, capture_count))
+    }
+
+    /// Returns the key of the callee rooted at the borrowed `region`, whose first `capture_count` inputs are its lifted
+    /// captures, or [`None`] when that callee is not eligible for structural deduplication (refer to
+    /// [`Self::for_program`]). The callee is materialized only after the eligibility check, which reads the borrowed
+    /// regions.
+    fn for_region<O: ProgramLoweringOperation>(
+        region: RegionRef<'_, Constant, O>,
+        capture_count: usize,
+    ) -> Option<Self> {
+        fn walk<O: ProgramLoweringOperation>(
+            region: RegionRef<'_, Constant, O>,
+            visited: &mut HashSet<RegionId>,
+        ) -> bool {
+            if !visited.insert(region.id()) {
+                return true;
+            }
+
+            region.instructions().iter().all(|instruction| {
+                instruction.operation().projected_payload::<ShardMapOperation>().is_none()
+                    && instruction
+                        .regions()
+                        .iter()
+                        .copied()
+                        .all(|nested| RegionRef::new(region.arena(), nested).is_ok_and(|nested| walk(nested, visited)))
+            })
+        }
+
+        walk(region, &mut HashSet::new()).then(|| Self::new(&region.to_program(), capture_count))
+    }
+
+    /// Returns the key of `program`, an eligible callee whose first `capture_count` inputs are its lifted captures.
+    fn new<O: ProgramLoweringOperation>(
+        program: &FlatProgram<EagerContext<Constant, O>>,
+        capture_count: usize,
+    ) -> Self {
+        fn walk<O: ProgramLoweringOperation>(
+            region: RegionRef<'_, Constant, O>,
+            visited: &mut HashSet<RegionId>,
+            payloads: &mut Vec<CallProgramKeyPayload>,
+        ) {
+            if !visited.insert(region.id()) {
+                return;
+            }
+
+            for instruction in region.instructions() {
+                let operation = instruction.operation();
+                if let Some(call) = operation.projected_payload::<CallOperation<Type>>() {
+                    payloads.push(CallProgramKeyPayload::Call(call.clone()));
+                }
+                if let Some(constant) = operation.projected_payload::<ConstantOperation<CoreArray>>() {
+                    payloads.push(CallProgramKeyPayload::Literal(constant.clone()));
+                }
+                if let Some(fill) = operation.projected_payload::<FillLikeOperation<ArrayType>>() {
+                    payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(fill.value().clone())));
+                }
+                if let Some(GatherMode::Fill { value: Some(value) }) =
+                    operation.projected_payload::<GatherOperation>().map(GatherOperation::mode)
+                {
+                    payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(value.as_ref().clone())));
+                }
+                if let Some(custom_call) = operation.projected_payload::<CustomCallOperation>() {
+                    payloads.push(CallProgramKeyPayload::CustomCall(custom_call.clone()));
+                }
+                if let Some(exported_call) = operation.projected_payload::<ExportedCallOperation>() {
+                    payloads.push(CallProgramKeyPayload::ExportedCall(exported_call.clone()));
+                }
+
+                for &nested in instruction.regions() {
+                    if let Ok(nested) = RegionRef::new(region.arena(), nested) {
+                        walk(nested, visited, payloads);
+                    }
+                }
+            }
+        }
+
+        let mut payloads = Vec::new();
+        walk(program.entry_region_ref(), &mut HashSet::new(), &mut payloads);
+
+        let mut has_captured_constants = false;
+        let mut first_positions = HashMap::new();
+        let mut session_constants = Vec::new();
+        for region in program.regions() {
+            for atom in region.atoms() {
+                match atom.as_constant() {
+                    Some(Constant::Captured(_)) => has_captured_constants = true,
+                    Some(Constant::Session(constant)) => {
+                        let position = session_constants.len();
+                        session_constants.push(*first_positions.entry(constant.identity()).or_insert(position));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Self {
+            rendered: program.to_string(),
+            input_types: program.input_types().into_owned(),
+            output_types: program.output_types().into_owned(),
+            payloads,
+            capture_count: if has_captured_constants { capture_count } else { 0 },
+            session_constants,
+        }
+    }
+}
+
+/// Payload of an instruction of a callee that [`CallProgramKey`] compares by value, because the rendering of the callee
+/// does not identify it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CallProgramKeyPayload {
+    /// Nested call, whose boundary lowers inside the shared function. Everything that the equality of
+    /// [`CallOperation`] compares (e.g., a mesh, an override, a kept input placement, or a derived input boundary)
+    /// must distinguish callees, including what the rendering of a call does not show.
+    Call(CallOperation<Type>),
+
+    /// Literal of a constant, of a `fill_like`, or of a filling `gather`, compared by its bits (refer to
+    /// [`LiteralIdentity`](ryft_core::LiteralIdentity)). The rendering shows a literal by its value, which does not
+    /// distinguish the sign and payload of a NaN.
+    Literal(ConstantOperation<CoreArray>),
+
+    /// Custom call, whose rendering shows its float attributes without the sign and payload of a NaN and does not
+    /// escape its target and attribute names, while its equality compares them exactly.
+    CustomCall(CustomCallOperation),
+
+    /// Call of an exported function, whose rendering shows only a prefix of the digest that identifies the function.
+    ExportedCall(ExportedCallOperation),
+}
+
 /// Plans the shared private functions of the `call`s of `program`, which is the program that a module is lowered from,
 /// by registering a function with `lowering_context` (refer to [`ProgramLoweringContext::require_function`]) for
 /// every `call` callee that occurs at least twice (per [`CallProgramKey`] identity), and for every named composite
@@ -668,23 +834,224 @@ where
     Input: Parameterized<Constant>,
     Output: Parameterized<Constant>,
 {
+    // Adds `occurrences` to the count of the callee identified by `key`, recording the callee `region` as the
+    // representative of that identity when the identity first occurs.
+    fn count<Input, Output, O: ProgramLoweringOperation>(
+        program: &Program<Constant, O, Input, Output>,
+        key: CallProgramKey,
+        region: RegionId,
+        occurrences: usize,
+        positions: &mut HashMap<CallProgramKey, usize>,
+        callees: &mut Vec<(CallProgramKey, usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
+    ) -> Result<(), Error>
+    where
+        Input: Parameterized<Constant>,
+        Output: Parameterized<Constant>,
+    {
+        match positions.entry(key) {
+            Entry::Occupied(entry) => callees[*entry.get()].1 += occurrences,
+            Entry::Vacant(entry) => {
+                callees.push((entry.key().clone(), occurrences, region, program.region_ref(region)?.to_program()));
+                entry.insert(callees.len() - 1);
+            }
+        }
+
+        Ok(())
+    }
+
+    // Counts the `call` callee occurrences of `region` and of the computations nested in it at every depth. Attached
+    // regions (i.e., control-flow bodies, composite programs, and callee bodies) all live in the one canonical region
+    // arena of the program, so the walk descends region edges without materializing nested programs. `shard_map` body
+    // regions are intentionally skipped, because their `call`s lower with shard-local types and always inline. The
+    // bodies of named composite calls count like callees (refer to `NamedComposite`), unless a rule of
+    // `lowering_rules` replaces the call on `target_platform`, so that each specialization lowers to one shared
+    // function. Their calls share one interned body region per specialization, so each body is rendered once.
+    #[allow(clippy::too_many_arguments)]
+    fn walk<Input, Output, O: ProgramLoweringOperation>(
+        program: &Program<Constant, O, Input, Output>,
+        region: RegionId,
+        target_platform: Option<&str>,
+        lowering_rules: &LoweringRules,
+        positions: &mut HashMap<CallProgramKey, usize>,
+        callees: &mut Vec<(CallProgramKey, usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
+        memo: &mut HashMap<(RegionId, usize), Option<CallProgramKey>>,
+        named_calls: &mut NamedRegionCalls,
+        visited: &mut HashSet<RegionId>,
+    ) -> Result<(), Error>
+    where
+        Input: Parameterized<Constant>,
+        Output: Parameterized<Constant>,
+    {
+        // Interned shared callees repeat their root region id. Each region's instructions are walked once while
+        // every referencing `call` instruction still contributes one occurrence to the counts below.
+        if !visited.insert(region) {
+            return Ok(());
+        }
+
+        let region_ref = program.region_ref(region)?;
+        for instruction in region_ref.instructions() {
+            if instruction.operation().projected_payload::<ShardMapOperation>().is_some() {
+                continue;
+            }
+
+            if instruction
+                .operation()
+                .omits_regions(target_platform, lowering_rules, || region_ref.instruction_boundary_types(instruction))
+            {
+                continue;
+            }
+            for (index, &nested) in instruction.regions().iter().enumerate() {
+                if instruction.operation().region_role(index) == Some(RegionRole::Computation) {
+                    walk(
+                        program,
+                        nested,
+                        target_platform,
+                        lowering_rules,
+                        positions,
+                        callees,
+                        memo,
+                        named_calls,
+                        visited,
+                    )?;
+                }
+            }
+
+            // Calls that share an interned body region, a key, and a boundary share a function. Calls of different
+            // keys (e.g., of different versions) or boundaries are grouped separately because their definitions may
+            // require different backend implementations or emitted signatures.
+            if let Some(composite_key) = instruction.operation().composite_key() {
+                let Some(&body_region) = instruction.regions().first() else {
+                    continue;
+                };
+
+                let atom_type = |atom: &AtomId| region_ref.atoms()[atom.index()].r#type();
+                let has_boundary = |call: &NamedRegionCall| {
+                    call.input_types.len() == instruction.inputs().len()
+                        && call.output_types.len() == instruction.outputs().len()
+                        && instruction
+                            .inputs()
+                            .iter()
+                            .zip(&call.input_types)
+                            .all(|(atom, r#type)| *atom_type(atom) == *r#type)
+                        && instruction
+                            .outputs()
+                            .iter()
+                            .zip(&call.output_types)
+                            .all(|(atom, r#type)| *atom_type(atom) == *r#type)
+                };
+
+                let grouped = named_calls.index.get(&body_region).and_then(|indices| {
+                    indices.iter().copied().find(|index| {
+                        let call = &named_calls.calls[*index];
+                        &call.composite == composite_key && has_boundary(call)
+                    })
+                });
+                if let Some(index) = grouped {
+                    named_calls.calls[index].count += 1;
+                    continue;
+                }
+
+                let (input_types, output_types) = region_ref.instruction_boundary_types(instruction);
+                named_calls.index.entry(body_region).or_default().push(named_calls.calls.len());
+                named_calls.calls.push(NamedRegionCall {
+                    region: body_region,
+                    composite: composite_key.clone(),
+                    input_types,
+                    output_types,
+                    count: 1,
+                });
+                continue;
+            }
+
+            if let Some(call) = instruction.operation().projected_payload::<CallOperation<Type>>() {
+                let Some(&callee_region) = instruction.regions().first() else {
+                    continue;
+                };
+
+                let capture_count = call.capture_count();
+                let key = match memo.entry((callee_region, capture_count)) {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => entry
+                        .insert(CallProgramKey::for_region(program.region_ref(callee_region)?, capture_count))
+                        .clone(),
+                };
+                let Some(key) = key else {
+                    continue;
+                };
+
+                count(program, key, callee_region, 1, positions, callees)?;
+            }
+        }
+        Ok(())
+    }
+
     let target_platform = lowering_context.target_platform();
     let lowering_rules = lowering_context.lowering_rules();
+
+    // `callees` accumulates, in first-occurrence order, the identity, the occurrence count, and a representative callee
+    // region with its materialized program of each counted callee, `positions` maps each identity to its position in
+    // `callees`, and `memo` caches the (possibly expensive) key computation per callee root region. Interned shared
+    // callees repeat their root region id, so each shared callee is rendered once.
     let mut positions = HashMap::new();
     let mut callees = Vec::new();
     let mut memo = HashMap::new();
-    let mut named = HashMap::new();
-    let mut names = HashMap::new();
-    count_calls(
+    let mut visited = HashSet::new();
+    let mut named_calls = NamedRegionCalls::default();
+    walk(
         program,
+        program.entry(),
         target_platform,
         lowering_rules,
         &mut positions,
         &mut callees,
         &mut memo,
-        &mut named,
-        &mut names,
+        &mut named_calls,
+        &mut visited,
     )?;
+
+    // Each named composite body region is rendered and counted once, with the number of calls that share it. `named`
+    // records the semantic identity and boundary of the calls that each counted body implements, and `names` the name
+    // of their definition.
+    let mut named = HashMap::new();
+    let mut names = HashMap::new();
+    for call in named_calls.calls {
+        let named_key =
+            NamedFunctionKey { key: call.composite, input_types: call.input_types, output_types: call.output_types };
+
+        // The body of a named composite call has no captures (refer to the lowering of `CompositeOperation`).
+        let key = match memo.entry((call.region, 0)) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => {
+                entry.insert(CallProgramKey::for_region(program.region_ref(call.region)?, 0)).clone()
+            }
+        };
+
+        // A body that structural deduplication cannot key (e.g., one that holds a `shard_map`) has no shared function,
+        // and it marks its key and boundary as conflicting, so that its calls never resolve to another body's function.
+        let Some(key) = key else {
+            named.insert(named_key, None);
+            continue;
+        };
+
+        count(program, key.clone(), call.region, call.count, &mut positions, &mut callees)?;
+        names
+            .entry(key.clone())
+            .or_insert_with(|| format!("{}.v{}", named_key.key.name(), named_key.key.version()));
+
+        // Calls with equal keys and boundaries but different bodies must not share an index entry, because lowering
+        // would then call one body's function for the other's calls. Such a conflict is recorded as `None` and left
+        // out of the index.
+        match named.entry(named_key) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(key));
+            }
+            Entry::Occupied(mut entry) => {
+                if entry.get().as_ref() != Some(&key) {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
 
     let mut function_count = 0;
     let mut boundaries = HashMap::<CallProgramKey, (Vec<Type>, Vec<Type>)>::new();
@@ -695,6 +1062,7 @@ where
         if count < 2 || !lowered_effect_classes(&program)?.is_empty() {
             continue;
         }
+
         let name = match names.get(&key) {
             Some(name) => Cow::Borrowed(name.as_str()),
             None => Cow::Owned(format!("callee_{}", function_count)),
@@ -715,10 +1083,12 @@ where
         else {
             continue;
         };
+
         if *input_types == named_key.input_types && *output_types == named_key.output_types {
             lowering_context.alias_function(named_key, &key);
         }
     }
+
     Ok(())
 }
 
@@ -775,10 +1145,13 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
     if input_values.len() != callee.input_count() {
         return Ok(None);
     }
-    let function = call_program_key(callee, capture_count).and_then(|key| lowering_context.shared_function(&key));
+
+    let function =
+        CallProgramKey::for_program(callee, capture_count).and_then(|key| lowering_context.shared_function(&key));
     let Some(function) = function else {
         return Ok(None);
     };
+
     let analysis = lowering_context.program().read_analysis();
     let regions = analysis.emitted_regions(callee.entry_region_ref(), CallTraversal::Enter);
     let session_constants = ProgramSessionConstants::from_regions(regions, analysis);
@@ -786,6 +1159,7 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
     for constant in session_constants.inputs() {
         arguments.push(lowering_context.lower_session_constant(constant)?);
     }
+
     let output_types = callee.output_types();
     let (mut block, mlir_context, location) =
         (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
@@ -807,6 +1181,7 @@ pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
         .iter()
         .map(|r#type| r#type.lower(mlir_context, location))
         .collect::<Result<Vec<_>, _>>()?;
+
     let operation = block.append_operation(func::call(
         symbol,
         func::CallProperties {
@@ -825,8 +1200,8 @@ pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
     (0..output_types.len()).map(|index| Ok(operation.result(index)?.as_ref())).collect()
 }
 
-/// Named composite calls found by [`count_calls`], grouped by the interned body region, the key, and the boundary
-/// that they share.
+/// Named composite calls that [`plan_call_functions`] finds, grouped by the interned body region, the key, and the
+/// boundary that they share.
 #[derive(Default)]
 struct NamedRegionCalls {
     /// Positions in [`Self::calls`] of the groups of each body region, one per key and boundary that call it.
@@ -852,28 +1227,6 @@ struct NamedRegionCall {
 
     /// Number of calls.
     count: usize,
-}
-
-/// Payload of an instruction of a callee that [`CallProgramKey`] compares by value, because the rendering of the callee
-/// does not identify it.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum CallProgramKeyPayload {
-    /// Nested call, whose boundary lowers inside the shared function. Everything that the equality of
-    /// [`CallOperation`] compares (e.g., a mesh, an override, a kept input placement, or a derived input boundary)
-    /// must distinguish callees, including what the rendering of a call does not show.
-    Call(CallOperation<Type>),
-
-    /// Literal of a constant, of a `fill_like`, or of a filling `gather`, compared by its bits (refer to
-    /// [`LiteralIdentity`](ryft_core::LiteralIdentity)). The rendering shows a literal by its value, which does not
-    /// distinguish the sign and payload of a NaN.
-    Literal(ConstantOperation<CoreArray>),
-
-    /// Custom call, whose rendering shows its float attributes without the sign and payload of a NaN and does not
-    /// escape its target and attribute names, while its equality compares them exactly.
-    CustomCall(CustomCallOperation),
-
-    /// Call of an exported function, whose rendering shows only a prefix of the digest that identifies the function.
-    ExportedCall(ExportedCallOperation),
 }
 
 /// Returns the array of input `index` of an eager application of a call, or [`None`] when the input is not an array or
@@ -909,6 +1262,7 @@ fn validate_input_admission(
     if array.sharding().unreduced_axes().is_empty() {
         return Ok(());
     }
+
     let expected = match (call.eager_input_placement(index, array, declared), declared) {
         (Some(placement), _) if call.input_sharding(index).is_some() => placement,
         (Some(placement), _) => placement.without_auto_axes(),
@@ -942,6 +1296,7 @@ fn boundary_input(
     if array.mesh() == mesh && array.sharding() == &sharding {
         return Ok(array);
     }
+
     array.reshard_on_devices(session, mesh, &sharding, false)
 }
 
@@ -964,9 +1319,11 @@ fn capture_inputs<'o>(
     if call.capture_count() == 0 || inputs.len() < call.capture_count() {
         return Ok(Cow::Borrowed(inputs));
     }
+
     let mut prepared = Cow::Borrowed(inputs);
     for (index, input) in inputs[..call.capture_count()].iter().enumerate() {
         let Some(array) = read_array(unread_captures, index, input) else { continue };
+
         // The callee can name the capture's logical mesh in its types while running on the caller's devices.
         let logical_mesh = array.sharding().mesh();
         let (mesh, sharding) = if logical_mesh.has_same_topology(target.logical_mesh()) {
@@ -976,16 +1333,19 @@ fn capture_inputs<'o>(
         } else {
             (target.clone(), Sharding::replicated(target.logical_mesh().clone(), array.r#type().shape().rank()))
         };
+
         let capture = if array.mesh() == &mesh && array.sharding() == &sharding {
             if !array.is_committed() {
                 continue;
             }
+
             array.clone()
         } else {
             array.clone().reshard_on_devices(session, &mesh, &sharding, false)?
         };
         prepared.to_mut()[index] = Value::Array(capture.with_committed(false));
     }
+
     // Eager dispatch compiles the callee on the logical mesh of its first array input, which is a capture here. A
     // replicated public input on the devices of the captures is given that logical mesh too, which moves no data, so
     // that the array inputs of the call name the logical mesh on which its callee runs.
@@ -1006,6 +1366,7 @@ fn capture_inputs<'o>(
             }
         }
     }
+
     Ok(prepared)
 }
 
@@ -1029,363 +1390,14 @@ fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     let Type::Array(array_type) = r#type else {
         return Ok(value);
     };
+
     // The boundary states the whole placement. Its reduction transition starts from the value's original type.
     let declared = sharding.with_unconstrained_dimensions_replicated();
     lower_declared_sharding_constraint(lowering_context, value, array_type, &declared, CALL_OPERATION_NAME)
 }
 
-/// Counts `call` callee occurrences in `program`, covering nested computations at every depth. Attached regions
-/// (i.e., control-flow bodies, composite programs, and callee bodies) all live in the program's one canonical region
-/// arena, so the walk descends region edges without materializing nested programs. `shard_map` body regions are
-/// intentionally skipped, because their `call`s lower with shard-local types and always inline.
-///
-/// The bodies of named composite calls count like callees (refer to
-/// [`NamedComposite`](ryft_core::NamedComposite)), unless a rule of `lowering_rules` replaces the call on
-/// `target_platform`, so that each specialization lowers to one shared function. Their calls share one interned body
-/// region per specialization, so each body is rendered once. `named` records the semantic identity and boundary
-/// of the calls that each counted body implements, and `names` the name of their definition.
-///
-/// `callees` accumulates, in first-occurrence order, the identity, the occurrence count, and a representative callee
-/// region with its materialized program of each counted callee, `positions` maps each identity to its position in
-/// `callees`, and `memo` caches the (possibly expensive) key computation per callee root [`RegionId`]. Interned shared
-/// callees repeat their root region id, so each shared callee is rendered once.
-#[allow(clippy::too_many_arguments)]
-fn count_calls<Input, Output, O: ProgramLoweringOperation>(
-    program: &Program<Constant, O, Input, Output>,
-    target_platform: Option<&str>,
-    lowering_rules: &LoweringRules,
-    positions: &mut HashMap<CallProgramKey, usize>,
-    callees: &mut Vec<(CallProgramKey, usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
-    memo: &mut HashMap<(RegionId, usize), Option<CallProgramKey>>,
-    named: &mut HashMap<NamedFunctionKey, Option<CallProgramKey>>,
-    names: &mut HashMap<CallProgramKey, String>,
-) -> Result<(), Error>
-where
-    Input: Parameterized<Constant>,
-    Output: Parameterized<Constant>,
-{
-    // Adds `occurrences` to the count of the callee identified by `key`, recording the callee `region` as the
-    // representative of that identity when the identity first occurs.
-    fn count<Input, Output, O: ProgramLoweringOperation>(
-        program: &Program<Constant, O, Input, Output>,
-        key: CallProgramKey,
-        region: RegionId,
-        occurrences: usize,
-        positions: &mut HashMap<CallProgramKey, usize>,
-        callees: &mut Vec<(CallProgramKey, usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
-    ) -> Result<(), Error>
-    where
-        Input: Parameterized<Constant>,
-        Output: Parameterized<Constant>,
-    {
-        match positions.entry(key) {
-            Entry::Occupied(entry) => callees[*entry.get()].1 += occurrences,
-            Entry::Vacant(entry) => {
-                callees.push((entry.key().clone(), occurrences, region, program.region_ref(region)?.to_program()));
-                entry.insert(callees.len() - 1);
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk<Input, Output, O: ProgramLoweringOperation>(
-        program: &Program<Constant, O, Input, Output>,
-        region: RegionId,
-        target_platform: Option<&str>,
-        lowering_rules: &LoweringRules,
-        positions: &mut HashMap<CallProgramKey, usize>,
-        callees: &mut Vec<(CallProgramKey, usize, RegionId, FlatProgram<EagerContext<Constant, O>>)>,
-        memo: &mut HashMap<(RegionId, usize), Option<CallProgramKey>>,
-        named_calls: &mut NamedRegionCalls,
-        visited: &mut HashSet<RegionId>,
-    ) -> Result<(), Error>
-    where
-        Input: Parameterized<Constant>,
-        Output: Parameterized<Constant>,
-    {
-        // Interned shared callees repeat their root region id. Each region's instructions are walked once while
-        // every referencing `call` instruction still contributes one occurrence to the counts below.
-        if !visited.insert(region) {
-            return Ok(());
-        }
-        let region_ref = program.region_ref(region)?;
-        for instruction in region_ref.instructions() {
-            if instruction.operation().projected_payload::<ShardMapOperation>().is_some() {
-                continue;
-            }
-            if instruction
-                .operation()
-                .omits_regions(target_platform, lowering_rules, || region_ref.instruction_boundary_types(instruction))
-            {
-                continue;
-            }
-            for (index, &nested) in instruction.regions().iter().enumerate() {
-                if instruction.operation().region_role(index) == Some(RegionRole::Computation) {
-                    walk(
-                        program,
-                        nested,
-                        target_platform,
-                        lowering_rules,
-                        positions,
-                        callees,
-                        memo,
-                        named_calls,
-                        visited,
-                    )?;
-                }
-            }
-
-            // Calls that share an interned body region, a key, and a boundary share a function. Calls of different
-            // keys (e.g., of different versions) or boundaries are grouped separately because their definitions may
-            // require different backend implementations or emitted signatures.
-            if let Some(composite_key) = instruction.operation().composite_key() {
-                let Some(&body_region) = instruction.regions().first() else {
-                    continue;
-                };
-                let atom_type = |atom: &AtomId| region_ref.atoms()[atom.index()].r#type();
-                let has_boundary = |call: &NamedRegionCall| {
-                    call.input_types.len() == instruction.inputs().len()
-                        && call.output_types.len() == instruction.outputs().len()
-                        && instruction
-                            .inputs()
-                            .iter()
-                            .zip(&call.input_types)
-                            .all(|(atom, r#type)| *atom_type(atom) == *r#type)
-                        && instruction
-                            .outputs()
-                            .iter()
-                            .zip(&call.output_types)
-                            .all(|(atom, r#type)| *atom_type(atom) == *r#type)
-                };
-                let grouped = named_calls.index.get(&body_region).and_then(|indices| {
-                    indices.iter().copied().find(|index| {
-                        let call = &named_calls.calls[*index];
-                        &call.composite == composite_key && has_boundary(call)
-                    })
-                });
-                if let Some(index) = grouped {
-                    named_calls.calls[index].count += 1;
-                    continue;
-                }
-                let (input_types, output_types) = region_ref.instruction_boundary_types(instruction);
-                named_calls.index.entry(body_region).or_default().push(named_calls.calls.len());
-                named_calls.calls.push(NamedRegionCall {
-                    region: body_region,
-                    composite: composite_key.clone(),
-                    input_types,
-                    output_types,
-                    count: 1,
-                });
-                continue;
-            }
-            if let Some(call) = instruction.operation().projected_payload::<CallOperation<Type>>() {
-                let Some(&callee_region) = instruction.regions().first() else {
-                    continue;
-                };
-                let capture_count = call.capture_count();
-                let key = match memo.entry((callee_region, capture_count)) {
-                    Entry::Occupied(entry) => entry.get().clone(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(call_region_key(program.region_ref(callee_region)?, capture_count)).clone()
-                    }
-                };
-                let Some(key) = key else {
-                    continue;
-                };
-                count(program, key, callee_region, 1, positions, callees)?;
-            }
-        }
-        Ok(())
-    }
-    let mut visited = HashSet::new();
-    let mut named_calls = NamedRegionCalls::default();
-    walk(
-        program,
-        program.entry(),
-        target_platform,
-        lowering_rules,
-        positions,
-        callees,
-        memo,
-        &mut named_calls,
-        &mut visited,
-    )?;
-
-    // Each named composite body region is rendered and counted once, with the number of calls that share it.
-    for call in named_calls.calls {
-        let named_key =
-            NamedFunctionKey { key: call.composite, input_types: call.input_types, output_types: call.output_types };
-        // The body of a named composite call has no captures (refer to the lowering of `CompositeOperation`).
-        let key = match memo.entry((call.region, 0)) {
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => entry.insert(call_region_key(program.region_ref(call.region)?, 0)).clone(),
-        };
-        // A body that structural deduplication cannot key (e.g., one that holds a `shard_map`) has no shared function,
-        // and it marks its key and boundary as conflicting, so that its calls never resolve to another body's function.
-        let Some(key) = key else {
-            named.insert(named_key, None);
-            continue;
-        };
-        count(program, key.clone(), call.region, call.count, positions, callees)?;
-        names
-            .entry(key.clone())
-            .or_insert_with(|| format!("{}.v{}", named_key.key.name(), named_key.key.version()));
-
-        // Calls with equal keys and boundaries but different bodies must not share an index entry, because lowering
-        // would then call one body's function for the other's calls. Such a conflict is recorded as `None` and left
-        // out of the index.
-        match named.entry(named_key) {
-            Entry::Vacant(entry) => {
-                entry.insert(Some(key));
-            }
-            Entry::Occupied(mut entry) => {
-                if entry.get().as_ref() != Some(&key) {
-                    entry.insert(None);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Computes the deduplication key for a borrowed callee region whose first `capture_count` inputs are its lifted
-/// captures, materializing only after borrowed eligibility checks.
-fn call_region_key<O: ProgramLoweringOperation>(
-    region: RegionRef<'_, Constant, O>,
-    capture_count: usize,
-) -> Option<CallProgramKey> {
-    supports_structural_deduplication_of_region(region).then(|| structural_key(&region.to_program(), capture_count))
-}
-
-/// Returns whether a borrowed rooted region may be deduplicated by structural identity.
-fn supports_structural_deduplication_of_region<O: ProgramLoweringOperation>(
-    region: RegionRef<'_, Constant, O>,
-) -> bool {
-    fn walk<O: ProgramLoweringOperation>(region: RegionRef<'_, Constant, O>, visited: &mut HashSet<RegionId>) -> bool {
-        if !visited.insert(region.id()) {
-            return true;
-        }
-        region.instructions().iter().all(|instruction| {
-            instruction.operation().projected_payload::<ShardMapOperation>().is_none()
-                && instruction
-                    .regions()
-                    .iter()
-                    .copied()
-                    .all(|nested| RegionRef::new(region.arena(), nested).is_ok_and(|nested| walk(nested, visited)))
-        })
-    }
-
-    walk(region, &mut HashSet::new())
-}
-
-/// Returns the deduplication key of `program`, an eligible callee whose first `capture_count` inputs are its lifted
-/// captures (refer to [`CallProgramKey`]).
-fn structural_key<O: ProgramLoweringOperation>(
-    program: &FlatProgram<EagerContext<Constant, O>>,
-    capture_count: usize,
-) -> CallProgramKey {
-    fn walk<O: ProgramLoweringOperation>(
-        region: RegionRef<'_, Constant, O>,
-        visited: &mut HashSet<RegionId>,
-        payloads: &mut Vec<CallProgramKeyPayload>,
-    ) {
-        if !visited.insert(region.id()) {
-            return;
-        }
-        for instruction in region.instructions() {
-            let operation = instruction.operation();
-            if let Some(call) = operation.projected_payload::<CallOperation<Type>>() {
-                payloads.push(CallProgramKeyPayload::Call(call.clone()));
-            }
-            if let Some(constant) = operation.projected_payload::<ConstantOperation<CoreArray>>() {
-                payloads.push(CallProgramKeyPayload::Literal(constant.clone()));
-            }
-            if let Some(fill) = operation.projected_payload::<FillLikeOperation<ArrayType>>() {
-                payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(fill.value().clone())));
-            }
-            if let Some(GatherMode::Fill { value: Some(value) }) =
-                operation.projected_payload::<GatherOperation>().map(GatherOperation::mode)
-            {
-                payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(value.as_ref().clone())));
-            }
-            if let Some(custom_call) = operation.projected_payload::<CustomCallOperation>() {
-                payloads.push(CallProgramKeyPayload::CustomCall(custom_call.clone()));
-            }
-            if let Some(exported_call) = operation.projected_payload::<ExportedCallOperation>() {
-                payloads.push(CallProgramKeyPayload::ExportedCall(exported_call.clone()));
-            }
-            for &nested in instruction.regions() {
-                if let Ok(nested) = RegionRef::new(region.arena(), nested) {
-                    walk(nested, visited, payloads);
-                }
-            }
-        }
-    }
-
-    let mut payloads = Vec::new();
-    walk(program.entry_region_ref(), &mut HashSet::new(), &mut payloads);
-
-    let mut has_captured_constants = false;
-    let mut first_positions = HashMap::new();
-    let mut session_constants = Vec::new();
-    for region in program.regions() {
-        for atom in region.atoms() {
-            match atom.as_constant() {
-                Some(Constant::Captured(_)) => has_captured_constants = true,
-                Some(Constant::Session(constant)) => {
-                    let position = session_constants.len();
-                    session_constants.push(*first_positions.entry(constant.identity()).or_insert(position));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    CallProgramKey {
-        rendered: program.to_string(),
-        input_types: program.input_types().into_owned(),
-        output_types: program.output_types().into_owned(),
-        payloads,
-        capture_count: if has_captured_constants { capture_count } else { 0 },
-        session_constants,
-    }
-}
-
-/// Computes the deduplication key for a flat callee program whose first `capture_count` inputs are its lifted
-/// captures, or [`None`] for programs that are not eligible for structural deduplication (refer to
-/// [`supports_structural_deduplication`]) and therefore always inline.
-fn call_program_key<O: ProgramLoweringOperation>(
-    program: &FlatProgram<EagerContext<Constant, O>>,
-    capture_count: usize,
-) -> Option<CallProgramKey> {
-    supports_structural_deduplication(program).then(|| structural_key(program, capture_count))
-}
-
-/// Returns whether `program` may be deduplicated by structural identity.
-///
-/// A program is eligible only when its [`CallProgramKey`] captures the full semantics needed to safely share a private
-/// function. That holds for programs with constants and for programs with any of the operations whose payloads the key
-/// compares by value (refer to [`CallProgramKeyPayload`]). A [`CaptureReference`](ryft_core::CaptureReference) renders
-/// its position among the lifted captures of the callee, which are leading inputs of the shared function. A session
-/// constant is an input of the shared function as well (refer to [`lower_shared_call`]). `shard_map` remains outside
-/// this deduplication path because its lowering owns a separate outlined boundary.
-fn supports_structural_deduplication<O: ProgramLoweringOperation>(
-    program: &FlatProgram<EagerContext<Constant, O>>,
-) -> bool {
-    program.regions().iter().all(|region| {
-        region
-            .instructions()
-            .iter()
-            .all(|instruction| instruction.operation().projected_payload::<ShardMapOperation>().is_none())
-    })
-}
-
 /// Name of the [`ExportedCallOperation`].
 pub const EXPORTED_CALL_OPERATION_NAME: &str = "exported_call";
-
-/// Symbol from which lowering derives the symbols of the private functions that it imports from exported modules.
-const EXPORTED_FUNCTION_SYMBOL: &str = "exported";
 
 /// Call of an [`ExportedFunction`] inside a trace, which [`ExportedFunction::call`] binds (refer to the
 /// [module documentation](self#calls-of-exported-functions) for its lowering, its transforms, and its limitations).
@@ -1431,6 +1443,48 @@ impl ExportedCallOperation {
     #[inline]
     pub fn function(&self) -> &ExportedFunction {
         &self.function
+    }
+
+    /// Lowers the hidden input `value` of an exported function to a constant in `block`, in the memory that its type
+    /// declares. XLA aborts on any FP6 constant, including one that it creates by folding a conversion, so an FP6
+    /// hidden input is lowered as an exact `f32` constant in device memory that converts to its data type behind an
+    /// optimization barrier, and the converted value then moves to the declared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LoweringError::UnsupportedDataType`] for an FP6 hidden input without elements, because XLA crashes
+    /// while compiling any computed empty FP6 array.
+    fn lower_hidden_input<'b, 'c: 'b, 't: 'c>(
+        value: &CoreArray,
+        block: &mut BlockRef<'b, 'c, 't>,
+        mlir_context: &'c MlirContext<'t>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
+        let r#type = value.r#type();
+        let data_type = r#type.data_type();
+        if !matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) {
+            return value.lower_constant(block, mlir_context, location);
+        }
+
+        if r#type.element_count()? == Some(0) {
+            return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                data_type,
+                context: format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`"),
+            }));
+        }
+
+        let converted = value.convert_element_type(DataType::F32)?;
+        let elements = converted.lower_attribute(converted.r#type().lower(mlir_context, location)?, mlir_context)?;
+        let constant = block.append_operation(stable_hlo::constant(elements, location)?)?;
+        let barrier =
+            block.append_operation(stable_hlo::optimization_barrier(&[constant.result(0)?.as_ref()], location)?)?;
+        let tensor_type = r#type.lower(mlir_context, location)?;
+        let value = block.append_operation(stable_hlo::convert(barrier.result(0)?.as_ref(), tensor_type, location)?)?;
+        let value = value.result(0)?.as_ref();
+        match r#type.memory() {
+            Memory::Device => Ok(value),
+            memory => Ok(memory.lower_transfer(&[value], block, mlir_context, location)?[0]),
+        }
     }
 }
 
@@ -1479,6 +1533,7 @@ impl CoreOperation for ExportedCallOperation {
                 input_types.len(),
             )));
         }
+
         for (index, (input_type, exported_type)) in input_types.iter().zip(exported_input_types).enumerate() {
             let input_type = <&ArrayType>::try_from(input_type)?;
             if input_type.data_type() != exported_type.data_type()
@@ -1491,6 +1546,7 @@ impl CoreOperation for ExportedCallOperation {
                 )));
             }
         }
+
         Ok(self.function.output_types().iter().cloned().map(Type::from).collect())
     }
 
@@ -1505,12 +1561,15 @@ impl CoreOperation for ExportedCallOperation {
             };
             classes = classes.union(EffectClasses::single(class));
         }
+
         if boundary_mapping.has_unordered_io() {
             classes = classes.union(EffectClasses::single(EffectClass::UnorderedIo));
         }
+
         if boundary_mapping.requires_assertion_handler() {
             classes = classes.union(EffectClasses::single(EffectClass::OrderedAssertion));
         }
+
         Cow::Owned(Effects::explicit(classes))
     }
 
@@ -1633,6 +1692,7 @@ impl LowerableOperation for ExportedCallOperation {
         let function = self.function.as_ref();
         check_count!("input", input_values, function.input_types().len(), ProgramError);
         check_count!("output", output_types, function.output_types().len(), ProgramError);
+
         // TODO(eaplatanios): Support calls inside manual regions, which needs the module of the callee to be lowered
         // or rewritten for the local shards of the region instead of for the whole mesh.
         if context.manual_shard_map_boundary().is_some() {
@@ -1680,9 +1740,11 @@ impl LowerableOperation for ExportedCallOperation {
                 error => error,
             })?;
         }
+
         for requirement in function.runtime_requirements() {
             context.add_runtime_requirement(requirement.clone())?;
         }
+
         let symbol = ExportedModuleFunction::require(&self.function, self.digest, "main", context.program())?;
 
         // The entry function of the exported module takes its hidden inputs and the public inputs that it reads, in
@@ -1695,12 +1757,13 @@ impl LowerableOperation for ExportedCallOperation {
             let Some(slot) = slot else {
                 continue;
             };
+
             // TODO(eaplatanios): Pass the hidden inputs of the callee as hidden inputs of the caller, uploaded once
             // per load, instead of embedding them as constants of the module of the caller, which copies their data
             // into every caller and turns sharded data into full-size literals.
             let value = match index.checked_sub(hidden_input_count) {
                 Some(public_index) => input_values[public_index],
-                None => lower_hidden_input(&function.hidden_inputs()[index], &mut block, mlir_context, location)?,
+                None => Self::lower_hidden_input(&function.hidden_inputs()[index], &mut block, mlir_context, location)?,
             };
             let value = match shardy_partitioner {
                 true => context.lower_sharding_constraint(
@@ -1714,9 +1777,11 @@ impl LowerableOperation for ExportedCallOperation {
             };
             arguments.push(value);
         }
+
         if boundary_mapping.has_ordered_io() {
             arguments.push(context.effect_token(EffectClass::OrderedIo)?);
         }
+
         if boundary_mapping.platform_index_input_index().is_some() {
             let platform_index = i64::try_from(platform_index).map_err(|_| LoweringError::UnsupportedOperation {
                 operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
@@ -1734,6 +1799,7 @@ impl LowerableOperation for ExportedCallOperation {
         if boundary_mapping.has_ordered_io() {
             result_types.push(mlir_context.stable_hlo_token_type()?.as_ref());
         }
+
         let call = block.append_operation(func::call(
             symbol.as_ref(),
             func::CallProperties {
@@ -1752,6 +1818,7 @@ impl LowerableOperation for ExportedCallOperation {
         let mut results = (0..result_types.len())
             .map(|index| Ok(call.result(index)?.as_ref()))
             .collect::<Result<Vec<_>, Error>>()?;
+
         if boundary_mapping.has_ordered_io()
             && let Some(token) = results.pop()
         {
@@ -1777,6 +1844,7 @@ impl LowerableOperation for ExportedCallOperation {
             };
             outputs.push(output);
         }
+
         Ok(outputs)
     }
 }
@@ -1816,10 +1884,13 @@ impl ExportedModuleFunction {
         lowering_context: &ProgramLoweringContext,
     ) -> Result<Rc<str>, Error> {
         let key = ExportedModuleFunctionKey { digest, name: name.to_string() };
+
+        // The symbols of the private functions that lowering imports from exported modules derive from `exported`.
         let symbol = match name {
-            "main" => EXPORTED_FUNCTION_SYMBOL.to_string(),
-            name => format!("{EXPORTED_FUNCTION_SYMBOL}.{name}"),
+            "main" => "exported".to_string(),
+            name => format!("exported.{name}"),
         };
+
         let body = || {
             let program = Self { function: function.clone(), digest, name: name.to_string() };
             Ok(PrivateFunctionBody::Program(Rc::new(program)))
@@ -1871,6 +1942,7 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
                 }
             }
         }
+
         let symbols = names
             .iter()
             .map(|name| Ok(Self::require(&self.function, self.digest, name, lowering_context)?.to_string()))
@@ -1887,11 +1959,13 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
                     return Err(malformed(format!("the references to `@{old_symbol}` cannot be renamed")));
                 }
             }
+
             for operation in body.operations()? {
                 let mut operation = operation?;
                 if operation.name().as_str() != Ok("func.func") {
                     continue;
                 }
+
                 let name = operation.string_attribute("sym_name")?.string();
                 let name = name.as_str().map_err(|_| malformed("a symbol name is not valid UTF-8".to_string()))?;
                 if let Some(index) = old_symbols.iter().position(|old_symbol| old_symbol == name) {
@@ -1910,6 +1984,7 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
                 function = Some(operation);
             }
         }
+
         let function = function.ok_or_else(|| malformed(format!("the module has no function `@{}`", self.name)))?;
 
         // SAFETY: The results of a `func.func` are not referenced, so removing it leaves no dangling reference, and its
@@ -1926,46 +2001,6 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
         let mut function = function;
         function.set_attribute("sym_visibility", mlir_context.symbol_visibility_attribute(SymbolVisibility::Private));
         Ok(function)
-    }
-}
-
-/// Lowers the hidden input `value` of an exported function to a constant in `block`, in the memory that its type
-/// declares. XLA aborts on any FP6 constant, including one that it creates by folding a conversion, so an FP6 hidden
-/// input is lowered as an exact `f32` constant in device memory that converts to its data type behind an optimization
-/// barrier, and the converted value then moves to the declared memory.
-///
-/// # Errors
-///
-/// Returns [`LoweringError::UnsupportedDataType`] for an FP6 hidden input without elements, because XLA crashes while
-/// compiling any computed empty FP6 array.
-fn lower_hidden_input<'b, 'c: 'b, 't: 'c>(
-    value: &CoreArray,
-    block: &mut BlockRef<'b, 'c, 't>,
-    mlir_context: &'c MlirContext<'t>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let r#type = value.r#type();
-    let data_type = r#type.data_type();
-    if !matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) {
-        return value.lower_constant(block, mlir_context, location);
-    }
-    if r#type.element_count()? == Some(0) {
-        return Err(Error::Lowering(LoweringError::UnsupportedDataType {
-            data_type,
-            context: format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`"),
-        }));
-    }
-    let converted = value.convert_element_type(DataType::F32)?;
-    let elements = converted.lower_attribute(converted.r#type().lower(mlir_context, location)?, mlir_context)?;
-    let constant = block.append_operation(stable_hlo::constant(elements, location)?)?;
-    let barrier =
-        block.append_operation(stable_hlo::optimization_barrier(&[constant.result(0)?.as_ref()], location)?)?;
-    let tensor_type = r#type.lower(mlir_context, location)?;
-    let value = block.append_operation(stable_hlo::convert(barrier.result(0)?.as_ref(), tensor_type, location)?)?;
-    let value = value.result(0)?.as_ref();
-    match r#type.memory() {
-        Memory::Device => Ok(value),
-        memory => Ok(memory.lower_transfer(&[value], block, mlir_context, location)?[0]),
     }
 }
 
@@ -2009,7 +2044,7 @@ mod tests {
     use crate::{
         CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions, FromPjrt,
         LogicalMeshExtension, Options, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray,
-        RuntimeRequirement, StagedFunction, ToPjrt, compile, ensure_print_handler_registered, stage,
+        RuntimeRequirement, StagedFunction, ToPjrt, compile, ensure_print_handler_is_registered, stage,
     };
 
     use super::*;
@@ -3227,7 +3262,7 @@ mod tests {
         let partition = program(true)?.partition_with_residual_policy(&[true, false], &policy)?;
 
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let known = execute_f32_program(client, warm.known_program(), vec![vec![2.0]], Some(&prints));
         let lines = prints.take_lines();
@@ -3296,7 +3331,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let partition = program.partition(&[true, false])?;
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         for unknown in [3.0, 5.0] {
             let prints = PrintCapture::new();
             let outputs = execute_f32_program(client, partition.residual_program(), vec![vec![unknown]], Some(&prints));
@@ -3349,7 +3384,7 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new())?;
         let pullback = program.entry_region_ref().transpose(&[0], &[], &[])?.into_program();
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let outputs = execute_mixed_program(client, &pullback, &[], &[], Some(&prints));
         let lines = prints.take_lines();
@@ -3817,6 +3852,61 @@ mod tests {
 
         // A lifted capture of a call of a compiled function is placed by the executable's own rule.
         assert_eq!(placement(&CallOperation::new(1), 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_program_key_for_program() -> Result<(), Error> {
+        // A program is eligible unless one of its regions holds a `shard_map`, whose lowering owns a separate boundary.
+        assert!(CallProgramKey::for_program(&*add_self_callee(test_vector_type(4))?, 0).is_some());
+        assert!(CallProgramKey::for_program(&shard_map_program()?, 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_program_key_for_region() -> Result<(), Error> {
+        // A region is eligible unless a region that it reaches holds a `shard_map`, including through a nested `call`.
+        let callee = add_self_callee(test_vector_type(4))?;
+        assert!(CallProgramKey::for_region(callee.entry_region_ref(), 0).is_some());
+        let shard_map = Arc::new(shard_map_program()?);
+        assert!(CallProgramKey::for_region(shard_map.entry_region_ref(), 0).is_none());
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let output = add_call(&mut builder, &shard_map, vec![input]);
+        let caller =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        assert!(CallProgramKey::for_region(caller.entry_region_ref(), 0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_program_key_new() -> Result<(), Error> {
+        // Separately built callees that compute the same function have equal keys, and the capture count of a callee
+        // without captured constants does not enter its key. Callees whose literals are NaNs that differ only in sign
+        // and payload render alike but have different keys.
+        let key = |literal: u32, capture_count| -> Result<CallProgramKey, Error> {
+            Ok(CallProgramKey::new(&*literal_callee(f32::from_bits(literal), false)?, capture_count))
+        };
+        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 0)?);
+        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 1)?);
+        assert!(key(0x7fc00001, 0)? != key(0xffc00002, 0)?);
+        assert!(key(0x7fc00001, 0)? != key(0x7fc00002, 0)?);
+
+        // The fill value of a `gather` is compared by its bits as well.
+        let gather = |literal: u32| -> Result<CallProgramKey, Error> {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let operand = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+            let indices = builder.add_input(ArrayType::new_static(DataType::I64, [2, 1]).into());
+            let fill = Some(Box::new(CoreArray::scalar(f32::from_bits(literal))?));
+            let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![1], vec![], vec![0]), vec![3])
+                .with_mode(GatherMode::Fill { value: fill });
+            let output = builder.add_instruction(gather, Vec::new(), vec![operand, indices], None)?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+            Ok(CallProgramKey::new(&program, 0))
+        };
+        assert!(gather(0x7fc00001)? == gather(0x7fc00001)?);
+        assert!(gather(0x7fc00001)? != gather(0xffc00002)?);
         Ok(())
     }
 
@@ -4631,61 +4721,6 @@ mod tests {
     }
 
     #[test]
-    fn test_supports_structural_deduplication_of_region() -> Result<(), Error> {
-        // A region is eligible unless a region that it reaches holds a `shard_map`, including through a nested `call`.
-        let callee = add_self_callee(test_vector_type(4))?;
-        assert!(supports_structural_deduplication_of_region(callee.entry_region_ref()));
-        let shard_map = Arc::new(shard_map_program()?);
-        assert!(!supports_structural_deduplication_of_region(shard_map.entry_region_ref()));
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(test_vector_type(4).into());
-        let output = add_call(&mut builder, &shard_map, vec![input]);
-        let caller =
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        assert!(!supports_structural_deduplication_of_region(caller.entry_region_ref()));
-        Ok(())
-    }
-
-    #[test]
-    fn test_structural_key() -> Result<(), Error> {
-        // Separately built callees that compute the same function have equal keys, and the capture count of a callee
-        // without captured constants does not enter its key. Callees whose literals are NaNs that differ only in sign
-        // and payload render alike but have different keys.
-        let key = |literal: u32, capture_count| -> Result<CallProgramKey, Error> {
-            Ok(structural_key(&*literal_callee(f32::from_bits(literal), false)?, capture_count))
-        };
-        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 0)?);
-        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 1)?);
-        assert!(key(0x7fc00001, 0)? != key(0xffc00002, 0)?);
-        assert!(key(0x7fc00001, 0)? != key(0x7fc00002, 0)?);
-
-        // The fill value of a `gather` is compared by its bits as well.
-        let gather = |literal: u32| -> Result<CallProgramKey, Error> {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let operand = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
-            let indices = builder.add_input(ArrayType::new_static(DataType::I64, [2, 1]).into());
-            let fill = Some(Box::new(CoreArray::scalar(f32::from_bits(literal))?));
-            let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![1], vec![], vec![0]), vec![3])
-                .with_mode(GatherMode::Fill { value: fill });
-            let output = builder.add_instruction(gather, Vec::new(), vec![operand, indices], None)?[0];
-            let program =
-                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-            Ok(structural_key(&program, 0))
-        };
-        assert!(gather(0x7fc00001)? == gather(0x7fc00001)?);
-        assert!(gather(0x7fc00001)? != gather(0xffc00002)?);
-        Ok(())
-    }
-
-    #[test]
-    fn test_supports_structural_deduplication() -> Result<(), Error> {
-        // A program is eligible unless one of its regions holds a `shard_map`, whose lowering owns a separate boundary.
-        assert!(supports_structural_deduplication(&*add_self_callee(test_vector_type(4))?));
-        assert!(!supports_structural_deduplication(&shard_map_program()?));
-        Ok(())
-    }
-
-    #[test]
     fn test_exported_call_operation() -> Result<(), Error> {
         let (session, mesh, exported) = exported_sine(1)?;
         let operation = ExportedCallOperation::new(Arc::new(exported.clone()))?;
@@ -4737,6 +4772,64 @@ mod tests {
             error.map_err(|error| error.to_string()),
             Err("cannot call an exported function with bounded dynamic shapes inside another function".to_string()),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_hidden_input() -> Result<(), Error> {
+        // Hidden inputs lower to constants, except FP6 hidden inputs, which convert an exact `f32` constant behind a
+        // barrier, because XLA aborts on every FP6 constant, including one folded from a conversion. The `f32` constant
+        // stays in device memory, and the converted value moves to the memory of the hidden input. The operations are
+        // rendered outside any function, so their detached inputs print as unknown SSA values.
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let block = mlir_context.block_with_no_arguments();
+        let mut block_ref = block.as_ref();
+        let pinned = Memory::Host { pinned: true };
+        for value in [
+            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F32, [2]), &values_to_bytes(&[1f32, -7.5]))?,
+            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F6E2M3FN, [2]), &[0x08, 0x3f])?,
+            CoreArray::from_logical_bytes(
+                ArrayType::new_static(DataType::F6E2M3FN, [2]).with_memory(pinned),
+                &[0x08, 0x20],
+            )?,
+        ] {
+            ExportedCallOperation::lower_hidden_input(&value, &mut block_ref, &mlir_context, location)?;
+        }
+        assert_eq!(
+            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
+            vec![
+                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
+                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
+                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
+                "%cst = stablehlo.constant dense<[1.000000e+00, -0.000000e+00]> : tensor<2xf32>",
+                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
+                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
+                "%0 = stablehlo.custom_call @annotate_device_placement(<<UNKNOWN SSA VALUE>>) {backend_config = \"\", \
+                 has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = \"pinned_host\"}} : \
+                 (tensor<2xf6E2M3FN>) -> tensor<2xf6E2M3FN>",
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_hidden_input_rejects_empty_fp6() -> Result<(), Error> {
+        // XLA crashes while compiling any computed empty FP6 array, so an empty FP6 hidden input is rejected with a
+        // typed error instead of a module that would crash the process.
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let block = mlir_context.block_with_no_arguments();
+        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            let value = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [0]), &[])?;
+            let expected_context = format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`");
+            assert!(matches!(
+                ExportedCallOperation::lower_hidden_input(&value, &mut block.as_ref(), &mlir_context, location),
+                Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
+                    if actual == data_type && context == expected_context,
+            ));
+        }
         Ok(())
     }
 
@@ -5544,7 +5637,7 @@ mod tests {
         // The prints of the exported function fire between the prints of the caller before and after the call, because
         // the call threads the ordered I/O token of the caller through the exported function.
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let (session, prints) = session_with_print_capture(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F64, [2]);
@@ -5592,7 +5685,7 @@ mod tests {
         // A call in a branch of a condition threads the ordered I/O token of the branch, so its print fires between
         // the prints of the caller only when that branch runs.
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let (session, prints) = session_with_print_capture(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let input_type = ArrayType::new_static(DataType::F32, [2]);
@@ -5792,64 +5885,6 @@ mod tests {
                 }
             "},
         );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_hidden_input() -> Result<(), Error> {
-        // Hidden inputs lower to constants, except FP6 hidden inputs, which convert an exact `f32` constant behind a
-        // barrier, because XLA aborts on every FP6 constant, including one folded from a conversion. The `f32` constant
-        // stays in device memory, and the converted value moves to the memory of the hidden input. The operations are
-        // rendered outside any function, so their detached inputs print as unknown SSA values.
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let block = mlir_context.block_with_no_arguments();
-        let mut block_ref = block.as_ref();
-        let pinned = Memory::Host { pinned: true };
-        for value in [
-            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F32, [2]), &values_to_bytes(&[1f32, -7.5]))?,
-            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F6E2M3FN, [2]), &[0x08, 0x3f])?,
-            CoreArray::from_logical_bytes(
-                ArrayType::new_static(DataType::F6E2M3FN, [2]).with_memory(pinned),
-                &[0x08, 0x20],
-            )?,
-        ] {
-            lower_hidden_input(&value, &mut block_ref, &mlir_context, location)?;
-        }
-        assert_eq!(
-            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
-            vec![
-                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
-                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
-                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
-                "%cst = stablehlo.constant dense<[1.000000e+00, -0.000000e+00]> : tensor<2xf32>",
-                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
-                "%0 = stablehlo.custom_call @annotate_device_placement(<<UNKNOWN SSA VALUE>>) {backend_config = \"\", \
-                 has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = \"pinned_host\"}} : \
-                 (tensor<2xf6E2M3FN>) -> tensor<2xf6E2M3FN>",
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_lower_hidden_input_rejects_empty_fp6() -> Result<(), Error> {
-        // XLA crashes while compiling any computed empty FP6 array, so an empty FP6 hidden input is rejected with a
-        // typed error instead of a module that would crash the process.
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let block = mlir_context.block_with_no_arguments();
-        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
-            let value = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [0]), &[])?;
-            let expected_context = format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`");
-            assert!(matches!(
-                lower_hidden_input(&value, &mut block.as_ref(), &mlir_context, location),
-                Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
-                    if actual == data_type && context == expected_context,
-            ));
-        }
         Ok(())
     }
 }

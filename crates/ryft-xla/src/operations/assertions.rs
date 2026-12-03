@@ -4,8 +4,10 @@ use std::sync::Arc;
 use ryft_core::macros::check_count;
 use ryft_core::{
     ArrayType, AssertOperation, AssertionError, AssertionFailure, CONCATENATE_OPERATION_NAME, ComparisonDirection,
-    DIMENSION_FROM_SCALAR_OPERATION_NAME, DYNAMIC_SLICE_OPERATION_NAME, DataType, Dimension, DimensionType,
-    DimensionVariable, EffectClass, GUARD_OPERATION_NAME, GuardOperation, PAD_OPERATION_NAME, RESHAPE_OPERATION_NAME,
+    DIMENSION_ADD_OPERATION_NAME, DIMENSION_DIV_OPERATION_NAME, DIMENSION_FROM_SCALAR_OPERATION_NAME,
+    DIMENSION_MUL_OPERATION_NAME, DIMENSION_POW_OPERATION_NAME, DIMENSION_REM_OPERATION_NAME,
+    DIMENSION_SUB_OPERATION_NAME, DYNAMIC_SLICE_OPERATION_NAME, DataType, Dimension, DimensionType, DimensionVariable,
+    EffectClass, GUARD_OPERATION_NAME, GuardOperation, PAD_OPERATION_NAME, RESHAPE_OPERATION_NAME,
 };
 use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
@@ -223,136 +225,8 @@ pub(crate) enum Assertion<'a> {
     },
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<'a> Assertion<'a> {
-    /// Lowers this assertion to one [`ASSERT_CUSTOM_CALL_TARGET`] custom call appended to `block`, whose inputs are the
-    /// `predicate` followed by the `observed_values` of the kind of this assertion. The call advances only the ordered
-    /// assertion chain of `effect_tokens`.
-    pub(crate) fn lower<'b, 'c: 'b, 't: 'c>(
-        &self,
-        predicate: ValueRef<'b, 'c, 't>,
-        observed_values: &[ValueRef<'b, 'c, 't>],
-        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
-        block: &mut BlockRef<'b, 'c, 't>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<(), Error> {
-        let mlir_context = block.context();
-
-        let input_token = effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?;
-        let mut inputs = Vec::with_capacity(2 + observed_values.len());
-        inputs.push(predicate);
-        inputs.extend_from_slice(observed_values);
-        inputs.push(input_token);
-
-        let layouts = inputs
-            .iter()
-            .map(|input| {
-                Ok(input
-                    .r#type()?
-                    .cast::<TensorTypeRef>()
-                    .map(|tensor| (0..tensor.dimensions().count()).rev().collect::<Vec<_>>())
-                    .unwrap_or_default())
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let layouts = layouts
-            .iter()
-            .any(|layout| !layout.is_empty())
-            .then_some(CustomCallMemoryLayouts { operands: layouts, results: vec![Vec::new()] });
-
-        let backend_config = self.backend_config(mlir_context)?;
-        let operation = block.append_operation(stable_hlo::custom_call(
-            inputs.as_slice(),
-            ASSERT_CUSTOM_CALL_TARGET,
-            true,
-            Some(backend_config.as_ref()),
-            CustomCallApiVersion::TypedFfi,
-            &[],
-            layouts,
-            &[],
-            None,
-            &[mlir_context.stable_hlo_token_type()?],
-            location,
-        )?)?;
-
-        effect_tokens.set(EffectClass::OrderedAssertion, operation.result(0)?.as_ref());
-
-        Ok(())
-    }
-
-    /// Returns the value of the `kind` attribute that identifies the variant of this assertion in a backend
-    /// configuration.
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Generic { .. } => "generic",
-            Self::Elements { .. } => "elements",
-            Self::Bounds { .. } => "bounds",
-            Self::Reshape { .. } => "reshape",
-            Self::Pad { .. } => "pad",
-            Self::Concatenate { .. } => "concatenate",
-            // This name predates the name of the operation, and it is kept because it is part of the call's contract.
-            Self::DynamicSlice { .. } => "dynamic_shape_slice",
-            Self::Arithmetic { operation, .. } => operation.name(),
-        }
-    }
-
-    /// Returns the backend configuration of the custom call of this assertion, which is a dictionary that holds the
-    /// `kind` of the assertion and one attribute for each of its fields. Names are string attributes, numbers are
-    /// 64-bit integer attributes, and the labels are the attributes `label_0`, `label_1`, and so on, next to their
-    /// `label_count`, because a backend configuration has no array of strings.
-    fn backend_config<'c, 't>(
-        &self,
-        mlir_context: &'c MlirContext<'t>,
-    ) -> Result<DictionaryAttributeRef<'c, 't>, Error> {
-        let string = |name: &str, value: &str| {
-            mlir_context.named_attribute(mlir_context.identifier(name), mlir_context.string_attribute(value))
-        };
-
-        let integer = |name: &str, value: i64| {
-            mlir_context.named_attribute(
-                mlir_context.identifier(name),
-                mlir_context.integer_attribute(mlir_context.signless_integer_type(64), value),
-            )
-        };
-
-        let index = |name: &str, value: usize| Ok::<_, Error>(integer(name, dimension_extent_to_i64(value)?));
-
-        let mut attributes = vec![string("kind", self.kind())];
-        match self {
-            Self::Generic { message, labels } | Self::Elements { message, labels, .. } => {
-                attributes.push(string("message", message));
-                attributes.push(index("label_count", labels.len())?);
-                for (label_index, label) in labels.iter().enumerate() {
-                    attributes.push(string(format!("label_{label_index}").as_str(), label));
-                }
-
-                if let Self::Elements { failure_limit, predicate_rank, .. } = self {
-                    attributes.push(index("failure_limit", failure_limit.get())?);
-                    attributes.push(index("predicate_rank", *predicate_rank)?);
-                }
-            }
-            Self::Bounds { dimension, bounds } => {
-                attributes.extend([string("dimension", dimension), string("bounds", bounds)]);
-            }
-            Self::Reshape { input_rank } => attributes.push(index("input_rank", *input_rank)?),
-            Self::Pad { axis, low, high, interior } => attributes.extend([
-                index("axis", *axis)?,
-                integer("low", *low),
-                integer("high", *high),
-                index("interior", *interior)?,
-            ]),
-            Self::Concatenate { axis } => attributes.push(index("axis", *axis)?),
-            Self::DynamicSlice { axis, stride } => {
-                attributes.extend([index("axis", *axis)?, index("stride", *stride)?]);
-            }
-            Self::Arithmetic { left, right, .. } => attributes.extend([string("left", left), string("right", right)]),
-        }
-
-        Ok(mlir_context.dictionary_attribute(&attributes))
-    }
-
-    /// Reads the assertion that the custom call of `call_frame` carries, as [`Self::backend_config`] writes it.
+    /// Reads the assertion that the custom call of `call_frame` carries, as [`Self::configuration`] writes it.
     /// Attributes that the assertion does not use are ignored.
     fn from_call_frame(call_frame: &FfiCallFrame<'a>) -> Result<Self, FfiError> {
         // The attributes are decoded once. Looking each field up in the call frame would decode all of them again.
@@ -391,7 +265,7 @@ impl<'a> Assertion<'a> {
         let index = |name: &str| -> Result<usize, FfiError> {
             usize::try_from(integer(name)?).map_err(|_| {
                 FfiError::invalid_argument(format!(
-                    "expected the `{name}` attribute of `{ASSERT_CUSTOM_CALL_TARGET}` to be nonnegative",
+                    "expected the `{name}` attribute of `{ASSERT_CUSTOM_CALL_TARGET}` to be non-negative",
                 ))
             })
         };
@@ -411,16 +285,18 @@ impl<'a> Assertion<'a> {
                     .ok_or_else(|| FfiError::invalid_argument("invalid assertion failure limit"))?,
                 predicate_rank: index("predicate_rank")?,
             },
-            "bounds" => Self::Bounds { dimension: string("dimension")?, bounds: string("bounds")? },
-            "reshape" => Self::Reshape { input_rank: index("input_rank")? },
-            "pad" => Self::Pad {
+            DIMENSION_FROM_SCALAR_OPERATION_NAME => {
+                Self::Bounds { dimension: string("dimension")?, bounds: string("bounds")? }
+            }
+            RESHAPE_OPERATION_NAME => Self::Reshape { input_rank: index("input_rank")? },
+            PAD_OPERATION_NAME => Self::Pad {
                 axis: index("axis")?,
                 low: integer("low")?,
                 high: integer("high")?,
                 interior: index("interior")?,
             },
-            "concatenate" => Self::Concatenate { axis: index("axis")? },
-            "dynamic_shape_slice" => Self::DynamicSlice { axis: index("axis")?, stride: index("stride")? },
+            CONCATENATE_OPERATION_NAME => Self::Concatenate { axis: index("axis")? },
+            DYNAMIC_SLICE_OPERATION_NAME => Self::DynamicSlice { axis: index("axis")?, stride: index("stride")? },
             kind => match DimensionArithmetic::from_name(kind) {
                 Some(operation) => Self::Arithmetic { operation, left: string("left")?, right: string("right")? },
                 None => {
@@ -430,6 +306,120 @@ impl<'a> Assertion<'a> {
                 }
             },
         })
+    }
+
+    /// Returns the dictionary for the StableHLO custom call's `backend_config` attribute. It holds the assertion's
+    /// `kind` and one attribute for each field. Names are string attributes and numbers are 64-bit integer attributes.
+    /// Labels use `label_count` and the attributes `label_0`, `label_1`, and so on, because the custom call's
+    /// configuration has no array of strings.
+    fn configuration<'c, 't>(
+        &self,
+        mlir_context: &'c MlirContext<'t>,
+    ) -> Result<DictionaryAttributeRef<'c, 't>, Error> {
+        let string = |name: &str, value: &str| {
+            mlir_context.named_attribute(mlir_context.identifier(name), mlir_context.string_attribute(value))
+        };
+
+        let integer = |name: &str, value: i64| {
+            mlir_context.named_attribute(
+                mlir_context.identifier(name),
+                mlir_context.integer_attribute(mlir_context.signless_integer_type(64), value),
+            )
+        };
+
+        let index = |name: &str, value: usize| Ok::<_, Error>(integer(name, dimension_extent_to_i64(value)?));
+
+        let kind = match self {
+            Self::Generic { .. } => "generic",
+            Self::Elements { .. } => "elements",
+            Self::Bounds { .. } => DIMENSION_FROM_SCALAR_OPERATION_NAME,
+            Self::Reshape { .. } => RESHAPE_OPERATION_NAME,
+            Self::Pad { .. } => PAD_OPERATION_NAME,
+            Self::Concatenate { .. } => CONCATENATE_OPERATION_NAME,
+            Self::DynamicSlice { .. } => DYNAMIC_SLICE_OPERATION_NAME,
+            Self::Arithmetic { operation, .. } => operation.name(),
+        };
+
+        let mut attributes = vec![string("kind", kind)];
+        match self {
+            Self::Generic { message, labels } | Self::Elements { message, labels, .. } => {
+                attributes.push(string("message", message));
+                attributes.push(index("label_count", labels.len())?);
+                for (label_index, label) in labels.iter().enumerate() {
+                    attributes.push(string(format!("label_{label_index}").as_str(), label));
+                }
+                if let Self::Elements { failure_limit, predicate_rank, .. } = self {
+                    attributes.push(index("failure_limit", failure_limit.get())?);
+                    attributes.push(index("predicate_rank", *predicate_rank)?);
+                }
+            }
+            Self::Bounds { dimension, bounds } => {
+                attributes.extend([string("dimension", dimension), string("bounds", bounds)]);
+            }
+            Self::Reshape { input_rank } => attributes.push(index("input_rank", *input_rank)?),
+            Self::Pad { axis, low, high, interior } => attributes.extend([
+                index("axis", *axis)?,
+                integer("low", *low),
+                integer("high", *high),
+                index("interior", *interior)?,
+            ]),
+            Self::Concatenate { axis } => attributes.push(index("axis", *axis)?),
+            Self::DynamicSlice { axis, stride } => {
+                attributes.extend([index("axis", *axis)?, index("stride", *stride)?]);
+            }
+            Self::Arithmetic { left, right, .. } => attributes.extend([string("left", left), string("right", right)]),
+        }
+
+        Ok(mlir_context.dictionary_attribute(&attributes))
+    }
+
+    /// Lowers this assertion to one [`ASSERT_CUSTOM_CALL_TARGET`] custom call appended to `block`, whose inputs are the
+    /// `predicate` followed by the `observed_values` of the kind of this assertion. The call advances only the ordered
+    /// assertion chain of `effect_tokens`.
+    pub(crate) fn lower<'b, 'c: 'b, 't: 'c>(
+        &self,
+        predicate: ValueRef<'b, 'c, 't>,
+        observed_values: &[ValueRef<'b, 'c, 't>],
+        effect_tokens: &mut EffectTokens<'b, 'c, 't>,
+        block: &mut BlockRef<'b, 'c, 't>,
+        location: LocationRef<'c, 't>,
+    ) -> Result<(), Error> {
+        let mlir_context = block.context();
+        let input_token = effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?;
+        let mut inputs = Vec::with_capacity(2 + observed_values.len());
+        inputs.push(predicate);
+        inputs.extend_from_slice(observed_values);
+        inputs.push(input_token);
+        let layouts = inputs
+            .iter()
+            .map(|input| {
+                Ok(input
+                    .r#type()?
+                    .cast::<TensorTypeRef>()
+                    .map(|tensor| (0..tensor.dimensions().count()).rev().collect::<Vec<_>>())
+                    .unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let layouts = layouts
+            .iter()
+            .any(|layout| !layout.is_empty())
+            .then_some(CustomCallMemoryLayouts { operands: layouts, results: vec![Vec::new()] });
+        let configuration = self.configuration(mlir_context)?;
+        let operation = block.append_operation(stable_hlo::custom_call(
+            inputs.as_slice(),
+            ASSERT_CUSTOM_CALL_TARGET,
+            true,
+            Some(configuration.as_ref()),
+            CustomCallApiVersion::TypedFfi,
+            &[],
+            layouts,
+            &[],
+            None,
+            &[mlir_context.stable_hlo_token_type()?],
+            location,
+        )?)?;
+        effect_tokens.set(EffectClass::OrderedAssertion, operation.result(0)?.as_ref());
+        Ok(())
     }
 }
 
@@ -456,19 +446,6 @@ pub(crate) enum DimensionArithmetic {
 }
 
 impl DimensionArithmetic {
-    /// Returns the name of this operation, which is the `kind` of its assertion and the suffix of the name of its
-    /// `ryft-core` operation (e.g., `add` for `dimension_add`).
-    fn name(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Sub => "sub",
-            Self::Mul => "mul",
-            Self::Div => "div",
-            Self::Rem => "rem",
-            Self::Pow => "pow",
-        }
-    }
-
     /// Returns the operation whose [name](Self::name) is `name`, if there is one.
     fn from_name(name: &str) -> Option<Self> {
         [Self::Add, Self::Sub, Self::Mul, Self::Div, Self::Rem, Self::Pow]
@@ -476,39 +453,33 @@ impl DimensionArithmetic {
             .find(|operation| operation.name() == name)
     }
 
+    /// Returns the `ryft-core` operation name used as the `kind` of this operation's assertion.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Add => DIMENSION_ADD_OPERATION_NAME,
+            Self::Sub => DIMENSION_SUB_OPERATION_NAME,
+            Self::Mul => DIMENSION_MUL_OPERATION_NAME,
+            Self::Div => DIMENSION_DIV_OPERATION_NAME,
+            Self::Rem => DIMENSION_REM_OPERATION_NAME,
+            Self::Pow => DIMENSION_POW_OPERATION_NAME,
+        }
+    }
+
     /// Evaluates the check of this operation on the operands `left` and `right`, whose diagnostic names are
     /// `left_name` and `right_name`, and returns the same diagnostic as eager execution on failure.
     fn validate(self, left_name: &str, left: i64, right_name: &str, right: i64) -> Result<(), String> {
-        // This deliberately duplicates `ryft-core`'s private `checked_power` rather than widening that helper's
-        // visibility, because the eager helper computes over `usize` extents while this one validates the signed
-        // 64-bit values that cross the FFI boundary. The wording parity between the two paths is pinned by
-        // `test_dimension_arithmetic_validate_matches_eager_checked_diagnostics` below.
-        let checked_power = |mut base: i64, mut exponent: i64| {
-            if base < 0 || exponent < 0 {
-                return None;
-            }
-
-            let mut result = 1i64;
-            while exponent != 0 {
-                if exponent & 1 != 0 {
-                    result = result.checked_mul(base)?;
-                }
-
-                exponent >>= 1;
-                if exponent != 0 {
-                    base = base.checked_mul(base)?;
-                }
-            }
-
-            Some(result)
-        };
-
         let valid = match self {
             Self::Add => left.checked_add(right).is_some(),
             Self::Sub => left >= right,
             Self::Mul => left.checked_mul(right).is_some(),
             Self::Div | Self::Rem => right > 0,
-            Self::Pow => checked_power(left, right).is_some(),
+            Self::Pow => {
+                // Bases zero and one fit for every non-negative exponent. For larger bases, an exponent beyond
+                // the `u32` range accepted by `checked_pow` already implies overflow in the `i64` FFI carrier.
+                left >= 0
+                    && right >= 0
+                    && (left <= 1 || u32::try_from(right).is_ok_and(|exponent| left.checked_pow(exponent).is_some()))
+            }
         };
 
         if valid {
@@ -525,25 +496,28 @@ impl DimensionArithmetic {
             }
         };
 
+        let name = self.name();
         let observations =
             format!("{}, {}", observation("left", left_name, left), observation("right", right_name, right));
-        let name = self.name();
         Err(match self {
             Self::Add | Self::Mul | Self::Pow => {
-                format!("dimension arithmetic overflow in `dimension_{name}`; got {observations}")
+                format!("dimension arithmetic overflow in `{name}`; got {observations}")
             }
-            Self::Sub => format!("`dimension_sub` requires left >= right; got {observations}"),
-            Self::Div | Self::Rem => format!("`dimension_{name}` requires right > 0; got {observations}"),
+            Self::Sub => format!("`{name}` requires left >= right; got {observations}"),
+            Self::Div | Self::Rem => format!("`{name}` requires right > 0; got {observations}"),
         })
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`. Registration is lazy and
 /// repeated for each session. XLA accepts re-registration of an identical handler, so no process-global bookkeeping is
 /// needed. The CPU handler reads scalar operands directly. The CUDA handler copies them through the invocation's CUDA
 /// stream before applying the same validation and diagnostic logic.
-pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result<(), Error> {
+pub fn ensure_assertion_handler_is_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
+
     if platform_name.eq_ignore_ascii_case("cpu") {
         return Ok(client.register_ffi_handler(
             ASSERT_CUSTOM_CALL_TARGET,
@@ -553,6 +527,7 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
         )?);
     }
 
+    // TODO(eaplatanios): Can we add support for ROCm like we did for `debugging.rs`?
     if platform_name.eq_ignore_ascii_case("cuda") {
         return Ok(client.register_ffi_handler(
             ASSERT_CUSTOM_CALL_TARGET,
@@ -562,6 +537,9 @@ pub(crate) fn ensure_assertion_handler_registered(client: &Client<'_>) -> Result
         )?);
     }
 
+    // There is no handler that serves every plugin with the FFI extension, because a handler must read its operand,
+    // which is a device pointer on GPU backends, and XLA offers no in-program host copy for the operand of a handler.
+    // The plugins with the FFI extension are XLA's own CPU, CUDA and ROCm backends, which are all handled above.
     Err(PjrtError::unimplemented(format!(
         "compiled runtime assertions are not supported on XLA platform `{platform_name}`",
     ))
@@ -589,13 +567,14 @@ impl RuntimeProvider for AssertionRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
 
+        // TODO(eaplatanios): Can we add support for ROCm like we did for `debugging.rs`?
         let platform_name = client.platform_name()?;
         let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
         if !supported {
             return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
         }
 
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         Ok(Arc::new(AssertionRuntime))
     }
 }
@@ -1459,16 +1438,16 @@ unsafe fn handle_assertion_for_memory(
             Assertion::DynamicSlice { axis, stride } => {
                 if buffers.len() != 4 {
                     return Err(FfiError::invalid_argument(format!(
-                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice assertion to receive the input \
-                         extent, start, and size",
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` `{DYNAMIC_SLICE_OPERATION_NAME}` assertion to \
+                         receive the input extent, start, and size",
                     )));
                 }
 
                 // An unsigned array start arrives as its `u64` value, which can exceed the `i64` extents.
                 if buffers[1].element_type() != FfiBufferType::I64 || buffers[3].element_type() != FfiBufferType::I64 {
                     return Err(FfiError::invalid_argument(format!(
-                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` dynamic-shape-slice input extent and size to be \
-                         `i64` buffers",
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` `{DYNAMIC_SLICE_OPERATION_NAME}` input extent \
+                         and size to be `i64` buffers",
                     )));
                 }
 
@@ -1795,7 +1774,7 @@ mod tests {
     use ryft_pjrt::{ExecutionDeviceInputs, Program};
 
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
-    use crate::operations::debugging::ensure_print_handler_registered;
+    use crate::operations::debugging::ensure_print_handler_is_registered;
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
     use crate::tests::{
         cpu_client, execution_client, replicated_array, session_with_print_capture, test_compilation_options,
@@ -1811,7 +1790,7 @@ mod tests {
     /// with [`ASSERT_CUSTOM_CALL_TARGET`], and executes it once on one CPU device.
     fn execute_assertion_module(module: &str) -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let program = Program::Mlir { bytecode: module.replace("__TARGET__", ASSERT_CUSTOM_CALL_TARGET).into_bytes() };
         let executable = client.compile(&program, &test_compilation_options(client, None))?;
         let inputs = ExecutionDeviceInputs { inputs: &[], ..Default::default() };
@@ -1822,7 +1801,7 @@ mod tests {
     /// Runs a shape assertion on scalar observations and returns its invalid-argument diagnostic if it fails.
     fn execute_shape_assertion(assertion: Assertion<'_>, observations: &[i128]) -> Result<(), String> {
         let mlir_context = MlirContext::new();
-        let config = assertion.backend_config(&mlir_context).unwrap();
+        let configuration = assertion.configuration(&mlir_context).unwrap();
         let mut constants = String::new();
         let mut arguments = vec!["%predicate".to_string()];
         let mut types = vec!["tensor<i1>"];
@@ -1843,7 +1822,7 @@ mod tests {
                   %predicate = stablehlo.constant dense<false> : tensor<i1>
               {constants}    %token = stablehlo.create_token : !stablehlo.token
                   %0 = stablehlo.custom_call @"__TARGET__"({arguments})
-                    {{api_version = 4 : i32, backend_config = {config}, has_side_effect = true}}
+                    {{api_version = 4 : i32, backend_config = {configuration}, has_side_effect = true}}
                     : ({types}) -> !stablehlo.token
                   return
                 }}
@@ -1851,13 +1830,13 @@ mod tests {
             "#},
             constants = constants,
             arguments = arguments,
-            config = config,
+            configuration = configuration,
             types = types,
         );
         match execute_assertion_module(&module) {
             Ok(()) => Ok(()),
             Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => Err(message),
-            Err(error) => panic!("unexpected error while executing `{config}` with {observations:?}: {error}"),
+            Err(error) => panic!("unexpected error while executing `{configuration}` with {observations:?}: {error}"),
         }
     }
 
@@ -2295,7 +2274,7 @@ mod tests {
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.convert %arg1 : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
@@ -2304,7 +2283,7 @@ mod tests {
                     %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %9 = stablehlo.and %7, %8 : tensor<i1>
                     %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %11 = stablehlo.compare EQ, %0, %6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %12 = stablehlo.custom_call @ryft.assert(%11, %10) {api_version = 4 : i32, backend_config = {kind \
@@ -2388,7 +2367,7 @@ mod tests {
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.convert %arg1 : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
@@ -2397,7 +2376,7 @@ mod tests {
                     %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %9 = stablehlo.and %7, %8 : tensor<i1>
                     %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %11 = stablehlo.compare LE, %0, %6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %12 = stablehlo.custom_call @ryft.assert(%11, %0, %6, %10) {api_version = 4 : i32, backend_config \
@@ -2425,7 +2404,7 @@ mod tests {
     #[test]
     fn test_assert_operation_lower_does_not_merge_ordered_io_chains() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let (session, prints) = session_with_print_capture(client)?;
         let session = session.with_device_mesh(mesh.clone());
@@ -3351,7 +3330,7 @@ mod tests {
     }
 
     #[test]
-    fn test_assertion_backend_config() -> Result<(), Error> {
+    fn test_assertion_configuration() -> Result<(), Error> {
         let mlir_context = MlirContext::new();
         for (assertion, expected) in [
             (
@@ -3370,7 +3349,7 @@ mod tests {
             ),
             (
                 Assertion::Bounds { dimension: "n", bounds: "[1, 9)" },
-                r#"{bounds = "[1, 9)", dimension = "n", kind = "bounds"}"#,
+                r#"{bounds = "[1, 9)", dimension = "n", kind = "dimension_from_scalar"}"#,
             ),
             (Assertion::Reshape { input_rank: 2 }, r#"{input_rank = 2 : i64, kind = "reshape"}"#),
             (
@@ -3380,14 +3359,14 @@ mod tests {
             (Assertion::Concatenate { axis: 1 }, r#"{axis = 1 : i64, kind = "concatenate"}"#),
             (
                 Assertion::DynamicSlice { axis: 1, stride: 2 },
-                r#"{axis = 1 : i64, kind = "dynamic_shape_slice", stride = 2 : i64}"#,
+                r#"{axis = 1 : i64, kind = "dynamic_slice", stride = 2 : i64}"#,
             ),
             (
                 Assertion::Arithmetic { operation: DimensionArithmetic::Pow, left: "n", right: "m" },
-                r#"{kind = "pow", left = "n", right = "m"}"#,
+                r#"{kind = "dimension_pow", left = "n", right = "m"}"#,
             ),
         ] {
-            assert_eq!(assertion.backend_config(&mlir_context)?.to_string(), expected);
+            assert_eq!(assertion.configuration(&mlir_context)?.to_string(), expected);
         }
         Ok(())
     }
@@ -3396,7 +3375,7 @@ mod tests {
     fn test_assertion_from_call_frame() -> Result<(), Error> {
         // Every call frame below carries a false predicate and no observation, so a configuration that is read
         // successfully fails in the handler with a diagnostic of its own kind.
-        let module = |backend_config: &str| {
+        let module = |configuration: &str| {
             indoc! {r#"
                 module {
                   func.func @main() {
@@ -3409,11 +3388,11 @@ mod tests {
                   }
                 }
             "#}
-            .replace("__CONFIG__", backend_config)
+            .replace("__CONFIG__", configuration)
         };
-        let failure = |backend_config: &str| match execute_assertion_module(&module(backend_config)) {
+        let failure = |configuration: &str| match execute_assertion_module(&module(configuration)) {
             Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => message,
-            result => panic!("unexpected result for `{backend_config}`: {result:?}"),
+            result => panic!("unexpected result for `{configuration}`: {result:?}"),
         };
 
         // Every variant that `Assertion::lower` writes is read back, including an empty and a non-ASCII string.
@@ -3446,14 +3425,14 @@ mod tests {
             ),
             (
                 Assertion::DynamicSlice { axis: 0, stride: 1 },
-                "expected the `ryft.assert` dynamic-shape-slice assertion to receive the input extent, start, and size",
+                "expected the `ryft.assert` `dynamic_slice` assertion to receive the input extent, start, and size",
             ),
             (
                 Assertion::Arithmetic { operation: DimensionArithmetic::Rem, left: "n", right: "m" },
                 "expected the `ryft.assert` arithmetic assertion to receive two extents",
             ),
         ] {
-            assert_eq!(failure(&assertion.backend_config(&mlir_context)?.to_string()), expected);
+            assert_eq!(failure(&assertion.configuration(&mlir_context)?.to_string()), expected);
         }
 
         // Attributes that the assertion does not use are ignored.
@@ -3462,7 +3441,7 @@ mod tests {
             "assertion failed: m",
         );
 
-        for (backend_config, expected) in [
+        for (configuration, expected) in [
             (r#"{message = "m"}"#, "missing required `kind` attribute in the `ryft.assert` custom call"),
             (r#"{kind = 1 : i32}"#, "expected the `kind` attribute of `ryft.assert` to be a string"),
             (r#"{kind = "other"}"#, "unsupported `kind` value `other` for `ryft.assert`"),
@@ -3480,31 +3459,31 @@ mod tests {
             ),
             (
                 r#"{kind = "reshape", input_rank = -1}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be nonnegative",
+                "expected the `input_rank` attribute of `ryft.assert` to be non-negative",
             ),
             (
                 r#"{kind = "elements", failure_limit = 0, label_count = 0, message = "m", predicate_rank = 1}"#,
                 "invalid assertion failure limit",
             ),
         ] {
-            assert_eq!(failure(backend_config), expected, "{backend_config}");
+            assert_eq!(failure(configuration), expected, "{configuration}");
         }
         Ok(())
     }
 
     #[test]
     fn test_dimension_arithmetic_from_name() {
-        for operation in [
-            DimensionArithmetic::Add,
-            DimensionArithmetic::Sub,
-            DimensionArithmetic::Mul,
-            DimensionArithmetic::Div,
-            DimensionArithmetic::Rem,
-            DimensionArithmetic::Pow,
+        for (operation, name) in [
+            (DimensionArithmetic::Add, "dimension_add"),
+            (DimensionArithmetic::Sub, "dimension_sub"),
+            (DimensionArithmetic::Mul, "dimension_mul"),
+            (DimensionArithmetic::Div, "dimension_div"),
+            (DimensionArithmetic::Rem, "dimension_rem"),
+            (DimensionArithmetic::Pow, "dimension_pow"),
         ] {
-            assert_eq!(DimensionArithmetic::from_name(operation.name()), Some(operation));
+            assert_eq!(operation.name(), name);
+            assert_eq!(DimensionArithmetic::from_name(name), Some(operation));
         }
-        assert_eq!(DimensionArithmetic::Pow.name(), "pow");
         assert_eq!(DimensionArithmetic::from_name("generic"), None);
     }
 
@@ -3516,6 +3495,14 @@ mod tests {
         assert_eq!(DimensionArithmetic::Pow.validate("left", 2, "right", 3), Ok(()));
         assert_eq!(DimensionArithmetic::Div.validate("left", 7, "right", 3), Ok(()));
         assert_eq!(DimensionArithmetic::Rem.validate("left", 7, "right", 3), Ok(()));
+
+        // Zero and one fit even when the exponent is too large to pass to `checked_pow`.
+        assert_eq!(DimensionArithmetic::Pow.validate("left", 0, "right", i64::MAX), Ok(()));
+        assert_eq!(DimensionArithmetic::Pow.validate("left", 1, "right", i64::MAX), Ok(()));
+        assert_eq!(
+            DimensionArithmetic::Pow.validate("left", 2, "right", 1 << 32),
+            Err("dimension arithmetic overflow in `dimension_pow`; got left=2, right=4294967296".to_string()),
+        );
 
         // The signed 64-bit range of the backend bounds the results, so these overflow even where `usize` would not.
         assert_eq!(
@@ -3585,8 +3572,8 @@ mod tests {
     fn test_ensure_assertion_handler_registered() -> Result<(), Error> {
         // XLA accepts registering the same handler again.
         let client = cpu_client(1);
-        ensure_assertion_handler_registered(client)?;
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         Ok(())
     }
 
@@ -3768,7 +3755,7 @@ mod tests {
         );
 
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let values = MixedValue::Array(vec![1.0, 2.0], vec![2]);
         assert_eq!(
             execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], None)?,
@@ -3851,7 +3838,7 @@ mod tests {
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
                     %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"left\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.convert %arg1 : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
@@ -3860,7 +3847,7 @@ mod tests {
                     %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %9 = stablehlo.and %7, %8 : tensor<i1>
                     %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = \
-                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"bounds\"}, has_side_effect = true} : \
+                        {bounds = \"[1, 9)\", dimension = \"right\", kind = \"dimension_from_scalar\"}, has_side_effect = true} : \
                         (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %11 = stablehlo.compare LE, %0, %6, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %12 = stablehlo.custom_call @ryft.assert(%11, %10) {api_version = 4 : i32, backend_config = {kind \
@@ -4195,7 +4182,7 @@ mod tests {
     #[test]
     fn test_handle_assertion_for_memory() -> Result<(), Error> {
         // Every call frame below carries a false predicate and one observed extent of 7, unless it says otherwise.
-        let module = |backend_config: &str| {
+        let module = |configuration: &str| {
             indoc! {r#"
                 module {
                   func.func @main() {
@@ -4209,7 +4196,7 @@ mod tests {
                   }
                 }
             "#}
-            .replace("__CONFIG__", backend_config)
+            .replace("__CONFIG__", configuration)
         };
         let mlir_context = MlirContext::new();
         for (assertion, expected) in [
@@ -4228,20 +4215,20 @@ mod tests {
                 "padding assertion requires input and output extents",
             ),
         ] {
-            let backend_config = assertion.backend_config(&mlir_context)?.to_string();
+            let configuration = assertion.configuration(&mlir_context)?.to_string();
             assert!(
                 matches!(
-                    execute_assertion_module(&module(&backend_config)),
+                    execute_assertion_module(&module(&configuration)),
                     Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
                 ),
-                "{backend_config}",
+                "{configuration}",
             );
         }
 
         // A true predicate passes.
-        let backend_config =
-            Assertion::Bounds { dimension: "n", bounds: "[0, 5)" }.backend_config(&mlir_context)?.to_string();
-        execute_assertion_module(&module(&backend_config).replace("dense<false>", "dense<true>"))?;
+        let configuration =
+            Assertion::Bounds { dimension: "n", bounds: "[0, 5)" }.configuration(&mlir_context)?.to_string();
+        execute_assertion_module(&module(&configuration).replace("dense<false>", "dense<true>"))?;
 
         // A call frame must carry a predicate.
         assert!(matches!(
@@ -4271,7 +4258,7 @@ mod tests {
                     %size = stablehlo.constant dense<2> : tensor<i64>
                     %token = stablehlo.create_token : !stablehlo.token
                     %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %extent, %start, %size, %token)
-                      {api_version = 4 : i32, backend_config = {axis = 0, kind = "dynamic_shape_slice", stride = 1},
+                      {api_version = 4 : i32, backend_config = {axis = 0, kind = "dynamic_slice", stride = 1},
                       has_side_effect = true}
                       : (tensor<i1>, tensor<i64>, __START_TYPE__, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     return

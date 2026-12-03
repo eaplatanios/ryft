@@ -770,7 +770,7 @@ mod tests {
     use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
     use crate::lowering::rules::LoweringRules;
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program, test_vector_type};
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
@@ -781,7 +781,7 @@ mod tests {
     };
     use crate::{
         Array, CompiledFunction, FromPjrt, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, Value, compile, compile_statefully, ensure_print_handler_registered,
+        Session, Value, compile, compile_statefully, ensure_print_handler_is_registered,
     };
 
     use super::*;
@@ -1631,7 +1631,7 @@ mod tests {
         assert_eq!(mapping.input_dimensions()[0].executable_input_index(), 3);
 
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let mut options = test_compilation_options(client, None);
         if client.platform_name()?.eq_ignore_ascii_case("cuda") {
             // Let the scan's entry guard report the mismatch before CUDA's dynamic shape checks.
@@ -2715,7 +2715,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let outputs = execute_mixed_program(
             client,
@@ -2768,7 +2768,7 @@ mod tests {
                 .with_exact_input_shardings(vec![Some(stack_sharding.clone())])
                 .with_exact_output_shardings(vec![Some(stack_sharding)]),
         )?;
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let values = (0..12).map(|value| value as f32).collect::<Vec<_>>();
         let prints = PrintCapture::new();
         let outputs = execute_on_two_devices(client, &mesh, &module, &[(&stack_type, None, &values)], Some(&prints));
@@ -3596,7 +3596,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let run = |selector: f64| {
             let prints = PrintCapture::new();
             let outputs = execute_mixed_program(
@@ -3743,7 +3743,7 @@ mod tests {
             "},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let outputs = execute_mixed_program(
             client,
@@ -4140,7 +4140,7 @@ mod tests {
             .to_vec();
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
 
         // With live seeds, the reversed scan prints each seed in reverse visit order and returns no cotangent stack.
         let transposed = program.entry_region_ref().transpose(&[0], &[], &[])?;

@@ -1311,7 +1311,7 @@ mod tests {
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
     use crate::tests::{cpu_client, execution_client, session_with_print_capture, values_to_bytes};
-    use crate::{FromPjrt, Options, ensure_print_handler_registered, stage};
+    use crate::{FromPjrt, Options, ensure_print_handler_is_registered, stage};
 
     use super::*;
 
@@ -1623,7 +1623,7 @@ mod tests {
     #[test]
     fn test_session_export_staged_function_with_ordered_effects() {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_is_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
@@ -2101,7 +2101,7 @@ mod tests {
         // Ordered effects that are not per device run on the first of the devices that the compiled function is
         // partitioned across, and a loaded function runs them there too, because loading compiles the same module.
         let client = cpu_client(4);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_is_registered(client).unwrap();
         let mesh = domain_mesh(client, "x", 4);
         let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));

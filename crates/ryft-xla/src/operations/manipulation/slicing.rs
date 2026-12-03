@@ -1434,7 +1434,7 @@ mod tests {
     #[test]
     fn test_dynamic_slice_operation_lower_with_dimensions_runtime_windows() -> Result<(), Error> {
         let client = execution_client();
-        crate::operations::assertions::ensure_assertion_handler_registered(client)?;
+        crate::operations::assertions::ensure_assertion_handler_is_registered(client)?;
         let input_type = ArrayType::new_static(DataType::I64, [4]);
         let scalar_type = ArrayType::scalar(DataType::I64);
         let mut builder = ArrayIrProgramBuilder::<Constant, Operation>::new();
@@ -1523,7 +1523,7 @@ mod tests {
         // Checked bounds reject a negative start and a window past the end at runtime, and report the exact limit of an
         // unsigned start beyond the largest `i64` value, while clamped bounds move all of them into the input.
         let client = execution_client();
-        crate::operations::assertions::ensure_assertion_handler_registered(client)?;
+        crate::operations::assertions::ensure_assertion_handler_is_registered(client)?;
         let input_type = ArrayType::new_static(DataType::I64, [4]);
         let size_type = ArrayType::scalar(DataType::I64);
         let values = [10i64, 20, 30, 40];

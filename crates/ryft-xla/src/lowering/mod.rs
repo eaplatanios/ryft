@@ -137,7 +137,7 @@ pub(crate) mod tests {
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::tests::{
         PrintCaptureExecution, cpu_client, replicated_array, test_compilation_options, values_from_bytes,
         values_to_bytes,
@@ -301,7 +301,7 @@ pub(crate) mod tests {
 
         // Lowering may synthesize runtime checks (e.g., entry guards of mixed region entries),
         // so register their handler.
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let mut options = test_compilation_options(client, None);
         if client.platform_name()?.eq_ignore_ascii_case("cuda") {
             // CUDA's `DynamicPadder` can reject mismatched inputs before the Ryft assertions these fixtures exercise.

@@ -70,7 +70,7 @@ pub use lowering::{
 };
 pub use operations::{
     EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE,
-    PrintCapture, PrintSink, ensure_print_handler_registered,
+    PrintCapture, PrintSink, ensure_print_handler_is_registered,
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
@@ -111,7 +111,7 @@ pub(crate) mod tests {
     use crate::operations::debugging::PRINT_SINK_TYPE_ID;
     use crate::sessions::runtimes::execution_context_options;
     use crate::sessions::tests::DeclareRemoteDevices;
-    use crate::{Array, Error, FromPjrt, PrintCapture, PrintSink, Session, ensure_print_handler_registered};
+    use crate::{Array, Error, FromPjrt, PrintCapture, PrintSink, Session, ensure_print_handler_is_registered};
 
     #[cfg(any(feature = "cuda-13", feature = "mps"))]
     use crate::Platform;
@@ -246,7 +246,7 @@ pub(crate) mod tests {
     impl PrintCaptureExecution {
         /// Registers the print handler with `client` and prepares execution contexts that write to `prints`.
         pub(crate) fn new(client: &'static Client<'static>, prints: &PrintCapture) -> Result<Self, Error> {
-            ensure_print_handler_registered(client)?;
+            ensure_print_handler_is_registered(client)?;
             let sink: Arc<dyn PrintSink> = Arc::new(prints.clone());
             Ok(Self { client, sink: Box::new(sink), options: execution_context_options() })
         }

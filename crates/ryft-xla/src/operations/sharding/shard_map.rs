@@ -396,7 +396,7 @@ mod tests {
         lower_replicated_shard_map_body, shard_map_module, static_sharded_array_type, test_manual_mesh, test_sharding,
         test_vector_type,
     };
-    use crate::operations::debugging::{PRINT_CUSTOM_CALL_TARGET, PrintCapture, ensure_print_handler_registered};
+    use crate::operations::debugging::{PRINT_CUSTOM_CALL_TARGET, PrintCapture, ensure_print_handler_is_registered};
     use crate::operations::tests::{execute_inputs_on_cpu_devices, execute_parallel_reduce_on_cpu, manual_mesh_2x2};
     use crate::operations::{Operation, Operation as ArrayIrOperation};
     use crate::sessions::tests::{read_sharded_f32_array, two_device_mesh};
@@ -5068,7 +5068,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])?;
         let module = lower_replicated_shard_map_body(program, 2)?;
         let client = cpu_client(2);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let options = test_compilation_options(client, Some(2));
         let executable = client.compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &options)?;
         let values = [1.0f32, 2.0, 3.0, 4.0];

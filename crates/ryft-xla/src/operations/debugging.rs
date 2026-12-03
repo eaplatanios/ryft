@@ -29,7 +29,7 @@ use crate::{
 
 /// Name of the XLA custom call target that implements the host callback side of `print` lowering. A lowered
 /// [`PrintOperation`] becomes a `stablehlo.custom_call` with the following calling convention, which the FFI handler
-/// registered by [`ensure_print_handler_registered`] decodes:
+/// registered by [`ensure_print_handler_is_registered`] decodes:
 ///
 ///   - `call_target_name` is [`PRINT_CUSTOM_CALL_TARGET`] (i.e., `"ryft.print"`).
 ///   - `api_version` is `4` (i.e., the typed FFI API version), so that the `backend_config` dictionary entries arrive
@@ -259,8 +259,9 @@ impl LowerableOperation for PrintOperation<ArrayType> {
 /// directly from host memory. The CUDA handler copies the operand through the invocation's CUDA stream before rendering
 /// it, and the ROCm handler does the same through the invocation's HIP stream. An integration for another platform can
 /// provide its own runtime provider and handler.
-pub fn ensure_print_handler_registered(client: &Client<'_>) -> Result<(), Error> {
+pub fn ensure_print_handler_is_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
+
     if platform_name.eq_ignore_ascii_case("cpu") {
         client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
         return Ok(client.register_ffi_handler(
@@ -324,7 +325,7 @@ impl RuntimeProvider for PrintRuntimeProvider {
         requirement: &RuntimeRequirement,
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         Ok(Arc::new(PrintRuntime { sink: self.sink.clone() }))
     }
 }
@@ -719,7 +720,7 @@ mod tests {
         context: Option<ExecutionContext>,
         custom_options: &[NamedValue],
     ) -> Result<Vec<Vec<f64>>, Error> {
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let program = Program::Mlir { bytecode: module.replace("__TARGET__", PRINT_CUSTOM_CALL_TARGET).into_bytes() };
         let executable = client.compile(&program, &test_compilation_options(client, None))?;
         let device = executable.addressable_devices()?.remove(0);
@@ -803,9 +804,9 @@ mod tests {
     #[test]
     fn test_ensure_print_handler_registered() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         // Registration is idempotent.
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
 
         // The program threads one token chain through three prints of an `f64` vector argument, an `f64` scalar
         // constant, and an `f32` vector constant.
@@ -1009,7 +1010,7 @@ mod tests {
     #[test]
     fn test_print_operation_lower_executes_in_order_on_cpu() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let mesh = DeviceMesh::new(LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Auto)?])?, vec![device])?;
         let (session, prints) = session_with_print_capture(client)?;
@@ -1042,7 +1043,7 @@ mod tests {
     #[test]
     fn test_print_operation_lower_executes_in_order_on_multiple_devices() -> Result<(), Error> {
         let client = cpu_client(2);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let mesh = domain_mesh(client, "x", 2);
         let (session, prints) = session_with_print_capture(client)?;
         let input_type = ArrayType::new_static(DataType::F64, [2])
@@ -1269,7 +1270,7 @@ mod tests {
     #[test]
     fn test_print_operation_lower_executes_batched_prints_on_cpu() -> Result<(), Error> {
         let client = cpu_client(1);
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let mesh = domain_mesh(client, "x", 1);
         let (session, prints) = session_with_print_capture(client)?;
         let session = session.with_device_mesh(mesh.clone());

@@ -91,7 +91,7 @@ pub mod trigonometric;
 pub use calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 pub use comparisons::ComparisonDirectionLoweringExtension;
 pub use debugging::{
-    PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, ensure_print_handler_registered,
+    PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, ensure_print_handler_is_registered,
 };
 
 /// Ordinary universe of staged operations that the XLA backend owns. This enum flattens the core array operation
@@ -146,21 +146,14 @@ where
     #[ryft(projected(DimensionType, structural))]
     Dimension(DimensionOperation<DimensionValue>),
 
-    /// Mixed comparison of two dimensions producing Boolean array data.
-    Compare(CompareOperation<Type>),
-
-    /// Ordered assertion with optional scalar diagnostic inputs.
-    Assert(AssertOperation<Type>),
-
-    /// Runtime check of the identity relationships of an entry that the actual input types do not prove, which returns
-    /// its inputs narrowed by the facts that those relationships prove.
-    Guard(GuardOperation<Type>),
-
-    /// Conversion of a value to a compatible array or first-class dimension type.
-    Cast(CastOperation<Type>),
-
     /// Reads an array extent as a first-class dimension.
     DimensionSize(DimensionSizeOperation),
+
+    /// Converts scalar array data into a checked first-class dimension.
+    DimensionFromScalar(DimensionFromScalarOperation),
+
+    /// Converts a first-class dimension into scalar array data.
+    DimensionToScalar(DimensionToScalarOperation),
 
     /// Unresolved allocation of a reference to a whole array, retained until reference discharge.
     ReferenceNew(ReferenceNewOperation<ArrayType, Type>),
@@ -184,34 +177,6 @@ where
     /// Unresolved consuming freeze of a reference to a whole array, retained until reference discharge.
     ReferenceFreeze(ReferenceFreezeOperation<ArrayType, Type>),
 
-    /// Converts scalar array data into a checked first-class dimension.
-    DimensionFromScalar(DimensionFromScalarOperation),
-
-    /// Converts a first-class dimension into scalar array data.
-    DimensionToScalar(DimensionToScalarOperation),
-
-    /// Reshapes an array using explicit dimension inputs.
-    Reshape(DynamicReshapeOperation),
-
-    /// Broadcasts an array using explicit dimension inputs.
-    Broadcast(DynamicBroadcastOperation),
-
-    /// Concatenates arrays with an explicit output extent.
-    Concatenate(ConcatenateOperation<Type>),
-
-    /// Calls a foreign kernel with explicit dynamic output extents.
-    #[ryft(mixed)]
-    CustomCall(CustomCallOperation),
-
-    /// Pads an array with explicit output extents.
-    Pad(PadOperation<Type>),
-
-    /// Slices an array using first-class start and size dimensions.
-    DynamicSlice(DynamicSliceOperation<Type>),
-
-    /// Generates random bits with explicit dynamic output extents.
-    RngBitGenerator(RngBitGeneratorOperation<Type>),
-
     /// Gathers values with one explicit extent per output axis.
     #[ryft(mixed, collective, lockstep)]
     ParallelAllGather(ParallelAllGatherOperation),
@@ -228,6 +193,28 @@ where
     #[ryft(mixed, collective, lockstep)]
     ParallelRaggedAllToAll(ParallelRaggedAllToAllOperation),
 
+    /// Mixed comparison of two dimensions producing Boolean array data.
+    Compare(CompareOperation<Type>),
+
+    /// Reshapes an array using explicit dimension inputs.
+    Reshape(DynamicReshapeOperation),
+
+    /// Broadcasts an array using explicit dimension inputs.
+    Broadcast(DynamicBroadcastOperation),
+
+    /// Pads an array with explicit output extents.
+    Pad(PadOperation<Type>),
+
+    /// Concatenates arrays with an explicit output extent.
+    Concatenate(ConcatenateOperation<Type>),
+
+    /// Slices an array using first-class start and size dimensions.
+    DynamicSlice(DynamicSliceOperation<Type>),
+
+    /// Core `shard_map` operation, i.e., a [`ShardMapOperation`], which lowering emits as a Shardy
+    /// `sdy.manual_computation` through its dedicated path rather than through the core array IR lowering.
+    ShardMap(Box<ShardMapOperation>),
+
     /// Condition owned by the backend, whose attached branch regions can contain XLA operations.
     #[ryft(lockstep)]
     Condition(ConditionOperation<Type>),
@@ -240,6 +227,39 @@ where
     #[ryft(lockstep)]
     Scan(ScanOperation<Type>),
 
+    /// Rematerialized call owned by the backend, whose body can contain XLA operations.
+    #[ryft(lockstep)]
+    Rematerialize(RematerializeOperation<Type>),
+
+    /// Call owned by differentiation to an explicitly transposable linear map with ordinary trailing residual inputs,
+    /// which lowers by inlining its forward region.
+    #[ryft(lockstep)]
+    LinearCall(LinearCallOperation<Type>),
+
+    /// Call to a flat staged program, which this crate lowers and applies eagerly (refer to `operations::calls`).
+    Call(CallOperation<Type>),
+
+    /// Call of an exported function, whose lowering imports the module of that function into the module of the caller
+    /// (refer to [`ExportedCallOperation`]).
+    ExportedCall(ExportedCallOperation),
+
+    /// Generates random bits with explicit dynamic output extents.
+    RngBitGenerator(RngBitGeneratorOperation<Type>),
+
+    /// Ordered assertion with optional scalar diagnostic inputs.
+    Assert(AssertOperation<Type>),
+
+    /// Runtime check of the identity relationships of an entry that the actual input types do not prove, which returns
+    /// its inputs narrowed by the facts that those relationships prove.
+    Guard(GuardOperation<Type>),
+
+    /// Conversion of a value to a compatible array or first-class dimension type.
+    Cast(CastOperation<Type>),
+
+    /// Calls a foreign kernel with explicit dynamic output extents.
+    #[ryft(mixed)]
+    CustomCall(CustomCallOperation),
+
     /// Composite call owned by the backend, whose primal region can contain XLA operations, with either attached rule
     /// regions that can contain XLA operations or retained rules registered in this family, which are traced lazily.
     /// Its retained rules can communicate along mesh axes that no instruction of the call names, which the call reports
@@ -251,15 +271,6 @@ where
     /// backward rule.
     #[ryft(collective)]
     CompositeTranspose(CompositeTransposeOperation<Payload, Operation<Payload>>),
-
-    /// Call owned by differentiation to an explicitly transposable linear map with ordinary trailing residual inputs,
-    /// which lowers by inlining its forward region.
-    #[ryft(lockstep)]
-    LinearCall(LinearCallOperation<Type>),
-
-    /// Rematerialized call owned by the backend, whose body can contain XLA operations.
-    #[ryft(lockstep)]
-    Rematerialize(RematerializeOperation<Type>),
 
     /// Composite call whose retained rules are registered in the [`ArrayOperation`] member family, promoted from its
     /// member payload. Its derivative rules are specialized by the member definition and converted into this family
@@ -290,17 +301,6 @@ where
             >,
         >,
     ),
-
-    /// Call to a flat staged program, which this crate lowers and applies eagerly (refer to `operations::calls`).
-    Call(CallOperation<Type>),
-
-    /// Call of an exported function, whose lowering imports the module of that function into the module of the caller
-    /// (refer to [`ExportedCallOperation`]).
-    ExportedCall(ExportedCallOperation),
-
-    /// Core `shard_map` operation, i.e., a [`ShardMapOperation`], which lowering emits as a Shardy
-    /// `sdy.manual_computation` through its dedicated path rather than through the core array IR lowering.
-    ShardMap(Box<ShardMapOperation>),
 
     /// Portable kernel instruction whose actual body remains attached until explicit XLA compiler selection.
     Kernel(KernelOperation),
@@ -412,11 +412,9 @@ where
             ArrayIrOperation::Iota(operation) => Self::DynamicIota(operation),
             ArrayIrOperation::Array(operation) => Self::Array(operation),
             ArrayIrOperation::Dimension(operation) => Self::Dimension(operation),
-            ArrayIrOperation::Compare(operation) => Self::Compare(operation),
-            ArrayIrOperation::Assert(operation) => Self::Assert(operation),
-            ArrayIrOperation::Guard(operation) => Self::Guard(operation),
-            ArrayIrOperation::Cast(operation) => Self::Cast(operation),
             ArrayIrOperation::DimensionSize(operation) => Self::DimensionSize(operation),
+            ArrayIrOperation::DimensionFromScalar(operation) => Self::DimensionFromScalar(operation),
+            ArrayIrOperation::DimensionToScalar(operation) => Self::DimensionToScalar(operation),
             ArrayIrOperation::ReferenceNew(operation) => Self::ReferenceNew(operation),
             ArrayIrOperation::ReferenceRead(operation) => Self::ReferenceRead(operation),
             ArrayIrOperation::ReferenceWrite(operation) => Self::ReferenceWrite(operation),
@@ -424,26 +422,28 @@ where
             ArrayIrOperation::ReferenceAddUpdate(operation) => Self::ReferenceAddUpdate(operation),
             ArrayIrOperation::ReferenceAtomicAddUpdate(operation) => Self::ReferenceAtomicAddUpdate(operation),
             ArrayIrOperation::ReferenceFreeze(operation) => Self::ReferenceFreeze(operation),
-            ArrayIrOperation::DimensionFromScalar(operation) => Self::DimensionFromScalar(operation),
-            ArrayIrOperation::DimensionToScalar(operation) => Self::DimensionToScalar(operation),
-            ArrayIrOperation::Reshape(operation) => Self::Reshape(operation),
-            ArrayIrOperation::Broadcast(operation) => Self::Broadcast(operation),
-            ArrayIrOperation::Concatenate(operation) => Self::Concatenate(operation),
-            ArrayIrOperation::CustomCall(operation) => Self::CustomCall(operation),
-            ArrayIrOperation::Pad(operation) => Self::Pad(operation),
-            ArrayIrOperation::DynamicSlice(operation) => Self::DynamicSlice(operation),
-            ArrayIrOperation::RngBitGenerator(operation) => Self::RngBitGenerator(operation),
             ArrayIrOperation::ParallelAllGather(operation) => Self::ParallelAllGather(operation),
             ArrayIrOperation::ParallelSumScatter(operation) => Self::ParallelSumScatter(operation),
             ArrayIrOperation::ParallelAllToAll(operation) => Self::ParallelAllToAll(operation),
             ArrayIrOperation::ParallelRaggedAllToAll(operation) => Self::ParallelRaggedAllToAll(operation),
+            ArrayIrOperation::Compare(operation) => Self::Compare(operation),
+            ArrayIrOperation::Reshape(operation) => Self::Reshape(operation),
+            ArrayIrOperation::Broadcast(operation) => Self::Broadcast(operation),
+            ArrayIrOperation::Pad(operation) => Self::Pad(operation),
+            ArrayIrOperation::Concatenate(operation) => Self::Concatenate(operation),
+            ArrayIrOperation::DynamicSlice(operation) => Self::DynamicSlice(operation),
+            ArrayIrOperation::ShardMap(operation) => Self::from(operation),
             ArrayIrOperation::Condition(operation) => Self::Condition(operation),
             ArrayIrOperation::While(operation) => Self::While(operation),
             ArrayIrOperation::Scan(operation) => Self::Scan(operation),
+            ArrayIrOperation::Rematerialize(operation) => Self::Rematerialize(operation),
             ArrayIrOperation::LinearCall(operation) => Self::LinearCall(operation),
             ArrayIrOperation::Call(operation) => Self::Call(operation),
-            ArrayIrOperation::Rematerialize(operation) => Self::Rematerialize(operation),
-            ArrayIrOperation::ShardMap(operation) => Self::from(operation),
+            ArrayIrOperation::RngBitGenerator(operation) => Self::RngBitGenerator(operation),
+            ArrayIrOperation::Assert(operation) => Self::Assert(operation),
+            ArrayIrOperation::Guard(operation) => Self::Guard(operation),
+            ArrayIrOperation::Cast(operation) => Self::Cast(operation),
+            ArrayIrOperation::CustomCall(operation) => Self::CustomCall(operation),
             // Composite calls and carriers with attached rules follow their regions into the native variants. Converted
             // member calls keep their member definition. Calls registered in the array IR family itself cannot follow
             // their program, because constants of this family cannot represent array IR values, so their rules become
@@ -835,7 +835,6 @@ impl LowerableOperation for Operation {
             }
         }
         match self {
-            Self::Kernel(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Zero(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
             Self::DynamicOne(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
             Self::DynamicIota(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
@@ -845,11 +844,9 @@ impl LowerableOperation for Operation {
             Self::Dimension(operation) => {
                 lower_projected_operation(context, operation, input_values, input_types, output_types)
             }
-            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::DimensionSize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionFromScalar(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DimensionToScalar(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ReferenceNew(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ReferenceRead(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ReferenceWrite(operation) => operation.lower(context, input_values, input_types, output_types),
@@ -859,15 +856,6 @@ impl LowerableOperation for Operation {
                 operation.lower(context, input_values, input_types, output_types)
             }
             Self::ReferenceFreeze(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DimensionFromScalar(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DimensionToScalar(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::CustomCall(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
-            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::ParallelAllGather(operation) => {
                 operation.lower_in_parent(context, input_values, input_types, output_types)
             }
@@ -880,20 +868,32 @@ impl LowerableOperation for Operation {
             Self::ParallelRaggedAllToAll(operation) => {
                 operation.lower_in_parent(context, input_values, input_types, output_types)
             }
+            Self::Compare(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Reshape(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Broadcast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Pad(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Concatenate(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::DynamicSlice(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Condition(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::While(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::Scan(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::ExportedCall(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::RngBitGenerator(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Assert(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Guard(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Cast(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::CustomCall(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
             Self::Composite(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::CompositeTranspose(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::LinearCall(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::Rematerialize(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::LiftedComposite(operation) => operation.lower(context, input_values, input_types, output_types),
             Self::LiftedCompositeTranspose(operation) => {
                 operation.lower(context, input_values, input_types, output_types)
             }
-            Self::Call(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ExportedCall(operation) => operation.lower(context, input_values, input_types, output_types),
-            Self::ShardMap(operation) => operation.lower(context, input_values, input_types, output_types),
+            Self::Kernel(operation) => operation.lower(context, input_values, input_types, output_types),
         }
     }
 }
@@ -1508,7 +1508,7 @@ mod tests {
         execute_mixed_program, lower_replicated_shard_map_body, lower_unreduced_application, lowered_unary_module,
         static_sharded_array_type, test_manual_mesh, test_vector_type, unproject_plain_program,
     };
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
     use crate::tests::{
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
@@ -1539,7 +1539,7 @@ mod tests {
         inputs: &[(&[u64], [&[f32]; N])],
     ) -> Vec<Vec<f32>> {
         let client = cpu_client(N);
-        ensure_assertion_handler_registered(client).unwrap();
+        ensure_assertion_handler_is_registered(client).unwrap();
         let executable = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(N)))
             .unwrap();

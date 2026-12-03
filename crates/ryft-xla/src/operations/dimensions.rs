@@ -424,7 +424,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %0 = stablehlo.compare LT, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "dimension_sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %3 = stablehlo.subtract %arg0, %arg1 : tensor<i64>
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %4 = stablehlo.maximum %3, %c_0 : tensor<i64>
@@ -445,7 +445,7 @@ mod tests {
                     %c = stablehlo.constant dense<0> : tensor<i64>
                     %0 = stablehlo.compare LT, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %1 = stablehlo.after_all  : !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "div", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %arg1, %1) {api_version = 4 : i32, backend_config = {kind = "dimension_div", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_0 = stablehlo.constant dense<0> : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
                     %3 = stablehlo.compare GT, %arg1, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
@@ -505,17 +505,17 @@ mod tests {
                     %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "left", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "left", kind = "dimension_from_scalar"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %6 = stablehlo.convert %arg1 : tensor<i64>
                     %c_1 = stablehlo.constant dense<1> : tensor<i64>
                     %7 = stablehlo.compare GE, %6, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %c_2 = stablehlo.constant dense<9> : tensor<i64>
                     %8 = stablehlo.compare LT, %6, %c_2, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %9 = stablehlo.and %7, %8 : tensor<i1>
-                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "right", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %10 = stablehlo.custom_call @ryft.assert(%9, %6, %5) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "right", kind = "dimension_from_scalar"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_3 = stablehlo.constant dense<0> : tensor<i64>
                     %11 = stablehlo.compare LT, %0, %c_3, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
-                    %12 = stablehlo.custom_call @ryft.assert(%11, %0, %6, %10) {api_version = 4 : i32, backend_config = {kind = "sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %12 = stablehlo.custom_call @ryft.assert(%11, %0, %6, %10) {api_version = 4 : i32, backend_config = {kind = "dimension_sub", left = "left", right = "right"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %13 = stablehlo.subtract %0, %6 : tensor<i64>
                     %c_4 = stablehlo.constant dense<0> : tensor<i64>
                     %14 = stablehlo.maximum %13, %c_4 : tensor<i64>
@@ -748,7 +748,7 @@ mod tests {
                     %2 = stablehlo.compare LT, %0, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %3 = stablehlo.and %1, %2 : tensor<i1>
                     %4 = stablehlo.after_all  : !stablehlo.token
-                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "extent", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %5 = stablehlo.custom_call @ryft.assert(%3, %0, %4) {api_version = 4 : i32, backend_config = {bounds = "[1, 9)", dimension = "extent", kind = "dimension_from_scalar"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     return %0 : tensor<i64>
                   }
                 }

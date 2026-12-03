@@ -377,7 +377,7 @@ mod tests {
     use crate::tests::{cpu_client, session_with_print_capture, values_to_bytes};
     use crate::{
         Array, Constant, CustomCallOperationExtension, Error, ExecutionError, FromPjrt, Operation, Options,
-        PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, ensure_print_handler_registered,
+        PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, ensure_print_handler_is_registered,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -739,7 +739,7 @@ mod tests {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Manual);
         let (session, prints) = session_with_print_capture(client).unwrap();
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_is_registered(client).unwrap();
         let r#type = ArrayType::new_static(DataType::F64, [2])
             .with_sharding(
                 Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::Sharded(vec!["x".to_string()])])

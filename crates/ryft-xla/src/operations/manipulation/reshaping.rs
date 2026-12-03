@@ -296,7 +296,7 @@ mod tests {
         unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::operations::manipulation::tests::execute_primal_and_pullback;
     use crate::tests::{execution_client, test_compilation_options, values_to_bytes};
     use crate::{ArrayConstant, ArrayTracer, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
@@ -1146,7 +1146,7 @@ mod tests {
     #[test]
     fn test_dynamic_reshape_operation_lower_checks_element_count() -> Result<(), Error> {
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         for static_output in [false, true] {
             let input_type = ArrayType::new(DataType::I64, Shape::new(vec![dynamic_dimension("input", Some(5))]));
             let size_type = ArrayType::scalar(DataType::I64);
@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn test_dynamic_reshape_operation_lower_static_input_pullback() -> Result<(), Error> {
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let program = static_input_dynamic_output_reshape_program()?;
         let values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         let tangents = vec![6.0, 5.0, 4.0, 3.0, 2.0, 1.0];
@@ -1534,7 +1534,7 @@ mod tests {
         // Batching threads the batch extent as a leading dimension input, and the forward derivative of the batched
         // program reshapes the tangent alongside the primal. Both outputs report the batch and row extents.
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let batch = DimensionType::new("batch", DimensionBounds::non_negative(Some(4))?);
         let (batched, output_axes) = static_input_dynamic_output_reshape_program()?
             .batched_with_threaded_extent(
@@ -1656,7 +1656,7 @@ mod tests {
         // An unproven mixed reshape stays effectful after batching, so its assertion survives even though the program
         // never uses the reshaped value and the executable still rejects mismatching runtime element counts.
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let parent = TracingContext::<Constant, Operation>::new();
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![2.into(), dynamic_dimension("input", Some(5))]));
         let input = parent.input(input_type.clone().into());
@@ -1695,7 +1695,7 @@ mod tests {
                     %3 = stablehlo.compare LT, %1, %c_1, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
                     %4 = stablehlo.and %2, %3 : tensor<i1>
                     %5 = stablehlo.after_all  : !stablehlo.token
-                    %6 = stablehlo.custom_call @ryft.assert(%4, %1, %5) {api_version = 4 : i32, backend_config = {bounds = "[0, 5)", dimension = "output", kind = "bounds"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                    %6 = stablehlo.custom_call @ryft.assert(%4, %1, %5) {api_version = 4 : i32, backend_config = {bounds = "[0, 5)", dimension = "output", kind = "dimension_from_scalar"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     %c_2 = stablehlo.constant dense<2> : tensor<i64>
                     %7 = stablehlo.get_dimension_size %0, dim = 1 : (tensor<2x?xf64, #stablehlo.bounds<?, 4>>) -> tensor<i32>
                     %8 = stablehlo.convert %7 : (tensor<i32>) -> tensor<i64>

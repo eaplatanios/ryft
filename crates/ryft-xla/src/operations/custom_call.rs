@@ -634,7 +634,7 @@ mod tests {
         MixedValue, ProgramBuilder, execute_mixed_program, static_sharded_array_type, test_matrix_type,
         unproject_plain_program,
     };
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{
         ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered, replicated_array,
@@ -1970,7 +1970,7 @@ mod tests {
             "#},
         );
         let client = cpu_client(1);
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         ensure_add_one_handler_registered(client)?;
         client.compile(&Program::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))?;
         Ok(())
@@ -2024,7 +2024,7 @@ mod tests {
         // The counting handler writes its results through host pointers, so this test always runs on the CPU client
         // rather than on the configured execution platform, whose result buffers may live in device memory.
         let client = cpu_client(1);
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         REGISTRATION
             .get_or_init(|| {
                 client.register_ffi_handler(

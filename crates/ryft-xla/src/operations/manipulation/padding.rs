@@ -309,7 +309,7 @@ mod tests {
     use ryft_pjrt::{BufferType, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
 
     use crate::lowering::tests::{ProgramBuilder, dynamic_dimension, test_vector_type, unproject_plain_program};
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn test_pad_operation_lower_explicit_output_extents() -> Result<(), Error> {
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
 
         // Exact bits survive interior insertion, cropping by negative edges, empty inputs, and changes to allocation
         // bounds. Static output refinements still check the actual runtime input extent.

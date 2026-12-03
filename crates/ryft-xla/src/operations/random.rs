@@ -235,7 +235,7 @@ mod tests {
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{MixedValue, ProgramBuilder, execute_mixed_program, unproject_plain_program};
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{Array, ArrayConstant, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session};
@@ -431,7 +431,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
 
         // The bits are deterministic for the fixed all-zero generator state, and JAX's `lax.rng_bit_generator` draws
         // the same bits from that state.

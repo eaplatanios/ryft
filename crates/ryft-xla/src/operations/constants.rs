@@ -672,7 +672,7 @@ mod tests {
         MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, test_vector_type, unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::read_first_shard;
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{ArrayConstant, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
@@ -2091,7 +2091,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         assert_eq!(
             execute_mixed_program(client, &program, &[MixedValue::Dimension(3)], &[], None)?,
             vec![
@@ -2151,7 +2151,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         assert_eq!(
             execute_mixed_program(client, &program, &[MixedValue::Dimension(2)], &[], None)?,
             vec![MixedValue::Array(vec![0.0; 8], vec![2, 2, 2])],

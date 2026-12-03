@@ -164,11 +164,11 @@ mod tests {
         MixedValue, dynamic_dimension, execute_mixed_program, identity_branch, neg_branch, unproject_plain_program,
     };
     use crate::operations::Operation;
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::operations::control_flow::tests::{
         compare, execute_on_two_devices, lowered_mixed_module, positive, two_device_mesh,
     };
-    use crate::operations::debugging::{PrintCapture, ensure_print_handler_registered};
+    use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
     use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
     use crate::tests::{
         PrintCaptureExecution, execution_client, replicated_array, test_compilation_options, values_to_bytes,
@@ -185,7 +185,7 @@ mod tests {
         module: &str,
         inputs: &[(&[u8], BufferType)],
     ) -> Result<Vec<String>, Error> {
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let executable = client.compile(
             &PjrtProgram::Mlir { bytecode: module.as_bytes().to_vec() },
             &test_compilation_options(client, None),
@@ -977,7 +977,7 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F64, Shape::new(vec![extent_type.dimension().clone()]));
         let static_type = ArrayType::new_static(DataType::F64, [3]);
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         builder.add_input(extent_type.clone().into());
         let input = builder.add_input(dynamic_type.clone().into());
@@ -1498,7 +1498,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let outputs = execute_mixed_program(
             client,
@@ -1629,7 +1629,7 @@ mod tests {
             "#},
         );
         let client = execution_client();
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
         let outputs = execute_mixed_program(
             client,
@@ -2152,7 +2152,7 @@ mod tests {
                 .with_exact_input_shardings(vec![Some(selector_sharding), Some(vector_sharding.clone())])
                 .with_exact_output_shardings(vec![Some(vector_sharding)]),
         )?;
-        ensure_print_handler_registered(client)?;
+        ensure_print_handler_is_registered(client)?;
         let values = [1.0, 2.0, 3.0, 4.0];
         for (selector, expected_outputs, expected_lines) in [
             (1.0, vec![vec![vec![-1.0, -2.0]], vec![vec![-3.0, -4.0]]], vec!["taken: [1.0, 2.0, 3.0, 4.0]"]),

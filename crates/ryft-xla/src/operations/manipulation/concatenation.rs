@@ -207,7 +207,7 @@ mod tests {
         MixedValue, ProgramBuilder, dynamic_dimension, execute_mixed_program, test_matrix_type, test_vector_type,
         unproject_plain_program,
     };
-    use crate::operations::assertions::ensure_assertion_handler_registered;
+    use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::{domain_mesh, read_first_shard};
     use crate::tests::{
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn test_concatenate_operation_lower_refined_output_extents() -> Result<(), Error> {
         let client = execution_client();
-        ensure_assertion_handler_registered(client)?;
+        ensure_assertion_handler_is_registered(client)?;
 
         // The actual sum is three, while the input allocation bounds sum to eight. Both tighter and wider declared
         // output bounds must preserve the logical concatenation, including a fully static output refinement.

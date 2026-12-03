@@ -256,7 +256,7 @@ impl FusedAttention {
                     )?;
 
                 let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
-                let backend_config = Self::cudnn_backend_config(
+                let cudnn_configuration = Self::cudnn_configuration(
                     element_type,
                     score_dimensions,
                     configuration.scale_for(head_dimension),
@@ -311,7 +311,7 @@ impl FusedAttention {
                     operands.as_slice(),
                     Self::cudnn_custom_call_target(bias.is_some(), configuration.dropout().is_some(), false).as_str(),
                     false,
-                    Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
+                    Some(mlir_context.string_attribute(cudnn_configuration.as_str()).as_ref()),
                     CustomCallApiVersion::StatusReturning,
                     &[],
                     Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
@@ -438,7 +438,7 @@ impl FusedAttention {
                     )?;
 
                 let element_type = if data_type == DataType::BF16 { "BF16" } else { "F16" };
-                let backend_config = Self::cudnn_backend_config(
+                let cudnn_configuration = Self::cudnn_configuration(
                     element_type,
                     score_dimensions,
                     configuration.scale_for(head_dimension),
@@ -525,7 +525,7 @@ impl FusedAttention {
                     operands.as_slice(),
                     Self::cudnn_custom_call_target(bias.is_some(), configuration.dropout().is_some(), true).as_str(),
                     false,
-                    Some(mlir_context.string_attribute(backend_config.as_str()).as_ref()),
+                    Some(mlir_context.string_attribute(cudnn_configuration.as_str()).as_ref()),
                     CustomCallApiVersion::StatusReturning,
                     &[],
                     Some(CustomCallMemoryLayouts { operands: operand_layouts, results: result_layouts }),
@@ -945,12 +945,12 @@ impl FusedAttention {
         }
     }
 
-    /// Renders the `GpuBackendConfig` proto JSON string of one cuDNN fMHA custom call, which is the raw backend
-    /// configuration form that XLA's cuDNN custom call compiler parses rather than a typed FFI dictionary. The string
-    /// carries the score scale, the intermediate `[batch, q_heads, q_seq, kv_seq]` score shape at the operand element
-    /// type, the mask kind, the forward or backward dot dimension numbers, the dropout rate and seed, and the sliding
-    /// window length. The backward path derives the `P` descriptor and residual strides from the score shape.
-    fn cudnn_backend_config(
+    /// Renders the `GpuBackendConfig` proto as JSON for the StableHLO custom call's `backend_config` attribute. XLA's
+    /// cuDNN custom call compiler reads the score scale, the intermediate `[batch, q_heads, q_seq, kv_seq]` score shape
+    /// at the operand element type, the mask kind, the forward or backward dot dimension numbers, the dropout rate
+    /// and seed, and the sliding window length. The backward path derives the `P` descriptor and residual strides
+    /// from the score shape.
+    fn cudnn_configuration(
         element_type: &str,
         intermediate_dimensions: [usize; 4],
         scale: f64,

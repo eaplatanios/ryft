@@ -4710,7 +4710,7 @@ mod tests {
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt,
         Operation, Options, PlacementOptions, PrintCapture, Session, StagedFunction, ThroughSession, TracedProgram,
-        Tracer, Type, Value, compile, ensure_print_handler_registered, stage, trace, trace_with_context,
+        Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace, trace_with_context,
     };
 
     use super::*;
@@ -7465,7 +7465,7 @@ mod tests {
             )
             .unwrap();
         let client = cpu_client(2);
-        ensure_print_handler_registered(client).unwrap();
+        ensure_print_handler_is_registered(client).unwrap();
         let executable = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2)))
             .unwrap();
