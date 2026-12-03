@@ -652,7 +652,7 @@ impl Session {
                             .any(|(_, identity)| data_derived_dimensions.contains(identity))
                     });
                 if consumes_data_derived_extent {
-                    instruction.operation().validate_data_derived_dimension_support()?;
+                    instruction.operation().validate_data_derived_dimension_use()?;
                 }
             }
         }

@@ -275,7 +275,7 @@ impl Constant {
     #[inline]
     pub(crate) fn lower<'b, 'c: 'b, 't: 'c, O, B, L>(
         &self,
-        lowering_context: &LoweringContext<'b, 'c, 't, O>,
+        context: &LoweringContext<'b, 'c, 't, O>,
         block: &mut B,
         location: L,
     ) -> Result<ValueRef<'b, 'c, 't>, Error>
@@ -285,11 +285,11 @@ impl Constant {
         L: Copy + Location<'c, 't>,
     {
         match self {
-            Constant::Captured(value) => value.lower(lowering_context.captured_values()),
-            Constant::Session(value) => lowering_context.lower_session_constant(value),
+            Constant::Captured(value) => value.lower(context.captured_values()),
+            Constant::Session(value) => context.lower_session_constant(value),
             Constant::Dimension(value) => value.lower(block, location),
             Constant::Boolean(value) => {
-                ArrayConstant::Boolean(*value).lower_constant(block, lowering_context.mlir_context(), location)
+                ArrayConstant::Boolean(*value).lower_constant(block, context.mlir_context(), location)
             }
         }
     }

@@ -40,7 +40,7 @@ impl LowerableOperation for ConstrainShardingOperation {
 /// Returns an error if the declared transition cannot be lowered (checked by [`validate_declared_pending_reduction`])
 /// or the sharding constraint cannot be emitted.
 pub(crate) fn lower_declared_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'b, 'c, 't, O>,
+    context: &LoweringContext<'b, 'c, 't, O>,
     value: ValueRef<'b, 'c, 't>,
     value_type: &ArrayType,
     declared: &Sharding,
@@ -50,16 +50,10 @@ pub(crate) fn lower_declared_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramL
         declared,
         value_type.sharding(),
         value_type.data_type(),
-        lowering_context.bound_manual_axes(),
+        context.bound_manual_axes(),
         operation,
     )?;
-    lowering_context.lower_sharding_constraint(
-        declared,
-        value,
-        OpenDimensions::None,
-        &mut lowering_context.block(),
-        lowering_context.location(),
-    )
+    context.lower_sharding_constraint(declared, value, OpenDimensions::None, &mut context.block(), context.location())
 }
 
 #[cfg(test)]

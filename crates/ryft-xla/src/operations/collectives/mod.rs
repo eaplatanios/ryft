@@ -219,14 +219,14 @@ impl<O: CoreOperation<Type = Type>> CollectiveLoweringExtension for LoweringCont
 /// Enumerates the full mesh-axis groups that grouped and ungrouped collectives use. Binding meshes may
 /// differ in axis types and must agree on topology.
 fn mesh_axis_replica_groups<O: CoreOperation<Type = Type>>(
-    lowering_context: &LoweringContext<'_, '_, '_, O>,
+    context: &LoweringContext<'_, '_, '_, O>,
     axis_names: &CollectiveAxes,
 ) -> Result<(Vec<Vec<usize>>, usize), Error> {
     if axis_names.names().is_empty() {
         return Err(ProgramError::MalformedProgram("collective requires at least one axis name".to_string()).into());
     }
 
-    if lowering_context.manual_shard_map_boundary().is_none() {
+    if context.manual_shard_map_boundary().is_none() {
         return Err(ProgramError::UnsupportedOperation {
             message: format!(
                 "collective over axis `{axis_names}` can only be lowered inside a `{SHARD_MAP_OPERATION_NAME}` \
@@ -239,7 +239,7 @@ fn mesh_axis_replica_groups<O: CoreOperation<Type = Type>>(
     let mut mesh = None;
     let mut named_axes = Vec::with_capacity(axis_names.names().len());
     for axis_name in axis_names.names() {
-        let axis_binding = lowering_context.manual_axis_region(axis_name).and_then(|region| {
+        let axis_binding = context.manual_axis_region(axis_name).and_then(|region| {
             let mesh = region.mesh();
             mesh.axis_index(axis_name).map(|axis_index| (mesh, axis_index))
         });

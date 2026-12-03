@@ -3338,16 +3338,16 @@ pub(crate) trait ProgramInlineLoweringExtension {
     /// Operation family of the program.
     type Operation: ProgramLoweringOperation;
 
-    /// Appends the program body to the block of `lowering_context` and returns its flat outputs. Captured constants
-    /// resolve against the captured values of `lowering_context` and the program's input atoms bind to `input_values`.
-    /// Each instruction inherits its location from the location of `lowering_context` and its provenance, and
-    /// `lowering_context` holds its regions while it is lowered. The location and the regions that `lowering_context`
-    /// held are put back when the body is lowered. Calls may use the private functions that the module plans for their
-    /// callees. Refer to [`LoweringContext::shared_function`] for more information.
+    /// Appends the program body to the block of `context` and returns its flat outputs. Captured constants resolve
+    /// against the captured values of `context`, and the program's input atoms bind to `input_values`. Each instruction
+    /// inherits its location from `context` and its provenance. `context` holds each instruction's regions during
+    /// lowering, and the original location and regions are restored after lowering the body. Calls may use the private
+    /// functions that the module plans for their callees. Refer to [`LoweringContext::shared_function`] for more
+    /// information.
     ///
-    /// Ordered effects consume and update the effect tokens of `lowering_context` in program order. The caller
-    /// continues from the final token of each chain after the body returns. An instruction that uses the assertion
-    /// token marks the module as requiring the runtime assertion handler.
+    /// Ordered effects consume and update the effect tokens of `context` in program order. The caller continues from
+    /// the final token of each chain after the body returns. An instruction that uses the assertion token marks the
+    /// module as requiring the runtime assertion handler.
     ///
     /// Shardy needs explicit constraints to preserve pending reductions across most operations. Intermediate values
     /// inherit pending reductions through the emitted operations, since marking a replicated intermediate unreduced
@@ -3361,7 +3361,7 @@ pub(crate) trait ProgramInlineLoweringExtension {
     /// the program's input count. Propagates errors from lowering constants and instructions.
     fn lower_inline<'b, 'c: 'b, 't: 'c>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, Self::Operation>,
+        context: &mut LoweringContext<'b, 'c, 't, Self::Operation>,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>;
 }
@@ -3376,7 +3376,7 @@ where
 
     fn lower_inline<'b, 'c: 'b, 't: 'c>(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         input_values: &[ValueRef<'b, 'c, 't>],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         /// How the emitted operation relates its operand and result shardings.
@@ -3391,27 +3391,27 @@ where
         }
 
         let region = self.entry_region_ref();
-        let (block, context) = (lowering_context.block(), lowering_context.mlir_context());
-        let program_context = lowering_context.program().clone();
+        let (block, mlir_context) = (context.block(), context.mlir_context());
+        let program_context = context.program().clone();
         let target_platform = program_context.target_platform();
         let mut constant_block = block;
 
         // Each instruction is lowered with its own location and regions, and the ones that the context holds for the
         // instruction that this body belongs to, if any, are put back afterwards. The interpreter lowers constants and
         // instructions through separate callbacks, one at a time, so they share the context through a cell.
-        let scope_location = lowering_context.location();
-        let scope_regions = lowering_context.replace_regions(Vec::new());
-        let scope = RefCell::new(&mut *lowering_context);
+        let scope_location = context.location();
+        let scope_regions = context.replace_regions(Vec::new());
+        let scope = RefCell::new(&mut *context);
         let outputs = region.interpret_with(
             input_values.to_vec(),
             |_, value| value.lower(&**scope.borrow(), &mut constant_block, scope_location),
             |instruction, input_values| {
                 let mut scope = scope.borrow_mut();
-                let lowering_context = &mut **scope;
+                let context = &mut **scope;
                 let (input_types, output_types) = region.instruction_boundary_types(instruction);
 
                 // All operations emitted for this instruction inherit its provenance on top of the ambient location.
-                let location = program_context.lower_provenance(context, instruction.provenance(), scope_location);
+                let location = program_context.lower_provenance(mlir_context, instruction.provenance(), scope_location);
                 let operation = instruction.operation();
 
                 // A rule of the module lowers the instruction in place of its operation family, either
@@ -3432,7 +3432,7 @@ where
                 // A named composite that a rule replaces or that has a shared function needs no copy of its body.
                 let regions = if replaces_composite
                     || operation.composite_key().is_some_and(|key| {
-                        lowering_context
+                        context
                             .shared_function(&NamedFunctionKey::new(
                                 key.clone(),
                                 input_types.clone(),
@@ -3449,14 +3449,14 @@ where
                         .collect::<Result<Vec<_>, _>>()?
                 };
 
-                lowering_context.replace_location(location);
-                lowering_context.replace_regions(regions);
+                context.replace_location(location);
+                context.replace_regions(regions);
 
                 let mut block = block;
 
                 // Every placed value in the program uses the same mesh. An unreduced input names that mesh and means
                 // the operations emitted for this instruction can carry a pending reduction outside manual regions.
-                let bound_manual_axes = lowering_context.bound_manual_axes();
+                let bound_manual_axes = context.bound_manual_axes();
                 let pending_reduction_mesh = input_types.iter().find_map(|input_type| {
                     let Type::Array(input_type) = input_type else { return None };
                     input_type
@@ -3479,16 +3479,16 @@ where
 
                 let mut outputs = match &rule {
                     Some(rule) => rule.lower(&mut InstructionLoweringRuleContext::new(
-                        lowering_context,
+                        context,
                         operation,
                         input_values,
                         &input_types,
                         &output_types,
                     ))?,
-                    None => operation.lower(lowering_context, input_values, &input_types, &output_types)?,
+                    None => operation.lower(context, input_values, &input_types, &output_types)?,
                 };
 
-                let bound_manual_axes = lowering_context.bound_manual_axes();
+                let bound_manual_axes = context.bound_manual_axes();
                 let output_dimensions = if let Some((mesh, anchor)) = intermediate_anchor {
                     let mut pending_reductions = input_values
                         .iter()
@@ -3807,8 +3807,8 @@ where
                             // and every dimension is closed so Shardy cannot reduce the operand and recreate the
                             // pending reduction.
                             let sharding = reduction.sharding(mesh, tensor_type.rank(), dimensions.as_deref())?;
-                            let constrained = lowering_context
-                                .lower_pending_reduction_constraint(&sharding, result, &mut block, location)?;
+                            let constrained =
+                                context.lower_pending_reduction_constraint(&sharding, result, &mut block, location)?;
                             let constraint = constrained.cast::<OperationResultRef>().unwrap().operation()?;
 
                             // The constraint is appended to the block, and moved right after the operation that
@@ -3864,12 +3864,12 @@ where
                             }
                             _ => sharding,
                         };
-                        *output = lowering_context
-                            .lower_pending_reduction_constraint(sharding, *output, &mut block, location)?;
+                        *output =
+                            context.lower_pending_reduction_constraint(sharding, *output, &mut block, location)?;
                     }
                 }
 
-                if lowering_context.effect_tokens().ordered_assertion().is_some() {
+                if context.effect_tokens().ordered_assertion().is_some() {
                     program_context.require_assertion_handler();
                 }
 
@@ -3877,8 +3877,8 @@ where
             },
         );
 
-        lowering_context.replace_location(scope_location);
-        lowering_context.replace_regions(scope_regions);
+        context.replace_location(scope_location);
+        context.replace_regions(scope_regions);
 
         outputs
     }

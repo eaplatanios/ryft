@@ -707,7 +707,7 @@ pub(crate) fn lower_bf16_to_f64<'b, 'c: 'b, 't: 'c>(
 /// An unchecked cast never consumes the assertion token.
 fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOperation>(
     operation: &CastOperation<T>,
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    context: &mut LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[T],
     output_types: &[T],
@@ -736,45 +736,38 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOp
             .chain(input_types.iter().cloned())
             .map(Into::into)
             .collect::<Vec<_>>();
-        let (mut block, context, location) =
-            (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+        let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         lower_type_relationship_checks(
             CAST_OPERATION_NAME,
             &format!("in `{CAST_OPERATION_NAME}`"),
             &declared_types,
             &values,
             &actual_types,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             &mut block,
-            context,
+            mlir_context,
             location,
         )?;
     }
 
-    let assertion_token =
-        if operation.is_checked() { lowering_context.effect_tokens().ordered_assertion() } else { None };
+    let assertion_token = if operation.is_checked() { context.effect_tokens().ordered_assertion() } else { None };
     let mut value = input_values[0];
     if input_values.len() > 1 || assertion_token.is_some() {
         // The conversion uses only the payload, so put it in one barrier with its witnesses to retain their producers
         // as dependencies. A checked cast also passes the current assertion token to the barrier, which orders the
         // converted value after preceding assertions without advancing their token chain.
         let operands = input_values.iter().copied().chain(assertion_token).collect::<Vec<_>>();
-        value = lowering_context
+        value = context
             .block()
-            .append_operation(stable_hlo::optimization_barrier(&operands, lowering_context.location())?)?
+            .append_operation(stable_hlo::optimization_barrier(&operands, context.location())?)?
             .result(0)?
             .as_ref();
     }
 
     let input_type = &input_types[0].clone().into();
     let output_type = &output_types[0].clone().into();
-    let value = input_type.lower_cast(
-        value,
-        output_type,
-        &mut lowering_context.block(),
-        lowering_context.mlir_context(),
-        lowering_context.location(),
-    )?;
+    let value =
+        input_type.lower_cast(value, output_type, &mut context.block(), context.mlir_context(), context.location())?;
 
     let (Type::Array(input_type), Type::Array(output_type)) = (input_type, output_type) else {
         return Ok(vec![value]);
@@ -785,9 +778,9 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOp
         // An input that already declares the requested layout was constrained by its producer.
         result = output_type.lower_layout_conversion(
             value,
-            &mut lowering_context.block(),
-            lowering_context.mlir_context(),
-            lowering_context.location(),
+            &mut context.block(),
+            context.mlir_context(),
+            context.location(),
         )?;
     }
 
@@ -805,12 +798,12 @@ fn lower_cast<'b, 'c: 'b, 't: 'c, T: CastType + Into<Type>, O: ProgramLoweringOp
         };
 
         if changes_explicit_placement {
-            result = lowering_context.lower_sharding_constraint(
+            result = context.lower_sharding_constraint(
                 output_sharding,
                 result,
                 OpenDimensions::All,
-                &mut lowering_context.block(),
-                lowering_context.location(),
+                &mut context.block(),
+                context.location(),
             )?;
         }
     }

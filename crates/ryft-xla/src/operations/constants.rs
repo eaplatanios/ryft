@@ -494,7 +494,7 @@ fn lower_iota<'b, 'c: 'b, 't: 'c>(
 /// constructor, so without the constraint an explicitly sharded constant would rely on sharding propagation
 /// rather than keep the placement that its type declares, just as JAX's `full` keeps an explicit sharding.
 fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'_, '_, '_, O>,
+    context: &LoweringContext<'_, '_, '_, O>,
     result: Vec<ValueRef<'b, 'c, 't>>,
     output_type: Option<&ArrayType>,
     block: &mut BlockRef<'b, 'c, 't>,
@@ -504,8 +504,7 @@ fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringO
         return Ok(result);
     };
     check_count!("input", result, 1, ProgramError);
-    let result =
-        lowering_context.lower_sharding_constraint(sharding, result[0], OpenDimensions::All, block, location)?;
+    let result = context.lower_sharding_constraint(sharding, result[0], OpenDimensions::All, block, location)?;
     Ok(vec![result])
 }
 
@@ -515,7 +514,7 @@ fn lower_constructor_sharding_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringO
 /// dimension value). This function omits the inputs of refined axes after validating them. It emits runtime assertions,
 /// through [`lower_output_extent_validation`], that every symbolic input of a refined axis equals the refined extent.
 fn dynamic_constructor_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+    context: &mut LoweringContext<'b, 'c, 't, O>,
     name: &str,
     declared_type: &ArrayType,
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -539,15 +538,14 @@ fn dynamic_constructor_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         .into());
     }
 
-    let (mut block, mlir_context, location) =
-        (lowering_context.block(), lowering_context.mlir_context(), lowering_context.location());
+    let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
 
     lower_output_extent_validation(
         std::slice::from_ref(declared_type),
         input_values,
         input_types,
         std::slice::from_ref(output_type),
-        lowering_context.effect_tokens_mut(),
+        context.effect_tokens_mut(),
         &mut block,
         mlir_context,
         location,

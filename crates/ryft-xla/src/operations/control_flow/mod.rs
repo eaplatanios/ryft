@@ -261,21 +261,20 @@ fn lower_refined_region_outputs<'b, 'c: 'b, 't: 'c>(
 /// as [`lowered_effect_classes`] computes them. The region cannot return the token of any other class, so an advanced
 /// token of such a class is reported as a [`ProgramError::MalformedProgram`] instead of being dropped, which would
 /// leave later effects of that class unordered with respect to the effects of the region. The region is lowered in the
-/// scope of `lowering_context`, whose captured values and manual regions it shares, with the MLIR context and the
-/// location of `lowering_context`.
+/// scope of `context` and shares its captured values, manual regions, MLIR context, and location.
 fn lower_control_flow_region<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     program: &FlatProgram<EagerContext<Constant, O>>,
-    lowering_context: &LoweringContext<'b, 'c, 't, O>,
+    context: &LoweringContext<'b, 'c, 't, O>,
     input_values: &[ValueRef<'b, 'c, 't>],
     output_types: &[Type],
     entry_effect_tokens: EffectTokens<'b, 'c, 't>,
     threaded_effects: EffectClasses,
 ) -> Result<DetachedRegion<'c, 't>, Error> {
-    let (mlir_context, location) = (lowering_context.mlir_context(), lowering_context.location());
+    let (mlir_context, location) = (context.mlir_context(), context.location());
     let mut region = mlir_context.region();
     let block = mlir_context.block_with_no_arguments();
     let mut block_ref = block.as_ref();
-    let mut region_context = lowering_context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
+    let mut region_context = context.with_block(block_ref).with_effect_tokens(entry_effect_tokens);
     let outputs = program.lower_inline(&mut region_context, input_values)?;
     let region_effect_tokens = *region_context.effect_tokens();
 
@@ -305,10 +304,10 @@ fn lower_control_flow_region<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 /// region may return a replicated constant), so propagation could otherwise assign the output a placement other than
 /// the one that its type states. Outputs without a sharding, outputs whose mesh has no explicit axis (e.g., only `Auto`
 /// or `Manual` axes), references, and first-class dimensions remain unconstrained. The constraints are lowered in the
-/// scope of `lowering_context` (refer to [`LoweringContext::lower_sharding_constraint`]), which excludes the mesh
-/// axes that the enclosing manual regions bind and records the mesh of each constraint as the mesh of the module.
+/// scope of `context` (refer to [`LoweringContext::lower_sharding_constraint`]), which excludes the mesh axes that the
+/// enclosing manual regions bind and records the mesh of each constraint as the mesh of the module.
 fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
-    lowering_context: &LoweringContext<'_, '_, '_, O>,
+    context: &LoweringContext<'_, '_, '_, O>,
     outputs: Vec<ValueRef<'b, 'c, 't>>,
     output_types: &[Type],
     block: &mut BlockRef<'b, 'c, 't>,
@@ -325,7 +324,7 @@ fn lower_explicit_sharding_constraints<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOpe
         };
         constrained.push(match explicit_sharding {
             Some(sharding) => {
-                lowering_context.lower_sharding_constraint(sharding, output, OpenDimensions::All, block, location)?
+                context.lower_sharding_constraint(sharding, output, OpenDimensions::All, block, location)?
             }
             None => output,
         });

@@ -616,15 +616,15 @@ mod tests {
 
     #[test]
     fn test_lower_axis_index_rejects_unbound_axes() -> Result<(), Error> {
-        let context = MlirContext::new();
-        let location = context.unknown_location();
-        let module = context.module(location)?;
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location();
+        let module = mlir_context.module(location)?;
         let body = module.body()?;
         let lowering_context: LoweringContext =
             LoweringContext::new(ProgramLoweringContext::new(), body, location.as_ref());
         let operation = AxisIndexOperation::new("y".to_string());
-        let lower = |lowering_context: &LoweringContext| {
-            lower_axis_index(&operation, lowering_context, &mut body.clone(), &context, location.as_ref())
+        let lower = |context: &LoweringContext| {
+            lower_axis_index(&operation, context, &mut body.clone(), &mlir_context, location.as_ref())
         };
 
         // Outside every manual region there is no device coordinate to read.

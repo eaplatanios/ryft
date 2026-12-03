@@ -425,23 +425,23 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
     /// Emits logical iterations `first_iteration..length` of a scan of the static `length` as straight-line body copies
     /// at static iteration indices, which read and write the same stacked inputs and accumulators that a loop threads
     /// through its state, and returns the final carries followed by the final accumulators. The body copies are
-    /// emitted into the block of `lowering_context` and advance its effect tokens directly.
+    /// emitted into the block of `context` and advance its effect tokens directly.
     fn lower_static_iterations(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         first_iteration: usize,
         length: usize,
         mut carries: Vec<ValueRef<'b, 'c, 't>>,
         stacked_inputs: &[ValueRef<'b, 'c, 't>],
         mut stacked_output_accumulators: Vec<ValueRef<'b, 'c, 't>>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let block = &mut lowering_context.block();
+        let block = &mut context.block();
         let zero_index = lower_index_constant(0, block, self.location)?;
         for iteration in first_iteration..length {
             let index = if self.reverse { length - 1 - iteration } else { iteration };
             let index_value = lower_index_constant(index, block, self.location)?;
             (carries, stacked_output_accumulators) = self.lower_iteration(
-                lowering_context,
+                context,
                 index_value,
                 zero_index,
                 carries,
@@ -457,29 +457,29 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
     /// that starts at `state_values` and runs `unroll` consecutive logical iterations (i.e., body copies) per trip
     /// while a whole trip fits, which holds while `counter + unroll - 1 < length`, advancing the counter by `unroll`
     /// per trip. The tokens of the threaded effect classes ride at the end of the loop state. The function returns the
-    /// final loop state without the tokens, which it installs into the effect tokens of `lowering_context` instead.
+    /// final loop state without the tokens, which it installs into the effect tokens of `context` instead.
     fn lower_loop(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         mut state_values: Vec<ValueRef<'b, 'c, 't>>,
         unroll: usize,
         block: &mut BlockRef<'b, 'c, 't>,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let (context, location) = (self.mlir_context, self.location);
+        let (mlir_context, location) = (self.mlir_context, self.location);
         let state_count = self.state_types.len();
         let mut state_types = self
             .state_types
             .iter()
-            .map(|r#type| r#type.lower(context, location).map(|tensor_type| tensor_type.as_ref()))
+            .map(|r#type| r#type.lower(mlir_context, location).map(|tensor_type| tensor_type.as_ref()))
             .collect::<Result<Vec<_>, _>>()?;
 
         append_loop_effect_tokens(
             self.threaded_effects,
-            lowering_context.effect_tokens_mut(),
+            context.effect_tokens_mut(),
             &mut state_values,
             &mut state_types,
             block,
-            context,
+            mlir_context,
             location,
         )?;
 
@@ -491,8 +491,8 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             }
         };
 
-        let mut condition_region = context.region();
-        let condition_block = context.block(block_arguments.as_slice());
+        let mut condition_region = mlir_context.region();
+        let condition_block = mlir_context.block(block_arguments.as_slice());
         let mut condition_block_ref = condition_block.as_ref();
         let counter = condition_block_ref.argument(0)?.as_ref();
         let length = length_value(&mut condition_block_ref)?;
@@ -518,8 +518,8 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
         condition_block_ref.append_operation(stable_hlo::r#return(&[predicate], location)?)?;
         condition_region.append_block(condition_block)?;
 
-        let mut body_region = context.region();
-        let body_block = context.block(block_arguments.as_slice());
+        let mut body_region = mlir_context.region();
+        let body_block = mlir_context.block(block_arguments.as_slice());
         let mut body_block_ref = body_block.as_ref();
         let mut arguments = (0..block_arguments.len())
             .map(|index| Ok(body_block_ref.argument(index)?.as_ref()))
@@ -530,7 +530,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
         set_threaded_effect_tokens(&mut body_effect_tokens, self.threaded_effects, |offset| entry_tokens[offset]);
 
         let entry_effect_tokens = body_effect_tokens;
-        let mut body_context = lowering_context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
+        let mut body_context = context.with_block(body_block_ref).with_effect_tokens(body_effect_tokens);
         let counter = arguments[0];
         let zero_index = lower_index_constant(0, &mut body_block_ref, location)?;
 
@@ -605,20 +605,18 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             .collect::<Result<Vec<_>, Error>>()?;
         let tokens = results.split_off(state_count);
 
-        set_threaded_effect_tokens(lowering_context.effect_tokens_mut(), self.threaded_effects, |offset| {
-            tokens[offset]
-        });
+        set_threaded_effect_tokens(context.effect_tokens_mut(), self.threaded_effects, |offset| tokens[offset]);
 
         Ok(results)
     }
 
-    /// Emits one scan iteration at iteration index `index_value` into the block of `lowering_context`. The iteration
+    /// Emits one scan iteration at iteration index `index_value` into the block of `context`. The iteration
     /// reads slice `index_value` of every stacked input, dropping the unit iteration axis, inlines the body program
     /// over `[index, carries..., stacked_input_slices...]`, writes each stacked output slice into its accumulator at
     /// `index_value`, and returns the new carries and accumulators.
     fn lower_iteration(
         &self,
-        lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
+        context: &mut LoweringContext<'b, 'c, 't, O>,
         index_value: ValueRef<'b, 'c, 't>,
         zero_index: ValueRef<'b, 'c, 't>,
         carries: Vec<ValueRef<'b, 'c, 't>>,
@@ -626,7 +624,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
         stacked_output_accumulators: Vec<ValueRef<'b, 'c, 't>>,
     ) -> Result<(Vec<ValueRef<'b, 'c, 't>>, Vec<ValueRef<'b, 'c, 't>>), Error> {
         let location = self.location;
-        let block = &mut lowering_context.block();
+        let block = &mut context.block();
         let mut iteration_inputs = Vec::with_capacity(1 + self.carry_count + self.stacked_input_slice_types.len());
         iteration_inputs.push(index_value);
         iteration_inputs.extend(carries);
@@ -652,7 +650,7 @@ impl<'o, 'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation> ScanLoopInputs<'o, 'b,
             iteration_inputs.push(squeezed.result(0)?.as_ref());
         }
 
-        let mut body_outputs = self.body.lower_inline(lowering_context, iteration_inputs.as_slice())?;
+        let mut body_outputs = self.body.lower_inline(context, iteration_inputs.as_slice())?;
         let stacked_outputs = body_outputs
             .split_off(self.carry_count)
             .into_iter()

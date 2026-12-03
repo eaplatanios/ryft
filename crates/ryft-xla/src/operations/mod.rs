@@ -5,6 +5,7 @@
 //! backend operations. Each submodule implements [`LowerableOperation`] for one group of operations, and this module
 //! also provides the elementwise operand normalization and the result accuracy conversion that those lowerings share.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use ryft_core::macros::check_count;
@@ -29,13 +30,13 @@ use ryft_core::{
     PlaceOperation, PowOperation, PrintOperation, ProgramError, RaggedDotOperation, RealOperation, ReduceOperation,
     ReducePrecisionOperation, ReductionKind, ReferenceAccessDescriptor, ReferenceAccessOperation,
     ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
-    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Region as CoreRegion, RegionRef,
-    RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
-    RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
-    ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
-    SliceOperation, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation,
-    TanhOperation, TransferToMemoryOperation, Transform, TransformArtifact, TransposeOperation, UnavailableCustomRules,
-    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
+    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RemOperation, RematerializeOperation,
+    ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation, RsqrtOperation,
+    SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation, ScatterReductionKind,
+    SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation, SliceOperation,
+    SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation, TanhOperation,
+    TransferToMemoryOperation, TransposeOperation, UnavailableCustomRules, UpdateSliceOperation, Value,
+    ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_kernels::KernelReferenceOperation;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
@@ -45,7 +46,6 @@ use ryft_mlir::{
     Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::programs::{ProgramLoweringAnalysisExtension, RegionLoweringExtension, RegionReadAnalysis};
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
@@ -316,7 +316,7 @@ impl Operation {
     ///
     /// Returns [`ProgramError::UnsupportedOperation`], which names this operation and the reason, when this
     /// operation cannot consume such a dimension.
-    pub(crate) fn validate_data_derived_dimension_support(&self) -> Result<(), Error> {
+    pub(crate) fn validate_data_derived_dimension_use(&self) -> Result<(), Error> {
         match self {
             // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
             // padding positions.
@@ -659,6 +659,29 @@ impl LowerableOperation for Operation {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        /// Projects the input and output types to the payload's native types and lowers it
+        /// with the original MLIR values.
+        fn lower_projected_operation<'b, 'c: 'b, 't: 'c, P: LowerableOperation, O: ProgramLoweringOperation>(
+            context: &mut LoweringContext<'b, 'c, 't, O>,
+            operation: &P,
+            input_values: &[ValueRef<'b, 'c, 't>],
+            input_types: &[Type],
+            output_types: &[Type],
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
+        where
+            for<'o> &'o P::Type: TryFrom<&'o Type, Error: Into<ProgramError>>,
+        {
+            let input_types = input_types
+                .iter()
+                .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
+                .collect::<Result<Vec<_>, ProgramError>>()?;
+            let output_types = output_types
+                .iter()
+                .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
+                .collect::<Result<Vec<_>, ProgramError>>()?;
+            operation.lower(context, input_values, input_types.as_slice(), output_types.as_slice())
+        }
+
         // Every variant, including the projected array operations, has its local output placement validated here
         // exactly once. A nested `shard_map` instead validates its boundary shardings against the enclosing manual
         // axes itself, reporting the more specific `ShardMapError::ShardingNamesEnclosingManualAxis`.
@@ -1177,39 +1200,6 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Projects the input and output types to the payload's native types and lowers it with the original MLIR values.
-fn lower_projected_operation<'b, 'c: 'b, 't: 'c, P: LowerableOperation, O: ProgramLoweringOperation>(
-    lowering_context: &mut LoweringContext<'b, 'c, 't, O>,
-    operation: &P,
-    input_values: &[ValueRef<'b, 'c, 't>],
-    input_types: &[Type],
-    output_types: &[Type],
-) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error>
-where
-    for<'o> &'o P::Type: TryFrom<&'o Type, Error: Into<ProgramError>>,
-{
-    let input_types = input_types
-        .iter()
-        .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    let output_types = output_types
-        .iter()
-        .map(|r#type| <&P::Type>::try_from(r#type).cloned().map_err(Into::<ProgramError>::into))
-        .collect::<Result<Vec<_>, ProgramError>>()?;
-    operation.lower(lowering_context, input_values, input_types.as_slice(), output_types.as_slice())
-}
-
-/// [`Transform`] marker that retains the unread input mask with a callee for its capture count, public-input pruning
-/// policy, target, and lowering rules.
-struct UnreadCallInputsAnalysis;
-
-impl Transform<CoreRegion<Constant, Operation>> for UnreadCallInputsAnalysis {
-    type Arguments = (usize, bool, Option<String>);
-    type Artifact = TransformArtifact<Constant, Operation, Option<Arc<[bool]>>>;
-
-    const DEFAULT_CACHE_CAPACITY: usize = 1;
-}
-
 /// Returns `rules` with the built-in [`LoweringRule`](crate::LoweringRule)s of this backend, which each module
 /// that owns some of them registers.
 pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringRules {
@@ -1225,35 +1215,6 @@ pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringR
             Arc::new(composites::tests::SquareLoweringRule { platform: "cpu" }),
         );
     rules
-}
-
-/// Caches the unread static array inputs of an eager callee for its capture count, public-input pruning policy, and
-/// target. The mask uses the same read analysis as call lowering (refer to
-/// [`RegionLoweringExtension::unread_call_inputs`]).
-///
-/// # Errors
-///
-/// Propagates errors from pruning the callee for lowering.
-pub(crate) fn cached_unread_call_inputs(
-    callee: RegionRef<'_, Constant, Operation>,
-    capture_count: usize,
-    prunes_unused_inputs: bool,
-    target_platform: Option<&str>,
-    rules: &LoweringRules,
-) -> Result<Option<Arc<[bool]>>, ProgramError> {
-    let arguments =
-        (capture_count, prunes_unused_inputs, target_platform.map(|platform| rules.target_key(platform).into_owned()));
-    let artifact = callee.transform::<UnreadCallInputsAnalysis, _, ProgramError>(arguments, |callee, _| {
-        // A compiled callee can discard uses of a public input when it prunes nested operation boundaries.
-        let pruned = prunes_unused_inputs
-            .then(|| callee.to_shared_program().pruned_for_lowering(target_platform, rules))
-            .transpose()?;
-        let callee = pruned.as_ref().map_or(callee, |program| program.entry_region_ref());
-        let mut analysis = RegionReadAnalysis::new(target_platform, rules);
-        let unread = callee.unread_call_inputs(capture_count, prunes_unused_inputs, &mut analysis);
-        Ok(TransformArtifact::new(Vec::new(), unread))
-    })?;
-    Ok(artifact.metadata().clone())
 }
 
 /// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
@@ -2063,13 +2024,13 @@ mod tests {
     }
 
     #[test]
-    fn test_operation_validate_data_derived_dimension_support() {
+    fn test_operation_validate_data_derived_dimension_use() {
         // An operation whose lowering keeps padding unobservable passes, and one that does not is rejected with an
         // error that names it and the reason. Every reference operation shares one collapsed match arm, so one
         // representative pins that arm.
-        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_support(), Ok(()));
+        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_use(), Ok(()));
         assert_eq!(
-            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_support(),
+            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_use(),
             Err(Error::from(ProgramError::UnsupportedOperation {
                 message: format!(
                     "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
@@ -2088,11 +2049,10 @@ mod tests {
             ReductionKind::All,
         ] {
             let reduction = Operation::from(ReduceOperation::new(vec![0], kind));
-            assert_eq!(reduction.validate_data_derived_dimension_support(), Ok(()), "{kind:?}");
+            assert_eq!(reduction.validate_data_derived_dimension_use(), Ok(()), "{kind:?}");
         }
         assert_eq!(
-            Operation::from(ReduceOperation::new(vec![0], ReductionKind::Mean))
-                .validate_data_derived_dimension_support(),
+            Operation::from(ReduceOperation::new(vec![0], ReductionKind::Mean)).validate_data_derived_dimension_use(),
             Err(Error::from(ProgramError::UnsupportedOperation {
                 message: format!(
                     "operation `{REDUCE_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
@@ -2104,7 +2064,7 @@ mod tests {
             Operation::from(ArgMaxOperation::new(0, DataType::I32)),
             Operation::from(ArgMinOperation::new(0, DataType::I32)),
         ] {
-            assert_eq!(operation.validate_data_derived_dimension_support(), Ok(()));
+            assert_eq!(operation.validate_data_derived_dimension_use(), Ok(()));
         }
         let scatter_dimensions = ScatterDimensionNumbers::new(Vec::new(), vec![0], vec![0]);
         for (kind, combiner) in [
@@ -2116,7 +2076,7 @@ mod tests {
         ] {
             let scatter = Operation::from(ScatterOperation::new(scatter_dimensions.clone(), kind));
             assert_eq!(
-                scatter.validate_data_derived_dimension_support(),
+                scatter.validate_data_derived_dimension_use(),
                 Err(Error::from(ProgramError::UnsupportedOperation {
                     message: format!(
                         "operation `{SCATTER_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
@@ -2134,7 +2094,7 @@ mod tests {
                 true,
                 true,
             ))
-            .validate_data_derived_dimension_support(),
+            .validate_data_derived_dimension_use(),
             Ok(()),
         );
 
@@ -2148,7 +2108,7 @@ mod tests {
             CumulativeKind::LogSumExp,
         ] {
             assert_eq!(
-                Operation::from(CumulativeOperation::new(0, kind)).validate_data_derived_dimension_support(),
+                Operation::from(CumulativeOperation::new(0, kind)).validate_data_derived_dimension_use(),
                 Ok(()),
                 "{kind:?}",
             );
