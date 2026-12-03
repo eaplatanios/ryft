@@ -560,10 +560,8 @@ pub struct ProgramInvocationMetadata {
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl ProgramInvocationMetadata {
-    /// Creates the invocation contract of a program.
+    /// Creates a new [`ProgramInvocationMetadata`] instance.
     ///
     /// # Parameters
     ///
@@ -585,6 +583,7 @@ impl ProgramInvocationMetadata {
     ///   - `output_device_assignment`: Whether this invocation takes output assignment from the caller.
     ///   - `kernel_execution_facts`: Configuration key of the live execution facts when the module embeds kernels.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(crate) fn new(
         compilation_options: CompilationOptions,
         mesh: DeviceMesh,
@@ -626,6 +625,7 @@ impl ProgramInvocationMetadata {
     }
 
     /// Records validated automatic layout requests in flat public boundary order.
+    #[inline]
     pub(crate) fn with_automatic_layouts(mut self, inputs: Arc<[bool]>, outputs: Arc<[bool]>) -> Self {
         self.automatic_input_layouts = if inputs.contains(&true) { inputs } else { Arc::default() };
         self.automatic_output_layouts = if outputs.contains(&true) { outputs } else { Arc::default() };
@@ -644,19 +644,6 @@ impl ProgramInvocationMetadata {
         &self.mesh
     }
 
-    /// Returns the effective types of all logical inputs, with the captures first and the public inputs after them.
-    #[inline]
-    pub(crate) fn logical_input_types(&self) -> &[ArrayType] {
-        &self.logical_input_types
-    }
-
-    /// Returns the types of the flattened logical outputs of the program, which are the public outputs from
-    /// [`Self::output_types`] followed by the hidden final state outputs appended by reference discharge.
-    #[inline]
-    pub(crate) fn logical_output_types(&self) -> &[ArrayType] {
-        &self.logical_output_types
-    }
-
     /// Returns the declared types of the flattened public outputs, including leaves of zero size erased from the
     /// executable ABI and excluding the hidden final state outputs appended by reference discharge. After compilation,
     /// [`CompiledProgram::output_types`] reports the layouts the executable chose for automatic layout requests.
@@ -665,47 +652,59 @@ impl ProgramInvocationMetadata {
         &self.logical_output_types[..self.output_count]
     }
 
+    /// Returns the effective types of all logical inputs, with the captures first and the public inputs after them.
+    #[inline]
+    pub fn logical_input_types(&self) -> &[ArrayType] {
+        &self.logical_input_types
+    }
+
+    /// Returns the types of the flattened logical outputs of the program, which are the public outputs from
+    /// [`Self::output_types`] followed by the hidden final state outputs appended by reference discharge.
+    #[inline]
+    pub fn logical_output_types(&self) -> &[ArrayType] {
+        &self.logical_output_types
+    }
+
     /// Returns the runtime placement of every logical output over all mesh axes, including the auto mesh axes that
     /// output types never record. It also covers the hidden final reference states after the public outputs. The
     /// placement of an output flagged in [`Self::logical_open_outputs`] is only the placement that its type records,
     /// and compilation resolves its placement over auto mesh axes from the executable.
     #[inline]
-    pub(crate) fn logical_output_shardings(&self) -> &[Sharding] {
+    pub fn logical_output_shardings(&self) -> &[Sharding] {
         &self.logical_output_shardings
     }
 
     /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
-    /// placement over them, as JAX does for outputs without `out_shardings`, or [`None`] for a compiled program.
+    /// placement over them, or [`None`] for a compiled program.
     #[inline]
-    pub(crate) fn logical_open_outputs(&self) -> Option<&[bool]> {
+    pub fn logical_open_outputs(&self) -> Option<&[bool]> {
         self.logical_open_outputs.as_deref()
     }
 
     /// Returns whether executions of the program commit each program output to its devices whatever the commitment of
     /// their inputs. This is the case for every public output of a lowering that requests a placement explicitly
     /// anywhere (i.e., through an input or output sharding override, or through a `place` with a target or a
-    /// `constrain_sharding` in any region that it emits), as JAX commits the results of `jit` functions with explicit
-    /// shardings. It is also the case for every output, including the hidden final reference states, of a lowering
-    /// for a mesh of more than one device, as JAX commits every result of a computation on more than one device. The
-    /// arrays that a lowering captures never commit its outputs, as JAX ignores the commitment of the arrays that a
-    /// `jit` function closes over. Lowerings of the same module can differ in these flags (e.g., the identity and a
-    /// placement onto the memory that a device array is already in, which lowers to nothing), so they are part of the
-    /// compilation key, and a cached program serves only lowerings that commit the same outputs.
+    /// `constrain_sharding` in any region that it emits). It is also the case for every output, including the hidden
+    /// final reference states, of a lowering for a mesh of more than one device. The arrays that a lowering captures
+    /// never commit its outputs, as JAX ignores the commitment of the arrays that a `jit` function closes over.
+    /// Lowerings of the same module can differ in these flags (e.g., the identity and a placement onto the memory that
+    /// a device array is already in, which lowers to nothing), so they are part of the compilation key, and a cached
+    /// program serves only lowerings that commit the same outputs.
     #[inline]
-    pub(crate) fn logical_committed_outputs(&self) -> &[bool] {
+    pub fn logical_committed_outputs(&self) -> &[bool] {
         &self.logical_committed_outputs
     }
 
     /// Returns the number of leading program inputs supplied by the staged capture table, followed by the hidden
     /// inputs that carry [`LoweredProgram::session_constants`].
     #[inline]
-    pub(crate) fn capture_count(&self) -> usize {
+    pub fn capture_count(&self) -> usize {
         self.capture_count
     }
 
     /// Returns the number of leading program outputs exposed through the structured public function output.
     #[inline]
-    pub(crate) fn output_count(&self) -> usize {
+    pub fn output_count(&self) -> usize {
         self.output_count
     }
 
@@ -713,7 +712,7 @@ impl ProgramInvocationMetadata {
     /// the hidden outputs of the executable. Flat input positions are derived from each binding's source and
     /// [`Self::capture_count`].
     #[inline]
-    pub(crate) fn reference_states(&self) -> &[ExternalReferenceBinding] {
+    pub fn reference_states(&self) -> &[ExternalReferenceBinding] {
         &self.reference_states
     }
 
@@ -736,19 +735,21 @@ impl ProgramInvocationMetadata {
     }
 
     /// Returns the public input flags requesting a compiler-selected layout, or an empty slice for no requests.
-    pub(crate) fn automatic_input_layouts(&self) -> &[bool] {
+    #[inline]
+    pub fn automatic_input_layouts(&self) -> &[bool] {
         &self.automatic_input_layouts
     }
 
     /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
-    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
+    #[inline]
+    pub fn automatic_output_layouts(&self) -> &[bool] {
         &self.automatic_output_layouts
     }
 
     /// Returns the effective sharding expected for each executable array input, in executable order, with the
     /// materialized captures first.
     #[inline]
-    pub(crate) fn executable_input_shardings(&self) -> &[Sharding] {
+    pub fn executable_input_shardings(&self) -> &[Sharding] {
         &self.executable_input_shardings
     }
 
@@ -756,7 +757,7 @@ impl ProgramInvocationMetadata {
     /// including the placement over auto mesh axes that input types never record. An input that the executable never
     /// reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero data type) has the
     /// sharding of its declared type, or replication when its type records none.
-    pub(crate) fn logical_input_shardings(&self) -> Vec<Option<Sharding>> {
+    pub fn logical_input_shardings(&self) -> Vec<Option<Sharding>> {
         self.boundary_mapping
             .input_mapping()
             .iter()
@@ -780,18 +781,48 @@ impl ProgramInvocationMetadata {
         self.output_device_assignment
     }
 
-    /// Returns the configuration key of the live execution facts that selected kernels were compiled against, or
-    /// [`None`] for a program without selected kernels. The key encodes the platform, the plugin, and the
-    /// capabilities of each mesh device (refer to
-    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key)).
+    /// Returns the configuration key of the live execution facts that selected kernels were compiled against,
+    /// or [`None`] for a program without selected kernels. The key encodes the platform, the plugin, and the
+    /// capabilities of each mesh device. Refer to
+    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key)
+    /// for more information.
     #[inline]
-    pub(crate) fn kernel_execution_facts(&self) -> Option<&[u8]> {
+    pub fn kernel_execution_facts(&self) -> Option<&[u8]> {
         self.kernel_execution_facts.as_deref()
     }
 
-    /// Returns the flat input index of each of the external `reference_states` of a program, after validating the
-    /// states against the logical signature of the program. Lowering admits reference states by these rules, and
-    /// loading a persisted executable checks them again, because executions trust them.
+    /// Returns the logical input index of each of the external `reference_states` of a program, after validating the
+    /// states against the logical boundary of the program.
+    ///
+    /// A reference state is a [`Reference`](ryft_core::Reference) that the caller owns and that the program reads or
+    /// updates (e.g., the parameters that a training step updates in place). An executable has no references, so
+    /// reference discharge turns each of them into array values at the boundary of the program. The current value of
+    /// the reference enters through an ordinary input. When the program updates the reference, its final value leaves
+    /// through a hidden output after the public ones, and the session publishes it to the reference once the execution
+    /// is submitted. Each [`ExternalReferenceBinding`] records where its reference enters the program, which is either
+    /// a capture or a public input, and the logical output that holds its final value, if the program updates it.
+    ///
+    /// For example, consider a function that closes over a `step` reference and takes a `parameters` reference and
+    /// a `batch` array. It reads `step`, updates `parameters`, and returns a `loss`. After discharge, its logical
+    /// boundary and its reference states are the following:
+    ///
+    /// ```text
+    /// logical inputs:   [step, parameters, batch]     1 capture followed by 2 public inputs
+    /// logical outputs:  [loss, final_parameters]      1 public output followed by 1 hidden final state
+    ///
+    /// reference states: [{ source: Capture { index: 0 }, output_index: None },
+    ///                    { source: Input { index: 0 }, output_index: Some(1) }]
+    /// ```
+    ///
+    /// This function returns `[0, 1]` for it, because `step` is logical input `0` and `parameters`, which is public
+    /// input `0`, follows the capture and is thus logical input `1`. An execution uses these indices to tell which of
+    /// its inputs must be references rather than arrays.
+    ///
+    /// The states must follow strictly increasing logical input order, and the updated ones must name the hidden
+    /// outputs (i.e., the logical outputs from `output_count` to `logical_output_count`) exactly once and in order.
+    /// The input of each state must also have a type that the stateful ABI of the executable supports, which the errors
+    /// below list. Lowering admits reference states by these rules, and loading a persisted executable checks them
+    /// again, because executions trust them.
     ///
     /// # Parameters
     ///
@@ -815,13 +846,13 @@ impl ProgramInvocationMetadata {
         output_count: usize,
         logical_output_count: usize,
     ) -> Result<Vec<usize>, Error> {
-        let unsupported = |reason: String| Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason });
         if output_count > logical_output_count {
             return Err(ProgramError::MalformedProgram(format!(
                 "output count {output_count} exceeds the complete discharged output count {logical_output_count}",
             ))
             .into());
         }
+
         let input_indices = reference_states
             .iter()
             .map(|state| state.source().flat_input_index(capture_count))
@@ -832,6 +863,7 @@ impl ProgramInvocationMetadata {
             )
             .into());
         }
+
         if !reference_states
             .iter()
             .filter_map(ExternalReferenceBinding::output_index)
@@ -842,38 +874,50 @@ impl ProgramInvocationMetadata {
             )
             .into());
         }
+
         for (state, &input_index) in reference_states.iter().zip(&input_indices) {
             let input_type = logical_input_types.get(input_index).ok_or_else(|| {
                 ProgramError::MalformedProgram(format!("external state logical input {input_index} is out of range"))
             })?;
+
             if input_type.data_type().is_zero() {
-                return Err(unsupported(format!(
-                    "external reference state at logical input {input_index} cannot use a zero-space type because it \
-                     has no executable buffer",
-                )));
+                return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                    reason: format!(
+                        "external reference state at logical input {input_index} cannot use a zero-space type \
+                         because it has no executable buffer",
+                    ),
+                }));
             }
+
             if input_type.memory() != Memory::Device {
-                return Err(unsupported(format!(
-                    "external reference state at logical input {input_index} must use device memory",
-                )));
+                return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                    reason: format!("external reference state at logical input {input_index} must use device memory"),
+                }));
             }
+
             if input_type
                 .shape()
                 .dimensions()
                 .iter()
                 .any(|dimension| dimension.value().is_none() && dimension.upper_bound().is_none())
             {
-                return Err(unsupported(format!(
-                    "external reference state at logical input {input_index} has an unbounded dynamic dimension",
-                )));
+                return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                    reason: format!(
+                        "external reference state at logical input {input_index} has an unbounded dynamic dimension",
+                    ),
+                }));
             }
+
             if input_type.static_shape().is_none() && state.output_index().is_some() {
-                return Err(unsupported(format!(
-                    "mutated bounded-dynamic external state input {input_index} is unsupported because backend alias \
-                     compatibility has not been verified",
-                )));
+                return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                    reason: format!(
+                        "mutated bounded-dynamic external state input {input_index} is unsupported because backend \
+                         alias compatibility has not been verified",
+                    ),
+                }));
             }
         }
+
         Ok(input_indices)
     }
 
@@ -881,8 +925,8 @@ impl ProgramInvocationMetadata {
     /// are compared for the outputs that neither program leaves to the compiler, because the placement of an open
     /// output is only known once the compiler has chosen it, and they are not compared when neither program is a
     /// lowering, because a compiled program does not record which of its outputs were open. Output types do not record
-    /// placements along auto mesh axes, so this comparison is what distinguishes executables that place an output
-    /// along different auto axes of the same size, whose buffers have the same shapes.
+    /// placements along auto mesh axes, so this comparison is what distinguishes executables that place an output along
+    /// different auto axes of the same size, whose buffers have the same shapes.
     pub(super) fn incompatible_field(&self, other: &Self) -> Option<&'static str> {
         // Structurally equal boundary types have equal canonical encodings, so only unequal ones pay for encoding both.
         let equal_boundary_types = self.logical_input_types == other.logical_input_types
@@ -957,6 +1001,8 @@ impl ProgramInvocationMetadata {
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// A hidden input that binds an original IR constant to the array supplied to the executable.
 #[derive(Clone, Debug)]
