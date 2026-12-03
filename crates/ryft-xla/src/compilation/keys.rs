@@ -283,8 +283,11 @@ impl LoweredProgram {
                 schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
                 module,
                 compilation_options,
-                signature: PersistentArraySignature::encode(invocation.input_types(), invocation.output_types())
-                    .into_canonical(),
+                signature: PersistentArraySignature::encode(
+                    invocation.logical_input_types(),
+                    invocation.logical_output_types(),
+                )
+                .into_canonical(),
                 invocation: PersistentInvocation::encode(invocation, positional_devices)?,
                 identity,
             };
@@ -1478,7 +1481,7 @@ mod tests {
         let identity = lower(|x| x);
         assert_eq!(placed.stable_hlo(), identity.stable_hlo());
         assert_eq!(
-            (placed.invocation().committed_outputs(), identity.invocation().committed_outputs()),
+            (placed.invocation().logical_committed_outputs(), identity.invocation().logical_committed_outputs()),
             (&[true][..], &[false][..])
         );
         assert!(session.compilation_key(&placed).unwrap() != session.compilation_key(&identity).unwrap());

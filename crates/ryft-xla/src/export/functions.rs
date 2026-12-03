@@ -117,7 +117,7 @@ impl ExportOptions {
 #[derive(Clone, Debug)]
 pub struct ExportedFunction {
     /// Logical types of all inputs, with the hidden inputs first.
-    input_types: Vec<ArrayType>,
+    logical_input_types: Vec<ArrayType>,
 
     /// Logical types of the public outputs.
     output_types: Vec<ArrayType>,
@@ -196,7 +196,7 @@ impl ExportedFunction {
     /// [`ExportedFunction::deserialize`] for the invariants).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        input_types: Vec<ArrayType>,
+        logical_input_types: Vec<ArrayType>,
         output_types: Vec<ArrayType>,
         input_structure: StructurePaths,
         output_structure: StructurePaths,
@@ -221,7 +221,7 @@ impl ExportedFunction {
         vjp: Option<Arc<ExportedFunction>>,
     ) -> Self {
         Self {
-            input_types,
+            logical_input_types,
             output_types,
             input_structure,
             output_structure,
@@ -252,7 +252,7 @@ impl ExportedFunction {
     /// are not among them.
     #[inline]
     pub fn input_types(&self) -> &[ArrayType] {
-        &self.input_types[self.hidden_inputs.len()..]
+        &self.logical_input_types[self.hidden_inputs.len()..]
     }
 
     /// Returns the logical types of the public outputs, which a loaded function returns in this order.
@@ -439,7 +439,7 @@ impl ExportedFunction {
     /// Returns the logical types of all inputs, with the hidden inputs first.
     #[inline]
     pub(crate) fn logical_input_types(&self) -> &[ArrayType] {
-        &self.input_types
+        &self.logical_input_types
     }
 
     /// Returns the node and leaf paths of the parameter structure of the public inputs.
@@ -587,7 +587,7 @@ impl ExportedFunction {
         // executions supply and expect.
         let boundary_mapping = &self.boundary_mapping;
         let mut expected_argument_types = boundary_mapping
-            .executable_input_types(&self.input_types)?
+            .executable_input_types(&self.logical_input_types)?
             .iter()
             .map(|array_type| Ok(array_type.lower(mlir_context, location)?.to_string()))
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1072,8 +1072,8 @@ impl Session {
         }
         let hidden_inputs = hidden_values
             .into_iter()
-            .zip(invocation.input_types())
-            .zip(invocation.input_shardings())
+            .zip(invocation.logical_input_types())
+            .zip(invocation.logical_input_shardings())
             .map(|(((value, digest), r#type), sharding)| {
                 let sharding = sharding.unwrap_or_else(|| {
                     CallOperation::declared_input_sharding(r#type, invocation.mesh().logical_mesh())
@@ -1098,8 +1098,8 @@ impl Session {
         let stable_hlo_version = CompatibilityRequirement::FourWeeks.version()?;
         let module = module.serialize_stable_hlo_portable_artifact(&stable_hlo_version, true)?;
         Ok(ExportedFunction::new(
-            invocation.input_types().to_vec(),
-            invocation.public_output_types().to_vec(),
+            invocation.logical_input_types().to_vec(),
+            invocation.output_types().to_vec(),
             StructurePaths::new(staged.input_structure()),
             StructurePaths::new(staged.output_structure()),
             hidden_inputs,
@@ -1109,11 +1109,11 @@ impl Session {
             invocation.mesh().logical_mesh().clone(),
             device_count,
             invocation.executable_input_shardings().to_vec(),
-            invocation.output_shardings().to_vec(),
+            invocation.logical_output_shardings().to_vec(),
             invocation.automatic_input_layouts().to_vec(),
             invocation.automatic_output_layouts().to_vec(),
-            invocation.open_outputs().unwrap().to_vec(),
-            invocation.committed_outputs().to_vec(),
+            invocation.logical_open_outputs().unwrap().to_vec(),
+            invocation.logical_committed_outputs().to_vec(),
             invocation.output_device_assignment(),
             shardy_partitioner,
             invocation.donation_flags().to_vec(),
@@ -1215,8 +1215,8 @@ impl Session {
             compilation_options,
             mesh.clone(),
             exported.logical_input_types().into(),
-            exported.hidden_input_count(),
             exported.output_types().into(),
+            exported.hidden_input_count(),
             exported.output_types().len(),
             Arc::new([]),
             exported.boundary_mapping().clone(),

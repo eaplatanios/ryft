@@ -487,20 +487,20 @@ impl ExportedFunctionRecord {
         // The slot mapping is the one that the logical types, the inputs that the module does not read, and the
         // effects determine, and each unread input has a static shape (refer to
         // `MlirProgramBoundaryMapping::with_unread_inputs`). A module that Shardy partitions has no dynamic shapes.
-        let (input_types, output_types) = self.signature.decode().map_err(rewrap)?;
+        let (logical_input_types, output_types) = self.signature.decode().map_err(rewrap)?;
         let hidden_input_count = self.hidden_inputs.len();
-        if hidden_input_count > input_types.len() {
+        if hidden_input_count > logical_input_types.len() {
             return Err(malformed(format!(
                 "the record has {hidden_input_count} hidden input(s), but only {} input(s)",
-                input_types.len(),
+                logical_input_types.len(),
             )));
         }
-        let public_input_count = input_types.len() - hidden_input_count;
+        let public_input_count = logical_input_types.len() - hidden_input_count;
         self.input_structure.validate("input", public_input_count)?;
         self.output_structure.validate("output", output_types.len())?;
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
-            &input_types[hidden_input_count..],
+            &logical_input_types[hidden_input_count..],
             ProgramBoundarySide::Input,
         )
         .map_err(malformed)?;
@@ -509,15 +509,15 @@ impl ExportedFunctionRecord {
                 .map_err(malformed)?;
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
-            && (unread_inputs.len() != input_types.len()
+            && (unread_inputs.len() != logical_input_types.len()
                 || unread_inputs
                     .iter()
-                    .zip(&input_types)
+                    .zip(&logical_input_types)
                     .any(|(is_unread, r#type)| *is_unread && r#type.static_shape().is_none()))
         {
             return Err(malformed("the unread inputs do not match the logical inputs".to_string()));
         }
-        let boundary_mapping = MlirProgramBoundaryMapping::new(input_types.as_slice(), output_types.as_slice())
+        let boundary_mapping = MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), output_types.as_slice())
             .with_unread_inputs(&unread_inputs)
             .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
         let boundary_mapping =
@@ -545,7 +545,7 @@ impl ExportedFunctionRecord {
         let output_shardings = decode_shardings(self.output_shardings)?;
         let hidden_input_shardings =
             decode_shardings(self.hidden_inputs.into_iter().map(|hidden_input| hidden_input.sharding).collect())?;
-        if input_types
+        if logical_input_types
             .iter()
             .chain(&output_types)
             .filter_map(ArrayType::sharding)
@@ -571,7 +571,7 @@ impl ExportedFunctionRecord {
         // of its data type, and the type records the placement of its sharding without its auto mesh axes.
         let mut hidden_inputs = Vec::with_capacity(hidden_input_count);
         for (index, ((bytes, digest), sharding)) in hidden_bytes.into_iter().zip(hidden_input_shardings).enumerate() {
-            let r#type = &input_types[index];
+            let r#type = &logical_input_types[index];
             if r#type.static_shape().is_none() {
                 return Err(malformed(format!("hidden input {index} has the type `{type}`, which is not static")));
             }
@@ -613,7 +613,7 @@ impl ExportedFunctionRecord {
                     .map(|r#type| r#type.tangent().map_err(|error| malformed(format!("{error}"))))
                     .collect::<Result<Vec<_>, _>>()
             };
-            let public_input_types = &input_types[hidden_input_count..];
+            let public_input_types = &logical_input_types[hidden_input_count..];
             let expected_input_types =
                 public_input_types.iter().cloned().chain(tangent_types(&output_types)?).collect::<Vec<_>>();
             let expected_output_types = tangent_types(public_input_types)?;
@@ -645,7 +645,7 @@ impl ExportedFunctionRecord {
         }
 
         Ok(ExportedFunction::new(
-            input_types,
+            logical_input_types,
             output_types,
             self.input_structure,
             self.output_structure,
@@ -930,7 +930,7 @@ mod tests {
         assert_eq!(
             reason(|record| {
                 record["automatic_input_layouts"] = JsonValue::from(vec![true]);
-                record["signature"]["input_types"][0]["layout"] =
+                record["signature"]["logical_input_types"][0]["layout"] =
                     serde_json::json!({ "kind": "tiled", "minor_to_major": [0], "tiles": [] });
             }),
             "public input 0 requests both an automatic layout and an explicit layout",

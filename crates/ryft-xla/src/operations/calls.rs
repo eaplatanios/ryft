@@ -1484,12 +1484,12 @@ impl CoreOperation for ExportedCallOperation {
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Type>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
-        let exported_input_types = self.function.logical_input_types();
-        if input_types.len() != exported_input_types.len() {
+        let exported_logical_input_types = self.function.logical_input_types();
+        if input_types.len() != exported_logical_input_types.len() {
             return Err(TypeError::invalid(format!(
                 "`{}` takes {} input(s), but it received {}",
                 EXPORTED_CALL_OPERATION_NAME,
-                exported_input_types.len(),
+                exported_logical_input_types.len(),
                 input_types.len(),
             )));
         }
@@ -1501,7 +1501,7 @@ impl CoreOperation for ExportedCallOperation {
         // a bounded dynamic dimension), and the inputs together must instantiate the shared dimensions of the exported
         // input types consistently.
         let mut actual_types = Vec::with_capacity(input_types.len());
-        for (index, (input_type, exported_type)) in input_types.iter().zip(exported_input_types).enumerate() {
+        for (index, (input_type, exported_type)) in input_types.iter().zip(exported_logical_input_types).enumerate() {
             let input_type = <&ArrayType>::try_from(input_type)?;
             let actual_type = exported_type.clone().with_shape(input_type.shape().clone());
             if input_type.data_type() != exported_type.data_type()
@@ -1521,7 +1521,7 @@ impl CoreOperation for ExportedCallOperation {
         // static.
         let hidden_input_count = self.function.hidden_input_count();
         let (exported_input_types, actual_types) =
-            (&exported_input_types[hidden_input_count..], &actual_types[hidden_input_count..]);
+            (&exported_logical_input_types[hidden_input_count..], &actual_types[hidden_input_count..]);
         let output_types = match &self.bindings {
             Some(bindings) => bindings.instantiated(actual_types)?,
             None => {

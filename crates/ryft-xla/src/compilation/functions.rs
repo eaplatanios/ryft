@@ -4835,7 +4835,10 @@ mod tests {
             assert_eq!(function.output_types(), [vector_type.clone()]);
             // The capture never changes the public signature of the executable.
             let lowered = function.function.lowered().lowered_program();
-            assert_eq!(lowered.invocation().input_types()[lowered.invocation().input_types().len() - 1], vector_type);
+            assert_eq!(
+                lowered.invocation().logical_input_types()[lowered.invocation().logical_input_types().len() - 1],
+                vector_type
+            );
             assert_eq!(lowered.session_constants().len(), 1);
             program_counts.push(session.cached_program_count());
             let callee = function.clone();

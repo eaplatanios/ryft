@@ -196,7 +196,7 @@ pub(super) struct ProgramExecutionMetadata {
     /// `Unconstrained` dimensions for every output, which XLA must then honor, and the executable reports the memory
     /// of every output, which [`Self::new`] compares with the declared one. The outputs of such programs are built
     /// directly from the returned buffers.
-    output_metadata: Option<Vec<OutputArrayMetadata>>,
+    logical_output_metadata: Option<Vec<OutputArrayMetadata>>,
 
     /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
     /// of an executable whose module was lowered for several platforms (refer to
@@ -212,14 +212,14 @@ impl ProgramExecutionMetadata {
         executable: &LoadedExecutable<'_>,
         invocation: &ProgramInvocationMetadata,
     ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
-        let input_types = invocation.input_types();
-        let output_types = invocation.output_types();
+        let logical_input_types = invocation.logical_input_types();
+        let logical_output_types = invocation.logical_output_types();
         let boundary_mapping = invocation.boundary_mapping();
-        let output_shardings = invocation.output_shardings();
+        let logical_output_shardings = invocation.logical_output_shardings();
         let mesh = invocation.mesh();
         let executable_input_logical_indices =
-            boundary_mapping.select_input_entries(&(0..input_types.len()).collect::<Vec<_>>())?;
-        let mut executable_input_types = boundary_mapping.executable_input_types(input_types)?;
+            boundary_mapping.select_input_entries(&(0..logical_input_types.len()).collect::<Vec<_>>())?;
+        let mut executable_input_types = boundary_mapping.executable_input_types(logical_input_types)?;
         let compiled_executable = executable.executable()?;
         let needs_input_layouts = invocation
             .automatic_input_layouts()
@@ -239,7 +239,7 @@ impl ProgramExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
-        let executable_output_types = boundary_mapping.executable_output_types(output_types)?;
+        let executable_output_types = boundary_mapping.executable_output_types(logical_output_types)?;
         let mut automatic_outputs = invocation
             .automatic_output_layouts()
             .iter()
@@ -284,9 +284,9 @@ impl ProgramExecutionMetadata {
                 }
             }
         }
-        let mut resolved_output_types = None;
+        let mut resolved_logical_output_types = None;
         for (logical_index, executable_index) in automatic_outputs {
-            let output_type = &output_types[logical_index];
+            let output_type = &logical_output_types[logical_index];
             let layout = read_layout(&output_layouts, ProgramBoundarySide::Output, executable_index)?;
             // The bounded dynamic output ABI uses SliceToDynamic and requires row-major dimension order.
             if output_type.static_shape().is_none()
@@ -300,10 +300,10 @@ impl ProgramExecutionMetadata {
                 }
                 .into());
             }
-            resolved_output_types.get_or_insert_with(|| output_types.to_vec())[logical_index] =
+            resolved_logical_output_types.get_or_insert_with(|| logical_output_types.to_vec())[logical_index] =
                 output_type.clone().with_layout(layout);
         }
-        let output_types = resolved_output_types.as_deref().unwrap_or(output_types);
+        let logical_output_types = resolved_logical_output_types.as_deref().unwrap_or(logical_output_types);
         // The same compile options can override the MLIR memory attributes, so the memories of the compiled ABI are
         // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself and
         // the outputs to the validation of their returned buffers, which the output metadata below skips. Device
@@ -379,28 +379,30 @@ impl ProgramExecutionMetadata {
         }
         let addressable_device_ids =
             devices.iter().map(|device| device.id().map_err(Error::from)).collect::<Result<Arc<[_]>, _>>()?;
-        let static_inputs = input_types.iter().all(|input_type| input_type.static_shape().is_some());
+        let static_inputs = logical_input_types.iter().all(|input_type| input_type.static_shape().is_some());
         let zero_space_inputs = executable_input_types.iter().any(|input_type| input_type.data_type().is_zero());
         let static_outputs = boundary_mapping.output_dimensions().is_empty()
-            && output_types.iter().zip(boundary_mapping.output_mapping()).all(|(output_type, executable_index)| {
-                output_type.static_shape().is_some()
-                    && (executable_index.is_some() || output_type.data_type().is_zero())
-            });
+            && logical_output_types.iter().zip(boundary_mapping.output_mapping()).all(
+                |(output_type, executable_index)| {
+                    output_type.static_shape().is_some()
+                        && (executable_index.is_some() || output_type.data_type().is_zero())
+                },
+            );
         // Declared shardings only fix output placement when XLA must honor them. Lowering emits no result shardings
         // when any output lacks one, so XLA chooses the placement of such outputs. Outputs whose placements record
         // `Unconstrained` dimensions, which their result annotations replicate, are not planned either. The buffers of
         // these outputs are validated by the general constructor instead. Every placement on a single device holds the
         // whole array, so it is always fixed.
         let declared_placement = mesh.devices().len() == 1
-            || output_types.iter().all(|output_type| output_type.sharding().is_some())
-                && output_shardings.iter().all(|sharding| {
+            || logical_output_types.iter().all(|output_type| output_type.sharding().is_some())
+                && logical_output_shardings.iter().all(|sharding| {
                     !sharding.dimensions().iter().any(|dimension| matches!(dimension, ShardingDimension::Unconstrained))
                 });
-        let output_metadata = if static_outputs && declared_placement && output_memory_kinds.is_some() {
+        let logical_output_metadata = if static_outputs && declared_placement && output_memory_kinds.is_some() {
             Some(
-                output_types
+                logical_output_types
                     .iter()
-                    .zip(output_shardings)
+                    .zip(logical_output_shardings)
                     .map(|(output_type, sharding)| {
                         OutputArrayMetadata::new(
                             output_type.clone(),
@@ -421,10 +423,10 @@ impl ProgramExecutionMetadata {
             addressable_device_ids,
             static_inputs,
             zero_space_inputs,
-            output_metadata,
+            logical_output_metadata,
             platform_index_buffers: None,
         };
-        Ok((metadata, resolved_output_types.map(Arc::from)))
+        Ok((metadata, resolved_logical_output_types.map(Arc::from)))
     }
 
     /// Returns this metadata with `platform_index` as the index of the target platform that executes the executable,
@@ -638,7 +640,7 @@ impl Session {
         )?;
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
-        if program.execution_metadata().output_metadata.is_none() || cfg!(debug_assertions) {
+        if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
             validate_compiled_output_refinements(
                 program,
                 &input_refinements,
@@ -668,8 +670,8 @@ impl Session {
         if program.requires_stateful_call() {
             return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
         }
-        check_count!("input", inputs, program.invocation().input_types().len(), ProgramError);
-        for (declared, input) in program.invocation().input_types().iter().zip(&inputs) {
+        check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
+        for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
             // Array inputs borrow their types, while the array IR type of other inputs is built only to report them.
             match input {
                 Value::Array(array) => validate_input_type(declared, &array.r#type())?,
@@ -726,9 +728,9 @@ impl Session {
         donation_overrides: &[(usize, bool)],
     ) -> Result<PreparedExecution, Error> {
         let mesh = program.invocation().mesh();
-        if inputs.len() != program.invocation().input_types().len() {
+        if inputs.len() != program.invocation().logical_input_types().len() {
             return Err(Error::from(ProgramError::InvalidInputCount {
-                expected: program.invocation().input_types().len(),
+                expected: program.invocation().logical_input_types().len(),
                 actual: inputs.len(),
             }));
         }
@@ -769,7 +771,7 @@ impl Session {
         // the sharding, which is normalized separately at the executable boundary. Inputs that differ, as well as
         // dynamic input types, take the general path below, which also produces the precise diagnostic.
         let static_inputs_match = metadata.static_inputs
-            && program.invocation().input_types().iter().zip(inputs.iter()).all(|(declared, input)| {
+            && program.invocation().logical_input_types().iter().zip(inputs.iter()).all(|(declared, input)| {
                 let actual = input.r#type();
                 declared.data_type() == actual.data_type()
                     && declared.shape() == actual.shape()
@@ -782,7 +784,7 @@ impl Session {
             let actual_input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             let refinement_input_types = program
                 .invocation()
-                .input_types()
+                .logical_input_types()
                 .iter()
                 .zip(actual_input_types.iter())
                 .map(|(declared, actual)| {
@@ -792,7 +794,7 @@ impl Session {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let input_refinements = <ArrayType as CoreType>::Refinements::from_local_declarations(
-                program.invocation().input_types().iter(),
+                program.invocation().logical_input_types().iter(),
                 refinement_input_types.iter(),
             )
             .map_err(ProgramError::from)?;
@@ -823,9 +825,10 @@ impl Session {
                 }
                 None if input.sharding().unreduced_axes().is_empty() || is_unread(index) => {}
                 None => {
-                    let expected = program.invocation().input_types()[index].sharding().cloned().unwrap_or_else(|| {
-                        Sharding::replicated(input.sharding().mesh().clone(), input.sharding().rank())
-                    });
+                    let expected =
+                        program.invocation().logical_input_types()[index].sharding().cloned().unwrap_or_else(|| {
+                            Sharding::replicated(input.sharding().mesh().clone(), input.sharding().rank())
+                        });
                     validate_input_reduction(input, &expected, index, program.invocation().capture_count())?;
                 }
             }
@@ -906,7 +909,7 @@ impl Session {
             self.materialize_bounded_dynamic_inputs(
                 mesh,
                 program.invocation().boundary_mapping(),
-                program.invocation().input_types(),
+                program.invocation().logical_input_types(),
                 actual_input_types.as_slice(),
                 inputs,
             )?
@@ -1025,7 +1028,7 @@ impl Session {
             };
         }
         let prepared = (|| -> Result<_, Error> {
-            check_count!("input", inputs, program.invocation().input_types().len(), ProgramError);
+            check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
             let reference_state_input_indices = program
                 .invocation()
                 .reference_states()
@@ -1036,7 +1039,8 @@ impl Session {
             // Discharge retains each reference's position but replaces its type with the referent's array type.
             // The compiled binding table restores that distinction without a signature supplied by the caller. Its
             // indices are validated in increasing order during lowering and persistent executable restoration.
-            for (index, (declared, input)) in program.invocation().input_types().iter().zip(&inputs).enumerate() {
+            for (index, (declared, input)) in program.invocation().logical_input_types().iter().zip(&inputs).enumerate()
+            {
                 let expects_reference = reference_state_input_indices.binary_search(&index).is_ok();
                 match (expects_reference, input) {
                     (false, Value::Array(array)) => validate_input_type(declared, &array.r#type())?,
@@ -1076,7 +1080,7 @@ impl Session {
                     }
                     None => {
                         return Err(ProgramError::InvalidInputCount {
-                            expected: program.invocation().input_types().len(),
+                            expected: program.invocation().logical_input_types().len(),
                             actual: inputs.len(),
                         }
                         .into());
@@ -1085,7 +1089,7 @@ impl Session {
                 let executable_input_index =
                     program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
                 let expected_sharding = &program.invocation().executable_input_shardings()[executable_input_index];
-                let declared_type = &program.invocation().input_types()[logical_input_index];
+                let declared_type = &program.invocation().logical_input_types()[logical_input_index];
                 let effective_type = if declared_type.sharding().is_some() {
                     declared_type.clone()
                 } else {
@@ -1891,12 +1895,13 @@ impl Session {
         assignment: OutputAssignment,
     ) -> Result<Vec<Array>, Error> {
         let invocation = program.invocation();
-        let committed = |logical_index: usize| assignment.committed || invocation.committed_outputs()[logical_index];
+        let committed =
+            |logical_index: usize| assignment.committed || invocation.logical_committed_outputs()[logical_index];
         let locally_assigned =
             |logical_index| assignment.locally_assigned && logical_index < program.output_types().len();
         // Programs with only static outputs build each output directly from its metadata, without querying the returned
         // buffers or re-deriving their placement.
-        if let Some(output_metadata) = &program.execution_metadata().output_metadata {
+        if let Some(logical_output_metadata) = &program.execution_metadata().logical_output_metadata {
             return logical_indices
                 .into_iter()
                 .map(|logical_index| {
@@ -1911,8 +1916,12 @@ impl Session {
                         }
                         None => Vec::new(),
                     };
-                    let output =
-                        Array::from_execution_output(self, &output_metadata[logical_index], buffers, fence.clone());
+                    let output = Array::from_execution_output(
+                        self,
+                        &logical_output_metadata[logical_index],
+                        buffers,
+                        fence.clone(),
+                    );
                     Ok(output
                         .with_committed(committed(logical_index))
                         .with_locally_assigned(locally_assigned(logical_index)))
@@ -1992,7 +2001,7 @@ impl Session {
                         Ok(Array::from_canonical_addressable_buffers(
                             self,
                             output_type,
-                            Some(invocation.output_shardings()[logical_index].clone()),
+                            Some(invocation.logical_output_shardings()[logical_index].clone()),
                             invocation.mesh().clone(),
                             executable_outputs.get_mut(executable_index).and_then(Option::take).ok_or_else(|| {
                                 ProgramError::MalformedProgram(format!(
@@ -2008,7 +2017,7 @@ impl Session {
                     None => Ok(Array::zero(
                         self,
                         output_type.clone(),
-                        Some(invocation.output_shardings()[logical_index].clone()),
+                        Some(invocation.logical_output_shardings()[logical_index].clone()),
                         invocation.mesh().clone(),
                     )?
                     .with_execution_fence(fence.clone())
@@ -2268,7 +2277,7 @@ fn validate_compiled_output_refinements(
     let mut closed_identities = Vec::new();
     for (_, identity) in program
         .invocation()
-        .input_types()
+        .logical_input_types()
         .iter()
         .chain(program.logical_output_types().iter())
         .flat_map(CoreType::identities)
@@ -2624,7 +2633,10 @@ mod tests {
         .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
-        assert_eq!(compiled.compiled_program().execution_metadata().output_metadata.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+            Some(1)
+        );
 
         // Outputs are built from the program's output metadata, which places every shard like the validating
         // constructors do and are shared by the outputs of every execution.
@@ -2691,7 +2703,10 @@ mod tests {
                     .into_inner();
             let compiled: CompiledFunction<Session, Type, Type> =
                 staged.lower(&session).unwrap().compile(&session).unwrap();
-            assert_eq!(compiled.compiled_program().execution_metadata().output_metadata.as_ref().map(Vec::len), None);
+            assert_eq!(
+                compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+                None
+            );
 
             // Without output metadata, the outputs are built from the returned buffers by the validating constructor.
             let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
@@ -3623,7 +3638,10 @@ mod tests {
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
         assert!(!executable_options.use_shardy_partitioner);
-        assert_eq!(compiled.compiled_program().execution_metadata().output_metadata.as_ref().map(Vec::len), None);
+        assert_eq!(
+            compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+            None
+        );
 
         for shape in [[4usize, 2, 3, 5], [4, 3, 4, 6]] {
             let actual_type =

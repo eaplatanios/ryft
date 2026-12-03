@@ -150,16 +150,16 @@ pub(crate) struct PersistentArraySignature {
     /// Shared dynamic variables numbered by first occurrence across inputs and outputs.
     variables: Vec<PersistentDimensionVariable>,
 
-    /// Program input array types, including captures.
-    input_types: Vec<PersistentArrayType>,
+    /// Logical input array types, which start with the captures.
+    logical_input_types: Vec<PersistentArrayType>,
 
-    /// Program output array types, including hidden final reference states.
-    output_types: Vec<PersistentArrayType>,
+    /// Logical output array types, which end with the hidden final reference states.
+    logical_output_types: Vec<PersistentArrayType>,
 }
 
 impl PersistentArraySignature {
-    /// Encodes input and output types with shared dynamic dimension variables numbered by first occurrence.
-    pub(crate) fn encode(input_types: &[ArrayType], output_types: &[ArrayType]) -> Self {
+    /// Encodes logical input and output types with shared dynamic dimension variables numbered by first occurrence.
+    pub(crate) fn encode(logical_input_types: &[ArrayType], logical_output_types: &[ArrayType]) -> Self {
         let mut variables = Vec::<DimensionVariable>::new();
         let mut encode_type = |r#type: &ArrayType| {
             let shape = r#type
@@ -188,8 +188,8 @@ impl PersistentArraySignature {
                 },
             }
         };
-        let input_types = input_types.iter().map(&mut encode_type).collect();
-        let output_types = output_types.iter().map(&mut encode_type).collect();
+        let logical_input_types = logical_input_types.iter().map(&mut encode_type).collect();
+        let logical_output_types = logical_output_types.iter().map(&mut encode_type).collect();
         let variables = variables
             .into_iter()
             .map(|variable| PersistentDimensionVariable {
@@ -198,7 +198,7 @@ impl PersistentArraySignature {
                 upper: variable.bounds().upper().map(|upper| upper as u64),
             })
             .collect();
-        Self { variables, input_types, output_types }
+        Self { variables, logical_input_types, logical_output_types }
     }
 
     /// Removes variable names, which only serve diagnostics, from the stable representation that compilation keys use.
@@ -209,8 +209,8 @@ impl PersistentArraySignature {
                 .into_iter()
                 .map(|variable| PersistentCanonicalDimensionVariable { lower: variable.lower, upper: variable.upper })
                 .collect(),
-            input_types: self.input_types,
-            output_types: self.output_types,
+            logical_input_types: self.logical_input_types,
+            logical_output_types: self.logical_output_types,
         }
     }
 
@@ -284,9 +284,11 @@ impl PersistentArraySignature {
                     Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
                 })
         };
-        let input_types = self.input_types.into_iter().map(&decode_type).collect::<Result<Vec<_>, _>>()?;
-        let output_types = self.output_types.into_iter().map(decode_type).collect::<Result<Vec<_>, _>>()?;
-        Ok((input_types, output_types))
+        let logical_input_types =
+            self.logical_input_types.into_iter().map(&decode_type).collect::<Result<Vec<_>, _>>()?;
+        let logical_output_types =
+            self.logical_output_types.into_iter().map(decode_type).collect::<Result<Vec<_>, _>>()?;
+        Ok((logical_input_types, logical_output_types))
     }
 }
 
@@ -297,11 +299,11 @@ pub(super) struct PersistentCanonicalArraySignature {
     /// Shared dynamic variables numbered by first occurrence across inputs and outputs.
     variables: Vec<PersistentCanonicalDimensionVariable>,
 
-    /// Program input array types, including captures.
-    input_types: Vec<PersistentArrayType>,
+    /// Logical input array types, which start with the captures.
+    logical_input_types: Vec<PersistentArrayType>,
 
-    /// Program output array types, including hidden final reference states.
-    output_types: Vec<PersistentArrayType>,
+    /// Logical output array types, which end with the hidden final reference states.
+    logical_output_types: Vec<PersistentArrayType>,
 }
 
 /// Stable logical sharding record. Conversions retain the mesh, dimension assignments, and reduction state.
@@ -513,12 +515,12 @@ pub(super) struct PersistentInvocation {
     automatic_output_layouts: Vec<bool>,
 
     /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
-    output_shardings: Vec<PersistentSharding>,
+    logical_output_shardings: Vec<PersistentSharding>,
 
     /// Whether executions commit each program output whatever the commitment of their inputs. Lowerings of the same
     /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
     /// as the identity but commits the output.
-    committed_outputs: Vec<bool>,
+    logical_committed_outputs: Vec<bool>,
 
     /// Exact execution facts for selected kernels, absent for ordinary executables.
     kernel_execution_facts: Option<Vec<u8>>,
@@ -553,8 +555,12 @@ impl PersistentInvocation {
                 .map(PersistentSharding::from)
                 .collect(),
             automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
-            output_shardings: invocation.output_shardings().iter().map(PersistentSharding::from).collect(),
-            committed_outputs: invocation.committed_outputs().to_vec(),
+            logical_output_shardings: invocation
+                .logical_output_shardings()
+                .iter()
+                .map(PersistentSharding::from)
+                .collect(),
+            logical_committed_outputs: invocation.logical_committed_outputs().to_vec(),
             kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
         })
     }
@@ -629,32 +635,34 @@ impl PersistentInvocation {
 
         // Lowering admits reference states by the same rules (refer to
         // `ProgramInvocationMetadata::reference_state_input_indices`), which are checked again here with its errors.
-        let (input_types, output_types) = signature.decode()?;
+        let (logical_input_types, logical_output_types) = signature.decode()?;
         let reference_state_input_indices = ProgramInvocationMetadata::reference_state_input_indices(
             &reference_states,
-            &input_types,
+            &logical_input_types,
             capture_count,
             output_count,
-            output_types.len(),
+            logical_output_types.len(),
         )
         .map_err(|error| invalid(error.to_string()))?;
-        if capture_count > input_types.len() || self.donation_flags.len() != input_types.len() - capture_count {
+        if capture_count > logical_input_types.len()
+            || self.donation_flags.len() != logical_input_types.len() - capture_count
+        {
             return Err(invalid("capture or donation metadata has an invalid arity".into()));
         }
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
-            &input_types[capture_count..],
+            &logical_input_types[capture_count..],
             ProgramBoundarySide::Input,
         )
         .map_err(invalid)?;
         let automatic_output_layouts = decode_automatic_layouts(
             self.automatic_output_layouts,
-            &output_types[..output_count],
+            &logical_output_types[..output_count],
             ProgramBoundarySide::Output,
         )
         .map_err(invalid)?;
         for &input_index in &reference_state_input_indices {
-            let input_type = &input_types[input_index];
+            let input_type = &logical_input_types[input_index];
             if input_type.static_shape().is_some() {
                 continue;
             }
@@ -690,16 +698,22 @@ impl PersistentInvocation {
         // conditions, rebuild the boundary mapping and compare its slots with the persisted ones.
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
-            && (unread_inputs.len() != input_types.len()
-                || unread_inputs.iter().zip(&input_types).enumerate().any(|(index, (is_unread, r#type))| {
+            && (unread_inputs.len() != logical_input_types.len()
+                || unread_inputs.iter().zip(&logical_input_types).enumerate().any(|(index, (is_unread, r#type))| {
                     *is_unread && (r#type.static_shape().is_none() || reference_state_input_indices.contains(&index))
                 }))
         {
             return Err(invalid("unread input metadata does not match the logical inputs".into()));
         }
-        let boundary_mapping = MlirProgramBoundaryMapping::new(input_types.as_slice(), output_types.as_slice())
-            .with_unread_inputs(&unread_inputs)
-            .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
+        let boundary_mapping =
+            MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), logical_output_types.as_slice())
+                .with_unread_inputs(&unread_inputs)
+                .with_effects(
+                    self.ordered_io,
+                    self.unordered_io,
+                    self.requires_assertion_handler,
+                    self.device_ordered_io,
+                );
         let boundary_mapping =
             if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
         if persistent_mapping(boundary_mapping.input_mapping())? != self.input_mapping
@@ -710,9 +724,9 @@ impl PersistentInvocation {
             return Err(invalid("executable signature does not match logical input and output types".into()));
         }
 
-        if input_types
+        if logical_input_types
             .iter()
-            .chain(output_types.iter())
+            .chain(logical_output_types.iter())
             .filter_map(ArrayType::sharding)
             .any(|sharding| !sharding.mesh().has_same_topology(mesh.logical_mesh()))
         {
@@ -726,10 +740,10 @@ impl PersistentInvocation {
         {
             return Err(invalid("input sharding mesh does not match executable mesh".into()));
         }
-        let output_shardings =
-            self.output_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
-        if output_shardings.len() != output_types.len()
-            || output_types.iter().zip(&output_shardings).any(|(output_type, sharding)| {
+        let logical_output_shardings =
+            self.logical_output_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
+        if logical_output_shardings.len() != logical_output_types.len()
+            || logical_output_types.iter().zip(&logical_output_shardings).any(|(output_type, sharding)| {
                 !sharding.mesh().has_same_topology(mesh.logical_mesh())
                     || output_type
                         .sharding()
@@ -738,7 +752,7 @@ impl PersistentInvocation {
         {
             return Err(invalid("output shardings do not match the output types or the executable mesh".into()));
         }
-        if self.committed_outputs.len() != output_types.len() {
+        if self.logical_committed_outputs.len() != logical_output_types.len() {
             return Err(invalid("output commitment metadata does not match the output count".into()));
         }
         if executable_input_shardings.len() != boundary_mapping.input_array_count() {
@@ -750,7 +764,7 @@ impl PersistentInvocation {
         for (state, &input_index) in reference_states.iter().zip(&reference_state_input_indices) {
             let executable_input_index = boundary_mapping.input_mapping()[input_index]
                 .ok_or_else(|| invalid("reference-state input is erased from the executable boundary".into()))?;
-            let input_type = &input_types[input_index];
+            let input_type = &logical_input_types[input_index];
             let executable_sharding = &executable_input_shardings[executable_input_index];
             if input_type.static_shape().is_none() && !executable_sharding.is_replicated() {
                 return Err(invalid(format!(
@@ -774,7 +788,7 @@ impl PersistentInvocation {
                 }
                 boundary_mapping.output_mapping()[output_index]
                     .ok_or_else(|| invalid("reference-state output is erased from the executable boundary".into()))?;
-                let output_type = &output_types[output_index];
+                let output_type = &logical_output_types[output_index];
                 if output_type.sharding().is_some_and(|sharding| *sharding != executable_sharding.without_auto_axes()) {
                     return Err(invalid(format!(
                         "reference-state output {output_index} logical sharding does not match state input \
@@ -791,18 +805,18 @@ impl PersistentInvocation {
             ProgramInvocationMetadata::new(
                 compilation_options,
                 mesh,
-                input_types.into(),
+                logical_input_types.into(),
+                logical_output_types.into(),
                 capture_count,
-                output_types.into(),
                 output_count,
                 reference_states.into(),
                 boundary_mapping,
                 runtime_requirements.into(),
                 self.donation_flags.into(),
                 executable_input_shardings.into(),
-                output_shardings.into(),
+                logical_output_shardings.into(),
                 None,
-                self.committed_outputs.into(),
+                self.logical_committed_outputs.into(),
                 output_device_assignment,
                 self.kernel_execution_facts,
             )
@@ -878,7 +892,10 @@ impl CompiledProgram {
         let metadata = PersistentExecutableMetadata {
             schema_version: PERSISTENT_EXECUTABLE_SCHEMA_VERSION,
             compilation_options: invocation.compilation_options().encode_to_vec(),
-            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.output_types()),
+            signature: PersistentArraySignature::encode(
+                invocation.logical_input_types(),
+                invocation.logical_output_types(),
+            ),
             invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
@@ -1774,8 +1791,8 @@ mod tests {
         let boundary = std::slice::from_ref(&plain);
         let mut signature = PersistentArraySignature::encode(boundary, boundary);
         let legacy = Sharding::replicated(LogicalMesh::single_device(), 1);
-        signature.input_types[0].sharding = Some(PersistentSharding::from(&legacy));
-        signature.output_types[0].sharding = Some(PersistentSharding::from(&legacy));
+        signature.logical_input_types[0].sharding = Some(PersistentSharding::from(&legacy));
+        signature.logical_output_types[0].sharding = Some(PersistentSharding::from(&legacy));
 
         assert_eq!(signature.decode().unwrap(), (vec![plain.clone()], vec![plain]));
     }
@@ -1879,8 +1896,8 @@ mod tests {
                 CompilationOptions::default(),
                 mesh.clone(),
                 types.clone().into(),
-                0,
                 types.clone().into(),
+                0,
                 1,
                 [].into(),
                 boundary_mapping.clone(),
@@ -1958,8 +1975,8 @@ mod tests {
         let restored = session.deserialize_program(lowered, bytes.as_slice()).unwrap().unwrap();
         let stored = restored.invocation();
         let original = compiled.compiled_program().invocation();
-        assert_eq!(stored.input_types(), original.input_types());
-        assert_eq!(stored.output_types(), original.output_types());
+        assert_eq!(stored.logical_input_types(), original.logical_input_types());
+        assert_eq!(stored.logical_output_types(), original.logical_output_types());
         assert_eq!(stored.boundary_mapping(), original.boundary_mapping());
         assert_eq!(stored.runtime_requirements(), original.runtime_requirements());
         assert_eq!(stored.donation_flags(), original.donation_flags());
@@ -2043,7 +2060,7 @@ mod tests {
             let expected = format!(
                 "runtime input type `{}` does not refine declared type `{}`",
                 wrong_type.r#type(),
-                restored.invocation().input_types()[index],
+                restored.invocation().logical_input_types()[index],
             );
             let mut inputs = vec![Value::Array(capture.clone()), Value::Array(input.clone())];
             inputs[index] = Value::Array(wrong_type.clone());
@@ -2094,7 +2111,7 @@ mod tests {
         let restored = session.load_compiled_program(&bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().automatic_input_layouts(), &[true]);
         assert_eq!(restored.invocation().automatic_output_layouts(), &[true]);
-        assert!(restored.invocation().public_output_types()[0].layout().is_none());
+        assert!(restored.invocation().output_types()[0].layout().is_none());
         assert_eq!(restored.output_types()[0].layout(), Some(&layout));
         assert_eq!(restored.output_types(), compiled.output_types());
         let values = [1f32, 2., 3., 4., 5., 6.];
@@ -2148,8 +2165,8 @@ mod tests {
         // (i.e., every output of a function with an explicit output sharding), even for an uncommitted input.
         let (compiled, restored) =
             restore(Options::new(mesh.clone()).with_output_shardings(vec![sharding]), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().committed_outputs(), &[true]);
-        assert_eq!(restored.invocation().committed_outputs(), &[true]);
+        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
+        assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input.clone())]).unwrap().pop().unwrap();
         let output = program_array(&output);
         output.block_until_ready().unwrap();
@@ -2159,8 +2176,8 @@ mod tests {
         // Without an explicit placement, a function compiled for a named mesh of one device commits its outputs too, as
         // JAX does under `set_mesh`, and so does the program that is deserialized.
         let (compiled, restored) = restore(Options::new(mesh.clone()), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().committed_outputs(), &[true]);
-        assert_eq!(restored.invocation().committed_outputs(), &[true]);
+        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
+        assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input)]).unwrap().pop().unwrap();
         assert!(program_array(&output).is_committed());
 
@@ -2168,8 +2185,8 @@ mod tests {
         let anonymous = DeviceMesh::new(LogicalMesh::single_device(), mesh.devices().to_vec()).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [3]);
         let (compiled, restored) = restore(Options::new(anonymous), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().committed_outputs(), &[false]);
-        assert_eq!(restored.invocation().committed_outputs(), &[false]);
+        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[false]);
+        assert_eq!(restored.invocation().logical_committed_outputs(), &[false]);
         let input =
             Array::from_host_buffer(&session, input_type, None, None, values_to_bytes(&[1f32, 2., 3.])).unwrap();
         let output = session.execute(&restored, vec![Value::Array(input)]).unwrap().pop().unwrap();
@@ -2361,7 +2378,7 @@ mod tests {
         let compiled = lowered.compile(&session).unwrap();
         let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
-        assert_eq!(restored.invocation().committed_outputs(), &[true]);
+        assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let input =
             Array::from_host_buffer(&session, vector_type, None, None, values_to_bytes(&[1f32, 2., 3.])).unwrap();
         let output = session.execute(&restored, vec![Value::Array(input.clone())]).unwrap().pop().unwrap();
@@ -2519,19 +2536,19 @@ mod tests {
         ));
 
         let mut mismatched_input = decode_envelope(&bytes).0;
-        mismatched_input.signature.input_types[0]
+        mismatched_input.signature.logical_input_types[0]
             .sharding
             .as_mut()
             .unwrap()
             .unreduced_axes
             .push("x".to_string());
-        mismatched_input.signature.output_types[1]
+        mismatched_input.signature.logical_output_types[1]
             .sharding
             .as_mut()
             .unwrap()
             .unreduced_axes
             .push("x".to_string());
-        mismatched_input.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
+        mismatched_input.invocation.logical_output_shardings[1].unreduced_axes.push("x".to_string());
         let corrupted = corrupt(mismatched_input);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2540,13 +2557,13 @@ mod tests {
         ));
 
         let mut mismatched_output = decode_envelope(&bytes).0;
-        mismatched_output.signature.output_types[1]
+        mismatched_output.signature.logical_output_types[1]
             .sharding
             .as_mut()
             .unwrap()
             .unreduced_axes
             .push("x".to_string());
-        mismatched_output.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
+        mismatched_output.invocation.logical_output_shardings[1].unreduced_axes.push("x".to_string());
         let corrupted = corrupt(mismatched_output);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2556,7 +2573,9 @@ mod tests {
 
         // The runtime placement of every output must agree with its type over the mesh axes that are not auto.
         let mut mismatched_output_sharding = decode_envelope(&bytes).0;
-        mismatched_output_sharding.invocation.output_shardings[1].unreduced_axes.push("x".to_string());
+        mismatched_output_sharding.invocation.logical_output_shardings[1]
+            .unreduced_axes
+            .push("x".to_string());
         let corrupted = corrupt(mismatched_output_sharding);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2565,7 +2584,7 @@ mod tests {
         ));
 
         let mut zero_space = decode_envelope(&bytes).0;
-        zero_space.signature.input_types[0].data_type = encode_data_type(DataType::Zero);
+        zero_space.signature.logical_input_types[0].data_type = encode_data_type(DataType::Zero);
         let corrupted = corrupt(zero_space);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2577,7 +2596,7 @@ mod tests {
         ));
 
         let mut host_memory = decode_envelope(&bytes).0;
-        host_memory.signature.input_types[0].memory = PersistentMemory::Host(true);
+        host_memory.signature.logical_input_types[0].memory = PersistentMemory::Host(true);
         let corrupted = corrupt(host_memory);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2591,8 +2610,8 @@ mod tests {
             lower: 0,
             upper: None,
         });
-        unbounded_dynamic.signature.input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        unbounded_dynamic.signature.input_types[1].sharding.as_mut().unwrap().dimensions =
+        unbounded_dynamic.signature.logical_input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
+        unbounded_dynamic.signature.logical_input_types[1].sharding.as_mut().unwrap().dimensions =
             vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(unbounded_dynamic);
         assert!(matches!(
@@ -2609,8 +2628,8 @@ mod tests {
             lower: 0,
             upper: Some(5),
         });
-        mutated_dynamic.signature.input_types[0].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        mutated_dynamic.signature.input_types[0].sharding.as_mut().unwrap().dimensions =
+        mutated_dynamic.signature.logical_input_types[0].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
+        mutated_dynamic.signature.logical_input_types[0].sharding.as_mut().unwrap().dimensions =
             vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(mutated_dynamic);
         assert!(matches!(
@@ -2628,8 +2647,8 @@ mod tests {
             lower: 0,
             upper: Some(5),
         });
-        sharded_dynamic.signature.input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        sharded_dynamic.signature.input_types[1].sharding.as_mut().unwrap().dimensions =
+        sharded_dynamic.signature.logical_input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
+        sharded_dynamic.signature.logical_input_types[1].sharding.as_mut().unwrap().dimensions =
             vec![PersistentShardingDimension::Sharded(vec!["x".to_string()])];
         let corrupted = corrupt(sharded_dynamic);
         assert!(matches!(
@@ -2655,10 +2674,10 @@ mod tests {
         let bytes = compiled.serialize().unwrap().unwrap();
         let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
 
-        assert_eq!(restored.invocation().input_types()[0].data_type(), state_type.data_type());
-        assert_eq!(restored.invocation().input_types()[0].shape().to_string(), state_type.shape().to_string());
-        assert_eq!(restored.invocation().input_types()[0].sharding(), state_type.sharding());
-        assert_eq!(restored.invocation().input_types()[0].memory(), state_type.memory());
+        assert_eq!(restored.invocation().logical_input_types()[0].data_type(), state_type.data_type());
+        assert_eq!(restored.invocation().logical_input_types()[0].shape().to_string(), state_type.shape().to_string());
+        assert_eq!(restored.invocation().logical_input_types()[0].sharding(), state_type.sharding());
+        assert_eq!(restored.invocation().logical_input_types()[0].memory(), state_type.memory());
         assert_eq!(restored.invocation().output_count(), 1);
         assert_eq!(
             restored.invocation().reference_states(),
@@ -2713,8 +2732,8 @@ mod tests {
             .unwrap();
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
-        assert_eq!(compiled.invocation().input_types(), &[state_type.clone(), state_type.clone()]);
-        assert_eq!(compiled.invocation().output_types(), &[state_type.clone(), state_type.clone()]);
+        assert_eq!(compiled.invocation().logical_input_types(), &[state_type.clone(), state_type.clone()]);
+        assert_eq!(compiled.invocation().logical_output_types(), &[state_type.clone(), state_type.clone()]);
         assert_eq!(compiled.invocation().executable_input_shardings(), &[state_sharding.clone(), state_sharding]);
         assert_eq!(compiled.invocation().mesh(), &mesh);
         assert_eq!(
@@ -2724,8 +2743,8 @@ mod tests {
         match compiled.serialize().unwrap() {
             Some(bytes) => {
                 let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
-                assert_eq!(restored.invocation().input_types(), compiled.invocation().input_types());
-                assert_eq!(restored.invocation().output_types(), compiled.invocation().output_types());
+                assert_eq!(restored.invocation().logical_input_types(), compiled.invocation().logical_input_types());
+                assert_eq!(restored.invocation().logical_output_types(), compiled.invocation().logical_output_types());
                 assert_eq!(restored.invocation().reference_states(), compiled.invocation().reference_states());
                 assert_eq!(
                     restored.invocation().executable_input_shardings(),

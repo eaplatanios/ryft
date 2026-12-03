@@ -6,7 +6,7 @@
 //! before staging, `placed_constant` places a captured array on the mesh of a function, `validate_placements` checks
 //! the placement requests of a program against its mesh, and `commits_public_outputs` owns the rule by which
 //! executions commit their outputs. Compilation then reads the placements that the compiler chose for the outputs that
-//! lowering left open (refer to `resolve_output_shardings`).
+//! lowering left open (refer to `resolve_logical_output_shardings`).
 
 use std::sync::Arc;
 
@@ -655,20 +655,20 @@ pub(super) fn validate_placements(
     Ok(())
 }
 
-/// Returns the runtime placement of every output of `program` compiled as `executable`. For outputs that
+/// Returns the runtime placement of every logical output of `program` compiled as `executable`. For outputs that
 /// [`LoweredProgram::invocation`] marks open over auto mesh axes, the compiler chooses the placement. It must
 /// agree with the placement that the output type records over the other mesh axes. Mesh axes of size one leave
 /// storage unchanged and are omitted from the compiler's `OpSharding` metadata. Output placement recovery keeps
 /// those declared axes ahead of any auto axes the compiler added to a dimension (refer to
 /// `with_declared_singleton_axes`).
-pub(super) fn resolve_output_shardings(
+pub(super) fn resolve_logical_output_shardings(
     executable: &LoadedExecutable<'_>,
     program: &LoweredProgram,
 ) -> Result<Arc<[Sharding]>, Error> {
     let invocation = program.invocation();
-    let open_outputs = invocation.open_outputs().unwrap();
-    if !open_outputs.contains(&true) {
-        return Ok(invocation.output_shardings().into());
+    let logical_open_outputs = invocation.logical_open_outputs().unwrap();
+    if !logical_open_outputs.contains(&true) {
+        return Ok(invocation.logical_output_shardings().into());
     }
     let incompatible = |reason: String| Error::Compilation(CompilationError::IncompatibleExecutable { reason });
     let op_shardings = executable.executable()?.output_shardings()?.ok_or_else(|| {
@@ -679,9 +679,9 @@ pub(super) fn resolve_output_shardings(
         _ => op_shardings,
     };
     invocation
-        .output_shardings()
+        .logical_output_shardings()
         .iter()
-        .zip(open_outputs)
+        .zip(logical_open_outputs)
         .enumerate()
         .map(|(index, (declared, &open))| {
             let Some(executable_index) = invocation.boundary_mapping().output_mapping()[index].filter(|_| open) else {

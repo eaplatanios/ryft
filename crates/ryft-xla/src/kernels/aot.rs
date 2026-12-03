@@ -395,7 +395,7 @@ impl LoadedKernel {
     /// Borrows the existing session, canonical boundary, and identities for execution coordinated by the host.
     pub(crate) fn distributed_parts(&self) -> (&Session, &[ArrayType], &DeviceMesh, &[u8], &[u8]) {
         let invocation = self.program.invocation();
-        (&self.session, invocation.input_types(), invocation.mesh(), &self.identity, &self.execution)
+        (&self.session, invocation.logical_input_types(), invocation.mesh(), &self.identity, &self.execution)
     }
 
     /// Rejects external effects which cannot be rolled back by discarding functional outputs.

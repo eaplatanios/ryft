@@ -2534,7 +2534,7 @@ impl Context for Session {
         }
         .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?
         .into_iter()
-        .zip(compiled.program.committed_outputs());
+        .zip(compiled.program.logical_committed_outputs());
 
         compiled
             .outputs

@@ -28,7 +28,7 @@ use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
 use crate::compilation::options::{Options, jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
-    receivable_input_sharding, requests_placement, resolve_output_shardings, runtime_output_sharding,
+    receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
     validate_even_sharding, validate_output_shardings, validate_placements,
 };
 use crate::compilation::programs::{
@@ -218,18 +218,18 @@ impl Session {
             .with_target_identity(self.target()?)?;
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
         // types of its executable are those types, which lowering never changes.
-        let lowered_input_types = lowered_program.invocation().input_types();
-        let lowered_public_input_types =
-            &lowered_input_types[lowered_input_types.len().saturating_sub(input_types.len())..];
-        if lowered_public_input_types.len() != input_types.len()
+        let lowered_logical_input_types = lowered_program.invocation().logical_input_types();
+        let lowered_input_types =
+            &lowered_logical_input_types[lowered_logical_input_types.len().saturating_sub(input_types.len())..];
+        if lowered_input_types.len() != input_types.len()
             || input_types
                 .iter()
-                .zip(lowered_public_input_types)
+                .zip(lowered_input_types)
                 .any(|(declared, lowered)| <&ArrayType>::try_from(declared).is_ok_and(|declared| declared != lowered))
         {
             return Err(ProgramError::MalformedProgram(format!(
                 "the public input types `{}` of the executable are not the declared input types `{}` of the function",
-                lowered_public_input_types.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+                lowered_input_types.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
                 input_types.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             ))
             .into());
@@ -242,7 +242,7 @@ impl Session {
             options.output_shardings(),
             ProgramBoundarySide::Output,
         )?;
-        validate_output_types(&declared_output_types, lowered_program.invocation().public_output_types())?;
+        validate_output_types(&declared_output_types, lowered_program.invocation().output_types())?;
         Ok(lowered_program)
     }
 
@@ -557,8 +557,8 @@ impl Session {
             compilation_options,
             options.mesh().clone(),
             inputs.types.into(),
-            lowered_capture_count,
             outputs.types.into(),
+            lowered_capture_count,
             output_count,
             reference_states.into(),
             boundary_mapping,
@@ -937,13 +937,9 @@ impl Session {
         target_platform: Option<&str>,
     ) -> Result<OutputBoundary, Error> {
         let mesh = options.mesh().logical_mesh();
-        let mut public_output_types = program.output_types()[..output_count].to_vec();
-        apply_signature_shardings(
-            public_output_types.iter_mut(),
-            options.output_shardings(),
-            ProgramBoundarySide::Output,
-        )?;
-        let mut types = public_output_types
+        let mut output_types = program.output_types()[..output_count].to_vec();
+        apply_signature_shardings(output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
+        let mut types = output_types
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
@@ -1078,8 +1074,8 @@ impl Session {
         let compilation_start = Instant::now();
         let executable = self.client().compile(&pjrt_program, invocation.compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
-        let output_shardings = resolve_output_shardings(&executable, program)?;
-        CompiledProgram::new(program, executable, output_shardings, compilation_duration)
+        let logical_output_shardings = resolve_logical_output_shardings(&executable, program)?;
+        CompiledProgram::new(program, executable, logical_output_shardings, compilation_duration)
     }
 
     /// Validates ownership and the complete invocation contract before replacing a compiled executable.
@@ -1165,7 +1161,7 @@ impl CompilationCacheDomain for Session {
     }
 }
 
-/// Input boundary of the executable of a program: its captures, the arrays of its session constants, and its public
+/// Logical input boundary of a program, which holds its captures, the arrays of its session constants, and its public
 /// inputs, in that order.
 struct InputBoundary {
     /// Binding of each session constant of the program to the array that supplies its buffers.
@@ -1200,7 +1196,7 @@ impl InputBoundary {
     }
 }
 
-/// Output boundary of the executable of a program: its public outputs followed by the final states of its mutated
+/// Logical output boundary of a program, which holds its public outputs followed by the final states of its mutated
 /// external reference states.
 struct OutputBoundary {
     /// Type of each output.
@@ -1695,11 +1691,11 @@ mod tests {
         .unwrap();
         let lowered = staged.lower(&session).unwrap();
         assert_eq!(
-            lowered.lowered_program().invocation().public_output_types()[0].sharding().unwrap().to_string(),
+            lowered.lowered_program().invocation().output_types()[0].sharding().unwrap().to_string(),
             "{mesh<['x'=2:auto]>, [{}]}",
         );
         assert_eq!(
-            lowered.lowered_program().invocation().output_shardings()[0].to_string(),
+            lowered.lowered_program().invocation().logical_output_shardings()[0].to_string(),
             "{mesh<['x'=2:auto]>, [{'x'}]}"
         );
     }
@@ -2312,7 +2308,7 @@ mod tests {
         let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
         assert_eq!(binding.source(), &source);
         assert_eq!(binding.input().sharding(), &replicated);
-        assert_eq!(lowered.invocation().output_shardings(), &[replicated.clone(), replicated]);
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[replicated.clone(), replicated]);
     }
 
     #[test]
@@ -3037,8 +3033,8 @@ mod tests {
 
         // A replicated override is what every replica computes anyway.
         let lowered = lower(&replicated).unwrap();
-        assert_eq!(lowered.invocation().output_shardings(), &[replicated]);
-        assert_eq!(lowered.invocation().open_outputs(), Some([false].as_slice()));
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[replicated]);
+        assert_eq!(lowered.invocation().logical_open_outputs(), Some([false].as_slice()));
     }
 
     #[test]
@@ -3607,7 +3603,7 @@ mod tests {
                 builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap();
             assert!(!program.has_placement_requests(None, LoweringRules::builtin(), true));
             let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-            assert_eq!(lowered.invocation().committed_outputs(), [false]);
+            assert_eq!(lowered.invocation().logical_committed_outputs(), [false]);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
                 .execute_program(
@@ -4029,7 +4025,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.invocation().public_output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}) -> ",
@@ -4661,7 +4657,7 @@ mod tests {
             .unwrap();
 
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.invocation().public_output_types(), &[scalar_type.clone(), scalar_type]);
+        assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<i1> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
@@ -5200,17 +5196,17 @@ mod tests {
         // axis `e` of size one that the output type records, because that axis does not change how the output is
         // stored. The two placements are physically the same along `e`, so the output keeps `e` from its type.
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.invocation().open_outputs(), Some([true].as_slice()));
+        assert_eq!(lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(
-            compiled.invocation().output_shardings()[0].to_string(),
+            compiled.invocation().logical_output_shardings()[0].to_string(),
             "{mesh<['e'=1:explicit, 'a'=2:auto]>, [{'e'}]}"
         );
         let input =
             Array::from_host_buffer(&session, input_type, mesh, Some(replicated), values_to_bytes(&[1i32, 2, 3, 4]))
                 .unwrap();
         let outputs = session.execute_program(&compiled, vec![input]).unwrap();
-        assert_eq!(outputs[0].sharding(), &compiled.invocation().output_shardings()[0]);
+        assert_eq!(outputs[0].sharding(), &compiled.invocation().logical_output_shardings()[0]);
         assert_eq!(
             outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
             vec!["[4]", "[4]"],
@@ -5358,10 +5354,10 @@ mod tests {
         // The compiler chooses the placement of an open output, so its placement in the executable may differ from
         // the one that the lowering declares.
         let open_lowered = lower(Options::new(mesh).with_input_shardings(vec![along_x.clone()]));
-        assert_eq!(open_lowered.invocation().open_outputs(), Some([true].as_slice()));
-        assert_eq!(open_lowered.invocation().output_shardings(), &[replicated]);
+        assert_eq!(open_lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
+        assert_eq!(open_lowered.invocation().logical_output_shardings(), &[replicated]);
         let open_compiled = Arc::new(session.compile_program(&open_lowered).unwrap());
-        assert_eq!(open_compiled.invocation().output_shardings(), &[along_x]);
+        assert_eq!(open_compiled.invocation().logical_output_shardings(), &[along_x]);
         let reused = session.reuse_cached_program(&open_lowered, Arc::clone(&open_compiled)).unwrap();
         assert!(Arc::ptr_eq(&reused, &open_compiled));
     }
