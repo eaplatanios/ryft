@@ -483,11 +483,9 @@ where
     }
 }
 
-macro_rules! impl_from_for_operation {
-    // Generates the array IR operation conversions that the derive macro cannot generate directly, namely the canonical
-    // constructors whose lift selects between the homogeneous member carrier and the mixed carrier with dimension
-    // inputs, and the homogeneous array payload forms of mixed operations whose canonical array IR payload has a
-    // promoted type.
+macro_rules! impl_from_for_array_ir_operation {
+    // Generates the conversion of an operation into this family through its conversion into the array IR family,
+    // which keeps the choice of carrier identical in both families.
     ($operation:ty) => {
         impl<Payload> From<$operation> for Operation<Payload>
         where
@@ -495,38 +493,41 @@ macro_rules! impl_from_for_operation {
         {
             #[inline]
             fn from(operation: $operation) -> Self {
-                ArrayIrOperation::<Payload::Projected>::from(operations).into()
+                ArrayIrOperation::<Payload::Projected>::from(operation).into()
             }
         }
     };
 }
 
+// The derive macro cannot generate these conversions directly. They are the canonical constructors, whose lift selects
+// between the homogeneous member carrier and the mixed carrier with dimension inputs, and the homogeneous array payload
+// forms of mixed operations, whose canonical array IR payload has a promoted type.
+impl_from_for_array_ir_operation!(ZeroLikeOperation<Type>);
+impl_from_for_array_ir_operation!(OneLikeOperation<Type>);
+impl_from_for_array_ir_operation!(FillLikeOperation<Type>);
+impl_from_for_array_ir_operation!(IotaLikeOperation<Type>);
+impl_from_for_array_ir_operation!(ZeroOperation<ArrayType>);
+impl_from_for_array_ir_operation!(OneOperation<ArrayType>);
+impl_from_for_array_ir_operation!(IotaOperation<ArrayType>);
+impl_from_for_array_ir_operation!(ConcatenateOperation<ArrayType>);
+impl_from_for_array_ir_operation!(PadOperation<ArrayType>);
+
 // Every first-class dimension arithmetic operation lifts directly, mirroring the array IR family, so that generic
 // staging code can bound conversions such as `From<DimensionMulOperation>` without naming this family's dimension
 // member.
-impl_from_for_operation!(DimensionAddOperation);
-impl_from_for_operation!(DimensionSubOperation);
-impl_from_for_operation!(SaturatingSubOperation<DimensionType>);
-impl_from_for_operation!(DimensionMulOperation);
-impl_from_for_operation!(DimensionPowOperation);
-impl_from_for_operation!(DimensionDivOperation);
-impl_from_for_operation!(DimensionRemOperation);
-impl_from_for_operation!(DimensionMinOperation);
-impl_from_for_operation!(DimensionMaxOperation);
+impl_from_for_array_ir_operation!(DimensionAddOperation);
+impl_from_for_array_ir_operation!(DimensionSubOperation);
+impl_from_for_array_ir_operation!(SaturatingSubOperation<DimensionType>);
+impl_from_for_array_ir_operation!(DimensionMulOperation);
+impl_from_for_array_ir_operation!(DimensionPowOperation);
+impl_from_for_array_ir_operation!(DimensionDivOperation);
+impl_from_for_array_ir_operation!(DimensionRemOperation);
+impl_from_for_array_ir_operation!(DimensionMinOperation);
+impl_from_for_array_ir_operation!(DimensionMaxOperation);
 
 // TODO(eaplatanios): Review from here onwards.
 
-impl_from_for_operation!(ZeroLikeOperation<Type>);
-impl_from_for_operation!(OneLikeOperation<Type>);
-impl_from_for_operation!(FillLikeOperation<Type>);
-impl_from_for_operation!(IotaLikeOperation<Type>);
-impl_from_for_operation!(ZeroOperation<ArrayType>);
-impl_from_for_operation!(OneOperation<ArrayType>);
-impl_from_for_operation!(IotaOperation<ArrayType>);
-impl_from_for_operation!(ConcatenateOperation<ArrayType>);
-impl_from_for_operation!(PadOperation<ArrayType>);
-
-macro_rules! impl_array_operation_conversion {
+macro_rules! impl_from_for_array_operation {
     // Generates the conversions of homogeneous array operations through the canonical projected member family.
     ($operation:ty) => {
         impl<Payload> From<$operation> for Operation<Payload>
@@ -541,88 +542,87 @@ macro_rules! impl_array_operation_conversion {
     };
 }
 
-impl_array_operation_conversion!(ZeroLikeOperation<ArrayType>);
-impl_array_operation_conversion!(OneLikeOperation<ArrayType>);
-impl_array_operation_conversion!(ConstantOperation<Array>);
-impl_array_operation_conversion!(FillLikeOperation<ArrayType>);
-impl_array_operation_conversion!(IotaLikeOperation<ArrayType>);
-impl_array_operation_conversion!(AbsOperation<ArrayType>);
-impl_array_operation_conversion!(NegOperation<ArrayType>);
-impl_array_operation_conversion!(AddOperation<ArrayType>);
-impl_array_operation_conversion!(SubOperation<ArrayType>);
-impl_array_operation_conversion!(SaturatingSubOperation<ArrayType>);
-impl_array_operation_conversion!(MulOperation<ArrayType>);
-impl_array_operation_conversion!(DivOperation<ArrayType>);
-impl_array_operation_conversion!(SinOperation<ArrayType>);
-impl_array_operation_conversion!(CosOperation<ArrayType>);
-impl_array_operation_conversion!(TanOperation<ArrayType>);
-impl_array_operation_conversion!(Atan2Operation<ArrayType>);
-impl_array_operation_conversion!(ExpOperation<ArrayType>);
-impl_array_operation_conversion!(ExpM1Operation<ArrayType>);
-impl_array_operation_conversion!(LogOperation<ArrayType>);
-impl_array_operation_conversion!(Ln1pOperation<ArrayType>);
-impl_array_operation_conversion!(LogAddExpOperation<ArrayType>);
-impl_array_operation_conversion!(SqrtOperation<ArrayType>);
-impl_array_operation_conversion!(RsqrtOperation<ArrayType>);
-impl_array_operation_conversion!(TanhOperation<ArrayType>);
-impl_array_operation_conversion!(LogisticOperation<ArrayType>);
-impl_array_operation_conversion!(ErfOperation<ArrayType>);
-impl_array_operation_conversion!(PowOperation<ArrayType>);
-impl_array_operation_conversion!(SignOperation<ArrayType>);
-impl_array_operation_conversion!(FloorOperation<ArrayType>);
-impl_array_operation_conversion!(CeilOperation<ArrayType>);
-impl_array_operation_conversion!(RoundOperation<ArrayType>);
-impl_array_operation_conversion!(MaxOperation<ArrayType>);
-impl_array_operation_conversion!(MinOperation<ArrayType>);
-impl_array_operation_conversion!(ClampOperation<ArrayType>);
-impl_array_operation_conversion!(RemOperation<ArrayType>);
-impl_array_operation_conversion!(NotOperation<ArrayType>);
-impl_array_operation_conversion!(AndOperation<ArrayType>);
-impl_array_operation_conversion!(OrOperation<ArrayType>);
-impl_array_operation_conversion!(XorOperation<ArrayType>);
-impl_array_operation_conversion!(ComplexOperation<ArrayType>);
-impl_array_operation_conversion!(ConjugateOperation<ArrayType>);
-impl_array_operation_conversion!(RealOperation<ArrayType>);
-impl_array_operation_conversion!(ImaginaryOperation<ArrayType>);
-impl_array_operation_conversion!(DotOperation);
-impl_array_operation_conversion!(RaggedDotOperation);
-impl_array_operation_conversion!(ScaledDotOperation);
-impl_array_operation_conversion!(ReduceOperation);
-impl_array_operation_conversion!(ArgMaxOperation);
-impl_array_operation_conversion!(ArgMinOperation);
-impl_array_operation_conversion!(CumulativeOperation);
-impl_array_operation_conversion!(SortOperation);
-impl_array_operation_conversion!(ParallelReduceOperation);
-impl_array_operation_conversion!(ParallelVaryOperation);
-impl_array_operation_conversion!(ParallelCastOperation);
-impl_array_operation_conversion!(ParallelPermuteOperation);
-impl_array_operation_conversion!(ParallelBroadcastOperation);
-impl_array_operation_conversion!(AxisIndexOperation);
-impl_array_operation_conversion!(TransposeOperation);
-impl_array_operation_conversion!(ReshapeOperation);
-impl_array_operation_conversion!(BroadcastOperation);
-impl_array_operation_conversion!(BroadcastLikeOperation);
-impl_array_operation_conversion!(GatherOperation);
-impl_array_operation_conversion!(ScatterOperation);
-impl_array_operation_conversion!(SliceOperation);
-impl_array_operation_conversion!(UpdateSliceOperation);
-impl_array_operation_conversion!(DynamicSliceOperation);
-impl_array_operation_conversion!(DynamicUpdateSliceOperation);
-impl_array_operation_conversion!(SelectOperation<ArrayType>);
-impl_array_operation_conversion!(ConvertElementTypeOperation<ArrayType>);
-impl_array_operation_conversion!(ReducePrecisionOperation<ArrayType>);
-impl_array_operation_conversion!(TransferToMemoryOperation);
-impl_array_operation_conversion!(PlaceOperation);
-impl_array_operation_conversion!(ReshardOperation);
-impl_array_operation_conversion!(ConstrainShardingOperation);
-impl_array_operation_conversion!(StopGradientOperation<ArrayType>);
-impl_array_operation_conversion!(TagOperation<ArrayType>);
-impl_array_operation_conversion!(DropoutOperation);
-impl_array_operation_conversion!(PrintOperation<ArrayType>);
-
-impl_array_operation_conversion!(AssertOperation<ArrayType>);
-impl_array_operation_conversion!(GuardOperation<ArrayType>);
-impl_array_operation_conversion!(CastOperation<ArrayType>);
+impl_from_for_array_operation!(ZeroLikeOperation<ArrayType>);
+impl_from_for_array_operation!(OneLikeOperation<ArrayType>);
+impl_from_for_array_operation!(ConstantOperation<Array>);
+impl_from_for_array_operation!(FillLikeOperation<ArrayType>);
+impl_from_for_array_operation!(IotaLikeOperation<ArrayType>);
+impl_from_for_array_operation!(AbsOperation<ArrayType>);
+impl_from_for_array_operation!(NegOperation<ArrayType>);
+impl_from_for_array_operation!(AddOperation<ArrayType>);
+impl_from_for_array_operation!(SubOperation<ArrayType>);
+impl_from_for_array_operation!(SaturatingSubOperation<ArrayType>);
+impl_from_for_array_operation!(MulOperation<ArrayType>);
+impl_from_for_array_operation!(DivOperation<ArrayType>);
+impl_from_for_array_operation!(SinOperation<ArrayType>);
+impl_from_for_array_operation!(CosOperation<ArrayType>);
+impl_from_for_array_operation!(TanOperation<ArrayType>);
+impl_from_for_array_operation!(Atan2Operation<ArrayType>);
+impl_from_for_array_operation!(ExpOperation<ArrayType>);
+impl_from_for_array_operation!(ExpM1Operation<ArrayType>);
+impl_from_for_array_operation!(LogOperation<ArrayType>);
+impl_from_for_array_operation!(Ln1pOperation<ArrayType>);
+impl_from_for_array_operation!(LogAddExpOperation<ArrayType>);
+impl_from_for_array_operation!(SqrtOperation<ArrayType>);
+impl_from_for_array_operation!(RsqrtOperation<ArrayType>);
+impl_from_for_array_operation!(TanhOperation<ArrayType>);
+impl_from_for_array_operation!(LogisticOperation<ArrayType>);
+impl_from_for_array_operation!(ErfOperation<ArrayType>);
+impl_from_for_array_operation!(PowOperation<ArrayType>);
+impl_from_for_array_operation!(SignOperation<ArrayType>);
+impl_from_for_array_operation!(FloorOperation<ArrayType>);
+impl_from_for_array_operation!(CeilOperation<ArrayType>);
+impl_from_for_array_operation!(RoundOperation<ArrayType>);
+impl_from_for_array_operation!(MaxOperation<ArrayType>);
+impl_from_for_array_operation!(MinOperation<ArrayType>);
+impl_from_for_array_operation!(ClampOperation<ArrayType>);
+impl_from_for_array_operation!(RemOperation<ArrayType>);
+impl_from_for_array_operation!(NotOperation<ArrayType>);
+impl_from_for_array_operation!(AndOperation<ArrayType>);
+impl_from_for_array_operation!(OrOperation<ArrayType>);
+impl_from_for_array_operation!(XorOperation<ArrayType>);
+impl_from_for_array_operation!(ComplexOperation<ArrayType>);
+impl_from_for_array_operation!(ConjugateOperation<ArrayType>);
+impl_from_for_array_operation!(RealOperation<ArrayType>);
+impl_from_for_array_operation!(ImaginaryOperation<ArrayType>);
+impl_from_for_array_operation!(DotOperation);
+impl_from_for_array_operation!(RaggedDotOperation);
+impl_from_for_array_operation!(ScaledDotOperation);
+impl_from_for_array_operation!(ReduceOperation);
+impl_from_for_array_operation!(ArgMaxOperation);
+impl_from_for_array_operation!(ArgMinOperation);
+impl_from_for_array_operation!(CumulativeOperation);
+impl_from_for_array_operation!(SortOperation);
+impl_from_for_array_operation!(ParallelReduceOperation);
+impl_from_for_array_operation!(ParallelVaryOperation);
+impl_from_for_array_operation!(ParallelCastOperation);
+impl_from_for_array_operation!(ParallelPermuteOperation);
+impl_from_for_array_operation!(ParallelBroadcastOperation);
+impl_from_for_array_operation!(AxisIndexOperation);
+impl_from_for_array_operation!(TransposeOperation);
+impl_from_for_array_operation!(ReshapeOperation);
+impl_from_for_array_operation!(BroadcastOperation);
+impl_from_for_array_operation!(BroadcastLikeOperation);
+impl_from_for_array_operation!(GatherOperation);
+impl_from_for_array_operation!(ScatterOperation);
+impl_from_for_array_operation!(SliceOperation);
+impl_from_for_array_operation!(UpdateSliceOperation);
+impl_from_for_array_operation!(DynamicSliceOperation);
+impl_from_for_array_operation!(DynamicUpdateSliceOperation);
+impl_from_for_array_operation!(SelectOperation<ArrayType>);
+impl_from_for_array_operation!(ConvertElementTypeOperation<ArrayType>);
+impl_from_for_array_operation!(ReducePrecisionOperation<ArrayType>);
+impl_from_for_array_operation!(TransferToMemoryOperation);
+impl_from_for_array_operation!(PlaceOperation);
+impl_from_for_array_operation!(ReshardOperation);
+impl_from_for_array_operation!(ConstrainShardingOperation);
+impl_from_for_array_operation!(StopGradientOperation<ArrayType>);
+impl_from_for_array_operation!(TagOperation<ArrayType>);
+impl_from_for_array_operation!(DropoutOperation);
+impl_from_for_array_operation!(PrintOperation<ArrayType>);
+impl_from_for_array_operation!(AssertOperation<ArrayType>);
+impl_from_for_array_operation!(GuardOperation<ArrayType>);
+impl_from_for_array_operation!(CastOperation<ArrayType>);
 
 impl<Payload> OperationProvider<Type, ZeroOperation<Type>> for Operation<Payload>
 where
@@ -661,10 +661,10 @@ where
 
 // Array IR operations whose generic capabilities bind them through any context lift into the array member exactly as
 // they do in the core array IR family.
-impl_from_for_operation!(SelectOperation<Type>);
-impl_from_for_operation!(StopGradientOperation<Type>);
-impl_from_for_operation!(TagOperation<Type>);
-impl_from_for_operation!(PrintOperation<Type>);
+impl_from_for_array_ir_operation!(SelectOperation<Type>);
+impl_from_for_array_ir_operation!(StopGradientOperation<Type>);
+impl_from_for_array_ir_operation!(TagOperation<Type>);
+impl_from_for_array_ir_operation!(PrintOperation<Type>);
 
 macro_rules! forward_lowering {
     // Forward each variant of a homogeneous family with the family's input and output types.
