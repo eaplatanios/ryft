@@ -383,6 +383,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use ryft_pjrt::extensions::ffi::{FfiBufferType, XLA_FFI_Buffer};
+
     use crate::tests::{cpu_client, execution_client};
 
     use super::*;
@@ -433,6 +435,59 @@ mod tests {
             };
             assert_eq!(output, Ok(vec![Vec::new(), Vec::new()]));
         }
+    }
+
+    #[test]
+    fn test_ffi_buffer_memory() -> Result<(), FfiError> {
+        let storage = [7u8, 9];
+        let dimensions = [2];
+        let descriptor = XLA_FFI_Buffer {
+            struct_size: size_of::<XLA_FFI_Buffer>(),
+            extension_start: std::ptr::null_mut(),
+            // SAFETY: Conversion to the C enum neither reads nor writes the buffer.
+            data_type: unsafe { FfiBufferType::U8.to_c_api() },
+            data: storage.as_ptr().cast_mut().cast(),
+            rank: 1,
+            dimensions: dimensions.as_ptr(),
+        };
+
+        // SAFETY: The descriptor, extent, and storage outlive the view.
+        let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }?;
+        let memory = FfiBufferMemory::Host;
+
+        // SAFETY: The byte count covers the live immutable host array.
+        let bytes = unsafe { memory.read_array(&buffer, storage.len(), || panic!("missing host buffer")) }?;
+        assert!(matches!(bytes, Cow::Borrowed(bytes) if std::ptr::eq(bytes, storage.as_slice())));
+
+        let empty_dimensions = [0];
+        let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), dimensions: empty_dimensions.as_ptr(), ..descriptor };
+
+        // SAFETY: The empty descriptor and its extent outlive the view.
+        let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
+        assert_eq!(
+            // SAFETY: An empty read touches no storage.
+            unsafe { memory.read_array(&empty, 0, || panic!("checked the pointer of an empty buffer")) },
+            Ok(Cow::Borrowed(&[][..])),
+        );
+        assert!(matches!(
+            // SAFETY: A null pointer for a non-empty read returns the supplied error before reading memory.
+            unsafe { memory.read_array(&empty, 1, || FfiError::invalid_argument("missing host buffer")) },
+            Err(FfiError::InvalidArgument { message, .. }) if message == "missing host buffer",
+        ));
+
+        let last = [4u8];
+        let sources = [
+            (storage.as_ptr().cast_mut().cast(), storage.len()),
+            (std::ptr::null_mut(), 0),
+            (last.as_ptr().cast_mut().cast(), last.len()),
+        ];
+        assert_eq!(
+            // SAFETY: The non-empty sources are immutable host arrays covering their declared lengths.
+            unsafe { memory.read_arrays(&sources) },
+            Ok(vec![vec![7, 9], vec![], vec![4]]),
+        );
+
+        Ok(())
     }
 
     #[test]

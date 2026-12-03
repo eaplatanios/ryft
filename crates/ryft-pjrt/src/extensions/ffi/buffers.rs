@@ -431,6 +431,26 @@ impl<'o> FfiBuffer<'o> {
         unsafe { slice_from_c_api((*self.handle).dimensions, self.rank()) }
     }
 
+    /// Returns the product of the buffer's dimension extents. A rank-0 buffer has one element, and any zero extent
+    /// makes the count zero, even when the product of the other extents would overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgument`] if an extent or the final element count does not fit in `usize`.
+    pub fn element_count(&self) -> Result<usize, FfiError> {
+        let mut count = Some(1usize);
+
+        for &extent in self.dimensions() {
+            let extent = usize::try_from(extent)
+                .map_err(|_| FfiError::invalid_argument(format!("invalid XLA FFI buffer extent {extent}")))?;
+
+            // A later zero extent can still make the final count zero after an intermediate overflow.
+            count = if extent == 0 { Some(0) } else { count.and_then(|count| count.checked_mul(extent)) };
+        }
+
+        count.ok_or_else(|| FfiError::invalid_argument("the XLA FFI buffer element count overflows `usize`"))
+    }
+
     /// Returns a pointer to the underlying data of this [`FfiBuffer`].
     pub unsafe fn data(&self) -> *mut std::ffi::c_void {
         unsafe { (*self.handle).data }
@@ -486,6 +506,8 @@ pub(crate) mod ffi {
 
 #[cfg(test)]
 mod tests {
+    use crate::extensions::ffi::errors::FfiError;
+
     use super::{FfiBuffer, FfiBufferType, ffi};
 
     #[test]
@@ -566,5 +588,39 @@ mod tests {
         assert_eq!(buffer.element_type(), FfiBufferType::F64);
         assert_eq!(buffer.rank(), 0);
         assert_eq!(buffer.dimensions(), &[] as &[i64]);
+    }
+
+    #[test]
+    fn test_ffi_buffer_element_count() {
+        let element_count = |dimensions: &[i64]| {
+            let descriptor = ffi::XLA_FFI_Buffer {
+                struct_size: size_of::<ffi::XLA_FFI_Buffer>(),
+                extension_start: std::ptr::null_mut(),
+                data_type: ffi::XLA_FFI_DataType_F32,
+                data: std::ptr::null_mut(),
+                rank: dimensions.len() as i64,
+                dimensions: dimensions.as_ptr(),
+            };
+
+            // SAFETY: The descriptor and its dimensions outlive the view. Counting elements only uses the shape.
+            let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }?;
+            buffer.element_count()
+        };
+
+        assert_eq!(element_count(&[]), Ok(1));
+        assert_eq!(element_count(&[2, 3]), Ok(6));
+
+        // The non-zero extents fit in `usize` individually, but their product exceeds both 32-bit and 64-bit counts.
+        let large = i64::from(i32::MAX);
+        assert_eq!(element_count(&[large, large, 8, 0]), Ok(0));
+        assert!(matches!(
+            element_count(&[large, large, 8]),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "the XLA FFI buffer element count overflows `usize`",
+        ));
+        assert!(matches!(
+            element_count(&[0, -1]),
+            Err(FfiError::InvalidArgument { message, .. }) if message == "invalid XLA FFI buffer extent -1",
+        ));
     }
 }

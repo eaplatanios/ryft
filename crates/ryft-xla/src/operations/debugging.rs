@@ -12,15 +12,14 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
 use ryft_mlir::{Attribute, Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 use ryft_pjrt::extensions::ffi::{
-    FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits,
-    FfiInput, FfiOutput, FfiStream, FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error,
-    XLA_FFI_Handler,
+    FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
+    FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
 use ryft_pjrt::{BufferType, Client, Error as PjrtError};
 
-use crate::devices::DeviceDriver;
+use crate::devices::{DeviceDriver, FfiBufferMemory};
 use crate::lowering::effects::EffectTokens;
-use crate::sessions::effects::EffectCallbackGuard;
+use crate::sessions::effects::handle_effect_callback;
 use crate::{
     ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionResources, FromPjrt, LowerableOperation,
     LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
@@ -341,32 +340,18 @@ impl RuntimeExtension for PrintRuntime {
     }
 }
 
-/// Memory location of the value buffer passed to one print callback.
-#[derive(Copy, Clone)]
-enum PrintBufferMemory {
-    /// CPU buffer that the callback can read directly.
-    Host,
-
-    /// Device buffer read back through the stream of the invocation with the driver of its platform.
-    Device(DeviceDriver, FfiStream),
-}
-
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in host memory. Refer to the
 /// documentation of [`PRINT_CUSTOM_CALL_TARGET`] for the calling convention that this handler decodes.
 unsafe extern "C" fn handle_print_for_host(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation.
-    unsafe { handle_print_for_memory(call_frame, |_| Ok(PrintBufferMemory::Host)) }
+    unsafe { handle_effect_callback(call_frame, None, handle_print_call_frame) }
 }
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in CUDA device memory.
 unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
-    unsafe {
-        handle_print_for_memory(call_frame, |call_frame| {
-            Ok(PrintBufferMemory::Device(DeviceDriver::Cuda, call_frame.context()?.stream()?))
-        })
-    }
+    unsafe { handle_effect_callback(call_frame, Some(DeviceDriver::Cuda), handle_print_call_frame) }
 }
 
 /// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in ROCm device memory. It copies
@@ -375,46 +360,12 @@ unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -
 unsafe extern "C" fn handle_print_for_rocm(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
-    unsafe {
-        handle_print_for_memory(call_frame, |call_frame| {
-            Ok(PrintBufferMemory::Device(DeviceDriver::Rocm, call_frame.context()?.stream()?))
-        })
-    }
-}
-
-/// Decodes one XLA FFI invocation and prints it using the memory location returned by `memory`. Failures are returned
-/// to XLA as FFI errors, and the effect callback guard is held for the whole invocation.
-///
-/// # Safety
-///
-/// `call_frame` must be the call frame that XLA passed to the invoking handler, and it must remain valid until this
-/// function returns. Its buffers must reside in the memory location that `memory` reports.
-unsafe fn handle_print_for_memory(
-    call_frame: *mut XLA_FFI_CallFrame,
-    memory: impl FnOnce(&FfiCallFrame<'_>) -> Result<PrintBufferMemory, FfiError>,
-) -> *mut XLA_FFI_Error {
-    // SAFETY: The XLA runtime passes a call frame that is valid for the duration of this invocation, and all
-    // further unsafe access to it is localized in the safe `FfiCallFrame` wrapper and `handle_print_call_frame`.
-    let _callback_guard = EffectCallbackGuard::enter();
-    unsafe {
-        match FfiCallFrame::from_c_api(call_frame) {
-            Err(_) => std::ptr::null_mut(),
-            Ok(call_frame) if call_frame.register_metadata(FfiTypeId::default()) => std::ptr::null_mut(),
-            Ok(call_frame) if call_frame.stage() != FfiExecutionStage::Execution => std::ptr::null_mut(),
-            Ok(call_frame) => match call_frame.api() {
-                Err(_) => std::ptr::null_mut(),
-                Ok(api) => match memory(&call_frame).and_then(|memory| handle_print_call_frame(&call_frame, memory)) {
-                    Ok(()) => std::ptr::null_mut(),
-                    Err(error) => error.to_c_api(api),
-                },
-            },
-        }
-    }
+    unsafe { handle_effect_callback(call_frame, Some(DeviceDriver::Rocm), handle_print_call_frame) }
 }
 
 /// Decodes a [`PRINT_CUSTOM_CALL_TARGET`] call frame and writes one `"<label>: <rendered value>"` line to the
 /// [`PrintSink`] that the execution carries, or to standard error if it carries none.
-fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: PrintBufferMemory) -> Result<(), FfiError> {
+fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: FfiBufferMemory) -> Result<(), FfiError> {
     for output in call_frame.outputs() {
         let FfiOutput::Buffer { buffer } = output?;
         if buffer.element_type() != FfiBufferType::Token {
@@ -535,7 +486,7 @@ fn format_print_buffer(
     label: &str,
     data_type: Option<DataType>,
     buffer: &FfiBuffer<'_>,
-    memory: PrintBufferMemory,
+    memory: FfiBufferMemory,
 ) -> Result<String, FfiError> {
     /// Formats the sub-byte floats that the Foreign Function Interface (FFI) carries as `f32`. Converting each element
     /// as it is written preserves the rounding and scalar spelling of the data type without allocating a second array.
@@ -581,7 +532,7 @@ fn format_print_buffer(
 /// Borrows the dense CPU buffer for the callback or reads the device buffer through its CUDA or HIP stream.
 fn read_print_buffer<'a>(
     buffer: &'a FfiBuffer<'_>,
-    memory: PrintBufferMemory,
+    memory: FfiBufferMemory,
 ) -> Result<(ArrayAddressing, Cow<'a, [u8]>), FfiError> {
     let data_type = DataType::from_pjrt(BufferType::from_proto(buffer.element_type().proto()))
         .map_err(|error| FfiError::invalid_argument(error.to_string()))?;
@@ -610,34 +561,16 @@ fn read_print_buffer<'a>(
         )));
     }
 
-    // An empty buffer may have a null data pointer.
-    if byte_count == 0 {
-        return Ok((addressing, Cow::Borrowed(&[])));
-    }
-
-    // SAFETY: XLA keeps the buffer allocation alive for the entire callback invocation.
-    let data = unsafe { buffer.data() };
-    if data.is_null() {
-        return Err(FfiError::internal(format!(
-            "encountered null data pointer for a non-empty `{PRINT_CUSTOM_CALL_TARGET}` input buffer",
-        )));
-    }
-
-    let bytes = match memory {
-        PrintBufferMemory::Host => {
-            // SAFETY: XLA keeps this host input readable for the callback, and nothing writes to it meanwhile, because
-            // the handler rejects every result other than a token before it reads its inputs, so no result buffer can
-            // alias this one. Its dense byte-aligned layout and checked shape bound the slice to the allocation and
-            // the maximum slice length.
-            Cow::Borrowed(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), byte_count) })
-        }
-        PrintBufferMemory::Device(driver, stream) => {
-            // SAFETY: The device allocation holds at least `byte_count` bytes, XLA keeps it alive while the handler
-            // runs, and the stream is the stream of this invocation.
-            let mut bytes = unsafe { driver.copy_to_host(stream, &[(data, byte_count)]) }?;
-            Cow::Owned(bytes.pop().ok_or_else(|| FfiError::internal("the device read returned no operand bytes"))?)
-        }
-    };
+    // SAFETY: The checked shape and byte-aligned layout bound the read to the allocation. XLA keeps the input and
+    // invocation stream alive during the callback. The handler rejects non-token outputs, so no output can write to
+    // an alias of this input while it is borrowed.
+    let bytes = unsafe {
+        memory.read_array(buffer, byte_count, || {
+            FfiError::internal(format!(
+                "encountered null data pointer for a non-empty `{PRINT_CUSTOM_CALL_TARGET}` input buffer",
+            ))
+        })
+    }?;
 
     Ok((addressing, bytes))
 }
@@ -1528,12 +1461,12 @@ mod tests {
         let dimensions = [2, 2];
         let integers = ffi_buffer(FfiBufferType::I8, &[255, 2, 3, 4], &dimensions);
         let integers = unsafe { FfiBuffer::from_c_api(&integers) }?;
-        assert_eq!(format_print_buffer("x", None, &integers, PrintBufferMemory::Host)?, "x: [[-1, 2], [3, 4]]");
+        assert_eq!(format_print_buffer("x", None, &integers, FfiBufferMemory::Host)?, "x: [[-1, 2], [3, 4]]");
 
         let dimensions = [2];
         let predicates = ffi_buffer(FfiBufferType::Predicate, &[0, 1], &dimensions);
         let predicates = unsafe { FfiBuffer::from_c_api(&predicates) }?;
-        assert_eq!(format_print_buffer("p", None, &predicates, PrintBufferMemory::Host)?, "p: [false, true]");
+        assert_eq!(format_print_buffer("p", None, &predicates, FfiBufferMemory::Host)?, "p: [false, true]");
 
         // Hand-written FFI calls can contain f32 values that require rounding or saturation in the logical format.
         let dimensions = [2, 2];
@@ -1541,7 +1474,7 @@ mod tests {
         let floats = ffi_buffer(FfiBufferType::F32, &bytes, &dimensions);
         let floats = unsafe { FfiBuffer::from_c_api(&floats) }?;
         assert_eq!(
-            format_print_buffer("x", Some(DataType::F4E2M1FN), &floats, PrintBufferMemory::Host)?,
+            format_print_buffer("x", Some(DataType::F4E2M1FN), &floats, FfiBufferMemory::Host)?,
             "x: [[1, -0], [6, -6]]",
         );
 
@@ -1549,7 +1482,7 @@ mod tests {
         let dimensions = [2, 0];
         let empty = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::F32, &[], &dimensions) };
         let empty = unsafe { FfiBuffer::from_c_api(&empty) }?;
-        assert_eq!(format_print_buffer("x", None, &empty, PrintBufferMemory::Host)?, "x: [[], []]");
+        assert_eq!(format_print_buffer("x", None, &empty, FfiBufferMemory::Host)?, "x: [[], []]");
         Ok(())
     }
 
@@ -1559,14 +1492,14 @@ mod tests {
         let storage = [7, 9];
         let buffer = ffi_buffer(FfiBufferType::U8, &storage, &dimensions);
         let buffer = unsafe { FfiBuffer::from_c_api(&buffer) }?;
-        let (_, bytes) = read_print_buffer(&buffer, PrintBufferMemory::Host)?;
+        let (_, bytes) = read_print_buffer(&buffer, FfiBufferMemory::Host)?;
         assert!(matches!(bytes, Cow::Borrowed(bytes) if std::ptr::eq(bytes, storage.as_slice())));
 
         // A non-empty byte-aligned buffer must have a data pointer.
         let null = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::U8, &[], &dimensions) };
         let null = unsafe { FfiBuffer::from_c_api(&null) }?;
         assert!(matches!(
-            read_print_buffer(&null, PrintBufferMemory::Host),
+            read_print_buffer(&null, FfiBufferMemory::Host),
             Err(FfiError::Internal { message, .. })
                 if message == "encountered null data pointer for a non-empty `ryft.print` input buffer",
         ));
@@ -1575,7 +1508,7 @@ mod tests {
         let packed = ffi_buffer(FfiBufferType::I4, &[0], &dimensions);
         let packed = unsafe { FfiBuffer::from_c_api(&packed) }?;
         assert!(matches!(
-            read_print_buffer(&packed, PrintBufferMemory::Host),
+            read_print_buffer(&packed, FfiBufferMemory::Host),
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "the `ryft.print` custom call requires a byte-aligned value buffer, got `i4`",
         ));

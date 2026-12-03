@@ -2,8 +2,12 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use ryft_core::DeviceId;
+use ryft_pjrt::extensions::ffi::{
+    FfiCallFrame, FfiError, FfiExecutionStage, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
+};
 use ryft_pjrt::{Buffer, ExecutionFence};
 
+use crate::devices::{DeviceDriver, FfiBufferMemory};
 use crate::sessions::synchronization::WorkTracker;
 use crate::{Error, ExecutionError};
 
@@ -279,6 +283,42 @@ impl Drop for EffectCallbackGuard {
 /// Returns [`ExecutionError::ReentrantDispatch`] if an [`EffectCallbackGuard`] is active on the current thread.
 pub(crate) fn ensure_effect_dispatch_is_allowed() -> Result<(), Error> {
     if EFFECT_CALLBACK_DEPTH.get() != 0 { Err(ExecutionError::ReentrantDispatch.into()) } else { Ok(()) }
+}
+
+/// Handles a metadata request or invokes a managed callback during XLA's execution stage. The guard spans the entire
+/// invocation, including conversion of any callback error to an XLA Foreign Function Interface (FFI) error.
+///
+/// # Safety
+///
+/// `call_frame` must be an XLA call frame that remains valid for this invocation. If the callback reads its inputs,
+/// `driver` must be the driver of the device holding those inputs, or [`None`] for host inputs.
+pub(crate) unsafe fn handle_effect_callback(
+    call_frame: *mut XLA_FFI_CallFrame,
+    driver: Option<DeviceDriver>,
+    callback: impl FnOnce(&FfiCallFrame<'_>, FfiBufferMemory) -> Result<(), FfiError>,
+) -> *mut XLA_FFI_Error {
+    let _callback_guard = EffectCallbackGuard::enter();
+
+    // SAFETY: XLA owns the call frame and keeps it valid for the duration of the invocation.
+    let Ok(call_frame) = (unsafe { FfiCallFrame::from_c_api(call_frame) }) else {
+        return std::ptr::null_mut();
+    };
+
+    if call_frame.register_metadata(FfiTypeId::default()) || call_frame.stage() != FfiExecutionStage::Execution {
+        return std::ptr::null_mut();
+    }
+
+    let Ok(api) = call_frame.api() else {
+        return std::ptr::null_mut();
+    };
+
+    match FfiBufferMemory::from_call_frame(&call_frame, driver).and_then(|memory| callback(&call_frame, memory)) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(error) => {
+            // SAFETY: The call frame's API is valid for the invocation. XLA takes ownership of the returned error.
+            unsafe { error.to_c_api(api) }
+        }
+    }
 }
 
 /// Host publication state for a submission's per-device ordered I/O token buffers.
