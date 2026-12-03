@@ -15,13 +15,13 @@
 //!     a caller for other devices than those of a call that names devices, or for the replicas of a bounded dynamic
 //!     program while an override splits a value, fails with an exact error. Lowering emits each callee inline or, when
 //!     it occurs more than once, as a call of one shared private `func.func`.
-//!   - Eager dispatch and eager interpretation take one placement decision for each application, which admits the
-//!     inputs as an execution does (their client, their ommitted devices, and their reduction state), selects the
-//!     devices of the call, moves captures and uncommitted inputs to them, applies the input and output sharding
-//!     overrides, and states whether the inputs commit the outputs and whether this process alone chose their devices.
-//!     Every other input is placed as the executable of the callee places it, which is as the callee input type records
-//!     for a function compiled for its input types (replicated for a type without a sharding), and as the input is for
-//!     a call of a `jit` dispatcher, whose executables are specialized for the placements of their inputs.
+//!   - Eager dispatch and eager interpretation prepare each application once. Preparation admits its inputs as an
+//!     execution does (their client, their committed devices, and their reduction state), selects the devices, moves
+//!     captures and uncommitted inputs to them, and applies the input and output sharding overrides. It records whether
+//!     the inputs commit the outputs and whether this process alone chose their devices. Every other input is placed as
+//!     the executable of the callee places it, which is as the callee input type records for a function compiled for
+//!     its input types (replicated for a type without a sharding), and as the input is for a call of a `jit`
+//!     dispatcher, whose executables are specialized for the placements of their inputs.
 //!   - A call commits its outputs when it names devices, when its callee requests any placement (including one that
 //!     only moves a value to another memory), runs on multiple devices, has a committed public input, or is applied by
 //!     a session on the named mesh of its function.
@@ -260,147 +260,71 @@ impl LowerableOperation for CallOperation<Type> {
     }
 }
 
-/// Placement decision of one eager application of a call (i.e., an eager call of a compiled function, which
-/// [`Session::bind`] applies), which [`CallEagerExtension::eager_decision`] makes once from the call, its callee, and
-/// the actual inputs. It states the facts that the types of the inputs omit, and the application consumes it instead of
-/// deriving any of them again, so that it agrees with an execution of the callee. Partial evaluation, which sees types
-/// only, forwards an input through a call only where this decision returns it unchanged whatever the inputs are.
-pub(crate) struct EagerCallDecision<'o> {
-    /// Inputs as the application receives them, which are admitted (i.e., they belong to the client of the session,
-    /// their committed public inputs agree on their devices, and none carries a pending reduction that its boundary
-    /// cannot receive) and placed on [`Self::mesh`] as an execution of the callee places them.
-    inputs: Cow<'o, [Value]>,
-
-    /// Devices on which the application runs, borrowed from the input that selected them when one did. An eager call
-    /// compiles its callee for these devices.
-    mesh: Cow<'o, DeviceMesh>,
-
-    /// Whether every output of the application is committed, which is when a public input is committed or when the
-    /// callee commits its public outputs on [`Self::mesh`] (i.e., when the call requests a placement, runs on more than
-    /// one device, or runs on the named mesh of its function, refer to [`commits_public_outputs`]), as the executable
-    /// of the callee commits them.
-    committed: bool,
-
-    /// Whether this process alone chose [`Self::mesh`], which every output of the application states.
-    locally_assigned: bool,
-
-    /// For each input, whether it is a capture that an executable of the callee has no physical input for, or [`None`]
-    /// when the callee has no such capture. The application neither admits, moves, nor requires the buffers of such a
-    /// capture, as an execution of the callee does not, so [`Self::inputs`] holds it as it arrived.
-    unread_captures: Option<Arc<[bool]>>,
-}
-
-impl<'o> EagerCallDecision<'o> {
-    /// Returns the inputs as the application receives them (refer to [`EagerCallDecision`]).
-    #[inline]
-    pub(crate) fn inputs(&self) -> &[Value] {
-        &self.inputs
-    }
-
-    /// Returns the devices on which the application runs.
-    #[inline]
-    pub(crate) fn mesh(&self) -> &DeviceMesh {
-        &self.mesh
-    }
-
-    /// Returns whether every output of the application is committed.
-    #[inline]
-    pub(crate) fn committed(&self) -> bool {
-        self.committed
-    }
-
-    /// Returns whether this process alone chose the devices of the application.
-    #[inline]
-    pub(crate) fn locally_assigned(&self) -> bool {
-        self.locally_assigned
-    }
-
-    /// Returns, for each input, whether it is a capture that an executable of the callee has no physical input for, or
-    /// [`None`] when the callee has no such capture (refer to [`EagerCallDecision`]).
-    #[inline]
-    pub(crate) fn unread_captures(&self) -> Option<&[bool]> {
-        self.unread_captures.as_deref()
-    }
-}
-
-// TODO(eaplatanios): Review from here onwards.
-
 /// Eager application of a [`CallOperation`] by a [`Session`], which `Session::bind` applies to every call that a
 /// session binds, and which the interpretation of a call on a session reaches through the bind channel of its driver.
-/// The application takes one placement decision (refer to [`Self::eager_decision`]) and executes the compiled callee
-/// with the inputs as that decision places them, so that an eager call agrees with an execution of the function that it
-/// calls. Refer to the documentation of this module for how the application honors the boundary of a call.
+/// The session prepares each application once with [`Self::prepare_eager_call`] and executes the compiled callee with
+/// the prepared inputs. This gives the eager call the same placement as a direct execution of the callee.
 pub(crate) trait CallEagerExtension {
-    /// Returns the placement decision of an eager application of this call of `callee` on `inputs`, executed by
-    /// `session` (refer to [`EagerCallDecision`]). This is the one place that decides where an eager call runs, which
-    /// inputs it admits, where they move, whether its outputs are committed, and whether its devices were chosen by
-    /// this process alone.
+    /// Prepares `inputs` for an eager call of `callee` by `session`. This admits and places the inputs and records the
+    /// selected mesh, whether the outputs are committed, and whether this process alone chose the devices.
     ///
-    ///   - Every input, captures included, must belong to the client of `session`, which an execution requires too
-    ///     (refer to `validate_input_clients`).
+    ///   - Every input, captures included, must belong to the client of `session`, which an execution requires too.
     ///   - A call whose callee names devices runs on them. Its committed public inputs must already be on them, and
-    ///     every input is placed there as its effective boundary sharding requests (refer to
-    ///     [`CallOperation::boundary_input_sharding`]), or keeps its sharding when the mesh topologies agree and is
-    ///     replicated otherwise. Its devices are named for every process, so they are not locally assigned.
+    ///     every input is placed there as its effective boundary sharding requests, or keeps its sharding when the mesh
+    ///     topologies agree and is replicated otherwise. Its devices are named for every process, so they are not
+    ///     locally assigned.
     ///   - A call runs on the mesh of its function (refer to [`CallOperation::with_function_mesh`]) in the same way
-    ///     when that mesh is named (refer to [`LogicalMesh::is_named`](ryft_core::LogicalMesh::is_named)), as JAX runs
-    ///     a `jit` function under `set_mesh`, and commits its outputs. On the anonymous mesh of one device, it does so
-    ///     only when no public input is committed, as JAX runs a `jit` function under `default_device`, with
-    ///     uncommitted outputs, and a committed public input decides as below. This decision is taken only for the call
-    ///     that the session applies. A call nested in its callee, or in a region of another eager operation (e.g.,
-    ///     `condition`), is compiled into the computation of that call or operation and runs where it runs, as a nested
-    ///     call runs where its compiled caller runs.
+    ///     when that mesh is named and commits its outputs. On the anonymous mesh of one device, it does so only when
+    ///     no public input is committed, as JAX runs a `jit` function under `default_device`, with uncommitted outputs,
+    ///     and a committed public input selects the devices as below. The session prepares the call it applies. A call
+    ///     nested in its callee, or in a region of another eager operation (e.g., `condition`), is compiled into the
+    ///     computation of that call or operation and runs where it runs, as a nested call runs where its compiled
+    ///     caller runs.
     ///   - Any other call runs where its public inputs are, as JAX runs a `jit` function without shardings. Committed
-    ///     public inputs must agree on their devices, as JAX rejects a `jit` call whose committed arguments are on
-    ///     different devices ("Received incompatible devices for jitted computation"), and they select the devices.
-    ///     Without one, uncommitted public inputs on the same devices keep them, and otherwise the session default
-    ///     supplies them, which, for a call without public array inputs, is where the session places a value without
-    ///     array inputs over the logical mesh of the outputs of the callee (refer to `Session::device_mesh_for`), as
-    ///     for any other eager operation without array inputs. The lifted captures move there, as closed-over constants
-    ///     do in JAX (refer to `capture_inputs`), and so do the uncommitted public inputs that live elsewhere, through
-    ///     the one rule by which uncommitted inputs follow committed ones (refer to
-    ///     `Session::place_uncommitted_inputs`). Each input with an effective boundary sharding is then placed as it
-    ///     requests, as is an input on one device whose callee input declares another logical mesh of one device (refer
-    ///     to [`CallOperation::eager_boundary_input_sharding`]).
+    ///     public inputs must agree on their devices, and they select the devices. Without one, uncommitted public
+    ///     inputs on the same devices keep them, and otherwise the session default supplies them, which, for a call
+    ///     without public array inputs, is where the session places a value without array inputs over the logical mesh
+    ///     of the outputs of the callee, as for any other eager operation without array inputs. The lifted captures
+    ///     move there, and so do the uncommitted public inputs that live elsewhere, through the one rule by which
+    ///     uncommitted inputs follow committed ones. Each input with an effective boundary sharding is then placed as
+    ///     it requests, as is an input on one device whose callee input declares another logical mesh of one device.
     ///
     /// The inputs are admitted before anything moves, and whether or not anything moves: an input that carries a
-    /// pending reduction that the executable of the callee cannot receive is rejected wherever it is (refer to
-    /// `validate_input_reduction`), because a reshard never completes a pending reduction, so an eager call rejects
-    /// what an execution rejects, whatever placement the decision chooses. The outputs are committed when a public
-    /// input is committed or when the callee commits its public outputs on the selected devices (refer to
-    /// [`CallOperation::has_placement_requests`] and [`commits_public_outputs`]), which includes every application that
-    /// runs on the named mesh of its function, as JAX commits every output of a `jit` function under `set_mesh`, and
-    /// excludes an application that runs where its inputs are, whatever logical mesh they record.
+    /// pending reduction that the executable of the callee cannot receive is rejected wherever it is, because a reshard
+    /// never completes a pending reduction, so an eager call rejects what an execution rejects, regardless of the
+    /// selected placement. The outputs are committed when a public input is committed or when the callee commits its
+    /// public outputs on the selected devices, which includes every application that runs on the named mesh of its
+    /// function, and excludes an application that runs where its inputs are, whatever logical mesh they record.
     ///
     /// # Errors
     ///
     /// Returns the error of admitting an input, of selecting the default devices, or of moving an input.
-    fn eager_decision<'o>(
+    fn prepare_eager_call<'o>(
         &self,
         session: &Session,
         inputs: &'o [Value],
         callee: RegionRef<'_, Constant, Operation>,
-    ) -> Result<EagerCallDecision<'o>, Error>;
+    ) -> Result<PreparedEagerCall<'o>, Error>;
 
     /// Returns the placement that the executable of an eager call must give callee input `index`, which receives
     /// `array` for a callee input of type `declared`. This is the effective boundary sharding of the input when the
-    /// call has one (refer to [`CallOperation::boundary_input_sharding`]). Otherwise, for a call that a program
-    /// transform created (refer to [`CallOperation::derived_input_shardings`]) or that keeps its input placements
-    /// (refer to [`CallOperation::with_kept_input_placements`]), it is the runtime sharding of `array`, because such a
-    /// call leaves that input where it is and its executable must not move it to the placement that its traced input
-    /// type would give it. A `jit` dispatcher lets a relocatable input follow the call (refer to
-    /// [`CoreValue::relocatable_type`]), because its executions also ignore that input's placement when specializing.
-    /// Returns [`None`] for any other input, whose placement the executable chooses by its own rule.
+    /// call has one. Otherwise, for a call that a program transform created or that keeps its input placements, it is
+    /// the runtime sharding of `array`, because such a call leaves that input where it is and its executable must not
+    /// move it to the placement that its traced input type would give it. A `jit` dispatcher lets a relocatable input
+    /// follow the call, because its executions also ignore that input's placement when specializing. Returns [`None`]
+    /// for any other input, whose placement the executable chooses by its own rule.
     fn eager_input_placement(&self, index: usize, array: &Array, declared: &Type) -> Option<Sharding>;
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl CallEagerExtension for CallOperation<Type> {
-    fn eager_decision<'o>(
+    fn prepare_eager_call<'o>(
         &self,
         session: &Session,
         inputs: &'o [Value],
         callee: RegionRef<'_, Constant, Operation>,
-    ) -> Result<EagerCallDecision<'o>, Error> {
+    ) -> Result<PreparedEagerCall<'o>, Error> {
         fn array(input: &Value) -> Option<&Array> {
             match input {
                 Value::Array(array) => Some(array),
@@ -409,8 +333,8 @@ impl CallEagerExtension for CallOperation<Type> {
         }
 
         // TODO(eaplatanios): Skip the public inputs that the callee never reads as well (refer to
-        // `Options::with_keep_unused`), which an execution of the compiled callee no longer admits or moves. The call
-        // would have to record whether its callee keeps unused inputs.
+        //  `Options::with_keep_unused`), which an execution of the compiled callee no longer admits or moves. The call
+        //  would have to record whether its callee keeps unused inputs.
         // A capture that the executable of the callee has no physical input for is neither admitted, moved, nor
         // required to hold buffers here, as an execution of the callee requires nothing of it. A callee without
         // captures pays one comparison, and one with captures a look-up.
@@ -423,7 +347,9 @@ impl CallEagerExtension for CallOperation<Type> {
         };
         let unread = unread_captures.as_deref();
         let read_arrays = inputs.iter().enumerate().map(|(index, input)| read_array(unread, index, input));
+
         validate_input_clients(session, read_arrays, self.capture_count())?;
+
         let interface = callee.interface();
         let declared = interface.input_types();
 
@@ -432,10 +358,9 @@ impl CallEagerExtension for CallOperation<Type> {
         // of the callee, still rejects what that executable rejects. A pending reduction that a type records is judged
         // by the type rule of the call first, as when the call is staged, and the common case of inputs without one
         // costs one branch for each input.
-        let pending = |(index, input): (usize, &Value)| {
+        if inputs.iter().enumerate().any(|(index, input)| {
             read_array(unread, index, input).is_some_and(|array| !array.sharding().unreduced_axes().is_empty())
-        };
-        if inputs.iter().enumerate().any(pending) {
+        }) {
             let types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             self.validate_input_types(declared, &types)?;
             for (index, (input, declared)) in inputs.iter().zip(declared.iter()).enumerate() {
@@ -490,7 +415,7 @@ impl CallEagerExtension for CallOperation<Type> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            return Ok(EagerCallDecision {
+            return Ok(PreparedEagerCall {
                 inputs: Cow::Owned(placed),
                 mesh: Cow::Owned(mesh.clone()),
                 committed: committed(mesh, true),
@@ -596,7 +521,7 @@ impl CallEagerExtension for CallOperation<Type> {
         }
 
         let committed = committed(&mesh, false);
-        Ok(EagerCallDecision { inputs: prepared, mesh, committed, locally_assigned, unread_captures })
+        Ok(PreparedEagerCall { inputs: prepared, mesh, committed, locally_assigned, unread_captures })
     }
 
     fn eager_input_placement(&self, index: usize, array: &Array, declared: &Type) -> Option<Sharding> {
@@ -606,6 +531,68 @@ impl CallEagerExtension for CallOperation<Type> {
 
         let keeps_placement = self.keeps_input_placements() && array.relocatable_type().is_none();
         (self.derived_input_shardings().is_some() || keeps_placement).then(|| array.sharding().clone())
+    }
+}
+
+/// Inputs and placement prepared for one eager call by [`CallEagerExtension::prepare_eager_call`].
+/// [`Session::bind`] uses the prepared inputs and placement to match an execution of the callee. Partial evaluation
+/// sees only types, so it forwards an input through the call only when eager preparation would leave it unchanged
+/// for every input consistent with those types.
+pub(crate) struct PreparedEagerCall<'o> {
+    /// Inputs as the application receives them, which are admitted (i.e., they belong to the client of the session,
+    /// their committed public inputs agree on their devices, and none carries a pending reduction that its boundary
+    /// cannot receive) and placed on [`Self::mesh`] as an execution of the callee places them.
+    inputs: Cow<'o, [Value]>,
+
+    /// Devices on which the application runs, borrowed from the input that selected them when one did. An eager call
+    /// compiles its callee for these devices.
+    mesh: Cow<'o, DeviceMesh>,
+
+    /// Whether every output of the application is committed, which is when a public input is committed or when the
+    /// callee commits its public outputs on [`Self::mesh`] (i.e., when the call requests a placement, runs on more than
+    /// one device, or runs on the named mesh of its function, refer to [`commits_public_outputs`]), as the executable
+    /// of the callee commits them.
+    committed: bool,
+
+    /// Whether this process alone chose [`Self::mesh`], which every output of the application states.
+    locally_assigned: bool,
+
+    /// For each input, whether it is a capture that an executable of the callee has no physical input for, or [`None`]
+    /// when the callee has no such capture. The application neither admits, moves, nor requires the buffers of such a
+    /// capture, as an execution of the callee does not, so [`Self::inputs`] holds it as it arrived.
+    unread_captures: Option<Arc<[bool]>>,
+}
+
+impl<'o> PreparedEagerCall<'o> {
+    /// Returns the inputs as the application receives them (refer to [`PreparedEagerCall`]).
+    #[inline]
+    pub(crate) fn inputs(&self) -> &[Value] {
+        &self.inputs
+    }
+
+    /// Returns the devices on which the application runs.
+    #[inline]
+    pub(crate) fn mesh(&self) -> &DeviceMesh {
+        &self.mesh
+    }
+
+    /// Returns whether every output of the application is committed.
+    #[inline]
+    pub(crate) fn committed(&self) -> bool {
+        self.committed
+    }
+
+    /// Returns whether this process alone chose the devices of the application.
+    #[inline]
+    pub(crate) fn locally_assigned(&self) -> bool {
+        self.locally_assigned
+    }
+
+    /// Returns, for each input, whether it is a capture that an executable of the callee has no physical input for, or
+    /// [`None`] when the callee has no such capture (refer to [`PreparedEagerCall`]).
+    #[inline]
+    pub(crate) fn unread_captures(&self) -> Option<&[bool]> {
+        self.unread_captures.as_deref()
     }
 }
 
@@ -1222,7 +1209,7 @@ struct NamedRegionCall {
 }
 
 /// Returns the array of input `index` of an eager application of a call, or [`None`] when the input is not an array or
-/// is a capture that `unread_captures` flags (refer to [`EagerCallDecision::unread_captures`]), of which the
+/// is a capture that `unread_captures` flags (refer to [`PreparedEagerCall::unread_captures`]), of which the
 /// application requires nothing.
 fn read_array<'v>(unread_captures: Option<&[bool]>, index: usize, input: &'v Value) -> Option<&'v Array> {
     match input {
@@ -1293,10 +1280,10 @@ fn boundary_input(
 }
 
 /// Returns `inputs`, the inputs of `call` that `session` executes eagerly on `target` when its callee names no devices
-/// (refer to [`CallEagerExtension::eager_decision`]), with the arrays of the lifted capture prefix moved to
+/// (refer to [`CallEagerExtension::prepare_eager_call`]), with the arrays of the lifted capture prefix moved to
 /// `target`. A capture keeps its logical mesh and sharding when the device count matches, and is replicated otherwise.
 /// The temporary handle contributes no commitment to the call. A capture that `unread_captures` flags stays as it is
-/// (refer to [`EagerCallDecision::unread_captures`]).
+/// (refer to [`PreparedEagerCall::unread_captures`]).
 ///
 /// # Errors
 ///
@@ -3386,9 +3373,9 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision() -> Result<(), Error> {
-        // The interpretation rule of a call binds it through `Session::bind`, which applies the placement decision of
-        // the call, so the outputs of an interpreted identity show where the decision places its input.
+    fn test_call_operation_prepare_eager_call() -> Result<(), Error> {
+        // Interpretation uses `Session::bind`, so the output of an interpreted identity shows where call preparation
+        // places its input.
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build()?;
@@ -3495,7 +3482,7 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision_rejects_reduction_state_over_auto_axes() -> Result<(), Error> {
+    fn test_call_operation_prepare_eager_call_rejects_reduction_state_over_auto_axes() -> Result<(), Error> {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build()?;
@@ -3544,7 +3531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision_gives_inputs_the_declared_logical_mesh() -> Result<(), Error> {
+    fn test_call_operation_prepare_eager_call_gives_inputs_the_declared_logical_mesh() -> Result<(), Error> {
         // A compiled identity declares its input replicated over the mesh `q`. An input replicated over another
         // logical mesh of the same devices (e.g., `p`, or the default mesh of an upload) only needs the logical mesh of
         // the declared input, which a direct execution and a call both give it, on one device as on two.
@@ -3596,7 +3583,7 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision_without_array_inputs() -> Result<(), Error> {
+    fn test_call_operation_prepare_eager_call_without_array_inputs() -> Result<(), Error> {
         let session = Session::builder().client(cpu_client(2)).build()?;
         let devices = session.addressable_devices()?;
         let observe = |outputs: Result<Vec<Value>, ProgramError>| -> Result<_, Error> {
@@ -3635,7 +3622,7 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision_runs_known_calls_on_the_function_mesh() -> Result<(), Error> {
+    fn test_call_operation_prepare_eager_call_runs_known_calls_on_the_function_mesh() -> Result<(), Error> {
         // A call of a function compiled for a named mesh of the second device runs there and commits its output when
         // an uncommitted input on the first device is applied directly, when partial evaluation applies the call on
         // the eager known side (with and without a residual policy), and when it applies the known call of a split.
@@ -3689,8 +3676,8 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_eager_decision_runs_the_callee_on_the_devices_of_the_call() -> Result<(), Error> {
-        // The devices that the placement decision selects are observed through the interpretation rule of the call.
+    fn test_call_operation_prepare_eager_call_runs_the_callee_on_the_devices_of_the_call() -> Result<(), Error> {
+        // Interpretation runs on the devices selected during call preparation.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build()?;
         let second_device = Device::from_pjrt(&client.addressable_devices()?[1])?;
@@ -3769,8 +3756,7 @@ mod tests {
         }
 
         // A call of a callee that names no devices rejects committed inputs on different devices from one another
-        // before it runs its callee, as JAX rejects such a `jit` call ("Received incompatible devices for jitted
-        // computation").
+        // before it runs its callee.
         let pair: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
             |(x, y)| (x, y),
             (vector_type.clone(), vector_type.clone()),
