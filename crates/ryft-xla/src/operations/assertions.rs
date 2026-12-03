@@ -971,11 +971,9 @@ fn lower_assert<'b, 'c: 'b, 't: 'c>(
     assertion.lower(arguments[0], &arguments[1..], effect_tokens, block, location)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Lowers a [`GuardOperation`] instruction by emitting its check with [`lower_guard`], making every output depend on
-/// the check, and converting each input's shape with [`TypeLoweringExtension::lower_cast`]. The conversions
-/// only re-describe values that the check has related, including outputs that narrow some axes and give others a
+/// the check, and converting each input's shape with [`TypeLoweringExtension::lower_cast`]. The conversions only
+/// re-describe values that the check has related, including outputs that narrow some axes and give others a
 /// [retained](GuardOperation::retained_identities) identity. Guards preserve their inputs' layout and sharding.
 fn lower_guard_with_outputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     context: &mut LoweringContext<'b, 'c, 't, O>,
@@ -1101,6 +1099,7 @@ unsafe fn handle_assertion_for_memory(
                 let predicate_size = predicate
                     .element_count()
                     .map_err(|_| FfiError::invalid_argument("invalid assertion buffer dimensions"))?;
+
                 // SAFETY: Reading the pointer of the live predicate buffer does not dereference it.
                 let mut sources = vec![(unsafe { predicate.data() }, predicate_size)];
                 for buffer in &buffers[1 + count..] {
@@ -1132,6 +1131,7 @@ unsafe fn handle_assertion_for_memory(
                 let exceeds = |logical: &usize, physical: &i64| {
                     usize::try_from(*physical).map_or(true, |physical| *logical > physical)
                 };
+
                 if extents.iter().zip(predicate.dimensions()).any(|(logical, physical)| exceeds(logical, physical)) {
                     return Err(FfiError::invalid_argument("assertion logical extent exceeds its physical buffer"));
                 }
@@ -1438,6 +1438,8 @@ unsafe fn handle_assertion_for_memory(
     // SAFETY: The caller guarantees the frame and driver for this invocation.
     unsafe { handle_effect_callback(call_frame, driver, evaluate) }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Validates addresses and lengths and reads the assertion buffers together.
 ///
