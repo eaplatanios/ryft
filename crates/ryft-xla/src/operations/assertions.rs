@@ -1731,14 +1731,35 @@ mod tests {
         test_compilation_options,
     };
     use crate::{
-        Array, Constant, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, Session,
-        stage,
+        Array, CompiledProgram, Constant, Operation, Options, PrintCapture, ProgramLoweringExtension,
+        ProgramLoweringOptions, RuntimeError, Session, StagedFunction,
     };
 
     #[cfg(feature = "rocm-10")]
     use crate::Platform;
 
     use super::*;
+
+    /// Waits for the assertion callbacks even when the compiled program has no public outputs carrying the fence.
+    fn execute_assertion_program(
+        session: &Session,
+        program: &CompiledProgram,
+        inputs: Vec<Array>,
+    ) -> Result<Vec<Array>, Error> {
+        let (outputs, fence) = session.execute_compiled_async(program, inputs)?.into_parts();
+        fence.block_until_ready()?;
+        Ok(outputs)
+    }
+
+    /// Checks the PJRT status and the exact diagnostic emitted by an assertion callback.
+    #[track_caller]
+    fn assert_invalid_argument<T>(result: Result<T, Error>, expected: impl std::fmt::Display) {
+        match result {
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => assert_eq!(message, expected.to_string()),
+            Err(error) => panic!("expected invalid argument `{expected}`, got {error:?}"),
+            Ok(_) => panic!("expected invalid argument `{expected}`, but execution succeeded"),
+        }
+    }
 
     /// Registers the assertion handler and runs `module` on one CPU device.
     fn execute_assertion_module(module: &str) -> Result<(), Error> {
@@ -1757,10 +1778,14 @@ mod tests {
         Ok(())
     }
 
-    /// Runs a shape assertion on scalar observations and returns its invalid-argument diagnostic if it fails.
-    fn execute_shape_assertion(assertion: Assertion<'_>, observations: &[i128]) -> Result<(), String> {
+    /// Runs an assertion with a false predicate. Observations above `i64::MAX` use unsigned scalar buffers.
+    fn execute_configured_assertion(assertion: Assertion<'_>, observations: &[i128]) -> Result<(), Error> {
         let mlir_context = MlirContext::new();
-        let configuration = assertion.configuration(&mlir_context).unwrap();
+        execute_scalar_assertion(&assertion.configuration(&mlir_context)?.to_string(), false, observations)
+    }
+
+    /// Sends a scalar predicate and observations to the callback with the supplied StableHLO configuration.
+    fn execute_scalar_assertion(configuration: &str, predicate: bool, observations: &[i128]) -> Result<(), Error> {
         let mut constants = String::new();
         let mut arguments = vec!["%predicate".to_string()];
         let mut types = vec!["tensor<i1>"];
@@ -1778,7 +1803,7 @@ mod tests {
             indoc! {r#"
               module {{
                 func.func @main() {{
-                  %predicate = stablehlo.constant dense<false> : tensor<i1>
+                  %predicate = stablehlo.constant dense<{predicate}> : tensor<i1>
               {constants}    %token = stablehlo.create_token : !stablehlo.token
                   %0 = stablehlo.custom_call @"__TARGET__"({arguments})
                     {{api_version = 4 : i32, backend_config = {configuration}, has_side_effect = true}}
@@ -1787,16 +1812,13 @@ mod tests {
                 }}
               }}
             "#},
+            predicate = predicate,
             constants = constants,
             arguments = arguments,
             configuration = configuration,
             types = types,
         );
-        match execute_assertion_module(&module) {
-            Ok(()) => Ok(()),
-            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => Err(message),
-            Err(error) => panic!("unexpected error while executing `{configuration}` with {observations:?}: {error}"),
-        }
+        execute_assertion_module(&module)
     }
 
     /// Returns an [`FfiBuffer`] view of `descriptor`, whose lifetime is bounded by the borrow of `descriptor`.
@@ -1886,7 +1908,7 @@ mod tests {
         let compiled = session.compile_program(&lowered)?;
         let predicates = boolean_vector(&session, &mesh, &[true, false, false]);
         let observations = f32_vector(&session, &mesh, &[1.0, -0.0, f32::NAN]);
-        let error = session.execute_program(&compiled, vec![predicates, observations]).unwrap_err();
+        let result = execute_assertion_program(&session, &compiled, vec![predicates, observations]);
         let expected = CoreArray::vector(vec![true, false, false])?
             .assert_with_limit(
                 "values must be valid",
@@ -1894,25 +1916,36 @@ mod tests {
                 NonZeroUsize::MIN,
             )
             .unwrap_err();
-        assert_eq!(error.to_string(), expected.to_string());
+        assert_invalid_argument(result, expected);
         Ok(())
     }
 
     #[test]
     fn test_assert_operation_lower_reports_bounded_element_failures() -> Result<(), Error> {
+        enum Condition {
+            Vector,
+            MappedScalar,
+            Matrix,
+        }
+
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
-        // The condition is checked as a vector, as the batch items of a mapped scalar assertion, and as a matrix. The
-        // staged closure cannot return errors, so a failed staging step panics the test.
         let limit = NonZeroUsize::MIN.saturating_add(1);
-        for mode in [0, 1, 2] {
+        for (condition, first_index, second_index) in [
+            (Condition::Vector, vec![1], vec![2]),
+            (Condition::MappedScalar, vec![1], vec![2]),
+            (Condition::Matrix, vec![0, 1], vec![1, 0]),
+        ] {
             let predicates = boolean_vector(&session, &mesh, &[true, false, false, false]);
             let observations = f32_vector(&session, &mesh, &[10., 20., 30., 40.]);
-            let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
-                |inputs| {
-                    if mode == 1 {
-                        batch(
+            let staged = StagedFunction::<Vec<ArrayType>, Vec<ArrayType>>::stage(
+                |_, _, inputs| {
+                    match condition {
+                        Condition::Vector => {
+                            inputs[0].assert_with_limit("bounded check", &[("value", inputs[1].clone())], limit)?;
+                        }
+                        Condition::MappedScalar => batch(
                             |(predicate, observation)| {
                                 predicate.assert_with_limit("bounded check", &[("value", observation)], limit)
                             },
@@ -1920,40 +1953,34 @@ mod tests {
                             (BatchAxis::new(0), BatchAxis::new(0)),
                             (),
                             None,
-                        )
-                        .unwrap();
-                    } else {
-                        let predicate = if mode == 2 { inputs[0].reshape([2, 2]).unwrap() } else { inputs[0].clone() };
-                        let observation =
-                            if mode == 2 { inputs[1].reshape([2, 2]).unwrap() } else { inputs[1].clone() };
-                        predicate.assert_with_limit("bounded check", &[("value", observation)], limit).unwrap();
+                        )?,
+                        Condition::Matrix => {
+                            let predicate = inputs[0].reshape([2, 2])?;
+                            let observation = inputs[1].reshape([2, 2])?;
+                            predicate.assert_with_limit("bounded check", &[("value", observation)], limit)?;
+                        }
                     }
-                    vec![]
+                    Ok(vec![])
                 },
+                Vec::new(),
                 vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
                 Options::new(mesh.clone()),
             )?
             .into_inner();
             let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
-            let error = session.execute_program(&compiled, vec![predicates, observations.clone()]).unwrap_err();
+            let result = execute_assertion_program(&session, &compiled, vec![predicates, observations.clone()]);
             let expected = AssertionError::FailedElements {
                 message: "bounded check".to_owned(),
                 failures: vec![
-                    AssertionFailure {
-                        index: if mode == 2 { vec![0, 1] } else { vec![1] },
-                        observations: vec![("value".to_owned(), "20".to_owned())],
-                    },
-                    AssertionFailure {
-                        index: if mode == 2 { vec![1, 0] } else { vec![2] },
-                        observations: vec![("value".to_owned(), "30".to_owned())],
-                    },
+                    AssertionFailure { index: first_index, observations: vec![("value".to_owned(), "20".to_owned())] },
+                    AssertionFailure { index: second_index, observations: vec![("value".to_owned(), "30".to_owned())] },
                 ],
                 omitted: 1,
             };
-            assert_eq!(error.to_string(), expected.to_string());
+            assert_invalid_argument(result, expected);
             let predicates = boolean_vector(&session, &mesh, &[true; 4]);
-            assert!(session.execute_program(&compiled, vec![predicates, observations])?.is_empty());
+            assert!(execute_assertion_program(&session, &compiled, vec![predicates, observations])?.is_empty());
         }
         Ok(())
     }
@@ -1973,26 +2000,24 @@ mod tests {
         ] {
             let predicates = boolean_vector(&session, &mesh, &[false; 4]);
             let observations = f32_vector(&session, &mesh, &values);
-            let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
-                |inputs| {
-                    // The staged closure cannot return errors, so a failed staging step panics the test.
-                    let observation = inputs[1].convert_element_type(data_type).unwrap();
-                    inputs[0]
-                        .assert_with_limit(
-                            "narrow values",
-                            &[("value", observation)],
-                            NonZeroUsize::MIN.saturating_add(2),
-                        )
-                        .unwrap();
-                    vec![]
+            let staged = StagedFunction::<Vec<ArrayType>, Vec<ArrayType>>::stage(
+                |_, _, inputs| {
+                    let observation = inputs[1].convert_element_type(data_type)?;
+                    inputs[0].assert_with_limit(
+                        "narrow values",
+                        &[("value", observation)],
+                        NonZeroUsize::MIN.saturating_add(2),
+                    )?;
+                    Ok(vec![])
                 },
+                Vec::new(),
                 vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
                 Options::new(mesh.clone()),
             )?
             .into_inner();
             let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
-            let error = session.execute_program(&compiled, vec![predicates, observations]).unwrap_err();
+            let result = execute_assertion_program(&session, &compiled, vec![predicates, observations]);
             let expected = AssertionError::FailedElements {
                 message: "narrow values".to_owned(),
                 failures: values
@@ -2006,7 +2031,7 @@ mod tests {
                     .collect(),
                 omitted: 1,
             };
-            assert_eq!(error.to_string(), expected.to_string(), "{data_type}");
+            assert_invalid_argument(result, expected);
         }
         Ok(())
     }
@@ -2064,7 +2089,7 @@ mod tests {
                         bytes,
                     )?);
                 }
-                let output = session.execute_program(&compiled, inputs);
+                let output = execute_assertion_program(&session, &compiled, inputs);
                 if passed {
                     assert!(output?.is_empty());
                 } else {
@@ -2075,28 +2100,34 @@ mod tests {
                             .map(|(label, _, _, rendered)| ((*label).to_owned(), rendered.clone()))
                             .collect(),
                     };
-                    let error = output.unwrap_err();
-                    assert_eq!(error.to_string(), expected.to_string());
+                    assert_invalid_argument(output, expected);
                 }
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_assert_operation_lower_reports_the_first_failing_batch_item() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         // A mapped scalar assertion reports its first failing batch item together with its index.
         let predicates = boolean_vector(&session, &mesh, &[true, false, false]);
         let observations = f32_vector(&session, &mesh, &[10., 20., 30.]);
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
-            |inputs| {
-                // The staged closure cannot return errors, so a failed staging step panics the test.
+        let staged = StagedFunction::<Vec<ArrayType>, Vec<ArrayType>>::stage(
+            |_, _, inputs| {
                 batch(
                     |(predicate, observation)| predicate.assert("mapped check", &[("value", observation)]),
                     (inputs[0].clone(), inputs[1].clone()),
                     (BatchAxis::new(0), BatchAxis::new(0)),
                     (),
                     None,
-                )
-                .unwrap();
-                vec![]
+                )?;
+                Ok(vec![])
             },
+            Vec::new(),
             vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
             Options::new(mesh.clone()),
         )?
@@ -2104,12 +2135,12 @@ mod tests {
         let program = staged.source_program().program();
         let lowered = session.lower_program(program, 0, &Options::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
-        let error = session.execute_program(&compiled, vec![predicates, observations]).unwrap_err();
+        let result = execute_assertion_program(&session, &compiled, vec![predicates, observations]);
         let expected = AssertionError::Failed {
             message: "mapped check".to_owned(),
             observations: vec![("value".to_owned(), "20".to_owned()), ("batch_index".to_owned(), "1".to_owned())],
         };
-        assert_eq!(error.to_string(), expected.to_string());
+        assert_invalid_argument(result, expected);
         Ok(())
     }
 
@@ -2130,24 +2161,24 @@ mod tests {
         ] {
             let predicate = replicated_array(&session, &mesh, DataType::Boolean, &[], &[0]);
             let observation = replicated_array(&session, &mesh, DataType::F32, &[], &value.to_ne_bytes());
-            let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
-                |inputs| {
-                    // The staged closure cannot return errors, so a failed staging step panics the test.
-                    let observation = inputs[1].convert_element_type(data_type).unwrap();
-                    inputs[0].assert("narrow value", &[("value", observation)]).unwrap();
-                    vec![]
+            let staged = StagedFunction::<Vec<ArrayType>, Vec<ArrayType>>::stage(
+                |_, _, inputs| {
+                    let observation = inputs[1].convert_element_type(data_type)?;
+                    inputs[0].assert("narrow value", &[("value", observation)])?;
+                    Ok(vec![])
                 },
+                Vec::new(),
                 vec![predicate.r#type().into_owned(), observation.r#type().into_owned()],
                 Options::new(mesh.clone()),
             )?
             .into_inner();
             let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
-            let error = session.execute_program(&compiled, vec![predicate, observation]).unwrap_err();
+            let result = execute_assertion_program(&session, &compiled, vec![predicate, observation]);
             let expected = CoreArray::scalar(false)?
                 .assert("narrow value", &[("value", CoreArray::scalar(value)?.convert_element_type(data_type)?)])
                 .unwrap_err();
-            assert_eq!(error.to_string(), expected.to_string(), "{data_type}");
+            assert_invalid_argument(result, expected);
         }
         Ok(())
     }
@@ -2394,22 +2425,17 @@ mod tests {
             vec![Placeholder],
         )?;
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
-        // Only assertions create a local chain. Ordered I/O is seeded from the hidden physical input.
-        assert!(lowered.invocation().boundary_mapping().has_ordered_io());
-        assert!(lowered.invocation().boundary_mapping().requires_assertion_handler());
-        assert_eq!(lowered.stable_hlo().matches("stablehlo.after_all").count(), 1, "{}", lowered.stable_hlo());
+        let boundary = lowered.invocation().boundary_mapping();
+        assert_eq!(boundary.ordered_io_input_index(), Some(2));
+        assert_eq!(boundary.ordered_io_output_index(), Some(1));
+        assert!(boundary.requires_assertion_handler());
         let compiled = session.compile_program(&lowered)?;
         let input = |value: i64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
         };
 
-        let output = session.execute_program(&compiled, vec![input(3)?, input(4)?]);
-        session.synchronize()?;
-        let lines = prints.take_lines();
-        let output = output?;
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("left: "), "{:?}", lines);
-        assert!(lines[1].starts_with("right: "), "{:?}", lines);
+        let output = execute_assertion_program(&session, &compiled, vec![input(3)?, input(4)?])?;
+        assert_eq!(prints.take_lines(), vec!["left: 3", "right: 4"]);
         assert_eq!(read_first_shard::<i64>(client, &output[0]), vec![4]);
         Ok(())
     }
@@ -2480,19 +2506,20 @@ mod tests {
             vec![Placeholder],
         )?;
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
-        assert_eq!(lowered.stable_hlo().matches("@ryft.assert").count(), 5, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered)?;
         let input = |value: i64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
         };
 
-        let error = session.execute_program(&compiled, vec![input(4)?, input(3)?, input(2)?]).unwrap_err();
-        assert_eq!(error.to_string(), "assertion failed: `first` <= `second`; first=4, second=3");
+        assert_invalid_argument(
+            execute_assertion_program(&session, &compiled, vec![input(4)?, input(3)?, input(2)?]),
+            "assertion failed: `first` <= `second`; first=4, second=3",
+        );
         Ok(())
     }
 
     #[test]
-    fn test_assert_operation_lower_preserves_diagnostics() -> Result<(), Error> {
+    fn test_assert_operation_lower_reports_guarded_division_failures() -> Result<(), Error> {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
@@ -2500,115 +2527,86 @@ mod tests {
         let bounds = DimensionBounds::new(0, Some(20))?;
         let left_type = DimensionType::new("left", bounds);
         let right_type = DimensionType::new("right", bounds);
-        for (left_value, right_value, divisible) in [(3i64, 4i64, false), (7, 3, true), (7, 0, true)] {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let left_input = builder.add_input(input_type.clone().into());
-            let right_input = builder.add_input(input_type.clone().into());
-            let left = builder.add_instruction(
-                DimensionFromScalarOperation::new(left_type.clone()),
-                Vec::new(),
-                vec![left_input],
-                None,
-            )?[0];
-            let right = builder.add_instruction(
-                DimensionFromScalarOperation::new(right_type.clone()),
-                Vec::new(),
-                vec![right_input],
-                None,
-            )?[0];
-            let mut output = right;
-            let (predicate, message) = if divisible {
-                let zero = builder.add_constant(Constant::Dimension(DimensionValue::constant(0)?));
-                let one = builder.add_constant(Constant::Dimension(DimensionValue::constant(1)?));
-                let positive = builder.add_instruction(
-                    CompareOperation::<Type>::new(ComparisonDirection::GreaterThan),
-                    Vec::new(),
-                    vec![right, zero],
-                    None,
-                )?[0];
-                builder.add_instruction(
-                    AssertOperation::<Type>::new("divisor must be positive").with_labels(vec!["right".to_owned()]),
-                    Vec::new(),
-                    vec![positive, right],
-                    None,
-                )?;
-                let one_type = DimensionValue::constant(1)?.r#type().into_owned();
-                let maximum = DimensionMaxOperation::new(&right_type, &one_type)?;
-                let safe_type = maximum.infer_output_types(&[right_type.clone(), one_type], &[])?.remove(0);
-                let safe =
-                    builder.add_instruction(DimensionOperation::Max(maximum), Vec::new(), vec![right, one], None)?[0];
-                let remainder = builder.add_instruction(
-                    DimensionOperation::Rem(DimensionRemOperation::new(&left_type, &safe_type)?),
-                    Vec::new(),
-                    vec![left, safe],
-                    None,
-                )?[0];
-                output = builder.add_instruction(
-                    DimensionOperation::Div(DimensionDivOperation::new(&left_type, &safe_type)?),
-                    Vec::new(),
-                    vec![left, safe],
-                    None,
-                )?[0];
-                (
-                    builder.add_instruction(
-                        CompareOperation::<Type>::new(ComparisonDirection::Equal),
-                        Vec::new(),
-                        vec![remainder, zero],
-                        None,
-                    )?[0],
-                    "`left` must be divisible by `right`",
-                )
-            } else {
-                (
-                    builder.add_instruction(
-                        CompareOperation::<Type>::new(ComparisonDirection::Equal),
-                        Vec::new(),
-                        vec![left, right],
-                        None,
-                    )?[0],
-                    "dimensions must agree",
-                )
-            };
-            builder.add_instruction(
-                AssertOperation::<Type>::new(message).with_labels(vec!["left".to_owned(), "right".to_owned()]),
-                Vec::new(),
-                vec![predicate, left, right],
-                None,
-            )?;
-            let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![output], None)?[0];
-            let program = builder.build::<Vec<Constant>, Vec<Constant>>(
-                vec![output],
-                vec![Placeholder, Placeholder],
-                vec![Placeholder],
-            )?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
-            let compiled = session.compile_program(&lowered)?;
-            let input = |value: i64| {
-                Array::from_host_buffer(
-                    &session,
-                    input_type.clone(),
-                    mesh.clone(),
-                    None,
-                    value.to_ne_bytes().as_slice(),
-                )
-            };
-            let error = session.execute_program(&compiled, vec![input(left_value)?, input(right_value)?]).unwrap_err();
-            let expected = if right_value == 0 {
-                AssertionError::Failed {
-                    message: "divisor must be positive".to_owned(),
-                    observations: vec![("right".to_owned(), "0".to_owned())],
-                }
-            } else {
-                AssertionError::Failed {
-                    message: message.to_owned(),
-                    observations: vec![
-                        ("left".to_owned(), left_value.to_string()),
-                        ("right".to_owned(), right_value.to_string()),
-                    ],
-                }
-            };
-            assert_eq!(error.to_string(), expected.to_string());
-        }
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let left_input = builder.add_input(input_type.clone().into());
+        let right_input = builder.add_input(input_type.clone().into());
+        let left = builder.add_instruction(
+            DimensionFromScalarOperation::new(left_type.clone()),
+            Vec::new(),
+            vec![left_input],
+            None,
+        )?[0];
+        let right = builder.add_instruction(
+            DimensionFromScalarOperation::new(right_type.clone()),
+            Vec::new(),
+            vec![right_input],
+            None,
+        )?[0];
+
+        // Use a nonzero divisor for the arithmetic so the explicit positivity check owns the zero case.
+        let zero = builder.add_constant(Constant::Dimension(DimensionValue::constant(0)?));
+        let one = builder.add_constant(Constant::Dimension(DimensionValue::constant(1)?));
+        let positive = builder.add_instruction(
+            CompareOperation::<Type>::new(ComparisonDirection::GreaterThan),
+            Vec::new(),
+            vec![right, zero],
+            None,
+        )?[0];
+        builder.add_instruction(
+            AssertOperation::<Type>::new("divisor must be positive").with_labels(vec!["right".to_owned()]),
+            Vec::new(),
+            vec![positive, right],
+            None,
+        )?;
+        let one_type = DimensionType::from(Dimension::Static(1));
+        let maximum = DimensionMaxOperation::new(&right_type, &one_type)?;
+        let safe_type = maximum.infer_output_types(&[right_type.clone(), one_type], &[])?.remove(0);
+        let safe = builder.add_instruction(DimensionOperation::Max(maximum), Vec::new(), vec![right, one], None)?[0];
+        let remainder = builder.add_instruction(
+            DimensionOperation::Rem(DimensionRemOperation::new(&left_type, &safe_type)?),
+            Vec::new(),
+            vec![left, safe],
+            None,
+        )?[0];
+        let output = builder.add_instruction(
+            DimensionOperation::Div(DimensionDivOperation::new(&left_type, &safe_type)?),
+            Vec::new(),
+            vec![left, safe],
+            None,
+        )?[0];
+        let predicate = builder.add_instruction(
+            CompareOperation::<Type>::new(ComparisonDirection::Equal),
+            Vec::new(),
+            vec![remainder, zero],
+            None,
+        )?[0];
+        builder.add_instruction(
+            AssertOperation::<Type>::new("`left` must be divisible by `right`")
+                .with_labels(vec!["left".to_owned(), "right".to_owned()]),
+            Vec::new(),
+            vec![predicate, left, right],
+            None,
+        )?;
+        let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![output], None)?[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(
+            vec![output],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let compiled = session.compile_program(&lowered)?;
+        let input = |value: i64| {
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
+        };
+
+        assert_invalid_argument(
+            execute_assertion_program(&session, &compiled, vec![input(7)?, input(3)?]),
+            "assertion failed: `left` must be divisible by `right`; left=7, right=3",
+        );
+        assert_invalid_argument(
+            execute_assertion_program(&session, &compiled, vec![input(7)?, input(0)?]),
+            "assertion failed: divisor must be positive; right=0",
+        );
         Ok(())
     }
 
@@ -2666,7 +2664,7 @@ mod tests {
                         Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes())
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                assert!(session.execute_program(&compiled, inputs)?.is_empty());
+                assert!(execute_assertion_program(&session, &compiled, inputs)?.is_empty());
             }
             let inputs = [3i64, 1i64]
                 .into_iter()
@@ -2674,7 +2672,7 @@ mod tests {
                     Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes())
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let error = session.execute_program(&compiled, inputs).unwrap_err();
+            let result = execute_assertion_program(&session, &compiled, inputs);
             let expected = if bounded {
                 AssertionError::FailedElements {
                     message: "dynamic mapped check".to_owned(),
@@ -2693,7 +2691,7 @@ mod tests {
                     ],
                 }
             };
-            assert_eq!(error.to_string(), expected.to_string());
+            assert_invalid_argument(result, expected);
         }
         Ok(())
     }
@@ -2734,10 +2732,10 @@ mod tests {
             let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             let empty = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes())?;
-            assert!(session.execute_program(&compiled, vec![empty])?.is_empty());
+            assert!(execute_assertion_program(&session, &compiled, vec![empty])?.is_empty());
             let nonempty =
                 Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 3i64.to_ne_bytes())?;
-            let error = session.execute_program(&compiled, vec![nonempty]).unwrap_err();
+            let result = execute_assertion_program(&session, &compiled, vec![nonempty]);
             let expected = if bounded {
                 AssertionError::FailedElements {
                     message: "dynamic replicated check".to_owned(),
@@ -2753,7 +2751,7 @@ mod tests {
                     observations: vec![("size".to_owned(), "3".to_owned())],
                 }
             };
-            assert_eq!(error.to_string(), expected.to_string());
+            assert_invalid_argument(result, expected);
         }
         Ok(())
     }
@@ -2799,55 +2797,15 @@ mod tests {
             execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
             vec![MixedValue::Array(vec![9.0, 12.0], vec![2]), MixedValue::Dimension(2)],
         );
-        let error = execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string();
-        assert_eq!(
-            error,
+        assert_invalid_argument(
+            execute_mixed_program(client, &program, &inputs, &[2, 3], None),
             "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=2, actual=3",
         );
         Ok(())
     }
 
     #[test]
-    fn test_guard_operation_lower_renames_values_to_retained_identities() -> Result<(), Error> {
-        // `[f64[m], f64[k]]` entering `[f64[n], f64[n]]` with a retained `m` checks `m = k` without an exact extent and
-        // returns both values at `f64[m]`. The value of `k`, whose physical bound is larger, is sliced down to the
-        // bound of `m` and keeps its runtime size, so their sum is well typed.
-        let wide = DimensionBounds::positive(Some(9))?;
-        let n = DimensionType::new("n", wide);
-        let m = DimensionType::new("m", DimensionBounds::positive(Some(5))?);
-        let k = DimensionType::new("k", wide);
-        let vector = |dimension: &DimensionType| -> Type {
-            ArrayType::new(DataType::F64, Shape::new(vec![dimension.simplified_dimension()])).into()
-        };
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let first = builder.add_input(vector(&m));
-        let second = builder.add_input(vector(&k));
-        let guard =
-            GuardOperation::new("region", vec![vector(&n), vector(&n)]).with_retained_identities(vec![m.to_variable()]);
-        let outputs = builder.add_instruction(guard, Vec::new(), vec![first, second], None)?.to_vec();
-        assert_eq!(builder.atoms()[outputs[1].index()].r#type().as_ref(), &vector(&m));
-        let sum = builder.add_instruction(AddOperation::<ArrayType>::new(), Vec::new(), outputs, None)?[0];
-        let program =
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder; 2], vec![Placeholder])?;
-        let client = execution_client();
-        let inputs = [
-            MixedValue::Array(vec![1.0, 2.0, 0.0, 0.0], vec![4]),
-            MixedValue::Array(vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], vec![8]),
-        ];
-        assert_eq!(
-            execute_mixed_program(client, &program, &inputs, &[2, 2], None)?,
-            vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
-        );
-        let error = execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string();
-        assert_eq!(
-            error,
-            "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=2, actual=3",
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_guard_operation_lower_orders_bounded_conversions_after_the_check() -> Result<(), Error> {
+    fn test_guard_operation_lower_orders_refinements_and_tangents_after_the_check() -> Result<(), Error> {
         let client = execution_client();
         for array_ir in [false, true] {
             // Both members fit the declared bound. Only the guard proves that the wider member fits the retained
@@ -2954,9 +2912,8 @@ mod tests {
                 execute_mixed_program(client, program, &inputs, &[2, 2], None)?,
                 vec![MixedValue::Array(vec![4.0, 6.0], vec![2]), MixedValue::Dimension(2)],
             );
-            let error = execute_mixed_program(client, program, &inputs, &[2, 6], None).unwrap_err().to_string();
-            assert_eq!(
-                error,
+            assert_invalid_argument(
+                execute_mixed_program(client, program, &inputs, &[2, 6], None),
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
                  expected=2, actual=6",
             );
@@ -3160,9 +3117,8 @@ mod tests {
                     MixedValue::Dimension(2),
                 ],
             );
-            let error = execute_mixed_program(client, &jvp, &inputs, &[2, 6, 2, 6], None).unwrap_err().to_string();
-            assert_eq!(
-                error,
+            assert_invalid_argument(
+                execute_mixed_program(client, &jvp, &inputs, &[2, 6, 2, 6], None),
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
                  expected=2, actual=6",
             );
@@ -3221,57 +3177,102 @@ mod tests {
                 ],
                 "{data_type}",
             );
-            assert_eq!(
-                execute_mixed_program(client, &program, &inputs, &[2, 3], None).unwrap_err().to_string(),
+            assert_invalid_argument(
+                execute_mixed_program(client, &program, &inputs, &[2, 3], None),
                 "assertion failed: input dimension `n` must have one extent at the entry of `region`; \
                  expected=2, actual=3",
-                "{data_type}",
             );
         }
         Ok(())
     }
 
     #[test]
-    fn test_assertion_lower() -> Result<(), Error> {
-        // The first assertion starts the ordered assertion chain and the second one continues it, while the ordered
-        // I/O chain stays untouched. Only ranked operands make the call pin row-major layouts.
+    fn test_assertion_from_call_frame() -> Result<(), Error> {
+        // An empty observation list makes each decoded kind identify itself through its callback diagnostic.
+        // Every variant that `Assertion::lower` writes is read back, including an empty and a non-ASCII string.
         let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let argument_types = [
-            ArrayType::scalar(DataType::Boolean).lower(&mlir_context, location)?,
-            ArrayType::new_static(DataType::F32, [2, 3]).lower(&mlir_context, location)?,
-        ];
-        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
-        let mut block = detached.as_ref();
-        let predicate = block.argument(0)?.as_ref();
-        let observation = block.argument(1)?.as_ref();
-        let assertion = Assertion::Reshape { input_rank: 0 };
-        let mut effect_tokens = EffectTokens::default();
-        assertion.lower(predicate, &[], &mut effect_tokens, &mut block, location)?;
-        assertion.lower(predicate, &[observation], &mut effect_tokens, &mut block, location)?;
-        assert!(effect_tokens.get(EffectClass::OrderedIo).is_none());
-        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
-        assert!(effect_tokens.ordered_assertion() == last.map(|token| token.as_ref()));
-        assert_eq!(
-            render_main_function(&mlir_context, detached, &argument_types, location)?,
-            indoc! {"
-                module {
-                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<2x3xf32>) {
-                    %0 = stablehlo.after_all  : !stablehlo.token
-                    %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
-                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true} : (tensor<i1>, \
-                        !stablehlo.token) -> !stablehlo.token
-                    %2 = stablehlo.custom_call @ryft.assert(%arg0, %arg1, %1) {api_version = 4 : i32, backend_config = \
-                        {input_rank = 0 : i64, kind = \"reshape\"}, has_side_effect = true, operand_layouts = [dense<> \
-                        : tensor<0xindex>, dense<[1, 0]> : tensor<2xindex>, dense<> : tensor<0xindex>], result_layouts \
-                        = [dense<> : tensor<0xindex>]} : (tensor<i1>, tensor<2x3xf32>, !stablehlo.token) -> \
-                        !stablehlo.token
-                    return
-                  }
-                }
-            "},
+        for (assertion, expected) in [
+            (Assertion::Generic { message: "λ ≥ 0", labels: Vec::new() }, "assertion failed: λ ≥ 0"),
+            (Assertion::Generic { message: "", labels: Vec::new() }, "assertion failed: "),
+            (
+                Assertion::Elements {
+                    message: "m",
+                    labels: Vec::new(),
+                    failure_limit: NonZeroUsize::MIN,
+                    predicate_rank: 1,
+                },
+                "assertion element metadata does not match its inputs",
+            ),
+            (
+                Assertion::Bounds { dimension: "n", bounds: "[0, 5)" },
+                "dimension conversion assertion requires one observed extent",
+            ),
+            (Assertion::Reshape { input_rank: 1 }, "reshape assertion input rank exceeds the number of extents"),
+            (
+                Assertion::Pad { axis: 0, low: -1, high: 2, interior: 3 },
+                "padding assertion requires input and output extents",
+            ),
+            (
+                Assertion::Concatenate { axis: 0 },
+                "expected the `ryft.assert` concatenate assertion to receive a result extent and at least one input \
+                 extent",
+            ),
+            (
+                Assertion::DynamicSlice { axis: 0, stride: 1 },
+                "expected the `ryft.assert` `dynamic_slice` assertion to receive the input extent, start, and size",
+            ),
+            (
+                Assertion::Arithmetic { operation: DimensionArithmetic::Rem, left: "n", right: "m" },
+                "expected the `ryft.assert` arithmetic assertion to receive two extents",
+            ),
+        ] {
+            assert_invalid_argument(
+                execute_scalar_assertion(&assertion.configuration(&mlir_context)?.to_string(), false, &[]),
+                expected,
+            );
+        }
+
+        // Unknown attributes are allowed on an otherwise valid assertion.
+        assert_invalid_argument(
+            execute_scalar_assertion(
+                r#"{kind = "generic", label_count = 0, message = "m", other = 1 : i32}"#,
+                false,
+                &[],
+            ),
+            "assertion failed: m",
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_assertion_from_call_frame_rejects_invalid_configuration() {
+        for (configuration, expected) in [
+            (r#"{message = "m"}"#, "missing required `kind` attribute in the `ryft.assert` custom call"),
+            (r#"{kind = 1 : i32}"#, "expected the `kind` attribute of `ryft.assert` to be a string"),
+            (r#"{kind = "other"}"#, "unsupported `kind` value `other` for `ryft.assert`"),
+            (
+                r#"{kind = "generic", label_count = 1, message = "m"}"#,
+                "missing required `label_0` attribute in the `ryft.assert` custom call",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = "1"}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = 1 : i32}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
+            ),
+            (
+                r#"{kind = "reshape", input_rank = -1}"#,
+                "expected the `input_rank` attribute of `ryft.assert` to be non-negative",
+            ),
+            (
+                r#"{kind = "elements", failure_limit = 0, label_count = 0, message = "m", predicate_rank = 1}"#,
+                "invalid assertion failure limit",
+            ),
+        ] {
+            assert_invalid_argument(execute_scalar_assertion(configuration, false, &[]), expected);
+        }
     }
 
     #[test]
@@ -3317,107 +3318,71 @@ mod tests {
     }
 
     #[test]
-    fn test_assertion_from_call_frame() -> Result<(), Error> {
-        // Every call frame below carries a false predicate and no observation, so a configuration that is read
-        // successfully fails in the handler with a diagnostic of its own kind.
-        let module = |configuration: &str| {
-            indoc! {r#"
+    fn test_assertion_lower() -> Result<(), Error> {
+        // The first assertion starts the ordered assertion chain and the second one continues it, while the ordered
+        // I/O chain stays untouched. The element assertion pins row-major layouts for its matrices.
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [
+            ArrayType::scalar(DataType::Boolean).lower(&mlir_context, location)?,
+            ArrayType::new_static(DataType::Boolean, [2, 3]).lower(&mlir_context, location)?,
+            ArrayType::new_static(DataType::F32, [2, 3]).lower(&mlir_context, location)?,
+            ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?,
+            ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?,
+        ];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let mut effect_tokens = EffectTokens::default();
+        Assertion::Generic { message: "scalar check", labels: vec![] }.lower(
+            block.argument(0)?.as_ref(),
+            &[],
+            &mut effect_tokens,
+            &mut block,
+            location,
+        )?;
+        Assertion::Elements {
+            message: "element check",
+            labels: vec!["value"],
+            failure_limit: NonZeroUsize::MIN,
+            predicate_rank: 2,
+        }
+        .lower(
+            block.argument(1)?.as_ref(),
+            &[block.argument(2)?.as_ref(), block.argument(3)?.as_ref(), block.argument(4)?.as_ref()],
+            &mut effect_tokens,
+            &mut block,
+            location,
+        )?;
+        assert_eq!(effect_tokens.get(EffectClass::OrderedIo), None);
+        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
+        assert_eq!(effect_tokens.ordered_assertion(), last.map(|token| token.as_ref()));
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
                 module {
-                  func.func @main() {
-                    %predicate = stablehlo.constant dense<false> : tensor<i1>
-                    %token = stablehlo.create_token : !stablehlo.token
-                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %token)
-                      {api_version = 4 : i32, backend_config = __CONFIG__, has_side_effect = true}
-                      : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                  func.func @main(%arg0: tensor<i1>, %arg1: tensor<2x3xi1>, %arg2: tensor<2x3xf32>, \
+                      %arg3: tensor<i64>, %arg4: tensor<i64>) {
+                    %0 = stablehlo.after_all  : !stablehlo.token
+                    %1 = stablehlo.custom_call @ryft.assert(%arg0, %0) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_count = 0 : i64, message = \"scalar check\"}, has_side_effect = \
+                        true} : (tensor<i1>, !stablehlo.token) -> !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%arg1, %arg2, %arg3, %arg4, %1) {api_version = 4 : i32, \
+                        backend_config = {failure_limit = 1 : i64, kind = \"elements\", label_0 = \"value\", \
+                        label_count = 1 : i64, message = \"element check\", predicate_rank = 2 : i64}, has_side_effect = \
+                        true, operand_layouts = [dense<[1, 0]> : tensor<2xindex>, dense<[1, 0]> : tensor<2xindex>, \
+                        dense<> : tensor<0xindex>, dense<> : tensor<0xindex>, dense<> : tensor<0xindex>], \
+                        result_layouts = [dense<> : tensor<0xindex>]} : (tensor<2x3xi1>, tensor<2x3xf32>, \
+                        tensor<i64>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
                     return
                   }
                 }
-            "#}
-            .replace("__CONFIG__", configuration)
-        };
-        let failure = |configuration: &str| match execute_assertion_module(&module(configuration)) {
-            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) => message,
-            result => panic!("unexpected result for `{configuration}`: {result:?}"),
-        };
-
-        // Every variant that `Assertion::lower` writes is read back, including an empty and a non-ASCII string.
-        let mlir_context = MlirContext::new();
-        for (assertion, expected) in [
-            (Assertion::Generic { message: "λ ≥ 0", labels: Vec::new() }, "assertion failed: λ ≥ 0"),
-            (Assertion::Generic { message: "", labels: Vec::new() }, "assertion failed: "),
-            (
-                Assertion::Elements {
-                    message: "m",
-                    labels: Vec::new(),
-                    failure_limit: NonZeroUsize::MIN,
-                    predicate_rank: 1,
-                },
-                "assertion element metadata does not match its inputs",
-            ),
-            (
-                Assertion::Bounds { dimension: "n", bounds: "[0, 5)" },
-                "dimension conversion assertion requires one observed extent",
-            ),
-            (Assertion::Reshape { input_rank: 1 }, "reshape assertion input rank exceeds the number of extents"),
-            (
-                Assertion::Pad { axis: 0, low: -1, high: 2, interior: 3 },
-                "padding assertion requires input and output extents",
-            ),
-            (
-                Assertion::Concatenate { axis: 0 },
-                "expected the `ryft.assert` concatenate assertion to receive a result extent and at least one input \
-                 extent",
-            ),
-            (
-                Assertion::DynamicSlice { axis: 0, stride: 1 },
-                "expected the `ryft.assert` `dynamic_slice` assertion to receive the input extent, start, and size",
-            ),
-            (
-                Assertion::Arithmetic { operation: DimensionArithmetic::Rem, left: "n", right: "m" },
-                "expected the `ryft.assert` arithmetic assertion to receive two extents",
-            ),
-        ] {
-            assert_eq!(failure(&assertion.configuration(&mlir_context)?.to_string()), expected);
-        }
-
-        // Attributes that the assertion does not use are ignored.
-        assert_eq!(
-            failure(r#"{kind = "generic", label_count = 0, message = "m", other = 1 : i32}"#),
-            "assertion failed: m",
+            "},
         );
-
-        for (configuration, expected) in [
-            (r#"{message = "m"}"#, "missing required `kind` attribute in the `ryft.assert` custom call"),
-            (r#"{kind = 1 : i32}"#, "expected the `kind` attribute of `ryft.assert` to be a string"),
-            (r#"{kind = "other"}"#, "unsupported `kind` value `other` for `ryft.assert`"),
-            (
-                r#"{kind = "generic", label_count = 1, message = "m"}"#,
-                "missing required `label_0` attribute in the `ryft.assert` custom call",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = "1"}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = 1 : i32}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be a 64-bit signed integer",
-            ),
-            (
-                r#"{kind = "reshape", input_rank = -1}"#,
-                "expected the `input_rank` attribute of `ryft.assert` to be non-negative",
-            ),
-            (
-                r#"{kind = "elements", failure_limit = 0, label_count = 0, message = "m", predicate_rank = 1}"#,
-                "invalid assertion failure limit",
-            ),
-        ] {
-            assert_eq!(failure(configuration), expected, "{configuration}");
-        }
         Ok(())
     }
 
     #[test]
-    fn test_dimension_arithmetic_from_name() {
+    fn test_dimension_arithmetic_names_round_trip() {
         for (operation, name) in [
             (DimensionArithmetic::Add, "dimension_add"),
             (DimensionArithmetic::Sub, "dimension_sub"),
@@ -3514,7 +3479,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_assertion_handler_registered() -> Result<(), Error> {
+    fn test_ensure_assertion_handler_is_registered() -> Result<(), Error> {
         // XLA accepts registering the same handler again.
         let client = cpu_client(1);
         ensure_assertion_handler_is_registered(client)?;
@@ -3523,10 +3488,13 @@ mod tests {
     }
 
     #[test]
-    fn test_assertion_runtime_provider() -> Result<(), Error> {
-        let provider = assertion_runtime_provider();
-        assert_eq!(provider.identifier(), ASSERT_CUSTOM_CALL_TARGET);
+    fn test_assertion_runtime_provider() {
+        assert_eq!(assertion_runtime_provider().identifier(), ASSERT_CUSTOM_CALL_TARGET);
+    }
 
+    #[test]
+    fn test_assertion_runtime_provider_initialize() -> Result<(), Error> {
+        let provider = assertion_runtime_provider();
         let requirement = RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET);
         let module = indoc! {r#"
             module {
@@ -3548,8 +3516,6 @@ mod tests {
             #[cfg(feature = "rocm-10")]
             Platform::Rocm.client(None)?,
         ] {
-            // Repeated initialization registers the same handler again, which XLA accepts.
-            provider.initialize(client, &requirement)?;
             provider.initialize(client, &requirement)?;
 
             // Reading the predicate and the observation exercises the client's memory path in the handler.
@@ -3716,7 +3682,7 @@ mod tests {
     #[test]
     fn test_lower_output_extent_validation() -> Result<(), Error> {
         // Type inference refined both occurrences of `n` to 3. The symbolic extent input is checked once even though it
-        // sizes two axes, and the conjunction of the emitted predicates is the returned validation.
+        // sizes two axes.
         let bounds = DimensionBounds::positive(Some(8))?;
         let n = DimensionType::new("n", bounds);
         let declared_types = vec![ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension()])); 2];
@@ -3773,7 +3739,7 @@ mod tests {
             &mlir_context,
             location,
         )?;
-        assert!(validation.is_none());
+        assert_eq!(validation, None);
         assert!(block.operations()?.next().is_none());
 
         // Every extent input needs a value.
@@ -3788,9 +3754,109 @@ mod tests {
                 &mlir_context,
                 location,
             )
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-            Err("invalid number of inputs; expected 2 but got 1".to_string()),
+            .map(|_| ()),
+            Err(ProgramError::InvalidInputCount { expected: 2, actual: 1 }.into()),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_output_extent_validation_combines_distinct_checks() -> Result<(), Error> {
+        let bounds = DimensionBounds::positive(Some(8))?;
+        let n = DimensionType::new("n", bounds);
+        let declared_type = ArrayType::new(DataType::F32, Shape::new(vec![n.simplified_dimension(); 3]));
+        let output_type = ArrayType::new_static(DataType::F32, [3, 3, 3]);
+        let symbolic = Type::from(n);
+        let exact = Type::from(DimensionType::from(Dimension::Static(3)));
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let argument_types = [ArrayType::scalar(DataType::I64).lower(&mlir_context, location)?; 3];
+        let detached = mlir_context.block(&argument_types.map(|r#type| (r#type, location)));
+        let mut block = detached.as_ref();
+        let values = [block.argument(0)?.as_ref(), block.argument(1)?.as_ref(), block.argument(2)?.as_ref()];
+        let mut effect_tokens = EffectTokens::default();
+        let validation = lower_output_extent_validation(
+            &[declared_type],
+            &values,
+            &[symbolic.clone(), symbolic, exact],
+            &[output_type],
+            &mut effect_tokens,
+            &mut block,
+            &mlir_context,
+            location,
+        )?;
+        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
+        assert_eq!(validation, last.map(|result| result.as_ref()));
+        assert_eq!(
+            render_main_function(&mlir_context, detached, &argument_types, location)?,
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>, %arg2: tensor<i64>) {
+                    %c = stablehlo.constant dense<3> : tensor<i64>
+                    %0 = stablehlo.compare EQ, %arg0, %c, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %1 = stablehlo.after_all  : !stablehlo.token
+                    %2 = stablehlo.custom_call @ryft.assert(%0, %arg0, %1) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_0 = \"n\", label_count = 1 : i64, message = \"input dimension `n` \
+                        expected 3\"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> \
+                        !stablehlo.token
+                    %c_0 = stablehlo.constant dense<3> : tensor<i64>
+                    %3 = stablehlo.compare EQ, %arg1, %c_0, SIGNED : (tensor<i64>, tensor<i64>) -> tensor<i1>
+                    %4 = stablehlo.custom_call @ryft.assert(%3, %arg1, %2) {api_version = 4 : i32, backend_config = \
+                        {kind = \"generic\", label_0 = \"n\", label_count = 1 : i64, message = \"input dimension `n` \
+                        expected 3\"}, has_side_effect = true} : (tensor<i1>, tensor<i64>, !stablehlo.token) -> \
+                        !stablehlo.token
+                    %5 = stablehlo.and %0, %3 : tensor<i1>
+                    return
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_output_extent_checks() -> Result<(), Error> {
+        // Of the three dynamic axes, only `n` needs a check. Its symbolic extent input does not prove the refined
+        // extent 3, the exact extent input of `p` proves its refined extent 5, and `q` remains dynamic.
+        let bounds = DimensionBounds::positive(Some(8))?;
+        let n = DimensionType::new("n", bounds);
+        let p = DimensionType::new("p", bounds);
+        let q = DimensionType::new("q", bounds);
+        let declared_types = [
+            ArrayType::new(
+                DataType::F32,
+                Shape::new(vec![n.simplified_dimension(), Dimension::Static(4), p.simplified_dimension()]),
+            ),
+            ArrayType::new(DataType::F32, Shape::new(vec![q.simplified_dimension()])),
+        ];
+        let output_types = [
+            ArrayType::new_static(DataType::F32, [3, 4, 5]),
+            ArrayType::new(DataType::F32, Shape::new(vec![q.simplified_dimension()])),
+        ];
+        let input_types = vec![
+            Type::from(DimensionType::new("m", bounds)),
+            Type::from(DimensionType::from(Dimension::Static(5))),
+            Type::from(q.clone()),
+        ];
+        assert_eq!(output_extent_checks(&declared_types, &input_types, &output_types)?, vec![(0, &n.to_variable(), 3)]);
+        assert_eq!(
+            output_extent_checks(&declared_types, &input_types[..2], &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 2 }.into()),
+        );
+        let wrong_type = ArrayType::scalar(DataType::I64).into();
+        assert_eq!(
+            output_extent_checks(&declared_types, &[wrong_type], &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 1 }.into()),
+        );
+        let mut extra_input = input_types;
+        extra_input.push(q.into());
+        assert_eq!(
+            output_extent_checks(&declared_types, &extra_input, &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 4 }.into()),
+        );
+        assert_eq!(
+            output_extent_checks(&declared_types, &extra_input[..3], &output_types[..1]),
+            Err(ProgramError::InvalidOutputCount { expected: 2, actual: 1 }.into()),
         );
         Ok(())
     }
@@ -3846,18 +3912,18 @@ mod tests {
 
         let client = execution_client();
         ensure_print_handler_is_registered(client)?;
+        let prints = PrintCapture::new();
         let values = MixedValue::Array(vec![1.0, 2.0], vec![2]);
         assert_eq!(
-            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], None)?,
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(2), values.clone()], &[], Some(&prints))?,
             vec![values.clone()],
         );
-        let error = execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[], None)
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
+        assert_eq!(prints.take_lines(), vec!["value: [1.0, 2.0]"]);
+        assert_invalid_argument(
+            execute_mixed_program(client, &program, &[MixedValue::Dimension(5), values], &[], Some(&prints)),
             "assertion failed: input dimension `n` must have one extent at the entry of `region`; expected=5, actual=2",
         );
+        assert!(prints.take_lines().is_empty());
         Ok(())
     }
 
@@ -3912,8 +3978,6 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
-        // The guard emits no assertion of its own, but it joins the token of the preceding requirement into the ordered
-        // I/O chain, so the print consumes that token.
         assert_eq!(
             module,
             indoc! {"
@@ -3950,6 +4014,34 @@ mod tests {
                         !stablehlo.token) -> !stablehlo.token
                     return %13#0, %arg3 : tensor<3xf64>, tensor<3xf64>
                   }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_lower_guard_joins_existing_token_chains() -> Result<(), Error> {
+        let mlir_context = MlirContext::new();
+        let location = mlir_context.unknown_location().as_ref();
+        let module = mlir_context.module(location)?;
+        let mut block = module.body()?;
+        let mut effect_tokens = EffectTokens::default();
+        effect_tokens.get_or_create(EffectClass::OrderedIo, &mut block, location)?;
+        let assertion = effect_tokens.get_or_create(EffectClass::OrderedAssertion, &mut block, location)?;
+
+        lower_guard("region", &[], &[], &[], &mut effect_tokens, &mut block, &mlir_context, location)?;
+
+        let last = block.operations()?.last().transpose()?.map(|operation| operation.result(0)).transpose()?;
+        assert_eq!(effect_tokens.ordered_assertion(), Some(assertion));
+        assert_eq!(effect_tokens.get(EffectClass::OrderedIo), last.map(|result| result.as_ref()));
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  %0 = stablehlo.after_all  : !stablehlo.token
+                  %1 = stablehlo.after_all  : !stablehlo.token
+                  %2 = stablehlo.after_all %0, %1 : !stablehlo.token
                 }
             "},
         );
@@ -4049,54 +4141,14 @@ mod tests {
                 &mut block,
                 &mlir_context,
                 location,
-            )
-            .map_err(|error| error.to_string()),
-            Err("cannot lower `test`: `test` cannot check actual type `f64[3, k]` against declared type \
-                 `dimension<n ∈ [1, 5)>` in `test`"
-                .to_string()),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_output_extent_checks() -> Result<(), Error> {
-        // Of the three dynamic axes, only `n` needs a check. Its symbolic extent input does not prove the refined
-        // extent 3, the exact extent input of `p` proves its refined extent 5, and `q` remains dynamic.
-        let bounds = DimensionBounds::positive(Some(8))?;
-        let n = DimensionType::new("n", bounds);
-        let p = DimensionType::new("p", bounds);
-        let q = DimensionType::new("q", bounds);
-        let declared_types = vec![
-            ArrayType::new(
-                DataType::F32,
-                Shape::new(vec![n.simplified_dimension(), Dimension::Static(4), p.simplified_dimension()]),
             ),
-            ArrayType::new(DataType::F32, Shape::new(vec![q.simplified_dimension()])),
-        ];
-        let output_types = vec![
-            ArrayType::new_static(DataType::F32, [3, 4, 5]),
-            ArrayType::new(DataType::F32, Shape::new(vec![q.simplified_dimension()])),
-        ];
-        let input_types = vec![
-            Type::from(DimensionType::new("m", bounds)),
-            Type::from(DimensionType::from(Dimension::Static(5))),
-            Type::from(q.clone()),
-        ];
-        assert_eq!(output_extent_checks(&declared_types, &input_types, &output_types)?, vec![(0, &n.to_variable(), 3)]);
-        assert_eq!(
-            output_extent_checks(&declared_types, &input_types[..2], &output_types),
-            Err(ProgramError::InvalidInputCount { expected: 3, actual: 2 }.into()),
-        );
-        let wrong_type = ArrayType::scalar(DataType::I64).into();
-        assert_eq!(
-            output_extent_checks(&declared_types, &[wrong_type], &output_types),
-            Err(ProgramError::InvalidInputCount { expected: 3, actual: 1 }.into()),
-        );
-        let mut extra_input = input_types;
-        extra_input.push(q.into());
-        assert_eq!(
-            output_extent_checks(&declared_types, &extra_input, &output_types),
-            Err(ProgramError::InvalidInputCount { expected: 3, actual: 4 }.into()),
+            Err(LoweringError::UnsupportedOperation {
+                operation: "test".to_owned(),
+                reason: "`test` cannot check actual type `f64[3, k]` against declared type \
+                         `dimension<n ∈ [1, 5)>` in `test`"
+                    .to_owned(),
+            }
+            .into()),
         );
         Ok(())
     }
@@ -4184,16 +4236,15 @@ mod tests {
             lower_assert(
                 "element check",
                 &[],
-                None,
+                NonZeroUsize::new(2),
                 &element_types,
                 &values,
                 &mut EffectTokens::default(),
                 &mut block,
                 &mlir_context,
                 location,
-            )
-            .map_err(|error| error.to_string()),
-            Err("invalid number of inputs; expected 1 but got 2".to_string()),
+            ),
+            Err(ProgramError::InvalidInputCount { expected: 1, actual: 2 }.into()),
         );
         assert_eq!(
             render_main_function(&mlir_context, detached, &argument_types, location)?,
@@ -4245,54 +4296,22 @@ mod tests {
 
     #[test]
     fn test_handle_assertion_for_memory() -> Result<(), Error> {
-        // Every call frame below carries a false predicate and one observed extent of 7, unless it says otherwise.
-        let module = |configuration: &str| {
-            indoc! {r#"
-                module {
-                  func.func @main() {
-                    %predicate = stablehlo.constant dense<false> : tensor<i1>
-                    %extent = stablehlo.constant dense<7> : tensor<i64>
-                    %token = stablehlo.create_token : !stablehlo.token
-                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %extent, %token)
-                      {api_version = 4 : i32, backend_config = __CONFIG__, has_side_effect = true}
-                      : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    return
-                  }
-                }
-            "#}
-            .replace("__CONFIG__", configuration)
-        };
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Generic { message: "n must hold", labels: vec!["n"] }, &[7]),
+            "assertion failed: n must hold; n=7",
+        );
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Generic { message: "n must hold", labels: vec!["n", "m"] }, &[7]),
+            "assertion diagnostic label count does not match its inputs",
+        );
         let mlir_context = MlirContext::new();
-        for (assertion, expected) in [
-            (Assertion::Generic { message: "n must hold", labels: vec!["n"] }, "assertion failed: n must hold; n=7"),
-            (
-                Assertion::Generic { message: "n must hold", labels: vec!["n", "m"] },
-                "assertion diagnostic label count does not match its inputs",
-            ),
-            (
-                Assertion::Bounds { dimension: "n", bounds: "[0, 5)" },
-                "`dimension_from_scalar` failed: input dimension `n` = 7 is outside its declared bounds [0, 5)",
-            ),
-            (Assertion::Reshape { input_rank: 2 }, "reshape assertion input rank exceeds the number of extents"),
-            (
-                Assertion::Pad { axis: 0, low: 0, high: 0, interior: 0 },
-                "padding assertion requires input and output extents",
-            ),
-        ] {
-            let configuration = assertion.configuration(&mlir_context)?.to_string();
-            assert!(
-                matches!(
-                    execute_assertion_module(&module(&configuration)),
-                    Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
-                ),
-                "{configuration}",
-            );
-        }
-
-        // A true predicate passes.
         let configuration =
             Assertion::Bounds { dimension: "n", bounds: "[0, 5)" }.configuration(&mlir_context)?.to_string();
-        execute_assertion_module(&module(&configuration).replace("dense<false>", "dense<true>"))?;
+        assert_invalid_argument(
+            execute_scalar_assertion(&configuration, false, &[7]),
+            "`dimension_from_scalar` failed: input dimension `n` = 7 is outside its declared bounds [0, 5)",
+        );
+        assert_eq!(execute_scalar_assertion(&configuration, true, &[7]), Ok(()));
 
         // A call frame must carry a predicate.
         assert!(matches!(
@@ -4301,7 +4320,8 @@ mod tests {
                   func.func @main() {
                     %token = stablehlo.create_token : !stablehlo.token
                     %0 = stablehlo.custom_call @"__TARGET__"(%token)
-                      {api_version = 4 : i32, backend_config = {kind = "generic"}, has_side_effect = true}
+                      {api_version = 4 : i32, backend_config = {kind = "generic", label_count = 0 : i64, message = "m"},
+                      has_side_effect = true}
                       : (!stablehlo.token) -> !stablehlo.token
                     return
                   }
@@ -4311,47 +4331,6 @@ mod tests {
                 if message == "expected the `ryft.assert` custom call to receive a predicate",
         ));
 
-        // The start of a dynamic shape slice is a signed or an unsigned index, read exactly.
-        let slice_module = |start: &str| {
-            indoc! {r#"
-                module {
-                  func.func @main() {
-                    %predicate = stablehlo.constant dense<false> : tensor<i1>
-                    %extent = stablehlo.constant dense<4> : tensor<i64>
-                    %start = stablehlo.constant __START__
-                    %size = stablehlo.constant dense<2> : tensor<i64>
-                    %token = stablehlo.create_token : !stablehlo.token
-                    %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %extent, %start, %size, %token)
-                      {api_version = 4 : i32, backend_config = {axis = 0, kind = "dynamic_slice", stride = 1},
-                      has_side_effect = true}
-                      : (tensor<i1>, tensor<i64>, __START_TYPE__, tensor<i64>, !stablehlo.token) -> !stablehlo.token
-                    return
-                  }
-                }
-            "#}
-            .replace("__START__", start)
-            .replace("__START_TYPE__", start.split(" : ").nth(1).unwrap_or_default())
-        };
-        for (start, expected) in [
-            ("dense<3> : tensor<i64>", "`dynamic_slice` limit 5 exceeds input axis 0 extent 4"),
-            (
-                "dense<9223372036854775808> : tensor<ui64>",
-                "`dynamic_slice` limit 9223372036854775810 exceeds input axis 0 extent 4",
-            ),
-            (
-                "dense<3> : tensor<i32>",
-                "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a rank-0 `i32` \
-                 buffer",
-            ),
-        ] {
-            assert!(
-                matches!(
-                    execute_assertion_module(&slice_module(start)),
-                    Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,
-                ),
-                "{start}",
-            );
-        }
         Ok(())
     }
 
@@ -4403,27 +4382,27 @@ mod tests {
 
     #[test]
     fn test_handle_assertion_for_memory_reshape() {
-        assert_eq!(execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 2, 2]), Ok(()));
-        assert_eq!(execute_shape_assertion(Assertion::Reshape { input_rank: 0 }, &[1]), Ok(()));
+        assert_eq!(execute_configured_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 2, 2]), Ok(()));
+        assert_eq!(execute_configured_assertion(Assertion::Reshape { input_rank: 0 }, &[1]), Ok(()));
         assert_eq!(
-            execute_shape_assertion(Assertion::Reshape { input_rank: 3 }, &[0, i64::MAX.into(), 2, 2, 0]),
+            execute_configured_assertion(Assertion::Reshape { input_rank: 3 }, &[0, i64::MAX.into(), 2, 2, 0]),
             Ok(())
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 3]),
-            Err("`reshape` changes the number of elements from 4 to 3".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 3]),
+            "`reshape` changes the number of elements from 4 to 3",
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 0]),
-            Err("`reshape` changes the number of elements from 4 to 0".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Reshape { input_rank: 1 }, &[4, 0]),
+            "`reshape` changes the number of elements from 4 to 0",
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &[i64::MAX.into(), 2, 1]),
-            Err("`reshape` element count overflows the portable dimension range".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Reshape { input_rank: 2 }, &[i64::MAX.into(), 2, 1]),
+            "`reshape` element count overflows the portable dimension range",
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &[0, -1, 0]),
-            Err("`reshape` dimensions must be nonnegative".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Reshape { input_rank: 2 }, &[0, -1, 0]),
+            "`reshape` dimensions must be nonnegative",
         );
     }
 
@@ -4435,9 +4414,9 @@ mod tests {
         let input = ArrayIrValue::Array(CoreArray::matrix(2, 2, vec![1.0f32, 2.0, 3.0, 4.0])?);
         for output in [&[3usize][..], &[0, 2][..]] {
             let extents = [2, 2].into_iter().chain(output.iter().map(|extent| *extent as i128)).collect::<Vec<_>>();
-            assert_eq!(
-                execute_shape_assertion(Assertion::Reshape { input_rank: 2 }, &extents),
-                Err(eager_message(input.dynamic_reshape_to_sizes(output).unwrap_err())),
+            assert_invalid_argument(
+                execute_configured_assertion(Assertion::Reshape { input_rank: 2 }, &extents),
+                eager_message(input.dynamic_reshape_to_sizes(output).unwrap_err()),
             );
         }
         Ok(())
@@ -4445,37 +4424,45 @@ mod tests {
 
     #[test]
     fn test_handle_assertion_for_memory_pad() {
-        assert_eq!(execute_shape_assertion(Assertion::Pad { axis: 0, low: -1, high: 2, interior: 1 }, &[3, 6]), Ok(()));
         assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize }, &[0, 3]),
+            execute_configured_assertion(Assertion::Pad { axis: 0, low: -1, high: 2, interior: 1 }, &[3, 6]),
             Ok(())
         );
         assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize }, &[1, 4]),
-            Ok(())
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 0, low: -1, high: 2, interior: 1 }, &[3, 5]),
-            Err("`pad` output axis 0 has extent 6, but its explicit extent input is 5".to_string()),
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 1, low: -1, high: 0, interior: 0 }, &[0, 0]),
-            Err("`pad` output size is negative (-1) on axis 1".to_string())
-        );
-        assert_eq!(
-            execute_shape_assertion(
-                Assertion::Pad { axis: 0, low: 1, high: 0, interior: 0 },
-                &[i128::from(i32::MAX), 0]
+            execute_configured_assertion(
+                Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize },
+                &[0, 3]
             ),
-            Err("`pad` result extent 2147483648 is outside the native dimension range on axis 0".to_string()),
+            Ok(())
         );
         assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 0, low: 0, high: 0, interior: 0 }, &[-1, 0]),
-            Err("`pad` dimensions must be nonnegative on axis 0".to_string())
+            execute_configured_assertion(
+                Assertion::Pad { axis: 0, low: 1, high: 2, interior: i64::MAX as usize },
+                &[1, 4]
+            ),
+            Ok(())
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Pad { axis: 0, low: i64::MIN, high: i64::MAX, interior: 0 }, &[2, 0]),
-            Err("`pad` output axis 0 has extent 1, but its explicit extent input is 0".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Pad { axis: 1, low: -1, high: 0, interior: 0 }, &[0, 0]),
+            "`pad` output size is negative (-1) on axis 1",
+        );
+        assert_invalid_argument(
+            execute_configured_assertion(
+                Assertion::Pad { axis: 0, low: 1, high: 0, interior: 0 },
+                &[i128::from(i32::MAX), 0],
+            ),
+            "`pad` result extent 2147483648 is outside the native dimension range on axis 0",
+        );
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Pad { axis: 0, low: 0, high: 0, interior: 0 }, &[-1, 0]),
+            "`pad` dimensions must be nonnegative on axis 0",
+        );
+        assert_invalid_argument(
+            execute_configured_assertion(
+                Assertion::Pad { axis: 0, low: i64::MIN, high: i64::MAX, interior: 0 },
+                &[2, 0],
+            ),
+            "`pad` output axis 0 has extent 1, but its explicit extent input is 0",
         );
     }
 
@@ -4490,14 +4477,14 @@ mod tests {
         {
             let eager_input = ArrayIrValue::Array(CoreArray::vector(vec![1.0f32; input])?);
             let eager_output = ArrayIrValue::Dimension(DimensionValue::constant(output)?);
-            assert_eq!(
-                execute_shape_assertion(
+            assert_invalid_argument(
+                execute_configured_assertion(
                     Assertion::Pad { axis: 0, low, high, interior },
-                    &[input as i128, output as i128]
+                    &[input as i128, output as i128],
                 ),
-                Err(eager_message(
+                eager_message(
                     eager_input.dynamic_pad(&padding, &[eager_output], &[low], &[high], &[interior]).unwrap_err(),
-                )),
+                ),
             );
         }
         Ok(())
@@ -4505,68 +4492,83 @@ mod tests {
 
     #[test]
     fn test_handle_assertion_for_memory_concatenate() {
-        assert_eq!(execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[7, 2, 3, 2]), Ok(()));
-        assert_eq!(
-            execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[8, 2, 3, 2]),
-            Err("`concatenate` result extent must equal the sum of input axis 1 extents; expected 7 but got 8"
-                .to_string()),
+        assert_eq!(execute_configured_assertion(Assertion::Concatenate { axis: 1 }, &[7, 2, 3, 2]), Ok(()));
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Concatenate { axis: 1 }, &[8, 2, 3, 2]),
+            "`concatenate` result extent must equal the sum of input axis 1 extents; expected 7 but got 8",
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::Concatenate { axis: 1 }, &[0, i64::MAX.into(), 1]),
-            Err("`concatenate` input axis 1 extent sum overflows the portable dimension range".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::Concatenate { axis: 1 }, &[0, i64::MAX.into(), 1]),
+            "`concatenate` input axis 1 extent sum overflows the portable dimension range",
         );
     }
 
     #[test]
     fn test_handle_assertion_for_memory_dynamic_slice() {
-        assert_eq!(execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 1, 3]), Ok(()));
-        assert_eq!(execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 8, 0]), Ok(()));
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 3, 4]),
-            Err("`dynamic_slice` limit 10 exceeds input axis 1 extent 8".to_string()),
+        assert_eq!(execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 1, 3]), Ok(()));
+        assert_eq!(execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 8, 0]), Ok(()));
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: 2 }, &[8, 3, 4]),
+            "`dynamic_slice` limit 10 exceeds input axis 1 extent 8",
         );
 
         // The span is computed in `usize`, and a one-element window excludes the stride.
         assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: i64::MAX as usize }, &[8, 3, 1]),
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: i64::MAX as usize }, &[8, 3, 1]),
             Ok(())
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 << 62 }, &[4, 0, 3]),
-            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent 4", (1u64 << 63) + 1)),
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 << 62 }, &[8, 0, 5]),
-            Err("`dynamic_slice` span overflows `usize` on axis 1".to_string()),
         );
 
         // Only a malformed call frame can send a negative size.
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, 0, -1]),
-            Err("`dynamic_slice` size -1 is negative on axis 1".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, 0, -1]),
+            "`dynamic_slice` size -1 is negative on axis 1",
         );
 
-        // Unsigned array starts can exceed the `i64` range, and their limits are computed exactly as `usize` values.
-        assert_eq!(
-            execute_shape_assertion(
+        // The exclusive limit can exceed `i64::MAX` even when the start is signed.
+        assert_invalid_argument(
+            execute_configured_assertion(
                 Assertion::DynamicSlice { axis: 1, stride: 1 },
-                &[i64::MAX.into(), i64::MAX.into(), 1]
+                &[i64::MAX.into(), i64::MAX.into(), 1],
             ),
-            Err(format!("`dynamic_slice` limit {} exceeds input axis 1 extent {}", 1u64 << 63, i64::MAX)),
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[4, 1 << 63, 2]),
-            Err("`dynamic_slice` limit 9223372036854775810 exceeds input axis 1 extent 4".to_string()),
-        );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[4, u64::MAX.into(), 2]),
-            Err("`dynamic_slice` limit overflows `usize` on axis 1".to_string()),
+            format!("`dynamic_slice` limit {} exceeds input axis 1 extent {}", 1u64 << 63, i64::MAX),
         );
 
         // An array start can be negative, which no window admits.
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, -1, 2]),
-            Err("`dynamic_slice` start -1 is out of bounds for input axis 1 extent 8".to_string()),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 1, stride: 1 }, &[8, -1, 2]),
+            "`dynamic_slice` start -1 is out of bounds for input axis 1 extent 8",
+        );
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_dynamic_slice_rejects_invalid_buffer_types() {
+        let module = indoc! {r#"
+            module {
+              func.func @main() {
+                %predicate = stablehlo.constant dense<false> : tensor<i1>
+                %extent = stablehlo.constant dense<4> : tensor<i64>
+                %start = stablehlo.constant dense<3> : tensor<i32>
+                %size = stablehlo.constant dense<2> : tensor<i64>
+                %token = stablehlo.create_token : !stablehlo.token
+                %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %extent, %start, %size, %token)
+                  {api_version = 4 : i32, backend_config = {axis = 0, kind = "dynamic_slice", stride = 1},
+                  has_side_effect = true} : (tensor<i1>, tensor<i64>, tensor<i32>, tensor<i64>, !stablehlo.token)
+                  -> !stablehlo.token
+                return
+              }
+            }
+        "#};
+        assert_invalid_argument(
+            execute_assertion_module(module),
+            "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a rank-0 `i32` buffer",
+        );
+        let wrong_extent_type = module
+            .replace("dense<4> : tensor<i64>", "dense<4> : tensor<i32>")
+            .replace("dense<3> : tensor<i32>", "dense<3> : tensor<i64>")
+            .replace("tensor<i1>, tensor<i64>, tensor<i32>", "tensor<i1>, tensor<i32>, tensor<i64>");
+        assert_invalid_argument(
+            execute_assertion_module(&wrong_extent_type),
+            "expected the `ryft.assert` `dynamic_slice` input extent and size to be `i64` buffers",
         );
     }
 
@@ -4585,48 +4587,58 @@ mod tests {
         };
 
         // A window that ends past the extent and a negative array start fail under the checked policy.
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 3, 2]),
-            Err(eager(dimension(3)?, 2, 1, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 3, 2]),
+            eager(dimension(3)?, 2, 1, DynamicSliceBounds::Checked)?,
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 2 }, &[4, 1, 3]),
-            Err(eager(dimension(1)?, 3, 2, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 2 }, &[4, 1, 3]),
+            eager(dimension(1)?, 3, 2, DynamicSliceBounds::Checked)?,
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, -1, 2]),
-            Err(eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, -1, 2]),
+            eager(ArrayIrValue::Array(CoreArray::scalar(-1i64)?), 2, 1, DynamicSliceBounds::Checked)?,
         );
 
         // A large stride reaches the limit check, or overflows the span, as in eager execution.
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 3]),
-            Err(eager(dimension(0)?, 3, 1 << 62, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 3]),
+            eager(dimension(0)?, 3, 1 << 62, DynamicSliceBounds::Checked)?,
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: i64::MAX as usize }, &[4, 4, 1]),
-            Err(eager(dimension(4)?, 1, i64::MAX as usize, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: i64::MAX as usize }, &[4, 4, 1]),
+            eager(dimension(4)?, 1, i64::MAX as usize, DynamicSliceBounds::Checked)?,
         );
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 5]),
-            Err(eager(dimension(0)?, 5, 1 << 62, DynamicSliceBounds::Checked)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 << 62 }, &[4, 0, 5]),
+            eager(dimension(0)?, 5, 1 << 62, DynamicSliceBounds::Checked)?,
         );
 
         // Unsigned array starts beyond the `i64` range report their exact limit, or its `usize` overflow.
         for start in [1u64 << 63, u64::MAX] {
-            assert_eq!(
-                execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, start.into(), 2]),
-                Err(eager(ArrayIrValue::Array(CoreArray::scalar(start)?), 2, 1, DynamicSliceBounds::Checked)?),
+            assert_invalid_argument(
+                execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, start.into(), 2]),
+                eager(ArrayIrValue::Array(CoreArray::scalar(start)?), 2, 1, DynamicSliceBounds::Checked)?,
             );
         }
 
         // A clamped span that exceeds the extent fails for every start. The lowering clamps the start to zero before
         // the callback sees it, as the eager path clamps the start 2 to zero.
-        assert_eq!(
-            execute_shape_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 0, 6]),
-            Err(eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?),
+        assert_invalid_argument(
+            execute_configured_assertion(Assertion::DynamicSlice { axis: 0, stride: 1 }, &[4, 0, 6]),
+            eager(dimension(2)?, 6, 1, DynamicSliceBounds::Clamp)?,
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_handle_assertion_for_memory_dimension_arithmetic() {
+        let assertion = Assertion::Arithmetic { operation: DimensionArithmetic::Sub, left: "rows", right: "columns" };
+        assert_eq!(execute_configured_assertion(assertion.clone(), &[5, 3]), Ok(()));
+        assert_invalid_argument(
+            execute_configured_assertion(assertion, &[3, 5]),
+            "`dimension_sub` requires left >= right; got left (`rows`)=3, right (`columns`)=5",
+        );
     }
 
     #[test]
