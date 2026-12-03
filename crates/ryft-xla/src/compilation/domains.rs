@@ -6,8 +6,8 @@
 //! StableHLO module with its invocation contract as a [`LoweredProgram`], one phase per function. That program has no
 //! target identity, because remote eager dispatch lowers for devices of other processes, so the functions that compile
 //! it add the identity of the target of the session. `Session::compile_program` compiles that module through the PJRT
-//! client of the session and derives the reusable execution plan. The rules by which the boundaries are placed are in
-//! [`placements`](crate::compilation::placements).
+//! client of the session and derives the reusable execution metadata. The rules by which the boundaries are placed are
+//! in [`placements`](crate::compilation::placements).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1069,8 +1069,7 @@ impl Session {
     }
 
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
-    /// reusable execution plan. A lowering without a target identity (refer to [`LoweredProgram::required_identity`])
-    /// is rejected before anything is compiled.
+    /// reusable execution metadata. A lowering without a target identity is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
         program.required_identity()?;
         let invocation = program.invocation();

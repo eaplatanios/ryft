@@ -50,7 +50,7 @@ use ryft_macros::Parameter;
 use ryft_pjrt::{Buffer, Client, Error as PjrtError, ExecutionFence};
 
 use crate::arrays::host::validate_mesh_devices;
-use crate::arrays::metadata::{ArrayMetadata, ArrayOutputPlan};
+use crate::arrays::metadata::{ArrayMetadata, OutputArrayMetadata};
 use crate::arrays::retained::PlacementIndex;
 use crate::arrays::shards::validate_addressable_buffer;
 use crate::arrays::statistics::ArrayRegistration;
@@ -454,24 +454,24 @@ impl Array {
     }
 
     /// Creates an [`Array`] that belongs to `session` from the per-device `buffers` that one execution of a compiled
-    /// program returned for one of its outputs, placed according to that output's precomputed `plan`. The buffers
-    /// must be ordered like the addressable devices that `plan` was created for, and `fence` is the whole-execution
-    /// completion fence of the launch. Unlike [`Self::from_addressable_buffers`], this constructor does not query the
-    /// buffers' devices, memories, element types, or dimensions, because XLA guarantees those properties for the
-    /// buffers that it returns from a program whose signature Ryft lowered, and skipping the queries keeps each
-    /// execution free of per-output PJRT calls. Low-level compile options can override the layouts and the memories of
-    /// that signature, so an execution plan provides `plan` only for an executable whose reported layouts and memory
-    /// kinds match the declared output types. In builds with debug assertions, every buffer is still validated with
-    /// the same checks.
+    /// program returned for one of its outputs, placed according to the precomputed `output_metadata` of that output.
+    /// The buffers must be ordered like the addressable devices that `output_metadata` was created for, and `fence` is
+    /// the whole-execution completion fence of the launch. Unlike [`Self::from_addressable_buffers`], this constructor
+    /// does not query the buffers' devices, memories, element types, or dimensions, because XLA guarantees those
+    /// properties for the buffers that it returns from a program whose signature Ryft lowered, and skipping the
+    /// queries keeps each execution free of per-output PJRT calls. Low-level compile options can override the layouts
+    /// and the memories of that signature, so the execution metadata of a program provides `output_metadata` only for
+    /// an executable whose reported layouts and memory kinds match the declared output types. In builds with debug
+    /// assertions, every buffer is still validated with the same checks.
     pub(crate) fn from_execution_output(
         session: &Session,
-        plan: &ArrayOutputPlan,
+        output_metadata: &OutputArrayMetadata,
         buffers: Vec<Buffer<'static>>,
         fence: ExecutionFence,
     ) -> Self {
-        let metadata = plan.metadata();
-        let descriptors = plan.descriptors();
-        let buffer_positions = plan.buffer_positions();
+        let metadata = output_metadata.array_metadata();
+        let descriptors = output_metadata.descriptors();
+        let buffer_positions = output_metadata.buffer_positions();
 
         #[cfg(debug_assertions)]
         for (position, buffer) in buffers.iter().enumerate() {
@@ -1476,7 +1476,7 @@ mod tests {
         HostToDeviceTransferManager, load_cpu_plugin,
     };
 
-    use crate::arrays::metadata::ArrayOutputPlan;
+    use crate::arrays::metadata::OutputArrayMetadata;
     use crate::arrays::shards::ArrayShard;
     use crate::arrays::statistics::ArrayStatistics;
     use crate::sessions::tests::{domain_mesh, shares_effect_scope};
@@ -2187,11 +2187,11 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let plan =
-            ArrayOutputPlan::new(array_type.clone(), Some(sharding.clone()), &mesh, device_ids.as_slice()).unwrap();
+        let metadata =
+            OutputArrayMetadata::new(array_type.clone(), Some(sharding.clone()), &mesh, device_ids.as_slice()).unwrap();
 
-        // Planned outputs describe the same placement as the validating constructor, and every output built from one
-        // plan shares its metadata. Their types record none of the placement over the auto mesh axes.
+        // The metadata of an output describes the same placement as the validating constructor, and every output built
+        // from it shares its array metadata. Their types record none of the placement over the auto mesh axes.
         let expected = Array::from_addressable_buffers(
             &session,
             array_type.clone(),
@@ -2200,9 +2200,10 @@ mod tests {
             shard_buffers(),
         )
         .unwrap();
-        let output = Array::from_execution_output(&session, &plan, shard_buffers(), ExecutionFence::new(Vec::new()));
+        let output =
+            Array::from_execution_output(&session, &metadata, shard_buffers(), ExecutionFence::new(Vec::new()));
         let other_output =
-            Array::from_execution_output(&session, &plan, shard_buffers(), ExecutionFence::new(Vec::new()));
+            Array::from_execution_output(&session, &metadata, shard_buffers(), ExecutionFence::new(Vec::new()));
         assert_eq!(output.r#type(), expected.r#type());
         assert_eq!(output.sharding(), &sharding);
         assert_eq!(output.mesh(), &mesh);
@@ -2218,9 +2219,9 @@ mod tests {
 
         // Zero-space outputs need no returned carriers.
         let zero_type = array_type.with_data_type(DataType::Zero);
-        let zero_plan = ArrayOutputPlan::new(zero_type, Some(sharding), &mesh, device_ids.as_slice()).unwrap();
+        let zero_metadata = OutputArrayMetadata::new(zero_type, Some(sharding), &mesh, device_ids.as_slice()).unwrap();
         let zero_output =
-            Array::from_execution_output(&session, &zero_plan, Vec::new(), ExecutionFence::new(Vec::new()));
+            Array::from_execution_output(&session, &zero_metadata, Vec::new(), ExecutionFence::new(Vec::new()));
         assert_eq!(zero_output.r#type().data_type(), DataType::Zero);
         assert_eq!(zero_output.r#type().sharding(), output.r#type().sharding());
         assert!(zero_output.shards().iter().all(|shard| shard.is_addressable() && shard.buffer().is_none()));
@@ -2237,7 +2238,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 2);
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let array_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let plan = ArrayOutputPlan::new(array_type, Some(sharding), &mesh, device_ids.as_slice()).unwrap();
+        let metadata = OutputArrayMetadata::new(array_type, Some(sharding), &mesh, device_ids.as_slice()).unwrap();
 
         // Release builds trust XLA to return buffers in addressable device order, while debug builds still validate
         // that every returned buffer matches its planned shard.
@@ -2249,7 +2250,7 @@ mod tests {
                 client.buffer(bytes.as_slice(), BufferType::F32, [2u64], None, device.clone(), None).unwrap()
             })
             .collect::<Vec<_>>();
-        drop(Array::from_execution_output(&session, &plan, buffers, ExecutionFence::new(Vec::new())));
+        drop(Array::from_execution_output(&session, &metadata, buffers, ExecutionFence::new(Vec::new())));
     }
 
     #[test]

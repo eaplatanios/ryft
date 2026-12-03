@@ -102,10 +102,10 @@ impl ArrayMetadata {
 
 /// Placement of one output of a compiled program, computed once and reused by
 /// [`Array::from_execution_output`](crate::Array::from_execution_output) when it builds an output from the
-/// returned buffers. Every array built from one plan shares its [`ArrayMetadata`].
-pub(crate) struct ArrayOutputPlan {
-    /// Refer to the documentation of [`Self::metadata`] for information on this field.
-    metadata: Arc<ArrayMetadata>,
+/// returned buffers. Every array built from it shares its [`ArrayMetadata`].
+pub(crate) struct OutputArrayMetadata {
+    /// Refer to the documentation of [`Self::array_metadata`] for information on this field.
+    array_metadata: Arc<ArrayMetadata>,
 
     /// Refer to the documentation of [`Self::descriptors`] for information on this field.
     descriptors: Vec<ShardDescriptor>,
@@ -114,8 +114,8 @@ pub(crate) struct ArrayOutputPlan {
     buffer_positions: Vec<Option<usize>>,
 }
 
-impl ArrayOutputPlan {
-    /// Creates the plan of an output of type `r#type` placed on `mesh` according to `sharding`, whose buffers an
+impl OutputArrayMetadata {
+    /// Creates the metadata of an output of type `r#type` placed on `mesh` according to `sharding`, whose buffers an
     /// execution returns in the order of `addressable_device_ids`. When `sharding` is [`None`], the output is placed
     /// according to the sharding of `r#type`, or replicated when `r#type` has no sharding.
     ///
@@ -138,13 +138,13 @@ impl ArrayOutputPlan {
                 buffer_positions[shard_index].get_or_insert(position);
             }
         }
-        Ok(Self { metadata: Arc::new(metadata), descriptors, buffer_positions })
+        Ok(Self { array_metadata: Arc::new(metadata), descriptors, buffer_positions })
     }
 
     /// Returns the shared metadata for this output, including its static type and runtime placement.
     #[inline]
-    pub(super) fn metadata(&self) -> &Arc<ArrayMetadata> {
-        &self.metadata
+    pub(super) fn array_metadata(&self) -> &Arc<ArrayMetadata> {
+        &self.array_metadata
     }
 
     /// Returns the shard descriptors of the output in mesh order.
@@ -351,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_output_plan_new() {
+    fn test_output_array_metadata_new() {
         let mesh = DeviceMesh::new(
             logical_mesh_2x2(),
             vec![Device::new(5, 0), Device::new(3, 0), Device::new(9, 1), Device::new(1, 1)],
@@ -362,15 +362,15 @@ mod tests {
         // The executable returns buffers for process 1's devices in reverse mesh order.
         let addressable_device_ids = [devices[3].id(), devices[2].id()];
         let r#type = ArrayType::new_static(DataType::F32, [4]);
-        let plan = ArrayOutputPlan::new(r#type.clone(), None, &mesh, &addressable_device_ids).unwrap();
+        let metadata = OutputArrayMetadata::new(r#type.clone(), None, &mesh, &addressable_device_ids).unwrap();
 
-        assert_eq!(plan.descriptors().iter().map(ShardDescriptor::device).collect::<Vec<_>>(), devices);
-        assert_eq!(plan.buffer_positions(), &[None, None, Some(1), Some(0)]);
+        assert_eq!(metadata.descriptors().iter().map(ShardDescriptor::device).collect::<Vec<_>>(), devices);
+        assert_eq!(metadata.buffer_positions(), &[None, None, Some(1), Some(0)]);
 
         // A device outside the mesh still occupies a buffer position. A repeated device uses its first buffer.
         let addressable_device_ids = [devices[3].id(), 42, devices[2].id(), devices[3].id()];
-        let plan = ArrayOutputPlan::new(r#type, None, &mesh, &addressable_device_ids).unwrap();
-        assert_eq!(plan.buffer_positions(), &[None, None, Some(2), Some(0)]);
+        let metadata = OutputArrayMetadata::new(r#type, None, &mesh, &addressable_device_ids).unwrap();
+        assert_eq!(metadata.buffer_positions(), &[None, None, Some(2), Some(0)]);
     }
 
     #[test]

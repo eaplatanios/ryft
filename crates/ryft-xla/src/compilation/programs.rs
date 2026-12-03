@@ -8,13 +8,13 @@ use ryft_core::{
 use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 
-use crate::arrays::metadata::ArrayOutputPlan;
+use crate::arrays::metadata::OutputArrayMetadata;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::CompilationError;
 use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
 use crate::compilation::keys::canonical_boundary_types;
 use crate::compilation::options::FeedbackDirectedProfile;
-use crate::execution::{ProgramExecutionPlan, validate_input_reduction};
+use crate::execution::{ProgramExecutionMetadata, validate_input_reduction};
 use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
@@ -213,8 +213,8 @@ impl TypedProgram for LoweredProgram {
 }
 
 /// Loaded PJRT executable plus the metadata required to invoke it safely. Compilation retains the [`LoweredProgram`]'s
-/// input and output types, captures, reference bindings, and executable boundary mapping alongside a reusable execution
-/// plan. This flat artifact exposes the public program input and output types through [`TypedProgram`], excluding
+/// input and output types, captures, reference bindings, and executable boundary mapping alongside reusable execution
+/// metadata. This flat artifact exposes the public program input and output types through [`TypedProgram`], excluding
 /// hidden final reference states. Typed function handles in [`functions`](crate::compilation::functions) retain the
 /// Rust container structures separately. Reused and replacement executables must preserve the complete invocation
 /// contract before execution. The invoking [`Session`] validates inputs, resolves placement and runtime resources,
@@ -244,13 +244,11 @@ pub struct CompiledProgram {
 
     /// Execution metadata that does not depend on runtime values, computed once when the program is compiled
     /// or loaded.
-    execution_plan: Arc<ProgramExecutionPlan>,
+    execution_metadata: Arc<ProgramExecutionMetadata>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl CompiledProgram {
-    /// Creates the compiled program of `program` from the `executable` that the backend compiled for it. The
+    /// Creates a [`CompiledProgram`] for `program` from the `executable` that the backend compiled for it. The
     /// invocation contract is shared with `program`.
     ///
     /// # Parameters
@@ -262,8 +260,8 @@ impl CompiledProgram {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::UnsupportedOperation`] when `program` has no target identity. Errors from reading or
-    /// validating the executable's physical boundary are propagated.
+    /// Returns [`ProgramError::UnsupportedOperation`] when `program` has no target identity. Errors from reading
+    /// or validating the executable's physical boundary are propagated.
     pub(super) fn new(
         program: &LoweredProgram,
         executable: LoadedExecutable<'static>,
@@ -279,7 +277,7 @@ impl CompiledProgram {
         )
     }
 
-    /// Builds the execution plan for a freshly compiled or restored executable and resolves the requested output
+    /// Builds the execution metadata for a freshly compiled or restored executable and resolves the requested output
     /// layouts from its physical ABI. The invocation retains the declared types for serialization and cache matching.
     pub(super) fn from_loaded_executable(
         executable: LoadedExecutable<'static>,
@@ -287,7 +285,8 @@ impl CompiledProgram {
         target_identity: Arc<TargetIdentity>,
         compilation_duration: Option<Duration>,
     ) -> Result<Self, Error> {
-        let (execution_plan, resolved_output_types) = ProgramExecutionPlan::new(&executable, &invocation_metadata)?;
+        let (execution_metadata, resolved_output_types) =
+            ProgramExecutionMetadata::new(&executable, &invocation_metadata)?;
         Ok(Self {
             executable: Arc::new(executable),
             invocation_metadata,
@@ -295,13 +294,13 @@ impl CompiledProgram {
             target_identity,
             compilation_duration,
             compilation_analysis: Arc::new(OnceLock::new()),
-            execution_plan: Arc::new(execution_plan),
+            execution_metadata: Arc::new(execution_metadata),
         })
     }
 
-    /// Reuses the native executable with the requesting lowering's boundary and output assignment. Dimension
-    /// identities can differ across lowerings of the same executable, and output assignment belongs to each request.
-    /// When both already agree, returns the same shared program.
+    /// Reuses the native executable with the requesting lowering's boundary and output assignment. Dimension identities
+    /// can differ across lowerings of the same executable, and output assignment belongs to each request. When both
+    /// already agree, returns the same shared program.
     pub(super) fn rebound_to(mut program: Arc<Self>, lowered: &LoweredProgram) -> Arc<Self> {
         let lowered = lowered.invocation();
         let compiled = &program.invocation_metadata;
@@ -331,27 +330,30 @@ impl CompiledProgram {
     }
 
     /// Returns this program with `platform_index` as the index of the target platform that executes it, which an
-    /// executable of a module lowered for several platforms takes as its last input (refer to
-    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]). Executions of such a program without an index fail
-    /// with [`ExecutionError::MissingPlatformIndex`](crate::ExecutionError::MissingPlatformIndex). The index is
-    /// uploaded once through the PJRT client of `session`, which must own the executable.
+    /// executable of a module lowered for several platforms takes as its last input. Executions of such a program
+    /// without an index fail. The index is uploaded once through the PJRT client of `session`, which must own the
+    /// executable.
     ///
     /// # Errors
     ///
     /// Returns [`CompilationError::IncompatibleExecutable`] when the executable takes no platform index, or when the
-    /// execution plan of this program is shared with a clone of it, and the PJRT errors of uploading the index.
+    /// execution metadata of this program is shared with a clone of it, and the PJRT errors of uploading the index.
     pub(crate) fn with_platform_index(mut self, session: &Session, platform_index: i32) -> Result<Self, Error> {
-        let incompatible =
-            |reason: &str| Error::Compilation(CompilationError::IncompatibleExecutable { reason: reason.into() });
         if self.invocation_metadata.boundary_mapping.platform_index_input_index().is_none() {
-            return Err(incompatible("the executable takes no platform index"));
+            return Err(CompilationError::IncompatibleExecutable {
+                reason: "the executable takes no platform index".to_string(),
+            }
+            .into());
         }
-        let plan = Arc::into_inner(self.execution_plan).ok_or_else(|| {
-            incompatible("the execution plan of a shared compiled program cannot take a platform index")
-        })?;
-        self.execution_plan = Arc::new(plan.with_platform_index(session.client(), platform_index)?);
+        let metadata =
+            Arc::into_inner(self.execution_metadata).ok_or_else(|| CompilationError::IncompatibleExecutable {
+                reason: "the execution metadata of a shared compiled program cannot take a platform index".to_string(),
+            })?;
+        self.execution_metadata = Arc::new(metadata.with_platform_index(session.client(), platform_index)?);
         Ok(self)
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns this program with `kernel_execution_facts` in place of its recorded kernel execution facts, for tests
     /// of execution admission that need no kernel compiler.
@@ -419,8 +421,8 @@ impl CompiledProgram {
 
     /// Returns the execution metadata that was derived once when this program was compiled or loaded.
     #[inline]
-    pub(crate) fn execution_plan(&self) -> &ProgramExecutionPlan {
-        &self.execution_plan
+    pub(crate) fn execution_metadata(&self) -> &ProgramExecutionMetadata {
+        &self.execution_metadata
     }
 
     /// Returns the wall-clock duration of the PJRT compilation request, if retained by the artifact.
@@ -997,8 +999,8 @@ pub(crate) struct RemoteEagerProgram {
     /// Number of leading inputs sourced from session constants.
     capture_count: usize,
 
-    /// Output plans in program output order, with no local buffer positions.
-    outputs: Vec<ArrayOutputPlan>,
+    /// Metadata of the outputs in program output order, with no local buffer positions.
+    outputs: Vec<OutputArrayMetadata>,
 
     /// Whether each output's lowering commits it independently of its inputs.
     committed_outputs: Arc<[bool]>,
@@ -1021,7 +1023,9 @@ impl RemoteEagerProgram {
         let outputs = output_types
             .iter()
             .zip(program.output_shardings.iter())
-            .map(|(r#type, sharding)| ArrayOutputPlan::new(r#type.clone(), Some(sharding.clone()), &program.mesh, &[]))
+            .map(|(r#type, sharding)| {
+                OutputArrayMetadata::new(r#type.clone(), Some(sharding.clone()), &program.mesh, &[])
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             input_shardings,
@@ -1050,7 +1054,7 @@ impl RemoteEagerProgram {
         Ok(self
             .outputs
             .iter()
-            .map(|plan| Array::from_execution_output(session, plan, Vec::new(), fence.clone()))
+            .map(|metadata| Array::from_execution_output(session, metadata, Vec::new(), fence.clone()))
             .collect())
     }
 }
