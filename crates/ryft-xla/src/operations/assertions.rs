@@ -571,6 +571,200 @@ struct AssertionRuntime;
 
 impl RuntimeExtension for AssertionRuntime {}
 
+/// Interprets an FFI element type as an assertion observation.
+trait AssertionObservationType {
+    /// Returns the stored byte width of one observation. Sub-byte integers use a single byte and tokens are rejected.
+    fn observation_byte_width(self) -> Result<usize, FfiError>;
+
+    /// Renders the bytes of one scalar observation, which must have the width that [`Self::observation_byte_width`]
+    /// reports.
+    fn format_observation(self, bytes: &[u8]) -> Result<String, FfiError>;
+}
+
+impl AssertionObservationType for FfiBufferType {
+    fn observation_byte_width(self) -> Result<usize, FfiError> {
+        match self {
+            FfiBufferType::Predicate
+            | FfiBufferType::I1
+            | FfiBufferType::I2
+            | FfiBufferType::I4
+            | FfiBufferType::U1
+            | FfiBufferType::U2
+            | FfiBufferType::U4
+            | FfiBufferType::I8
+            | FfiBufferType::U8 => Ok(1),
+            FfiBufferType::I16 | FfiBufferType::U16 | FfiBufferType::F16 | FfiBufferType::BF16 => Ok(2),
+            FfiBufferType::I32 | FfiBufferType::U32 | FfiBufferType::F32 => Ok(4),
+            FfiBufferType::I64 | FfiBufferType::U64 | FfiBufferType::F64 => Ok(8),
+            _ => Err(FfiError::invalid_argument(format!("unsupported assertion observation type `{self}`"))),
+        }
+    }
+
+    fn format_observation(self, bytes: &[u8]) -> Result<String, FfiError> {
+        let width = self.observation_byte_width()?;
+        if bytes.len() != width {
+            return Err(FfiError::invalid_argument(format!(
+                "expected a `{self}` assertion observation of {width} bytes but got {} bytes",
+                bytes.len(),
+            )));
+        }
+
+        // Every supported observation fits in eight bytes, whose prefix holds its native-endian representation.
+        let mut value = [0u8; 8];
+        value[..width].copy_from_slice(bytes);
+        let byte = value[0];
+        let two_bytes = [value[0], value[1]];
+        let four_bytes = [value[0], value[1], value[2], value[3]];
+
+        Ok(match self {
+            FfiBufferType::Predicate => (byte != 0).to_string(),
+            FfiBufferType::I1 => ((byte as i8) << 7 >> 7).to_string(),
+            FfiBufferType::I2 => ((byte as i8) << 6 >> 6).to_string(),
+            FfiBufferType::I4 => ((byte as i8) << 4 >> 4).to_string(),
+            FfiBufferType::U1 => (byte & 1).to_string(),
+            FfiBufferType::U2 => (byte & 3).to_string(),
+            FfiBufferType::U4 => (byte & 15).to_string(),
+            FfiBufferType::I8 => (byte as i8).to_string(),
+            FfiBufferType::I16 => i16::from_ne_bytes(two_bytes).to_string(),
+            FfiBufferType::I32 => i32::from_ne_bytes(four_bytes).to_string(),
+            FfiBufferType::I64 => i64::from_ne_bytes(value).to_string(),
+            FfiBufferType::U8 => byte.to_string(),
+            FfiBufferType::U16 => u16::from_ne_bytes(two_bytes).to_string(),
+            FfiBufferType::U32 => u32::from_ne_bytes(four_bytes).to_string(),
+            FfiBufferType::U64 => u64::from_ne_bytes(value).to_string(),
+            FfiBufferType::F16 => half::f16::from_bits(u16::from_ne_bytes(two_bytes)).to_f32().to_string(),
+            FfiBufferType::BF16 => half::bf16::from_bits(u16::from_ne_bytes(two_bytes)).to_f32().to_string(),
+            FfiBufferType::F32 => f32::from_ne_bytes(four_bytes).to_string(),
+            FfiBufferType::F64 => f64::from_ne_bytes(value).to_string(),
+            r#type => {
+                return Err(FfiError::invalid_argument(format!("unsupported assertion observation type `{type}`")));
+            }
+        })
+    }
+}
+
+/// Reads the predicate of a scalar assertion.
+trait AssertionPredicateBuffer {
+    /// Reads one rank-0 predicate buffer, borrowing the single byte when the input is in host memory.
+    fn scalar_predicate(&self, memory: FfiBufferMemory) -> Result<bool, FfiError>;
+}
+
+impl AssertionPredicateBuffer for FfiBuffer<'_> {
+    fn scalar_predicate(&self, memory: FfiBufferMemory) -> Result<bool, FfiError> {
+        if self.element_type() != FfiBufferType::Predicate || self.rank() != 0 {
+            return Err(FfiError::invalid_argument(format!(
+                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` predicate to be a rank-0 predicate buffer",
+            )));
+        }
+
+        // SAFETY: A rank-0 predicate holds one byte. The callback reads its inputs, which stay live
+        // along with its stream.
+        let bytes = unsafe {
+            memory.read_array(self, 1, || {
+                FfiError::invalid_argument(format!("encountered a null scalar buffer in `{ASSERT_CUSTOM_CALL_TARGET}`"))
+            })
+        }?;
+
+        match bytes.as_ref() {
+            [byte] => Ok(*byte != 0),
+            _ => {
+                Err(FfiError::internal(format!("read a predicate of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`")))
+            }
+        }
+    }
+}
+
+/// Reads scalar assertion buffers together, synchronizing only once for device memory.
+trait AssertionBuffers {
+    /// Reads and renders scalar observations together without narrowing integers or changing float precision.
+    fn scalar_observations(&self, memory: FfiBufferMemory) -> Result<Vec<String>, FfiError>;
+
+    /// Reads rank-0 signed 64-bit extent buffers together.
+    fn scalar_extents(&self, memory: FfiBufferMemory) -> Result<Vec<i64>, FfiError>;
+
+    /// Reads rank-0 `i64` and `u64` index buffers together and preserves unsigned values beyond the `i64` range.
+    fn scalar_indices(&self, memory: FfiBufferMemory) -> Result<Vec<i128>, FfiError>;
+}
+
+impl AssertionBuffers for [FfiBuffer<'_>] {
+    fn scalar_observations(&self, memory: FfiBufferMemory) -> Result<Vec<String>, FfiError> {
+        let sources = self
+            .iter()
+            .map(|buffer| {
+                if buffer.rank() != 0 {
+                    return Err(FfiError::invalid_argument("assertion observations must be rank-0 buffers"));
+                }
+
+                // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+                Ok((unsafe { buffer.data() }, buffer.element_type().observation_byte_width()?))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // SAFETY: The validated scalar widths describe the live observation buffers.
+        let bytes = unsafe { buffer_bytes(&sources, memory) }?;
+        self.iter()
+            .zip(bytes)
+            .map(|(buffer, bytes)| buffer.element_type().format_observation(&bytes))
+            .collect()
+    }
+
+    fn scalar_extents(&self, memory: FfiBufferMemory) -> Result<Vec<i64>, FfiError> {
+        let sources = self
+            .iter()
+            .map(|buffer| {
+                if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
+                    return Err(FfiError::invalid_argument(format!(
+                        "expected the `{ASSERT_CUSTOM_CALL_TARGET}` observed extent to be a rank-0 `i64` buffer",
+                    )));
+                }
+
+                // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+                Ok((unsafe { buffer.data() }, size_of::<i64>()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // SAFETY: All sources are live rank-0 `i64` buffers with the checked width above.
+        unsafe { buffer_bytes(&sources, memory) }?
+            .into_iter()
+            .map(|bytes| {
+                Ok(i64::from_ne_bytes(bytes.try_into().map_err(|_| {
+                    FfiError::internal(format!("read an extent of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
+                })?))
+            })
+            .collect()
+    }
+
+    fn scalar_indices(&self, memory: FfiBufferMemory) -> Result<Vec<i128>, FfiError> {
+        let sources = self
+            .iter()
+            .map(|buffer| match (buffer.element_type(), buffer.rank()) {
+                // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
+                (FfiBufferType::I64 | FfiBufferType::U64, 0) => Ok((unsafe { buffer.data() }, size_of::<i64>())),
+                (r#type, rank) => Err(FfiError::invalid_argument(format!(
+                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` index to be a rank-0 `i64` or `u64` buffer, \
+                     but got a rank-{rank} `{type}` buffer",
+                ))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // SAFETY: All sources are live rank-0 `i64` or `u64` buffers with the checked width above.
+        let bytes = unsafe { buffer_bytes(&sources, memory) }?;
+        self.iter()
+            .zip(bytes)
+            .map(|(buffer, bytes)| {
+                let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| {
+                    FfiError::internal(format!("read an index of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
+                })?;
+
+                Ok(match buffer.element_type() {
+                    FfiBufferType::U64 => i128::from(u64::from_ne_bytes(bytes)),
+                    _ => i128::from(i64::from_ne_bytes(bytes)),
+                })
+            })
+            .collect()
+    }
+}
+
 /// Validates the extent inputs of a complete output signature against the static extents to which type inference
 /// refined their declared dynamic axes. An exact input of a shared dimension identity refines every occurrence of
 /// that identity, so a symbolic input of another occurrence must equal the refined extent at runtime. This emits one
@@ -1085,12 +1279,12 @@ unsafe fn handle_assertion_for_memory(
                     ));
                 }
 
-                if scalar_predicate(&buffers[0], memory)? {
+                if buffers[0].scalar_predicate(memory)? {
                     return Ok(());
                 }
 
                 let observations =
-                    labels.into_iter().map(str::to_owned).zip(scalar_observations(&buffers[1..], memory)?).collect();
+                    labels.into_iter().map(str::to_owned).zip(buffers[1..].scalar_observations(memory)?).collect();
 
                 Err(FfiError::invalid_argument(
                     AssertionError::Failed { message: message.to_owned(), observations }.to_string(),
@@ -1166,7 +1360,7 @@ unsafe fn handle_assertion_for_memory(
                         let size = buffer
                             .element_count()
                             .map_err(|_| FfiError::invalid_argument("invalid assertion buffer dimensions"))?
-                            .checked_mul(observation_byte_count(buffer.element_type())?)
+                            .checked_mul(buffer.element_type().observation_byte_width()?)
                             .ok_or_else(|| FfiError::invalid_argument("assertion observation byte count overflows"))?;
 
                         // SAFETY: Reading the data pointer from the current call frame does not dereference it.
@@ -1212,7 +1406,7 @@ unsafe fn handle_assertion_for_memory(
                             .zip(observations)
                             .zip(&bytes)
                             .map(|((label, buffer), bytes)| {
-                                let width = observation_byte_count(buffer.element_type())?;
+                                let width = buffer.element_type().observation_byte_width()?;
                                 let offset = if buffer.rank() == 0 {
                                     0
                                 } else {
@@ -1220,7 +1414,7 @@ unsafe fn handle_assertion_for_memory(
                                 };
                                 Ok((
                                     (*label).to_owned(),
-                                    format_observation(buffer.element_type(), &bytes[offset..offset + width])?,
+                                    buffer.element_type().format_observation(&bytes[offset..offset + width])?,
                                 ))
                             })
                             .collect::<Result<Vec<_>, FfiError>>()?;
@@ -1241,13 +1435,12 @@ unsafe fn handle_assertion_for_memory(
                     ));
                 }
 
-                if scalar_predicate(&buffers[0], memory)? {
+                if buffers[0].scalar_predicate(memory)? {
                     return Ok(());
                 }
 
                 // An unsigned 64-bit scalar arrives as its `u64` value, which can exceed the `i64` range.
-                let indices = scalar_indices(&[&buffers[1]], memory)?;
-                let [value] = indices[..] else { unreachable!() };
+                let [value] = into_scalar_array(buffers[1..].scalar_indices(memory)?)?;
 
                 Err(FfiError::invalid_argument(format!(
                     "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` failed: input dimension `{dimension}` = {value} is \
@@ -1255,7 +1448,7 @@ unsafe fn handle_assertion_for_memory(
                 )))
             }
             Assertion::Reshape { input_rank } => {
-                let extents = scalar_extents(&buffers[1..], memory)?;
+                let extents = buffers[1..].scalar_extents(memory)?;
                 if input_rank > extents.len() {
                     return Err(FfiError::invalid_argument(
                         "reshape assertion input rank exceeds the number of extents",
@@ -1297,8 +1490,7 @@ unsafe fn handle_assertion_for_memory(
                     return Err(FfiError::invalid_argument("padding assertion requires input and output extents"));
                 }
 
-                let extents = scalar_extents(&buffers[1..], memory)?;
-                let [input, output] = extents[..] else { unreachable!() };
+                let [input, output] = into_scalar_array(buffers[1..].scalar_extents(memory)?)?;
 
                 // Compute the extent in wide signed arithmetic before checking the native dimension range.
                 if input < 0 || output < 0 {
@@ -1350,7 +1542,7 @@ unsafe fn handle_assertion_for_memory(
                     )));
                 }
 
-                let extents = scalar_extents(&buffers[1..], memory)?;
+                let extents = buffers[1..].scalar_extents(memory)?;
                 let (actual, input_extents) = (extents[0], &extents[1..]);
                 let expected =
                     input_extents.iter().try_fold(0i64, |sum, extent| sum.checked_add(*extent)).ok_or_else(|| {
@@ -1385,11 +1577,10 @@ unsafe fn handle_assertion_for_memory(
                     )));
                 }
 
-                let indices = scalar_indices(&[&buffers[1], &buffers[2], &buffers[3]], memory)?;
-                let [input_size, start, size] = indices[..] else { unreachable!() };
+                let [input_size, start, size] = into_scalar_array(buffers[1..].scalar_indices(memory)?)?;
 
-                // Match the eager span and limit arithmetic in `usize`. A negative size can only come from a
-                // malformed call frame, since dimension values are nonnegative.
+                // Match the eager span and limit arithmetic in `usize`. A negative size can only come from
+                // a malformed call frame, since dimension values are non-negative.
                 let size = usize::try_from(size).map_err(|_| {
                     FfiError::invalid_argument(format!(
                         "`{DYNAMIC_SLICE_OPERATION_NAME}` size {size} is negative on axis {axis}",
@@ -1438,8 +1629,7 @@ unsafe fn handle_assertion_for_memory(
                     )));
                 }
 
-                let extents = scalar_extents(&buffers[1..], memory)?;
-                let [left_extent, right_extent] = extents[..] else { unreachable!() };
+                let [left_extent, right_extent] = into_scalar_array(buffers[1..].scalar_extents(memory)?)?;
 
                 operation.validate(left, left_extent, right, right_extent).map_err(FfiError::invalid_argument)
             }
@@ -1448,6 +1638,18 @@ unsafe fn handle_assertion_for_memory(
 
     // SAFETY: The caller guarantees the frame and driver for this invocation.
     unsafe { handle_effect_callback(call_frame, driver, evaluate) }
+}
+
+/// Converts the decoded values of a fixed-arity assertion to an array, reporting a read count mismatch to XLA.
+fn into_scalar_array<T, const N: usize>(values: Vec<T>) -> Result<[T; N], FfiError> {
+    values.try_into().map_err(|values: Vec<T>| {
+        FfiError::internal(format!(
+            "expected to read {} scalar values in `{}` but got {}",
+            N,
+            ASSERT_CUSTOM_CALL_TARGET,
+            values.len(),
+        ))
+    })
 }
 
 /// Validates addresses and lengths and reads the assertion buffers together.
@@ -1478,27 +1680,6 @@ unsafe fn buffer_bytes(
     unsafe { memory.read_arrays(sources) }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Returns the byte width of a supported assertion observation.
-fn observation_byte_count(r#type: FfiBufferType) -> Result<usize, FfiError> {
-    match r#type {
-        FfiBufferType::Predicate
-        | FfiBufferType::I1
-        | FfiBufferType::I2
-        | FfiBufferType::I4
-        | FfiBufferType::U1
-        | FfiBufferType::U2
-        | FfiBufferType::U4
-        | FfiBufferType::I8
-        | FfiBufferType::U8 => Ok(1),
-        FfiBufferType::I16 | FfiBufferType::U16 | FfiBufferType::F16 | FfiBufferType::BF16 => Ok(2),
-        FfiBufferType::I32 | FfiBufferType::U32 | FfiBufferType::F32 => Ok(4),
-        FfiBufferType::I64 | FfiBufferType::U64 | FfiBufferType::F64 => Ok(8),
-        _ => Err(FfiError::invalid_argument(format!("unsupported assertion observation type `{type}`"))),
-    }
-}
-
 /// Computes the row-major offset of a logical element in a physical assertion buffer.
 fn element_offset(index: &[usize], dimensions: &[i64]) -> Result<usize, FfiError> {
     if index.len() != dimensions.len() {
@@ -1519,150 +1700,7 @@ fn element_offset(index: &[usize], dimensions: &[i64]) -> Result<usize, FfiError
     })
 }
 
-/// Renders the bytes of one scalar observation, which must have the width that [`observation_byte_count`] reports.
-fn format_observation(r#type: FfiBufferType, bytes: &[u8]) -> Result<String, FfiError> {
-    let width = observation_byte_count(r#type)?;
-    if bytes.len() != width {
-        return Err(FfiError::invalid_argument(format!(
-            "expected a `{type}` assertion observation of {width} bytes but got {} bytes",
-            bytes.len(),
-        )));
-    }
-
-    // Every supported observation fits in eight bytes, whose prefix holds its native-endian representation.
-    let mut value = [0u8; 8];
-    value[..width].copy_from_slice(bytes);
-    let byte = value[0];
-    let two_bytes = [value[0], value[1]];
-    let four_bytes = [value[0], value[1], value[2], value[3]];
-
-    Ok(match r#type {
-        FfiBufferType::Predicate => (byte != 0).to_string(),
-        FfiBufferType::I1 => ((byte as i8) << 7 >> 7).to_string(),
-        FfiBufferType::I2 => ((byte as i8) << 6 >> 6).to_string(),
-        FfiBufferType::I4 => ((byte as i8) << 4 >> 4).to_string(),
-        FfiBufferType::U1 => (byte & 1).to_string(),
-        FfiBufferType::U2 => (byte & 3).to_string(),
-        FfiBufferType::U4 => (byte & 15).to_string(),
-        FfiBufferType::I8 => (byte as i8).to_string(),
-        FfiBufferType::I16 => i16::from_ne_bytes(two_bytes).to_string(),
-        FfiBufferType::I32 => i32::from_ne_bytes(four_bytes).to_string(),
-        FfiBufferType::I64 => i64::from_ne_bytes(value).to_string(),
-        FfiBufferType::U8 => byte.to_string(),
-        FfiBufferType::U16 => u16::from_ne_bytes(two_bytes).to_string(),
-        FfiBufferType::U32 => u32::from_ne_bytes(four_bytes).to_string(),
-        FfiBufferType::U64 => u64::from_ne_bytes(value).to_string(),
-        FfiBufferType::F16 => half::f16::from_bits(u16::from_ne_bytes(two_bytes)).to_f32().to_string(),
-        FfiBufferType::BF16 => half::bf16::from_bits(u16::from_ne_bytes(two_bytes)).to_f32().to_string(),
-        FfiBufferType::F32 => f32::from_ne_bytes(four_bytes).to_string(),
-        FfiBufferType::F64 => f64::from_ne_bytes(value).to_string(),
-        r#type => return Err(FfiError::invalid_argument(format!("unsupported assertion observation type `{type}`"))),
-    })
-}
-
-/// Reads one rank-0 predicate buffer, borrowing the single byte when the input is in host memory.
-fn scalar_predicate(buffer: &FfiBuffer<'_>, memory: FfiBufferMemory) -> Result<bool, FfiError> {
-    if buffer.element_type() != FfiBufferType::Predicate || buffer.rank() != 0 {
-        return Err(FfiError::invalid_argument(format!(
-            "expected the `{ASSERT_CUSTOM_CALL_TARGET}` predicate to be a rank-0 predicate buffer",
-        )));
-    }
-
-    // SAFETY: A rank-0 predicate holds one byte. The callback reads its inputs, which stay live along with its stream.
-    let bytes = unsafe {
-        memory.read_array(buffer, 1, || {
-            FfiError::invalid_argument(format!("encountered a null scalar buffer in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-        })
-    }?;
-
-    match bytes.as_ref() {
-        [byte] => Ok(*byte != 0),
-        _ => Err(FfiError::internal(format!("read a predicate of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))),
-    }
-}
-
-/// Reads and renders scalar observations together without narrowing integers or changing float precision.
-fn scalar_observations(buffers: &[FfiBuffer<'_>], memory: FfiBufferMemory) -> Result<Vec<String>, FfiError> {
-    let sources = buffers
-        .iter()
-        .map(|buffer| {
-            if buffer.rank() != 0 {
-                return Err(FfiError::invalid_argument("assertion observations must be rank-0 buffers"));
-            }
-
-            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-            Ok((unsafe { buffer.data() }, observation_byte_count(buffer.element_type())?))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // SAFETY: The validated scalar widths describe the live observation buffers.
-    let bytes = unsafe { buffer_bytes(&sources, memory) }?;
-    buffers
-        .iter()
-        .zip(bytes)
-        .map(|(buffer, bytes)| format_observation(buffer.element_type(), &bytes))
-        .collect()
-}
-
-/// Reads rank-0 signed 64-bit extent buffers together.
-fn scalar_extents(buffers: &[FfiBuffer<'_>], memory: FfiBufferMemory) -> Result<Vec<i64>, FfiError> {
-    let sources = buffers
-        .iter()
-        .map(|buffer| {
-            if buffer.element_type() != FfiBufferType::I64 || buffer.rank() != 0 {
-                return Err(FfiError::invalid_argument(format!(
-                    "expected the `{ASSERT_CUSTOM_CALL_TARGET}` observed extent to be a rank-0 `i64` buffer",
-                )));
-            }
-
-            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-            Ok((unsafe { buffer.data() }, size_of::<i64>()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // SAFETY: All sources are live rank-0 `i64` buffers with the checked width above.
-    unsafe { buffer_bytes(&sources, memory) }?
-        .into_iter()
-        .map(|bytes| {
-            Ok(i64::from_ne_bytes(bytes.try_into().map_err(|_| {
-                FfiError::internal(format!("read an extent of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-            })?))
-        })
-        .collect()
-}
-
-/// Reads rank-0 `i64` and `u64` index buffers together and returns their exact values, including unsigned values
-/// beyond the `i64` range, using a single stream synchronization for device memory.
-fn scalar_indices(buffers: &[&FfiBuffer<'_>], memory: FfiBufferMemory) -> Result<Vec<i128>, FfiError> {
-    let sources = buffers
-        .iter()
-        .map(|buffer| match (buffer.element_type(), buffer.rank()) {
-            // SAFETY: Reading the data pointer of a buffer in the current call frame does not dereference it.
-            (FfiBufferType::I64 | FfiBufferType::U64, 0) => Ok((unsafe { buffer.data() }, size_of::<i64>())),
-            (r#type, rank) => Err(FfiError::invalid_argument(format!(
-                "expected the `{ASSERT_CUSTOM_CALL_TARGET}` index to be a rank-0 `i64` or `u64` buffer, but got a \
-                 rank-{rank} `{type}` buffer",
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    // SAFETY: All sources are live rank-0 `i64` or `u64` buffers with the checked width above.
-    let bytes = unsafe { buffer_bytes(&sources, memory) }?;
-    buffers
-        .iter()
-        .zip(bytes)
-        .map(|(buffer, bytes)| {
-            let bytes = <[u8; 8]>::try_from(bytes).map_err(|_| {
-                FfiError::internal(format!("read an index of the wrong size in `{ASSERT_CUSTOM_CALL_TARGET}`"))
-            })?;
-
-            Ok(match buffer.element_type() {
-                FfiBufferType::U64 => i128::from(u64::from_ne_bytes(bytes)),
-                _ => i128::from(i64::from_ne_bytes(bytes)),
-            })
-        })
-        .collect()
-}
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
@@ -3530,6 +3568,150 @@ mod tests {
     }
 
     #[test]
+    fn test_ffi_buffer_type_observation_byte_width() {
+        assert_eq!(FfiBufferType::Predicate.observation_byte_width(), Ok(1));
+        assert_eq!(FfiBufferType::U4.observation_byte_width(), Ok(1));
+        assert_eq!(FfiBufferType::BF16.observation_byte_width(), Ok(2));
+        assert_eq!(FfiBufferType::U32.observation_byte_width(), Ok(4));
+        assert_eq!(FfiBufferType::F64.observation_byte_width(), Ok(8));
+        assert!(matches!(
+            FfiBufferType::C64.observation_byte_width(),
+            Err(FfiError::InvalidArgument { message, .. }) if message == "unsupported assertion observation type `c64`",
+        ));
+    }
+
+    #[test]
+    fn test_ffi_buffer_type_format_observation() {
+        // Sub-byte integers are sign or zero extended from their low bits, and floats render as the reference backend
+        // renders them, including signed zeros, infinities, and NaN.
+        for (r#type, bytes, expected) in [
+            (FfiBufferType::Predicate, vec![1], "true"),
+            (FfiBufferType::I1, vec![1], "-1"),
+            (FfiBufferType::I2, vec![2], "-2"),
+            (FfiBufferType::I4, vec![8], "-8"),
+            (FfiBufferType::U1, vec![1], "1"),
+            (FfiBufferType::U2, vec![3], "3"),
+            (FfiBufferType::U4, vec![15], "15"),
+            (FfiBufferType::I8, vec![0x80], "-128"),
+            (FfiBufferType::U8, vec![0x80], "128"),
+            (FfiBufferType::I16, i16::MIN.to_ne_bytes().to_vec(), "-32768"),
+            (FfiBufferType::U16, u16::MAX.to_ne_bytes().to_vec(), "65535"),
+            (FfiBufferType::I32, i32::MIN.to_ne_bytes().to_vec(), "-2147483648"),
+            (FfiBufferType::U32, u32::MAX.to_ne_bytes().to_vec(), "4294967295"),
+            (FfiBufferType::I64, i64::MIN.to_ne_bytes().to_vec(), "-9223372036854775808"),
+            (FfiBufferType::U64, u64::MAX.to_ne_bytes().to_vec(), "18446744073709551615"),
+            (FfiBufferType::F16, half::f16::from_f32(-0.5).to_bits().to_ne_bytes().to_vec(), "-0.5"),
+            (FfiBufferType::BF16, half::bf16::from_f32(0.5).to_bits().to_ne_bytes().to_vec(), "0.5"),
+            (FfiBufferType::F32, (-0.0f32).to_ne_bytes().to_vec(), "-0"),
+            (FfiBufferType::F32, f32::NAN.to_ne_bytes().to_vec(), "NaN"),
+            (FfiBufferType::F64, f64::INFINITY.to_ne_bytes().to_vec(), "inf"),
+        ] {
+            assert_eq!(r#type.format_observation(&bytes), Ok(expected.to_owned()), "{type}");
+        }
+        assert!(matches!(
+            FfiBufferType::F32.format_observation(&[0; 2]),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "expected a `f32` assertion observation of 4 bytes but got 2 bytes",
+        ));
+        assert!(matches!(
+            FfiBufferType::C64.format_observation(&[0; 8]),
+            Err(FfiError::InvalidArgument { message, .. }) if message == "unsupported assertion observation type `c64`",
+        ));
+    }
+
+    #[test]
+    fn test_ffi_buffer_scalar_predicate() -> Result<(), FfiError> {
+        for (byte, expected) in [(0u8, false), (1, true)] {
+            let bytes = [byte];
+            let buffer = ffi_buffer(FfiBufferType::Predicate, &bytes, &[]);
+            assert_eq!(ffi_buffer_view(&buffer)?.scalar_predicate(FfiBufferMemory::Host), Ok(expected),);
+        }
+        for (r#type, dimensions) in [(FfiBufferType::U8, &[][..]), (FfiBufferType::Predicate, &[1][..])] {
+            let buffer = ffi_buffer(r#type, &[1], dimensions);
+            assert!(matches!(
+                ffi_buffer_view(&buffer)?.scalar_predicate(FfiBufferMemory::Host),
+                Err(FfiError::InvalidArgument { message, .. })
+                    if message == "expected the `ryft.assert` predicate to be a rank-0 predicate buffer",
+            ));
+        }
+
+        let buffer = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::Predicate, &[], &[]) };
+        assert!(matches!(
+            ffi_buffer_view(&buffer)?.scalar_predicate(FfiBufferMemory::Host),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "encountered a null scalar buffer in `ryft.assert`",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_buffer_slice_scalar_observations() -> Result<(), FfiError> {
+        // Observations of different widths are read together and rendered in order.
+        let unsigned = u64::MAX.to_ne_bytes();
+        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
+        let float = (-0.5f32).to_ne_bytes();
+        let float = ffi_buffer(FfiBufferType::F32, &float, &[]);
+        let buffers = [ffi_buffer_view(&unsigned)?, ffi_buffer_view(&float)?];
+        assert_eq!(
+            buffers.scalar_observations(FfiBufferMemory::Host),
+            Ok(vec!["18446744073709551615".to_owned(), "-0.5".to_owned()]),
+        );
+
+        let vector = ffi_buffer(FfiBufferType::U8, &[1, 2], &[2]);
+        assert!(matches!(
+            [ffi_buffer_view(&vector)?].scalar_observations(FfiBufferMemory::Host),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "assertion observations must be rank-0 buffers",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_buffer_slice_scalar_extents() -> Result<(), FfiError> {
+        let first = 5i64.to_ne_bytes();
+        let first = ffi_buffer(FfiBufferType::I64, &first, &[]);
+        let second = i64::MIN.to_ne_bytes();
+        let second = ffi_buffer(FfiBufferType::I64, &second, &[]);
+        let buffers = [ffi_buffer_view(&first)?, ffi_buffer_view(&second)?];
+        assert_eq!(buffers.scalar_extents(FfiBufferMemory::Host), Ok(vec![5, i64::MIN]));
+
+        let value = 5i32.to_ne_bytes();
+        let value = ffi_buffer(FfiBufferType::I32, &value, &[]);
+        assert!(matches!(
+            [ffi_buffer_view(&value)?].scalar_extents(FfiBufferMemory::Host),
+            Err(FfiError::InvalidArgument { message, .. })
+                if message == "expected the `ryft.assert` observed extent to be a rank-0 `i64` buffer",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_ffi_buffer_slice_scalar_indices() -> Result<(), FfiError> {
+        // Signed and unsigned indices are read together with their exact values.
+        let signed = (-3i64).to_ne_bytes();
+        let signed = ffi_buffer(FfiBufferType::I64, &signed, &[]);
+        let unsigned = u64::MAX.to_ne_bytes();
+        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
+        assert_eq!(
+            [ffi_buffer_view(&signed)?, ffi_buffer_view(&unsigned)?].scalar_indices(FfiBufferMemory::Host),
+            Ok(vec![-3, u64::MAX.into()]),
+        );
+        for (r#type, dimensions) in [(FfiBufferType::I32, &[][..]), (FfiBufferType::U64, &[1][..])] {
+            let bytes = 0u64.to_ne_bytes();
+            let buffer = ffi_buffer(r#type, &bytes, dimensions);
+            let rank = dimensions.len();
+            assert!(matches!(
+                [ffi_buffer_view(&buffer)?].scalar_indices(FfiBufferMemory::Host),
+                Err(FfiError::InvalidArgument { message, .. }) if message == format!(
+                    "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a \
+                     rank-{rank} `{type}` buffer",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_lower_output_extent_validation() -> Result<(), Error> {
         // Type inference refined both occurrences of `n` to 3. The symbolic extent input is checked once even though it
         // sizes two axes, and the conjunction of the emitted predicates is the returned validation.
@@ -4446,6 +4628,21 @@ mod tests {
     }
 
     #[test]
+    fn test_into_scalar_array() {
+        assert_eq!(into_scalar_array(vec![3i64, 5]), Ok([3, 5]));
+        assert!(matches!(
+            into_scalar_array::<_, 2>(vec![3i64]),
+            Err(FfiError::Internal { message, .. })
+                if message == "expected to read 2 scalar values in `ryft.assert` but got 1",
+        ));
+        assert!(matches!(
+            into_scalar_array::<_, 2>(vec![3i64, 5, 7]),
+            Err(FfiError::Internal { message, .. })
+                if message == "expected to read 2 scalar values in `ryft.assert` but got 3",
+        ));
+    }
+
+    #[test]
     fn test_buffer_bytes() {
         assert!(matches!(
             // SAFETY: Null addresses are rejected before any memory is read.
@@ -4462,19 +4659,6 @@ mod tests {
             },
             Err(FfiError::InvalidArgument { message, .. })
                 if message == "`ryft.assert` buffer exceeds the maximum slice length",
-        ));
-    }
-
-    #[test]
-    fn test_observation_byte_count() {
-        assert_eq!(observation_byte_count(FfiBufferType::Predicate), Ok(1));
-        assert_eq!(observation_byte_count(FfiBufferType::U4), Ok(1));
-        assert_eq!(observation_byte_count(FfiBufferType::BF16), Ok(2));
-        assert_eq!(observation_byte_count(FfiBufferType::U32), Ok(4));
-        assert_eq!(observation_byte_count(FfiBufferType::F64), Ok(8));
-        assert!(matches!(
-            observation_byte_count(FfiBufferType::C64),
-            Err(FfiError::InvalidArgument { message, .. }) if message == "unsupported assertion observation type `c64`",
         ));
     }
 
@@ -4496,136 +4680,5 @@ mod tests {
             element_offset(&[0], &[-1]),
             Err(FfiError::InvalidArgument { message, .. }) if message == "negative assertion buffer extent",
         ));
-    }
-
-    #[test]
-    fn test_format_observation() {
-        // Sub-byte integers are sign or zero extended from their low bits, and floats render as the reference backend
-        // renders them, including signed zeros, infinities, and NaN.
-        for (r#type, bytes, expected) in [
-            (FfiBufferType::Predicate, vec![1], "true"),
-            (FfiBufferType::I1, vec![1], "-1"),
-            (FfiBufferType::I2, vec![2], "-2"),
-            (FfiBufferType::I4, vec![8], "-8"),
-            (FfiBufferType::U1, vec![1], "1"),
-            (FfiBufferType::U2, vec![3], "3"),
-            (FfiBufferType::U4, vec![15], "15"),
-            (FfiBufferType::I8, vec![0x80], "-128"),
-            (FfiBufferType::U8, vec![0x80], "128"),
-            (FfiBufferType::I16, i16::MIN.to_ne_bytes().to_vec(), "-32768"),
-            (FfiBufferType::U16, u16::MAX.to_ne_bytes().to_vec(), "65535"),
-            (FfiBufferType::I32, i32::MIN.to_ne_bytes().to_vec(), "-2147483648"),
-            (FfiBufferType::U32, u32::MAX.to_ne_bytes().to_vec(), "4294967295"),
-            (FfiBufferType::I64, i64::MIN.to_ne_bytes().to_vec(), "-9223372036854775808"),
-            (FfiBufferType::U64, u64::MAX.to_ne_bytes().to_vec(), "18446744073709551615"),
-            (FfiBufferType::F16, half::f16::from_f32(-0.5).to_bits().to_ne_bytes().to_vec(), "-0.5"),
-            (FfiBufferType::BF16, half::bf16::from_f32(0.5).to_bits().to_ne_bytes().to_vec(), "0.5"),
-            (FfiBufferType::F32, (-0.0f32).to_ne_bytes().to_vec(), "-0"),
-            (FfiBufferType::F32, f32::NAN.to_ne_bytes().to_vec(), "NaN"),
-            (FfiBufferType::F64, f64::INFINITY.to_ne_bytes().to_vec(), "inf"),
-        ] {
-            assert_eq!(format_observation(r#type, &bytes), Ok(expected.to_owned()), "{type}");
-        }
-        assert!(matches!(
-            format_observation(FfiBufferType::F32, &[0; 2]),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "expected a `f32` assertion observation of 4 bytes but got 2 bytes",
-        ));
-        assert!(matches!(
-            format_observation(FfiBufferType::C64, &[0; 8]),
-            Err(FfiError::InvalidArgument { message, .. }) if message == "unsupported assertion observation type `c64`",
-        ));
-    }
-
-    #[test]
-    fn test_scalar_predicate() -> Result<(), FfiError> {
-        for (byte, expected) in [(0u8, false), (1, true)] {
-            let bytes = [byte];
-            let buffer = ffi_buffer(FfiBufferType::Predicate, &bytes, &[]);
-            assert_eq!(scalar_predicate(&ffi_buffer_view(&buffer)?, FfiBufferMemory::Host), Ok(expected),);
-        }
-        for (r#type, dimensions) in [(FfiBufferType::U8, &[][..]), (FfiBufferType::Predicate, &[1][..])] {
-            let buffer = ffi_buffer(r#type, &[1], dimensions);
-            assert!(matches!(
-                scalar_predicate(&ffi_buffer_view(&buffer)?, FfiBufferMemory::Host),
-                Err(FfiError::InvalidArgument { message, .. })
-                    if message == "expected the `ryft.assert` predicate to be a rank-0 predicate buffer",
-            ));
-        }
-
-        let buffer = XLA_FFI_Buffer { data: std::ptr::null_mut(), ..ffi_buffer(FfiBufferType::Predicate, &[], &[]) };
-        assert!(matches!(
-            scalar_predicate(&ffi_buffer_view(&buffer)?, FfiBufferMemory::Host),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "encountered a null scalar buffer in `ryft.assert`",
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_scalar_observations() -> Result<(), FfiError> {
-        // Observations of different widths are read together and rendered in order.
-        let unsigned = u64::MAX.to_ne_bytes();
-        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
-        let float = (-0.5f32).to_ne_bytes();
-        let float = ffi_buffer(FfiBufferType::F32, &float, &[]);
-        let buffers = [ffi_buffer_view(&unsigned)?, ffi_buffer_view(&float)?];
-        assert_eq!(
-            scalar_observations(&buffers, FfiBufferMemory::Host),
-            Ok(vec!["18446744073709551615".to_owned(), "-0.5".to_owned()]),
-        );
-
-        let vector = ffi_buffer(FfiBufferType::U8, &[1, 2], &[2]);
-        assert!(matches!(
-            scalar_observations(&[ffi_buffer_view(&vector)?], FfiBufferMemory::Host),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "assertion observations must be rank-0 buffers",
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_scalar_extents() -> Result<(), FfiError> {
-        let first = 5i64.to_ne_bytes();
-        let first = ffi_buffer(FfiBufferType::I64, &first, &[]);
-        let second = i64::MIN.to_ne_bytes();
-        let second = ffi_buffer(FfiBufferType::I64, &second, &[]);
-        let buffers = [ffi_buffer_view(&first)?, ffi_buffer_view(&second)?];
-        assert_eq!(scalar_extents(&buffers, FfiBufferMemory::Host), Ok(vec![5, i64::MIN]));
-
-        let value = 5i32.to_ne_bytes();
-        let value = ffi_buffer(FfiBufferType::I32, &value, &[]);
-        assert!(matches!(
-            scalar_extents(&[ffi_buffer_view(&value)?], FfiBufferMemory::Host),
-            Err(FfiError::InvalidArgument { message, .. })
-                if message == "expected the `ryft.assert` observed extent to be a rank-0 `i64` buffer",
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn test_scalar_indices() -> Result<(), FfiError> {
-        // Signed and unsigned indices are read together with their exact values.
-        let signed = (-3i64).to_ne_bytes();
-        let signed = ffi_buffer(FfiBufferType::I64, &signed, &[]);
-        let unsigned = u64::MAX.to_ne_bytes();
-        let unsigned = ffi_buffer(FfiBufferType::U64, &unsigned, &[]);
-        assert_eq!(
-            scalar_indices(&[&ffi_buffer_view(&signed)?, &ffi_buffer_view(&unsigned)?], FfiBufferMemory::Host),
-            Ok(vec![-3, u64::MAX.into()]),
-        );
-        for (r#type, dimensions) in [(FfiBufferType::I32, &[][..]), (FfiBufferType::U64, &[1][..])] {
-            let bytes = 0u64.to_ne_bytes();
-            let buffer = ffi_buffer(r#type, &bytes, dimensions);
-            let rank = dimensions.len();
-            assert!(matches!(
-                scalar_indices(&[&ffi_buffer_view(&buffer)?], FfiBufferMemory::Host),
-                Err(FfiError::InvalidArgument { message, .. }) if message == format!(
-                    "expected the `ryft.assert` index to be a rank-0 `i64` or `u64` buffer, but got a \
-                     rank-{rank} `{type}` buffer",
-                ),
-            ));
-        }
-        Ok(())
     }
 }
