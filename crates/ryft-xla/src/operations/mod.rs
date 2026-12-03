@@ -5,7 +5,6 @@
 //! backend operations. Each submodule implements [`LowerableOperation`] for one group of operations, and this module
 //! also provides the elementwise operand normalization and the result accuracy conversion that those lowerings share.
 
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use ryft_core::macros::check_count;
@@ -47,7 +46,7 @@ use ryft_mlir::{
     Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::programs::{RegionLoweringExtension, RegionReadAnalysis};
+use crate::lowering::programs::{ProgramLoweringAnalysisExtension, RegionLoweringExtension, RegionReadAnalysis};
 use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
@@ -374,8 +373,6 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Payload> KernelReferenceOperation for Operation<Payload>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
@@ -444,16 +441,18 @@ where
             ArrayIrOperation::Guard(operation) => Self::Guard(operation),
             ArrayIrOperation::Cast(operation) => Self::Cast(operation),
             ArrayIrOperation::CustomCall(operation) => Self::CustomCall(operation),
-            // Composite calls and carriers with attached rules follow their regions into the native variants. Converted
-            // member calls keep their member definition. Calls registered in the array IR family itself cannot follow
-            // their program, because constants of this family cannot represent array IR values, so their rules become
-            // unavailable while their primal still executes.
-            ArrayIrOperation::Composite(operation) => match operation
-                .into_family(|rules| LiftedCustomRules::Unavailable(UnavailableCustomRules::from_source(&rules)))
-            {
-                CompositeConversion::Attached(operation) => Self::Composite(operation),
-                CompositeConversion::Retained(operation) => Self::LiftedComposite(operation),
-            },
+            ArrayIrOperation::Composite(operation) => {
+                // Composite calls and carriers with attached rules follow their regions into the native variants.
+                // Converted member calls keep their member definition. Calls registered in the array IR family itself
+                // cannot follow their program, because constants of this family cannot represent array IR values, so
+                // their rules become unavailable while their primal still executes.
+                match operation
+                    .into_family(|rules| LiftedCustomRules::Unavailable(UnavailableCustomRules::from_source(&rules)))
+                {
+                    CompositeConversion::Attached(operation) => Self::Composite(operation),
+                    CompositeConversion::Retained(operation) => Self::LiftedComposite(operation),
+                }
+            }
             ArrayIrOperation::CompositeTranspose(operation) => match operation
                 .into_family(|rules| LiftedCustomRules::Unavailable(UnavailableCustomRules::from_source(&rules)))
             {
@@ -472,20 +471,20 @@ where
     }
 }
 
-// Dimension constants additionally lift directly, so that generic staging code (e.g., `ExactShape::dimensions`)
-// can bound only `From<ConstantOperation<DimensionValue>>` without naming this family's dimension member.
 impl<Payload> From<ConstantOperation<DimensionValue>> for Operation<Payload>
 where
     Payload: Value<Type = Type> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
 {
     #[inline]
     fn from(operation: ConstantOperation<DimensionValue>) -> Self {
+        // Dimension constants additionally lift directly, so that generic staging code (e.g., `ExactShape::dimensions`)
+        // can bound only `From<ConstantOperation<DimensionValue>>` without naming this family's dimension member.
         Self::Dimension(DimensionOperation::Constant(operation))
     }
 }
 
-macro_rules! impl_array_ir_operation_conversion {
-    // Generates the array IR operation conversions that the derive cannot generate directly, namely the canonical
+macro_rules! impl_from_for_operation {
+    // Generates the array IR operation conversions that the derive macro cannot generate directly, namely the canonical
     // constructors whose lift selects between the homogeneous member carrier and the mixed carrier with dimension
     // inputs, and the homogeneous array payload forms of mixed operations whose canonical array IR payload has a
     // promoted type.
@@ -496,7 +495,7 @@ macro_rules! impl_array_ir_operation_conversion {
         {
             #[inline]
             fn from(operation: $operation) -> Self {
-                ArrayIrOperation::<Payload::Projected>::from(operation).into()
+                ArrayIrOperation::<Payload::Projected>::from(operations).into()
             }
         }
     };
@@ -505,25 +504,27 @@ macro_rules! impl_array_ir_operation_conversion {
 // Every first-class dimension arithmetic operation lifts directly, mirroring the array IR family, so that generic
 // staging code can bound conversions such as `From<DimensionMulOperation>` without naming this family's dimension
 // member.
-impl_array_ir_operation_conversion!(DimensionAddOperation);
-impl_array_ir_operation_conversion!(DimensionSubOperation);
-impl_array_ir_operation_conversion!(SaturatingSubOperation<DimensionType>);
-impl_array_ir_operation_conversion!(DimensionMulOperation);
-impl_array_ir_operation_conversion!(DimensionPowOperation);
-impl_array_ir_operation_conversion!(DimensionDivOperation);
-impl_array_ir_operation_conversion!(DimensionRemOperation);
-impl_array_ir_operation_conversion!(DimensionMinOperation);
-impl_array_ir_operation_conversion!(DimensionMaxOperation);
+impl_from_for_operation!(DimensionAddOperation);
+impl_from_for_operation!(DimensionSubOperation);
+impl_from_for_operation!(SaturatingSubOperation<DimensionType>);
+impl_from_for_operation!(DimensionMulOperation);
+impl_from_for_operation!(DimensionPowOperation);
+impl_from_for_operation!(DimensionDivOperation);
+impl_from_for_operation!(DimensionRemOperation);
+impl_from_for_operation!(DimensionMinOperation);
+impl_from_for_operation!(DimensionMaxOperation);
 
-impl_array_ir_operation_conversion!(ZeroLikeOperation<Type>);
-impl_array_ir_operation_conversion!(OneLikeOperation<Type>);
-impl_array_ir_operation_conversion!(FillLikeOperation<Type>);
-impl_array_ir_operation_conversion!(IotaLikeOperation<Type>);
-impl_array_ir_operation_conversion!(ZeroOperation<ArrayType>);
-impl_array_ir_operation_conversion!(OneOperation<ArrayType>);
-impl_array_ir_operation_conversion!(IotaOperation<ArrayType>);
-impl_array_ir_operation_conversion!(ConcatenateOperation<ArrayType>);
-impl_array_ir_operation_conversion!(PadOperation<ArrayType>);
+// TODO(eaplatanios): Review from here onwards.
+
+impl_from_for_operation!(ZeroLikeOperation<Type>);
+impl_from_for_operation!(OneLikeOperation<Type>);
+impl_from_for_operation!(FillLikeOperation<Type>);
+impl_from_for_operation!(IotaLikeOperation<Type>);
+impl_from_for_operation!(ZeroOperation<ArrayType>);
+impl_from_for_operation!(OneOperation<ArrayType>);
+impl_from_for_operation!(IotaOperation<ArrayType>);
+impl_from_for_operation!(ConcatenateOperation<ArrayType>);
+impl_from_for_operation!(PadOperation<ArrayType>);
 
 macro_rules! impl_array_operation_conversion {
     // Generates the conversions of homogeneous array operations through the canonical projected member family.
@@ -660,10 +661,10 @@ where
 
 // Array IR operations whose generic capabilities bind them through any context lift into the array member exactly as
 // they do in the core array IR family.
-impl_array_ir_operation_conversion!(SelectOperation<Type>);
-impl_array_ir_operation_conversion!(StopGradientOperation<Type>);
-impl_array_ir_operation_conversion!(TagOperation<Type>);
-impl_array_ir_operation_conversion!(PrintOperation<Type>);
+impl_from_for_operation!(SelectOperation<Type>);
+impl_from_for_operation!(StopGradientOperation<Type>);
+impl_from_for_operation!(TagOperation<Type>);
+impl_from_for_operation!(PrintOperation<Type>);
 
 macro_rules! forward_lowering {
     // Forward each variant of a homogeneous family with the family's input and output types.
@@ -735,7 +736,7 @@ impl Operation {
     /// operation cannot consume such a dimension.
     pub(crate) fn validate_data_derived_dimension_support(&self) -> Result<(), Error> {
         match self {
-            Self::Array(operation) => validate_array_data_derived_dimensions(operation),
+            Self::Array(operation) => Self::validate_array_data_derived_dimensions(operation),
             Self::RngBitGenerator(_) => {
                 Err("random generation advances state according to physical rather than logical element count")
             }
@@ -796,6 +797,207 @@ impl Operation {
             .into()
         })
     }
+
+    /// Validates that a homogeneous array operation can consume data-derived dimensions (i.e., that its lowering keeps
+    /// the physical padding of bounded dynamic values unobservable), and returns the reason when it cannot. Keeping
+    /// this match exhaustive makes a newly added operation a compile-time inventory update rather than silently
+    /// assuming that arbitrary padding is safe.
+    fn validate_array_data_derived_dimensions(
+        operation: &ArrayOperation<crate::values::ArrayConstant>,
+    ) -> Result<(), &'static str> {
+        match operation {
+            ArrayOperation::Reduce(operation) => Self::validate_reduction_data_derived_dimensions(operation.kind()),
+            ArrayOperation::Sort(operation) => Self::validate_sort_data_derived_dimensions(operation.direction()),
+            // XLA pads every input of the variadic reduction that these lower to with that input's own initial value
+            // along a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never beats a
+            // live element and ties only when every live element equals the identity, where index zero is correct.
+            // Dynamic axes that are not reduced pass through. `data_derived_padding_fixture` executes both
+            // configurations.
+            ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_) => Ok(()),
+            // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update positions,
+            // and the compiled slice pullback fixture checks non-maximum and empty logical extents on CPU and CUDA.
+            // Other window shapes, modes, and combiners retain their independent admission requirements.
+            ArrayOperation::Scatter(operation)
+                if operation.kind() == ScatterReductionKind::Add
+                    && operation.mode() == ScatterMode::PromiseInBounds
+                    && operation.unique_indices()
+                    && operation.dimensions().update_window_dimensions().is_empty() =>
+            {
+                Ok(())
+            }
+            ArrayOperation::Scatter(operation) => Self::validate_scatter_data_derived_dimensions(operation.kind()),
+            // A prefix scan mixes positions only along its scanned axis, and type inference already requires that axis
+            // to be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That
+            // reasoning is the same for every combining operator, and the prefix sum in `data_derived_padding_fixture`
+            // executes this arm with the data-derived extent on the unscanned axis.
+            ArrayOperation::Cumulative(_) => Ok(()),
+            // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
+            ArrayOperation::Dot(_) => Ok(()),
+            ArrayOperation::RaggedDot(_) => {
+                Err("group-size metadata may describe positions in bounded physical padding")
+            }
+            // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
+            ArrayOperation::ScaledDot(_) => Ok(()),
+            ArrayOperation::RngBitGenerator(_) => {
+                Err("random generation advances state according to physical rather than logical element count")
+            }
+            ArrayOperation::Dropout(_) => {
+                Err("dropout masks are drawn according to physical rather than logical extents")
+            }
+            ArrayOperation::ParallelRaggedAllToAll(_) => {
+                Err("ragged collective metadata may address physical padding positions")
+            }
+            ArrayOperation::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
+            ArrayOperation::Print(_) => Err("print exposes the physical representation of its input"),
+            // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer is sliced
+            // or padded, and every axis that stays dynamic gets its logical size back.
+            ArrayOperation::Guard(_) | ArrayOperation::Cast(_) => Ok(()),
+            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
+            // padding positions.
+            ArrayOperation::Assert(_)
+            | ArrayOperation::Zero(_)
+            | ArrayOperation::ZeroLike(_)
+            | ArrayOperation::One(_)
+            | ArrayOperation::OneLike(_)
+            | ArrayOperation::Constant(_)
+            | ArrayOperation::FillLike(_)
+            | ArrayOperation::Iota(_)
+            | ArrayOperation::IotaLike(_)
+            | ArrayOperation::Abs(_)
+            | ArrayOperation::Neg(_)
+            | ArrayOperation::Add(_)
+            | ArrayOperation::Sub(_)
+            | ArrayOperation::SaturatingSub(_)
+            | ArrayOperation::Mul(_)
+            | ArrayOperation::Div(_)
+            | ArrayOperation::Sin(_)
+            | ArrayOperation::Cos(_)
+            | ArrayOperation::Tan(_)
+            | ArrayOperation::Atan2(_)
+            | ArrayOperation::Exp(_)
+            | ArrayOperation::ExpM1(_)
+            | ArrayOperation::Log(_)
+            | ArrayOperation::Ln1p(_)
+            | ArrayOperation::LogAddExp(_)
+            | ArrayOperation::Sqrt(_)
+            | ArrayOperation::Rsqrt(_)
+            | ArrayOperation::Tanh(_)
+            | ArrayOperation::Logistic(_)
+            | ArrayOperation::Erf(_)
+            | ArrayOperation::Pow(_)
+            | ArrayOperation::Sign(_)
+            | ArrayOperation::Floor(_)
+            | ArrayOperation::Ceil(_)
+            | ArrayOperation::Round(_)
+            | ArrayOperation::Max(_)
+            | ArrayOperation::Min(_)
+            | ArrayOperation::Clamp(_)
+            | ArrayOperation::Rem(_)
+            | ArrayOperation::Not(_)
+            | ArrayOperation::And(_)
+            | ArrayOperation::Or(_)
+            | ArrayOperation::Xor(_)
+            | ArrayOperation::Complex(_)
+            | ArrayOperation::Conjugate(_)
+            | ArrayOperation::Real(_)
+            | ArrayOperation::Imaginary(_)
+            | ArrayOperation::ParallelReduce(_)
+            | ArrayOperation::ParallelVary(_)
+            | ArrayOperation::ParallelCast(_)
+            | ArrayOperation::ParallelAllGather(_)
+            | ArrayOperation::ParallelSumScatter(_)
+            | ArrayOperation::ParallelPermute(_)
+            | ArrayOperation::ParallelBroadcast(_)
+            | ArrayOperation::ParallelAllToAll(_)
+            | ArrayOperation::AxisIndex(_)
+            | ArrayOperation::Reverse(_)
+            | ArrayOperation::Transpose(_)
+            | ArrayOperation::Reshape(_)
+            | ArrayOperation::Broadcast(_)
+            | ArrayOperation::BroadcastLike(_)
+            | ArrayOperation::Pad(_)
+            | ArrayOperation::Concatenate(_)
+            | ArrayOperation::Gather(_)
+            | ArrayOperation::Slice(_)
+            | ArrayOperation::UpdateSlice(_)
+            | ArrayOperation::DynamicSlice(_)
+            | ArrayOperation::DynamicUpdateSlice(_)
+            | ArrayOperation::Compare(_)
+            | ArrayOperation::Select(_)
+            | ArrayOperation::Condition(_)
+            | ArrayOperation::While(_)
+            | ArrayOperation::Scan(_)
+            | ArrayOperation::ConvertElementType(_)
+            | ArrayOperation::ReducePrecision(_)
+            | ArrayOperation::TransferToMemory(_)
+            | ArrayOperation::Place(_)
+            | ArrayOperation::Reshard(_)
+            | ArrayOperation::ConstrainSharding(_)
+            | ArrayOperation::StopGradient(_)
+            | ArrayOperation::Tag(_)
+            | ArrayOperation::Rematerialize(_)
+            | ArrayOperation::Composite(_)
+            | ArrayOperation::CompositeTranspose(_)
+            | ArrayOperation::LinearCall(_) => Ok(()),
+        }
+    }
+
+    /// Validates that a reduction of `kind` can consume data-derived dimensions, and returns the reason when it cannot.
+    /// The exhaustive match makes adding a reduction kind a compile-time update to this inventory instead of silently
+    /// inheriting the padding rule of another kind.
+    fn validate_reduction_data_derived_dimensions(kind: ReductionKind) -> Result<(), &'static str> {
+        match kind {
+            // The bounded dynamic legalizer of XLA masks the padding positions with the identity of the reduction.
+            ReductionKind::Sum
+            | ReductionKind::Product
+            | ReductionKind::Max
+            | ReductionKind::Min
+            | ReductionKind::Any
+            | ReductionKind::All => Ok(()),
+            // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes, so it inherits
+            // the masking contract of exactly those two reduction kinds. XLA masks the operand of each reduction with
+            // the identity of that reduction, which wipes the padding positions of the shifted exponentials before they
+            // are summed. The rank-2 arm of `data_derived_padding_fixture` executes that expansion with the
+            // data-derived extent on the kept axis, which is the admission's execution evidence.
+            ReductionKind::LogSumExp => Ok(()),
+            ReductionKind::Mean => {
+                Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering")
+            }
+        }
+    }
+
+    /// Validates that a sort in `direction` can consume data-derived dimensions, and returns the reason when it cannot.
+    /// Keeping the match exhaustive means that adding a sort direction fails to compile until the inventory covers it,
+    /// because ascending and descending sorts require opposite sentinels.
+    fn validate_sort_data_derived_dimensions(direction: SortDirection) -> Result<(), &'static str> {
+        match direction {
+            // The bounded dynamic legalizer of XLA masks the padding positions with the sentinel of the direction.
+            SortDirection::Ascending | SortDirection::Descending => Ok(()),
+        }
+    }
+
+    /// Rejects every scatter combiner until its padding behavior has kind-specific execution evidence. The exhaustive
+    /// match deliberately forces new combiners through the same review rather than admitting them as ordinary
+    /// operations that preserve shapes.
+    fn validate_scatter_data_derived_dimensions(kind: ScatterReductionKind) -> Result<(), &'static str> {
+        match kind {
+            ScatterReductionKind::Overwrite => {
+                Err("overwrite-scatter padding semantics have not been verified for data-derived dimensions")
+            }
+            ScatterReductionKind::Add => {
+                Err("add-scatter padding semantics have not been verified for data-derived dimensions")
+            }
+            ScatterReductionKind::Mul => {
+                Err("multiply-scatter padding semantics have not been verified for data-derived dimensions")
+            }
+            ScatterReductionKind::Min => {
+                Err("minimum-scatter padding semantics have not been verified for data-derived dimensions")
+            }
+            ScatterReductionKind::Max => {
+                Err("maximum-scatter padding semantics have not been verified for data-derived dimensions")
+            }
+        }
+    }
 }
 
 impl LowerableOperation for Operation {
@@ -834,6 +1036,7 @@ impl LowerableOperation for Operation {
                 .into());
             }
         }
+
         match self {
             Self::Zero(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
             Self::DynamicOne(operation) => operation.lower_in_parent(context, input_values, input_types, output_types),
@@ -922,207 +1125,12 @@ where
     operation.lower(lowering_context, input_values, input_types.as_slice(), output_types.as_slice())
 }
 
-/// Validates that a reduction of `kind` can consume data-derived dimensions, and returns the reason when it cannot.
-/// The exhaustive match makes adding a reduction kind a compile-time update to this inventory instead of silently
-/// inheriting the padding rule of another kind.
-fn validate_reduction_data_derived_dimensions(kind: ReductionKind) -> Result<(), &'static str> {
-    match kind {
-        // The bounded dynamic legalizer of XLA masks the padding positions with the identity of the reduction.
-        ReductionKind::Sum
-        | ReductionKind::Product
-        | ReductionKind::Max
-        | ReductionKind::Min
-        | ReductionKind::Any
-        | ReductionKind::All => Ok(()),
-        // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes, so it inherits
-        // the masking contract of exactly those two reduction kinds. XLA masks the operand of each reduction with the
-        // identity of that reduction, which wipes the padding positions of the shifted exponentials before they are
-        // summed. The rank-2 arm of `data_derived_padding_fixture` executes that expansion with the
-        // data-derived extent on the kept axis, which is the admission's execution evidence.
-        ReductionKind::LogSumExp => Ok(()),
-        ReductionKind::Mean => Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering"),
-    }
-}
+/// [`Transform`] marker that retains the unread input mask with a callee for its capture count, public-input pruning
+/// policy, target, and lowering rules.
+struct UnreadCallInputsAnalysis;
 
-/// Validates that a sort in `direction` can consume data-derived dimensions, and returns the reason when it cannot.
-/// Keeping the match exhaustive means that adding a sort direction fails to compile until the inventory covers it,
-/// because ascending and descending sorts require opposite sentinels.
-fn validate_sort_data_derived_dimensions(direction: SortDirection) -> Result<(), &'static str> {
-    match direction {
-        // The bounded dynamic legalizer of XLA masks the padding positions with the sentinel of the direction.
-        SortDirection::Ascending | SortDirection::Descending => Ok(()),
-    }
-}
-
-/// Rejects every scatter combiner until its padding behavior has kind-specific execution evidence. The exhaustive
-/// match deliberately forces new combiners through the same review rather than admitting them as ordinary operations
-/// that preserve shapes.
-fn validate_scatter_data_derived_dimensions(kind: ScatterReductionKind) -> Result<(), &'static str> {
-    match kind {
-        ScatterReductionKind::Overwrite => {
-            Err("overwrite-scatter padding semantics have not been verified for data-derived dimensions")
-        }
-        ScatterReductionKind::Add => {
-            Err("add-scatter padding semantics have not been verified for data-derived dimensions")
-        }
-        ScatterReductionKind::Mul => {
-            Err("multiply-scatter padding semantics have not been verified for data-derived dimensions")
-        }
-        ScatterReductionKind::Min => {
-            Err("minimum-scatter padding semantics have not been verified for data-derived dimensions")
-        }
-        ScatterReductionKind::Max => {
-            Err("maximum-scatter padding semantics have not been verified for data-derived dimensions")
-        }
-    }
-}
-
-/// Validates that a homogeneous array operation can consume data-derived dimensions (i.e., that its lowering keeps
-/// the physical padding of bounded dynamic values unobservable), and returns the reason when it cannot. Keeping this
-/// match exhaustive makes a newly added operation a compile-time inventory update rather than silently assuming
-/// that arbitrary padding is safe.
-fn validate_array_data_derived_dimensions(
-    operation: &ArrayOperation<crate::values::ArrayConstant>,
-) -> Result<(), &'static str> {
-    match operation {
-        ArrayOperation::Reduce(operation) => validate_reduction_data_derived_dimensions(operation.kind()),
-        ArrayOperation::Sort(operation) => validate_sort_data_derived_dimensions(operation.direction()),
-        // XLA pads every input of the variadic reduction that these lower to with that input's own initial value along
-        // a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never beats a live element
-        // and ties only when every live element equals the identity, where index zero is correct. Dynamic axes that
-        // are not reduced pass through. `data_derived_padding_fixture` executes both configurations.
-        ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_) => Ok(()),
-        // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update positions, and
-        // the compiled slice pullback fixture checks non-maximum and empty logical extents on CPU and CUDA.
-        // Other window shapes, modes, and combiners retain their independent admission requirements.
-        ArrayOperation::Scatter(operation)
-            if operation.kind() == ScatterReductionKind::Add
-                && operation.mode() == ScatterMode::PromiseInBounds
-                && operation.unique_indices()
-                && operation.dimensions().update_window_dimensions().is_empty() =>
-        {
-            Ok(())
-        }
-        ArrayOperation::Scatter(operation) => validate_scatter_data_derived_dimensions(operation.kind()),
-        // A prefix scan mixes positions only along its scanned axis, and type inference already requires that axis to
-        // be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That reasoning is
-        // the same for every combining operator, and the prefix sum in `data_derived_padding_fixture` executes this arm
-        // with the data-derived extent on the unscanned axis.
-        ArrayOperation::Cumulative(_) => Ok(()),
-        // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
-        ArrayOperation::Dot(_) => Ok(()),
-        ArrayOperation::RaggedDot(_) => Err("group-size metadata may describe positions in bounded physical padding"),
-        // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
-        ArrayOperation::ScaledDot(_) => Ok(()),
-        ArrayOperation::RngBitGenerator(_) => {
-            Err("random generation advances state according to physical rather than logical element count")
-        }
-        ArrayOperation::Dropout(_) => Err("dropout masks are drawn according to physical rather than logical extents"),
-        ArrayOperation::ParallelRaggedAllToAll(_) => {
-            Err("ragged collective metadata may address physical padding positions")
-        }
-        ArrayOperation::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-        ArrayOperation::Print(_) => Err("print exposes the physical representation of its input"),
-        // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer is sliced or
-        // padded, and every axis that stays dynamic gets its logical size back.
-        ArrayOperation::Guard(_) | ArrayOperation::Cast(_) => Ok(()),
-        // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical padding
-        // positions.
-        ArrayOperation::Assert(_)
-        | ArrayOperation::Zero(_)
-        | ArrayOperation::ZeroLike(_)
-        | ArrayOperation::One(_)
-        | ArrayOperation::OneLike(_)
-        | ArrayOperation::Constant(_)
-        | ArrayOperation::FillLike(_)
-        | ArrayOperation::Iota(_)
-        | ArrayOperation::IotaLike(_)
-        | ArrayOperation::Abs(_)
-        | ArrayOperation::Neg(_)
-        | ArrayOperation::Add(_)
-        | ArrayOperation::Sub(_)
-        | ArrayOperation::SaturatingSub(_)
-        | ArrayOperation::Mul(_)
-        | ArrayOperation::Div(_)
-        | ArrayOperation::Sin(_)
-        | ArrayOperation::Cos(_)
-        | ArrayOperation::Tan(_)
-        | ArrayOperation::Atan2(_)
-        | ArrayOperation::Exp(_)
-        | ArrayOperation::ExpM1(_)
-        | ArrayOperation::Log(_)
-        | ArrayOperation::Ln1p(_)
-        | ArrayOperation::LogAddExp(_)
-        | ArrayOperation::Sqrt(_)
-        | ArrayOperation::Rsqrt(_)
-        | ArrayOperation::Tanh(_)
-        | ArrayOperation::Logistic(_)
-        | ArrayOperation::Erf(_)
-        | ArrayOperation::Pow(_)
-        | ArrayOperation::Sign(_)
-        | ArrayOperation::Floor(_)
-        | ArrayOperation::Ceil(_)
-        | ArrayOperation::Round(_)
-        | ArrayOperation::Max(_)
-        | ArrayOperation::Min(_)
-        | ArrayOperation::Clamp(_)
-        | ArrayOperation::Rem(_)
-        | ArrayOperation::Not(_)
-        | ArrayOperation::And(_)
-        | ArrayOperation::Or(_)
-        | ArrayOperation::Xor(_)
-        | ArrayOperation::Complex(_)
-        | ArrayOperation::Conjugate(_)
-        | ArrayOperation::Real(_)
-        | ArrayOperation::Imaginary(_)
-        | ArrayOperation::ParallelReduce(_)
-        | ArrayOperation::ParallelVary(_)
-        | ArrayOperation::ParallelCast(_)
-        | ArrayOperation::ParallelAllGather(_)
-        | ArrayOperation::ParallelSumScatter(_)
-        | ArrayOperation::ParallelPermute(_)
-        | ArrayOperation::ParallelBroadcast(_)
-        | ArrayOperation::ParallelAllToAll(_)
-        | ArrayOperation::AxisIndex(_)
-        | ArrayOperation::Reverse(_)
-        | ArrayOperation::Transpose(_)
-        | ArrayOperation::Reshape(_)
-        | ArrayOperation::Broadcast(_)
-        | ArrayOperation::BroadcastLike(_)
-        | ArrayOperation::Pad(_)
-        | ArrayOperation::Concatenate(_)
-        | ArrayOperation::Gather(_)
-        | ArrayOperation::Slice(_)
-        | ArrayOperation::UpdateSlice(_)
-        | ArrayOperation::DynamicSlice(_)
-        | ArrayOperation::DynamicUpdateSlice(_)
-        | ArrayOperation::Compare(_)
-        | ArrayOperation::Select(_)
-        | ArrayOperation::Condition(_)
-        | ArrayOperation::While(_)
-        | ArrayOperation::Scan(_)
-        | ArrayOperation::ConvertElementType(_)
-        | ArrayOperation::ReducePrecision(_)
-        | ArrayOperation::TransferToMemory(_)
-        | ArrayOperation::Place(_)
-        | ArrayOperation::Reshard(_)
-        | ArrayOperation::ConstrainSharding(_)
-        | ArrayOperation::StopGradient(_)
-        | ArrayOperation::Tag(_)
-        | ArrayOperation::Rematerialize(_)
-        | ArrayOperation::Composite(_)
-        | ArrayOperation::CompositeTranspose(_)
-        | ArrayOperation::LinearCall(_) => Ok(()),
-    }
-}
-
-/// [`Transform`] marker under which [`cached_unread_lifted_captures`] retains its result with a callee, for the number
-/// of lifted captures and the target platform that its arguments name. The region-owned cache only retains owned
-/// arguments, so the name of the platform is held as a [`String`].
-struct UnreadLiftedCapturesAnalysis;
-
-impl Transform<CoreRegion<Constant, Operation>> for UnreadLiftedCapturesAnalysis {
-    type Arguments = (usize, Option<String>);
+impl Transform<CoreRegion<Constant, Operation>> for UnreadCallInputsAnalysis {
+    type Arguments = (usize, bool, Option<String>);
     type Artifact = TransformArtifact<Constant, Operation, Option<Arc<[bool]>>>;
 
     const DEFAULT_CACHE_CAPACITY: usize = 1;
@@ -1145,30 +1153,33 @@ pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringR
     rules
 }
 
-/// Returns, for each input of `callee`, the callee of a call whose first `capture_count` inputs are its lifted
-/// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of a
-/// static shape that no region which lowering emits for `target_platform` reads, refer to
-/// [`RegionLoweringExtension::used_captures`] and `ProgramLoweringExtension::to_mlir`), or [`None`] when the callee
-/// has no such capture. An eager application of the call requires nothing of such a capture, as an execution of the
-/// callee requires nothing of it. The flags depend on the callee,
-/// the number of its captures, and the platform alone, so they are derived once for each of them and retained with
-/// the callee, and repeated applications only look them up.
-pub(crate) fn cached_unread_lifted_captures(
+/// Caches the unread static array inputs of an eager callee for its capture count, public-input pruning policy, and
+/// target. The mask uses the same read analysis as call lowering (refer to
+/// [`RegionLoweringExtension::unread_call_inputs`]).
+///
+/// # Errors
+///
+/// Propagates errors from pruning the callee for lowering.
+pub(crate) fn cached_unread_call_inputs(
     callee: RegionRef<'_, Constant, Operation>,
     capture_count: usize,
+    prunes_unused_inputs: bool,
     target_platform: Option<&str>,
     rules: &LoweringRules,
-) -> Option<Arc<[bool]>> {
-    // The table of the analysis is local to this derivation, because the flags are retained with the callee itself.
-    let derive = |callee: RegionRef<'_, Constant, Operation>| -> Result<_, Infallible> {
-        let unread = callee.unread_lifted_captures(capture_count, &mut RegionReadAnalysis::new(target_platform, rules));
+) -> Result<Option<Arc<[bool]>>, ProgramError> {
+    let arguments =
+        (capture_count, prunes_unused_inputs, target_platform.map(|platform| rules.target_key(platform).into_owned()));
+    let artifact = callee.transform::<UnreadCallInputsAnalysis, _, ProgramError>(arguments, |callee, _| {
+        // A compiled callee can discard uses of a public input when it prunes nested operation boundaries.
+        let pruned = prunes_unused_inputs
+            .then(|| callee.to_shared_program().pruned_for_lowering(target_platform, rules))
+            .transpose()?;
+        let callee = pruned.as_ref().map_or(callee, |program| program.entry_region_ref());
+        let mut analysis = RegionReadAnalysis::new(target_platform, rules);
+        let unread = callee.unread_call_inputs(capture_count, prunes_unused_inputs, &mut analysis);
         Ok(TransformArtifact::new(Vec::new(), unread))
-    };
-    // The flags are retained by the target key, which also names the rules that decide what lowering reads.
-    let arguments = (capture_count, target_platform.map(|platform| rules.target_key(platform).into_owned()));
-    let Ok(artifact) =
-        callee.transform::<UnreadLiftedCapturesAnalysis, _, Infallible>(arguments, |callee, _| derive(callee));
-    artifact.metadata().clone()
+    })?;
+    Ok(artifact.metadata().clone())
 }
 
 /// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
@@ -1232,6 +1243,7 @@ where
             reason: format!("elementwise operand has non-tensor MLIR type `{input_type}`"),
         })
     })?;
+
     let output_tensor_type = output_type.lower(mlir_context, location)?;
     let output_element_type = output_tensor_type.element_type()?;
     let mut input = input;
@@ -1242,6 +1254,7 @@ where
         let converted = block.append_operation(stable_hlo::convert(input, converted_type, location)?)?;
         input = converted.result(0)?.as_ref();
     }
+
     if input_tensor_type.dimensions().ne(output_tensor_type.dimensions()) {
         let output_rank = output_tensor_type.rank();
         let input_rank = input_tensor_type.rank();
@@ -1260,6 +1273,7 @@ where
         )?)?;
         input = broadcast.result(0)?.as_ref();
     }
+
     Ok(input)
 }
 
@@ -1308,6 +1322,7 @@ fn lower_promoted_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, const 
             *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
         }
     }
+
     Ok(inputs)
 }
 
@@ -1359,6 +1374,7 @@ where
         .dimensions()
         .iter()
         .any(|dimension| matches!(dimension, Dimension::Dynamic(variable) if variable.bounds().upper().is_none()));
+
     let mut sources = Vec::new();
     if target_types[0].static_shape().is_none() && input_types.iter().any(|input| input.shape() != output_shape) {
         // In a cross broadcast of [rows, 1] and [1, columns], different operands supply the two extents.
@@ -1367,6 +1383,7 @@ where
                 sources.push((inputs[0], 0));
                 continue;
             }
+
             let source = input_types.iter().zip(inputs).find_map(|(input_type, input)| {
                 let offset = output_shape.rank().checked_sub(input_type.rank())?;
                 let input_axis = output_axis.checked_sub(offset)?;
@@ -1426,6 +1443,7 @@ where
             let broadcast = block
                 .append_operation(stable_hlo::dynamic_broadcast(converted, shape, &axes, None, None, location)?)?;
             let result = broadcast.result(0)?.as_ref();
+
             // The dynamic broadcast infers a fully dynamic result. Refine its static axes and any finite bounds.
             let expected_type = target_type.lower(mlir_context, location)?;
             *input = if result.r#type()? == expected_type.as_ref() {
@@ -1963,6 +1981,430 @@ mod tests {
         let tag = ErasedOperation::new(TagOperation::<ArrayType>::new("residual"));
         let tag = Operation::<Constant>::from_payload(tag).unwrap();
         assert_eq!(TagOperation::<Type>::key_of(&tag), Some("residual"));
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimension_support() {
+        // An operation whose lowering keeps padding unobservable passes, and one that does not is rejected with an
+        // error that names it and the reason. Every reference operation shares one collapsed match arm, so one
+        // representative pins that arm.
+        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_support(), Ok(()));
+        assert_eq!(
+            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_support(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                     lowering because references must be discharged before bounded-dynamic XLA validation",
+                ),
+            })),
+        );
+
+        for kind in [
+            ReductionKind::Sum,
+            ReductionKind::Product,
+            ReductionKind::LogSumExp,
+            ReductionKind::Max,
+            ReductionKind::Min,
+            ReductionKind::Any,
+            ReductionKind::All,
+        ] {
+            assert_eq!(Operation::validate_reduction_data_derived_dimensions(kind), Ok(()), "{kind:?}");
+        }
+        assert_eq!(
+            Operation::validate_reduction_data_derived_dimensions(ReductionKind::Mean),
+            Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering"),
+        );
+        for direction in [SortDirection::Ascending, SortDirection::Descending] {
+            assert_eq!(Operation::validate_sort_data_derived_dimensions(direction), Ok(()), "{direction:?}");
+        }
+        for operation in [
+            ArrayOperation::ArgMax(ArgMaxOperation::new(0, DataType::I32)),
+            ArrayOperation::ArgMin(ArgMinOperation::new(0, DataType::I32)),
+        ] {
+            assert_eq!(Operation::validate_array_data_derived_dimensions(&operation), Ok(()));
+        }
+        for (kind, combiner) in [
+            (ScatterReductionKind::Overwrite, "overwrite"),
+            (ScatterReductionKind::Add, "add"),
+            (ScatterReductionKind::Mul, "multiply"),
+            (ScatterReductionKind::Min, "minimum"),
+            (ScatterReductionKind::Max, "maximum"),
+        ] {
+            assert_eq!(
+                Operation::validate_scatter_data_derived_dimensions(kind).unwrap_err(),
+                format!("{combiner}-scatter padding semantics have not been verified for data-derived dimensions"),
+            );
+        }
+
+        assert_eq!(
+            Operation::validate_array_data_derived_dimensions(&ArrayOperation::ScaledDot(ScaledDotOperation::new(
+                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
+                DataType::F32,
+                true,
+                true,
+            ))),
+            Ok(()),
+        );
+
+        // A log-sum-exp `reduce` expands into maximum and summation reductions, so it is admitted as those two
+        // reduction kinds are.
+        assert_eq!(
+            Operation::validate_array_data_derived_dimensions(&ArrayOperation::Reduce(ReduceOperation::new(
+                vec![0],
+                ReductionKind::LogSumExp,
+            ))),
+            Ok(()),
+        );
+
+        // The prefix scans own their own arm rather than sharing the collapsed shape-preserving one, because their
+        // admission rests on type inference keeping the scanned axis static.
+        for kind in [
+            CumulativeKind::Sum,
+            CumulativeKind::Product,
+            CumulativeKind::Max,
+            CumulativeKind::Min,
+            CumulativeKind::LogSumExp,
+        ] {
+            assert_eq!(
+                Operation::validate_array_data_derived_dimensions(&ArrayOperation::Cumulative(
+                    CumulativeOperation::new(0, kind)
+                )),
+                Ok(()),
+                "{kind:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding() {
+        // Every output of the fixture is produced by operations that the validation passes. The compiled program
+        // pads each bounded dynamic value to its bound, so an output that equals the eager one byte for byte shows
+        // that the padding is unobservable.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_padding_fixture(size_type.clone(), extent);
+
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
+
+        let small = execute(2);
+        assert_eq!(small[0].shape(), StaticShape::new(vec![2]));
+        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![-1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[1]), vec![1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[2]), vec![1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &small[3]), vec![1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[4]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[5]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[6]), vec![-1.0]);
+        assert_eq!(read_booleans(client, &small[7]), vec![true]);
+        assert_eq!(read_booleans(client, &small[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &small[9]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &small[12]), vec![2.0]);
+        assert_eq!(read_first_shard::<i32>(client, &small[13]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[14]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(client, &small[15]), vec![3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &small[16]), vec![1, 1, 1, 1]);
+
+        // Row `i` of the `i + j` matrix reduces to `i + ln(1 + e + e² + e³)`, so exactly the live rows appear and a
+        // physical suffix row would show up as an extra element. The tolerance is here because the expansion runs
+        // `exp` and `log`, not because the masking is approximate, and the byte comparison against the reference
+        // kernel inside `execute` is exact.
+        assert_eq!(small[10].shape(), StaticShape::new(vec![2]));
+        let log_sum_exp = read_first_shard::<f32>(client, &small[10]);
+        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+
+        // The prefix scan runs along the static axis, so row `i` accumulates `[i, 2i + 1, 3i + 3, 4i + 6]` while the
+        // data-derived extent rides through on the rows it never mixes.
+        assert_eq!(small[11].shape(), StaticShape::new(vec![2, 4]));
+        assert_eq!(read_first_shard::<f32>(client, &small[11]), vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0]);
+
+        // With a single live position, every physical suffix position of the data-derived axis is padding, which index
+        // reductions must still never select.
+        let single = execute(1);
+        assert_eq!(read_first_shard::<i32>(client, &single[13]), vec![0]);
+        assert_eq!(read_first_shard::<i32>(client, &single[14]), vec![0]);
+        assert_eq!(read_first_shard::<i32>(client, &single[15]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &single[16]), vec![0, 0, 0, 0]);
+
+        let at_bound = execute(4);
+        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[2]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<u64>(client, &at_bound[3]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[4]), vec![6.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[5]), vec![3.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[6]), vec![-3.0]);
+        assert_eq!(read_booleans(client, &at_bound[7]), vec![true]);
+        assert_eq!(read_booleans(client, &at_bound[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[9]), vec![14.0]);
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[12]), vec![24.0]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[13]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[14]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[15]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<i32>(client, &at_bound[16]), vec![3, 3, 3, 3]);
+
+        // At the bound the reduction and the scan grow by exactly the two extra live rows, which is what rules out a
+        // padded row silently participating at the smaller size.
+        assert_eq!(at_bound[10].shape(), StaticShape::new(vec![4]));
+        let log_sum_exp = read_first_shard::<f32>(client, &at_bound[10]);
+        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[2] - 5.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert!((log_sum_exp[3] - 6.440_19).abs() < 1e-4, "{log_sum_exp:?}");
+        assert_eq!(at_bound[11].shape(), StaticShape::new(vec![4, 4]));
+        assert_eq!(
+            read_first_shard::<f32>(client, &at_bound[11]),
+            vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0, 2.0, 5.0, 9.0, 14.0, 3.0, 7.0, 12.0, 18.0],
+        );
+    }
+
+    #[test]
+    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_attention_hide_padding() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_scaled_dot_attention_fixture(
+            size_type.clone(),
+            extent,
+            DataType::F32,
+            DataType::F32,
+            AttentionImplementation::Automatic,
+        );
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        assert!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""));
+        assert!(!lowered.stable_hlo().contains("__cudnn$fmha"));
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
+
+        let small = execute(2);
+        assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
+        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![16.0; 2]);
+        assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
+        assert_eq!(read_bf16s(client, &small[1]), vec![0.0; 32]);
+        assert_eq!(read_bf16s(client, &small[2]), vec![0.0; 32]);
+        assert_eq!(read_bf16s(client, &small[3]), vec![0.0; 32]);
+        assert_eq!(
+            read_bf16s(client, &small[4]),
+            [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+
+        let at_bound = execute(4);
+        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
+        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![16.0; 4]);
+        assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
+        assert_eq!(
+            read_bf16s(client, &at_bound[1]),
+            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+        assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
+        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes
+        // `dS[j] = (1 / 3) * 8 * (j - 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)`
+        // and `dV[j] = 3 * (1 / 3) = 1`. The rounded BF16 residual must not rescale these probabilities.
+        assert_eq!(
+            read_bf16s(client, &at_bound[3]),
+            [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            read_bf16s(client, &at_bound[4]),
+            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+        );
+
+        let zero =
+            Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
+                .unwrap();
+        let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
+            ),
+            "{error}",
+        );
+
+        // Eager execution replays the attention calls of the bounded-dynamic program at the exact types of their
+        // inputs, so a program that explicitly requests the fused kernels reports that it cannot use them instead of
+        // silently computing the portable result.
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let fused = data_derived_scaled_dot_attention_fixture(
+            size_type.clone(),
+            extent,
+            DataType::F32,
+            DataType::F32,
+            AttentionImplementation::Fused,
+        );
+        let input = Array::from_host_buffer(&session, size_type, mesh, None, 2i64.to_ne_bytes().as_slice()).unwrap();
+        let error = fused.interpret_in_context(&session, vec![crate::Value::Array(input)]).unwrap_err();
+        assert!(matches!(
+            error,
+            ProgramError::UnsupportedOperation { message }
+                if message == "cannot lower `ryft.dot_product_attention`: the fused attention implementation is \
+                    unavailable because the target platform is not CUDA",
+        ));
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding_on_cuda() {
+        let client = Platform::Cuda
+            .client(Some(ClientOptions::GPU(GpuClientOptions {
+                platform: Some(GpuPlatform::CUDA),
+                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })))
+            .unwrap();
+        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let program = data_derived_padding_fixture(size_type.clone(), extent);
+        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let execute = |size: i64| {
+            let input =
+                Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size.to_ne_bytes().as_slice())
+                    .unwrap();
+            session.execute_program(&compiled, vec![input]).unwrap()
+        };
+
+        let small = execute(2);
+        assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![-1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[1]), vec![1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(&client, &small[2]), vec![1, 0]);
+        assert_eq!(read_first_shard::<u64>(&client, &small[3]), vec![1, 0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[4]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[5]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[6]), vec![-1.0]);
+        assert_eq!(read_booleans(&client, &small[7]), vec![true]);
+        assert_eq!(read_booleans(&client, &small[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[9]), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &small[12]), vec![2.0]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[13]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[14]), vec![1]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[15]), vec![3, 3]);
+        assert_eq!(read_first_shard::<i32>(&client, &small[16]), vec![1, 1, 1, 1]);
+
+        let at_bound = execute(4);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(read_first_shard::<u64>(&client, &at_bound[2]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<u64>(&client, &at_bound[3]), vec![3, 2, 1, 0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[4]), vec![6.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[5]), vec![3.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[6]), vec![-3.0]);
+        assert_eq!(read_booleans(&client, &at_bound[7]), vec![true]);
+        assert_eq!(read_booleans(&client, &at_bound[8]), vec![true]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[9]), vec![14.0]);
+        assert_eq!(read_first_shard::<f32>(&client, &at_bound[12]), vec![24.0]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[13]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[14]), vec![3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[15]), vec![3, 3, 3, 3]);
+        assert_eq!(read_first_shard::<i32>(&client, &at_bound[16]), vec![3, 3, 3, 3]);
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_fused_attention_hide_padding_on_cuda() {
+        let client = Platform::Cuda
+            .client(Some(ClientOptions::GPU(GpuClientOptions {
+                platform: Some(GpuPlatform::CUDA),
+                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
+                ..Default::default()
+            })))
+            .unwrap();
+        let mesh = domain_mesh(&client, "x", 1);
+        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
+        for (scaled_element_type, scaled_scale_type) in [
+            (DataType::F4E2M1FN, DataType::F8E4M3FN),
+            (DataType::F8E4M3FN, DataType::F8E8M0FNU),
+            (DataType::F8E5M2, DataType::F8E8M0FNU),
+        ] {
+            let scaled_dot_value = match scaled_element_type {
+                DataType::F8E4M3FN | DataType::F8E5M2 => 32.0,
+                _ => 16.0,
+            };
+            let size_type = replicated_scalar_type(&mesh, DataType::I64);
+            let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+            let program = data_derived_scaled_dot_attention_fixture(
+                size_type.clone(),
+                extent,
+                scaled_element_type,
+                scaled_scale_type,
+                AttentionImplementation::Fused,
+            );
+            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+            // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
+            // not `f8e5m2` on both sides, which keeps the composite.
+            let uses_custom_call = scaled_element_type != DataType::F8E5M2;
+            assert_eq!(lowered.stable_hlo().contains("stablehlo.custom_call @__op$block_scaled_dot"), uses_custom_call);
+            assert_eq!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""), !uses_custom_call);
+            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmax"));
+            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmaxBackward"));
+            let compiled = session.compile_program(&lowered).unwrap();
+            let execute = |size: i64| {
+                let input = Array::from_host_buffer(
+                    &session,
+                    size_type.clone(),
+                    mesh.clone(),
+                    None,
+                    size.to_ne_bytes().as_slice(),
+                )
+                .unwrap();
+                session.execute_program(&compiled, vec![input]).unwrap()
+            };
+
+            let small = execute(2);
+            assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
+            assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![scaled_dot_value; 2]);
+            assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
+            assert_eq!(read_bf16s(&client, &small[1]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(&client, &small[2]), vec![0.0; 32]);
+            assert_eq!(read_bf16s(&client, &small[3]), vec![0.0; 32]);
+            assert_eq!(
+                read_bf16s(&client, &small[4]),
+                [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+            );
+
+            let at_bound = execute(4);
+            assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
+            assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![scaled_dot_value; 4]);
+            assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
+            assert_eq!(
+                read_bf16s(&client, &at_bound[1]),
+                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
+            );
+            assert_eq!(read_bf16s(&client, &at_bound[2]), vec![0.0; 128]);
+            let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
+            let expected_query_gradient =
+                [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
+            // cuDNN's fused BF16 backward-attention kernel is not bit-identical to the unfused reference
+            // composition, so compare its gradients with an explicit reduced-precision tolerance.
+            actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
+                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
+            });
+            let actual_value_gradient = read_bf16s(&client, &at_bound[4]);
+            let expected_value_gradient =
+                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
+            actual_value_gradient.iter().zip(&expected_value_gradient).for_each(|(actual, expected)| {
+                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
+            });
+
+            let zero = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
+                .unwrap();
+            let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
+            assert!(
+                error.to_string().contains(
+                    "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
+                ),
+                "{error}",
+            );
+        }
     }
 
     #[test]
@@ -3723,427 +4165,5 @@ mod tests {
                 Not of BooleanVector with min: lowered
             "},
         );
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimension_support() {
-        // An operation whose lowering keeps padding unobservable passes, and one that does not is rejected with an
-        // error that names it and the reason. Every reference operation shares one collapsed match arm, so one
-        // representative pins that arm.
-        assert_eq!(Operation::from(AddOperation::<ArrayType>::new()).validate_data_derived_dimension_support(), Ok(()));
-        assert_eq!(
-            Operation::ReferenceNew(ReferenceNewOperation::new()).validate_data_derived_dimension_support(),
-            Err(Error::from(ProgramError::UnsupportedOperation {
-                message: format!(
-                    "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
-                     lowering because references must be discharged before bounded-dynamic XLA validation",
-                ),
-            })),
-        );
-
-        for kind in [
-            ReductionKind::Sum,
-            ReductionKind::Product,
-            ReductionKind::LogSumExp,
-            ReductionKind::Max,
-            ReductionKind::Min,
-            ReductionKind::Any,
-            ReductionKind::All,
-        ] {
-            assert_eq!(validate_reduction_data_derived_dimensions(kind), Ok(()), "{kind:?}");
-        }
-        assert_eq!(
-            validate_reduction_data_derived_dimensions(ReductionKind::Mean),
-            Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering"),
-        );
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            assert_eq!(validate_sort_data_derived_dimensions(direction), Ok(()), "{direction:?}");
-        }
-        for operation in [
-            ArrayOperation::ArgMax(ArgMaxOperation::new(0, DataType::I32)),
-            ArrayOperation::ArgMin(ArgMinOperation::new(0, DataType::I32)),
-        ] {
-            assert_eq!(validate_array_data_derived_dimensions(&operation), Ok(()));
-        }
-        for (kind, combiner) in [
-            (ScatterReductionKind::Overwrite, "overwrite"),
-            (ScatterReductionKind::Add, "add"),
-            (ScatterReductionKind::Mul, "multiply"),
-            (ScatterReductionKind::Min, "minimum"),
-            (ScatterReductionKind::Max, "maximum"),
-        ] {
-            assert_eq!(
-                validate_scatter_data_derived_dimensions(kind).unwrap_err(),
-                format!("{combiner}-scatter padding semantics have not been verified for data-derived dimensions"),
-            );
-        }
-
-        assert_eq!(
-            validate_array_data_derived_dimensions(&ArrayOperation::ScaledDot(ScaledDotOperation::new(
-                DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
-                DataType::F32,
-                true,
-                true,
-            ))),
-            Ok(()),
-        );
-
-        // A log-sum-exp `reduce` expands into maximum and summation reductions, so it is admitted as those two
-        // reduction kinds are.
-        assert_eq!(
-            validate_array_data_derived_dimensions(&ArrayOperation::Reduce(ReduceOperation::new(
-                vec![0],
-                ReductionKind::LogSumExp,
-            ))),
-            Ok(()),
-        );
-
-        // The prefix scans own their own arm rather than sharing the collapsed shape-preserving one, because their
-        // admission rests on type inference keeping the scanned axis static.
-        for kind in [
-            CumulativeKind::Sum,
-            CumulativeKind::Product,
-            CumulativeKind::Max,
-            CumulativeKind::Min,
-            CumulativeKind::LogSumExp,
-        ] {
-            assert_eq!(
-                validate_array_data_derived_dimensions(&ArrayOperation::Cumulative(CumulativeOperation::new(0, kind))),
-                Ok(()),
-                "{kind:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding() {
-        // Every output of the fixture is produced by operations that the validation passes. The compiled program
-        // pads each bounded dynamic value to its bound, so an output that equals the eager one byte for byte shows
-        // that the padding is unobservable.
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_padding_fixture(size_type.clone(), extent);
-
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
-
-        let small = execute(2);
-        assert_eq!(small[0].shape(), StaticShape::new(vec![2]));
-        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![-1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[1]), vec![1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(client, &small[2]), vec![1, 0]);
-        assert_eq!(read_first_shard::<u64>(client, &small[3]), vec![1, 0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[4]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[5]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[6]), vec![-1.0]);
-        assert_eq!(read_booleans(client, &small[7]), vec![true]);
-        assert_eq!(read_booleans(client, &small[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(client, &small[9]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &small[12]), vec![2.0]);
-        assert_eq!(read_first_shard::<i32>(client, &small[13]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(client, &small[14]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(client, &small[15]), vec![3, 3]);
-        assert_eq!(read_first_shard::<i32>(client, &small[16]), vec![1, 1, 1, 1]);
-
-        // Row `i` of the `i + j` matrix reduces to `i + ln(1 + e + e² + e³)`, so exactly the live rows appear and a
-        // physical suffix row would show up as an extra element. The tolerance is here because the expansion runs
-        // `exp` and `log`, not because the masking is approximate, and the byte comparison against the reference
-        // kernel inside `execute` is exact.
-        assert_eq!(small[10].shape(), StaticShape::new(vec![2]));
-        let log_sum_exp = read_first_shard::<f32>(client, &small[10]);
-        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-
-        // The prefix scan runs along the static axis, so row `i` accumulates `[i, 2i + 1, 3i + 3, 4i + 6]` while the
-        // data-derived extent rides through on the rows it never mixes.
-        assert_eq!(small[11].shape(), StaticShape::new(vec![2, 4]));
-        assert_eq!(read_first_shard::<f32>(client, &small[11]), vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0]);
-
-        // With a single live position, every physical suffix position of the data-derived axis is padding, which index
-        // reductions must still never select.
-        let single = execute(1);
-        assert_eq!(read_first_shard::<i32>(client, &single[13]), vec![0]);
-        assert_eq!(read_first_shard::<i32>(client, &single[14]), vec![0]);
-        assert_eq!(read_first_shard::<i32>(client, &single[15]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &single[16]), vec![0, 0, 0, 0]);
-
-        let at_bound = execute(4);
-        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4]));
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(client, &at_bound[2]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<u64>(client, &at_bound[3]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[4]), vec![6.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[5]), vec![3.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[6]), vec![-3.0]);
-        assert_eq!(read_booleans(client, &at_bound[7]), vec![true]);
-        assert_eq!(read_booleans(client, &at_bound[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[9]), vec![14.0]);
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[12]), vec![24.0]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[13]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[14]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[15]), vec![3, 3, 3, 3]);
-        assert_eq!(read_first_shard::<i32>(client, &at_bound[16]), vec![3, 3, 3, 3]);
-
-        // At the bound the reduction and the scan grow by exactly the two extra live rows, which is what rules out a
-        // padded row silently participating at the smaller size.
-        assert_eq!(at_bound[10].shape(), StaticShape::new(vec![4]));
-        let log_sum_exp = read_first_shard::<f32>(client, &at_bound[10]);
-        assert!((log_sum_exp[0] - 3.440_189_7).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[1] - 4.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[2] - 5.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert!((log_sum_exp[3] - 6.440_19).abs() < 1e-4, "{log_sum_exp:?}");
-        assert_eq!(at_bound[11].shape(), StaticShape::new(vec![4, 4]));
-        assert_eq!(
-            read_first_shard::<f32>(client, &at_bound[11]),
-            vec![0.0, 1.0, 3.0, 6.0, 1.0, 3.0, 6.0, 10.0, 2.0, 5.0, 9.0, 14.0, 3.0, 7.0, 12.0, 18.0],
-        );
-    }
-
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_attention_hide_padding() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_scaled_dot_attention_fixture(
-            size_type.clone(),
-            extent,
-            DataType::F32,
-            DataType::F32,
-            AttentionImplementation::Automatic,
-        );
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""));
-        assert!(!lowered.stable_hlo().contains("__cudnn$fmha"));
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
-
-        let small = execute(2);
-        assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
-        assert_eq!(read_first_shard::<f32>(client, &small[0]), vec![16.0; 2]);
-        assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
-        assert_eq!(read_bf16s(client, &small[1]), vec![0.0; 32]);
-        assert_eq!(read_bf16s(client, &small[2]), vec![0.0; 32]);
-        assert_eq!(read_bf16s(client, &small[3]), vec![0.0; 32]);
-        assert_eq!(
-            read_bf16s(client, &small[4]),
-            [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-
-        let at_bound = execute(4);
-        assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
-        assert_eq!(read_first_shard::<f32>(client, &at_bound[0]), vec![16.0; 4]);
-        assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
-        assert_eq!(
-            read_bf16s(client, &at_bound[1]),
-            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-        assert_eq!(read_bf16s(client, &at_bound[2]), vec![0.0; 128]);
-        // Three visible keys have equal scores and values 0, 1, 2. Each query contributes
-        // `dS[j] = (1 / 3) * 8 * (j - 1)`, so summing three visible queries gives `dK[j] = 8 * (j - 1)`
-        // and `dV[j] = 3 * (1 / 3) = 1`. The rounded BF16 residual must not rescale these probabilities.
-        assert_eq!(
-            read_bf16s(client, &at_bound[3]),
-            [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            read_bf16s(client, &at_bound[4]),
-            [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-        );
-
-        let zero =
-            Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
-                .unwrap();
-        let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
-            ),
-            "{error}",
-        );
-
-        // Eager execution replays the attention calls of the bounded-dynamic program at the exact types of their
-        // inputs, so a program that explicitly requests the fused kernels reports that it cannot use them instead of
-        // silently computing the portable result.
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let fused = data_derived_scaled_dot_attention_fixture(
-            size_type.clone(),
-            extent,
-            DataType::F32,
-            DataType::F32,
-            AttentionImplementation::Fused,
-        );
-        let input = Array::from_host_buffer(&session, size_type, mesh, None, 2i64.to_ne_bytes().as_slice()).unwrap();
-        let error = fused.interpret_in_context(&session, vec![crate::Value::Array(input)]).unwrap_err();
-        assert!(matches!(
-            error,
-            ProgramError::UnsupportedOperation { message }
-                if message == "cannot lower `ryft.dot_product_attention`: the fused attention implementation is \
-                    unavailable because the target platform is not CUDA",
-        ));
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_operations_hide_padding_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let program = data_derived_padding_fixture(size_type.clone(), extent);
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let execute = |size: i64| {
-            let input =
-                Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size.to_ne_bytes().as_slice())
-                    .unwrap();
-            session.execute_program(&compiled, vec![input]).unwrap()
-        };
-
-        let small = execute(2);
-        assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![-1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[1]), vec![1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[2]), vec![1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &small[3]), vec![1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[4]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[5]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[6]), vec![-1.0]);
-        assert_eq!(read_booleans(&client, &small[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &small[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[9]), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &small[12]), vec![2.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[13]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[14]), vec![1]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[15]), vec![3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &small[16]), vec![1, 1, 1, 1]);
-
-        let at_bound = execute(4);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![-3.0, -2.0, -1.0, 0.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[1]), vec![3.0, 2.0, 1.0, 0.0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[2]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<u64>(&client, &at_bound[3]), vec![3, 2, 1, 0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[4]), vec![6.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[5]), vec![3.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[6]), vec![-3.0]);
-        assert_eq!(read_booleans(&client, &at_bound[7]), vec![true]);
-        assert_eq!(read_booleans(&client, &at_bound[8]), vec![true]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[9]), vec![14.0]);
-        assert_eq!(read_first_shard::<f32>(&client, &at_bound[12]), vec![24.0]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[13]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[14]), vec![3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[15]), vec![3, 3, 3, 3]);
-        assert_eq!(read_first_shard::<i32>(&client, &at_bound[16]), vec![3, 3, 3, 3]);
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_operation_validate_data_derived_dimensions_admitted_scaled_dot_and_fused_attention_hide_padding_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
-        for (scaled_element_type, scaled_scale_type) in [
-            (DataType::F4E2M1FN, DataType::F8E4M3FN),
-            (DataType::F8E4M3FN, DataType::F8E8M0FNU),
-            (DataType::F8E5M2, DataType::F8E8M0FNU),
-        ] {
-            let scaled_dot_value = match scaled_element_type {
-                DataType::F8E4M3FN | DataType::F8E5M2 => 32.0,
-                _ => 16.0,
-            };
-            let size_type = replicated_scalar_type(&mesh, DataType::I64);
-            let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-            let program = data_derived_scaled_dot_attention_fixture(
-                size_type.clone(),
-                extent,
-                scaled_element_type,
-                scaled_scale_type,
-                AttentionImplementation::Fused,
-            );
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-            // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
-            // not `f8e5m2` on both sides, which keeps the composite.
-            let uses_custom_call = scaled_element_type != DataType::F8E5M2;
-            assert_eq!(lowered.stable_hlo().contains("stablehlo.custom_call @__op$block_scaled_dot"), uses_custom_call);
-            assert_eq!(lowered.stable_hlo().contains("stablehlo.composite \"xla.scaled_dot\""), !uses_custom_call);
-            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmax"));
-            assert!(lowered.stable_hlo().contains("__cudnn$fmhaSoftmaxBackward"));
-            let compiled = session.compile_program(&lowered).unwrap();
-            let execute = |size: i64| {
-                let input = Array::from_host_buffer(
-                    &session,
-                    size_type.clone(),
-                    mesh.clone(),
-                    None,
-                    size.to_ne_bytes().as_slice(),
-                )
-                .unwrap();
-                session.execute_program(&compiled, vec![input]).unwrap()
-            };
-
-            let small = execute(2);
-            assert_eq!(small[0].shape(), StaticShape::new(vec![2, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &small[0]), vec![scaled_dot_value; 2]);
-            assert_eq!(small[1].shape(), StaticShape::new(vec![2, 2, 1, 8]));
-            assert_eq!(read_bf16s(&client, &small[1]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[2]), vec![0.0; 32]);
-            assert_eq!(read_bf16s(&client, &small[3]), vec![0.0; 32]);
-            assert_eq!(
-                read_bf16s(&client, &small[4]),
-                [1.0, 0.0].into_iter().cycle().take(4).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-            );
-
-            let at_bound = execute(4);
-            assert_eq!(at_bound[0].shape(), StaticShape::new(vec![4, 1]));
-            assert_eq!(read_first_shard::<f32>(&client, &at_bound[0]), vec![scaled_dot_value; 4]);
-            assert_eq!(at_bound[1].shape(), StaticShape::new(vec![4, 4, 1, 8]));
-            assert_eq!(
-                read_bf16s(&client, &at_bound[1]),
-                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>(),
-            );
-            assert_eq!(read_bf16s(&client, &at_bound[2]), vec![0.0; 128]);
-            let actual_query_gradient = read_bf16s(&client, &at_bound[3]);
-            let expected_query_gradient =
-                [-8.0, 0.0, 8.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
-            // cuDNN's fused BF16 backward-attention kernel is not bit-identical to the unfused reference
-            // composition, so compare its gradients with an explicit reduced-precision tolerance.
-            actual_query_gradient.iter().zip(&expected_query_gradient).for_each(|(actual, expected)| {
-                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
-            });
-            let actual_value_gradient = read_bf16s(&client, &at_bound[4]);
-            let expected_value_gradient =
-                [1.0, 1.0, 1.0, 0.0].into_iter().cycle().take(16).flat_map(|value| [value; 8]).collect::<Vec<_>>();
-            actual_value_gradient.iter().zip(&expected_value_gradient).for_each(|(actual, expected)| {
-                assert!((actual - expected).abs() <= 0.25, "expected {expected} within 0.25, but found {actual}");
-            });
-
-            let zero = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
-                .unwrap();
-            let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
-            assert!(
-                error.to_string().contains(
-                    "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"
-                ),
-                "{error}",
-            );
-        }
     }
 }
