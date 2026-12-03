@@ -2604,7 +2604,7 @@ impl ProgramSessionConstants {
 
             if has_session_constants {
                 // Region IDs are local to their arena. The caller can supply regions from different programs.
-                analysis.unread_lifted_captures.clear();
+                analysis.unread_call_inputs.clear();
                 region.visit_atom_reads(&mut analysis, |id, is_live| {
                     if let Some(Atom::Constant(Constant::Session(constant))) = region.atoms().get(id.index()) {
                         let usage = &mut constants[indices[&constant.identity()]].1;
@@ -3893,15 +3893,15 @@ pub(crate) struct RegionReadAnalysis<'a> {
     /// skips, and a rule that replaces a named composite call omits the body of the call.
     lowering_rules: &'a LoweringRules,
 
-    /// Unread lifted captures by callee region and capture count in the current program.
-    unread_lifted_captures: HashMap<(RegionId, usize), Option<Arc<[bool]>>>,
+    /// Unread array inputs by callee region, capture count, and public-input pruning policy.
+    unread_call_inputs: HashMap<(RegionId, usize, bool), Option<Arc<[bool]>>>,
 }
 
 impl<'a> RegionReadAnalysis<'a> {
     /// Starts an analysis of what lowering for `target_platform` with `lowering_rules` emits and reads.
     #[inline]
     pub(crate) fn new(target_platform: Option<&'a str>, lowering_rules: &'a LoweringRules) -> Self {
-        Self { target_platform, lowering_rules, unread_lifted_captures: HashMap::new() }
+        Self { target_platform, lowering_rules, unread_call_inputs: HashMap::new() }
     }
 
     /// Visits the computation regions that can contribute reads. A registered scan rule can enter the body even
@@ -3968,31 +3968,31 @@ pub(crate) trait RegionLoweringExtension<O: ProgramLoweringOperation>: Sized {
     /// the same capture scope. A captured constant names its position through [`Value::capture_index`]. When `lifted`
     /// is set, the first `capture_count` entry inputs also name the captures in order. Callees have their own capture
     /// indices. At each call, [`Self::visit_atom_reads`] checks the forwarded operands against the callee's unread
-    /// captures. Compilation and lowering use these flags so that a capture read only inside an omitted body, such
+    /// inputs. Compilation and lowering use these flags so that a capture read only inside an omitted body, such
     /// as a zero-length scan, can be skipped at the executable boundary.
     fn used_captures(self, capture_count: usize, lifted: bool, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool>;
 
     /// Returns one flag per input of this region, set when lowering reads that input. This is the read analysis of
-    /// [`Self::used_captures`] for the inputs of this region, so a call that forwards an input to a lifted capture
-    /// that its callee never reads does not read it. Unlike [`Self::used_captures`] with `lifted` set, it maps only
-    /// the inputs of this region and never the capture indices of constants, which would collide with the positions of
-    /// the inputs in a program whose captures are not lifted. Compilation uses these flags to drop the public inputs
-    /// that a compiled function never reads from its executable.
+    /// [`Self::used_captures`] for the inputs of this region, so forwarding an input to an omitted call operand does
+    /// not read it. Unlike [`Self::used_captures`] with `lifted` set, it maps only the inputs of this region and never
+    /// the capture indices of constants, which would collide with the positions of the inputs in a program whose
+    /// captures are not lifted. Compilation uses these flags to drop the public inputs that a compiled function
+    /// never reads from its executable.
     fn used_inputs(self, analysis: &mut RegionReadAnalysis<'_>) -> Vec<bool>;
 
-    /// Returns, for each input of this region, the callee of a `call` whose first `capture_count` inputs are its lifted
-    /// captures, whether it is a capture that an executable of the callee has no physical input for (i.e., an array of
-    /// a static shape that no region which lowering emits on the target platform reads), or [`None`] when the callee
-    /// has no such capture. The lowering of the call passes a value that requires no buffer in place of such a capture,
-    /// and the function that makes the call reads the input only where the callee reads it. The answer is derived from
-    /// [`Self::used_captures`], which asks the same question of the callees of nested calls, so it is retained in
-    /// `analysis` and each callee is analyzed once.
-    fn unread_lifted_captures(self, capture_count: usize, analysis: &mut RegionReadAnalysis<'_>)
-    -> Option<Arc<[bool]>>;
+    /// Returns the static array inputs of this callee that no emitted computation reads. The first `capture_count`
+    /// inputs are lifted captures, which can always be omitted when unread. The other inputs can be omitted when
+    /// `prunes_unused_inputs` is set. A missing mask means every input is retained.
+    fn unread_call_inputs(
+        self,
+        capture_count: usize,
+        prunes_unused_inputs: bool,
+        analysis: &mut RegionReadAnalysis<'_>,
+    ) -> Option<Arc<[bool]>>;
 
     /// Visits each instruction input and each output of this region, passing its atom ID and whether the read is live.
-    /// Outputs are always live. A call can skip unread lifted captures. A scan proven to run zero iterations reads
-    /// its carries, runtime length, and any stacks checked by its entry guard. A registered lowering rule can read
+    /// Outputs are always live. A call can skip unread operands. A scan proven to run zero iterations reads its
+    /// carries, runtime length, and any stacks checked by its entry guard. A registered lowering rule can read
     /// every operand.
     fn visit_atom_reads<F: FnMut(AtomId, bool)>(self, analysis: &mut RegionReadAnalysis<'_>, visit: F);
 }
@@ -4051,27 +4051,34 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
         is_read
     }
 
-    fn unread_lifted_captures(
+    fn unread_call_inputs(
         self,
         capture_count: usize,
+        prunes_unused_inputs: bool,
         analysis: &mut RegionReadAnalysis<'_>,
     ) -> Option<Arc<[bool]>> {
-        let key = (self.id(), capture_count);
-        if let Some(unread) = analysis.unread_lifted_captures.get(&key) {
+        let key = (self.id(), capture_count, prunes_unused_inputs);
+        if let Some(unread) = analysis.unread_call_inputs.get(&key) {
             return unread.clone();
         }
 
-        // Only an array of a static shape can go without a buffer, so every other unread capture counts as read.
-        let is_read = self.used_captures(capture_count, true, analysis);
-        let input_types = self.interface().input_types();
-        let mut unread = vec![false; input_types.len()];
-        for (index, is_read) in is_read.into_iter().enumerate() {
-            unread[index] = !is_read
-                && matches!(input_types.get(index), Some(Type::Array(r#type)) if r#type.static_shape().is_some());
-        }
-
+        let used_captures = (capture_count != 0).then(|| self.used_captures(capture_count, true, analysis));
+        let used_inputs = prunes_unused_inputs.then(|| self.used_inputs(analysis));
+        let unread = self
+            .interface()
+            .input_types()
+            .iter()
+            .enumerate()
+            .map(|(index, r#type)| {
+                let is_read = if index < capture_count { used_captures.as_ref() } else { used_inputs.as_ref() };
+                matches!(r#type, Type::Array(r#type) if r#type.static_shape().is_some())
+                    && is_read.is_some_and(|flags| flags.get(index) == Some(&false))
+            })
+            .collect::<Vec<_>>();
         let unread = unread.contains(&true).then(|| Arc::from(unread));
-        analysis.unread_lifted_captures.insert(key, unread.clone());
+
+        analysis.unread_call_inputs.insert(key, unread.clone());
+
         unread
     }
 
@@ -4085,9 +4092,9 @@ impl<O: ProgramLoweringOperation> RegionLoweringExtension<O> for RegionRef<'_, C
 
                 let body = self.with_id(id).ok()?;
                 if let Some(call) = operation.projected_payload::<CallOperation<Type>>()
-                    && call.capture_count() != 0
+                    && (call.capture_count() != 0 || call.prunes_unused_inputs())
                 {
-                    return body.unread_lifted_captures(call.capture_count(), analysis);
+                    return body.unread_call_inputs(call.capture_count(), call.prunes_unused_inputs(), analysis);
                 }
 
                 let scan =
@@ -8688,33 +8695,29 @@ mod tests {
     }
 
     #[test]
-    fn test_region_ref_unread_lifted_captures() {
-        // The callee receives three lifted captures and reads only the second of them together with its fourth input,
-        // so an executable of it has no physical input for the other two.
+    fn test_region_ref_unread_call_inputs() -> Result<(), Error> {
+        // The callee reads a lifted capture and a public input. Its unread public inputs have static and dynamic shapes.
         let vector_type = test_vector_type(4);
-        let callee = {
-            let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let inputs = (0..4).map(|_| builder.add_input(vector_type.clone().into())).collect::<Vec<_>>();
-            let output =
-                builder.add_instruction(AddOperation::new(), Vec::new(), vec![inputs[1], inputs[3]], None).unwrap()[0];
-            Arc::new(
-                builder
-                    .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])
-                    .unwrap(),
-            )
-        };
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let inputs = (0..5).map(|_| builder.add_input(vector_type.clone().into())).collect::<Vec<_>>();
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("n", Some(4))]));
+        builder.add_input(dynamic_type.into());
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![inputs[1], inputs[3]], None)?[0];
+        let callee =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 6], vec![Placeholder])?;
         let region = callee.entry_region_ref();
         let mut analysis = RegionReadAnalysis::new(None, LoweringRules::builtin());
-        let unread = region.unread_lifted_captures(3, &mut analysis);
-        assert_eq!(unread.as_deref(), Some([true, false, true, false].as_slice()));
+        let keep_unused = region.unread_call_inputs(3, false, &mut analysis);
+        assert_eq!(keep_unused.as_deref(), Some([true, false, true, false, false, false].as_slice()));
+        let prune_unused = region.unread_call_inputs(3, true, &mut analysis);
+        assert_eq!(prune_unused.as_deref(), Some([true, false, true, false, true, false].as_slice()));
 
-        // The answer is retained by the region and the number of captures, and it is the one returned again.
-        assert_eq!(analysis.unread_lifted_captures.get(&(region.id(), 3)), Some(&unread));
-        assert_eq!(region.unread_lifted_captures(3, &mut analysis), unread);
-
-        // A callee that reads every capture has none to report.
-        assert_eq!(region.unread_lifted_captures(0, &mut analysis), None);
-        assert_eq!(analysis.unread_lifted_captures.len(), 2);
+        // The analysis caches masks separately for each policy and capture count.
+        assert_eq!(region.unread_call_inputs(3, false, &mut analysis), keep_unused);
+        assert_eq!(region.unread_call_inputs(3, true, &mut analysis), prune_unused);
+        assert_eq!(region.unread_call_inputs(0, false, &mut analysis), None);
+        assert_eq!(analysis.unread_call_inputs.len(), 3);
+        Ok(())
     }
 
     #[test]

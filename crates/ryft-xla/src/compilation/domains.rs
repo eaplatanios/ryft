@@ -108,6 +108,7 @@ impl CompilationDomain for Session {
         // the target replaces (refer to `ProgramLoweringAnalysisExtension::pruned_for_lowering`).
         let mesh = requests_placement(callee, options, None, LoweringRules::builtin(), false).then(|| options.mesh());
         let call = call.with_boundary(mesh, input_shardings, output_shardings).with_function_mesh(options.mesh());
+        let call = if options.keep_unused() { call } else { call.with_pruned_unused_inputs() };
         if dispatched && options.input_shardings().is_none() { call.with_kept_input_placements() } else { call }
     }
 
@@ -5583,7 +5584,7 @@ mod tests {
         assert_eq!(executed(&foreign, 1), Err(foreign_message));
         assert_eq!(executed(&empty, 1), Err("input array #0 has no addressable shard for device 0".to_string()));
         let nothing = Ok((Shape::new(vec![Dimension::Static(0), Dimension::Static(4)]), Vec::new()));
-        // A call requires of a capture what an execution requires of it (refer to `PreparedEagerCall::unread_captures`),
+        // A call requires of a capture what an execution requires of it (refer to `PreparedEagerCall::unread_inputs`),
         // so the two agree for every capture and length.
         let results = [executed(&foreign, 0), called(&foreign, 0), executed(&empty, 0), called(&empty, 0)];
         assert_eq!(results, [nothing.clone(), nothing.clone(), nothing.clone(), nothing.clone()]);

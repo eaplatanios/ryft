@@ -185,10 +185,9 @@ mod tests {
 
     #[test]
     fn test_lowerable_operation_family_admits_families_that_borrow() {
-        // A family whose operations borrow their configuration is a family that lowering lowers,
-        // because what lowering must know of the calls of a family it derives from the regions at hand (refer to
-        // `RegionLoweringExtension::unread_lifted_captures`) rather than retaining it with a program that lives
-        // for as long as the whole process does.
+        // A family whose operations borrow their configuration is a family that lowering lowers, because what lowering
+        // must know of the calls of a family it derives from the regions at hand rather than retaining it with a
+        // program that lives for as long as the whole process does.
         let r#type = ArrayType::new_static(DataType::F32, [3]);
         let positions = vec![1, 0];
         let mut builder = ProgramBuilder::<Constant, BorrowingOperation<'_>>::new();

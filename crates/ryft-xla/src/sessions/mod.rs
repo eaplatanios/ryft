@@ -2162,7 +2162,7 @@ impl Context for Session {
             (Operation::Call(call), Some(prepared)) if call.mesh().is_some() || array_inputs.is_empty() => {
                 Some(prepared.mesh())
             }
-            (Operation::Call(_), Some(prepared)) if let Some(unread) = prepared.unread_captures() => Some(
+            (Operation::Call(_), Some(prepared)) if let Some(unread) = prepared.unread_inputs() => Some(
                 inputs
                     .iter()
                     .enumerate()
@@ -2250,10 +2250,10 @@ impl Context for Session {
                         // places them, which `CallEagerExtension::eager_input_placement` decides for every array input
                         // (e.g., a call that a program transform created leaves the residuals that the transform added
                         // where they are, rather than gathering them to the placement of their traced types). Either
-                        // way the call returns what that execution returns. A capture that the callee never reads has
-                        // no input to place.
-                        let unread_captures = prepared_call.as_ref().and_then(PreparedEagerCall::unread_captures);
-                        let is_unread = |index: usize| unread_captures.is_some_and(|unread| unread[index]);
+                        // way the call returns what that execution returns. Any input omitted by the callee has no
+                        // placement to resolve.
+                        let unread_inputs = prepared_call.as_ref().and_then(PreparedEagerCall::unread_inputs);
+                        let is_unread = |index: usize| unread_inputs.is_some_and(|unread| unread[index]);
                         let input_placements = match (&operation, &callee_input_types) {
                             (Operation::Call(call), Some(declared)) => Some(
                                 inputs
@@ -2452,11 +2452,10 @@ impl Context for Session {
                             None => options,
                         };
 
-                        // A capture that the callee of a call never reads has no input in an executable of the
-                        // callee, so it has none in the program of the call either, which would otherwise require its
-                        // buffers for passing it on (refer to `PreparedEagerCall::unread_captures`). The inputs of
-                        // the program are the array inputs of the application, in order.
-                        let options = match unread_captures {
+                        // The eager wrapper omits the same arrays as the callee's executable. Its logical inputs
+                        // consist of the call's array inputs in order, with first-class dimensions embedded as
+                        // constants.
+                        let options = match unread_inputs {
                             Some(_) => options.with_unread_inputs(
                                 inputs
                                     .iter()

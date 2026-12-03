@@ -150,6 +150,11 @@ pub struct CallOperation<T: Type> {
     /// dispatcher are specialized for. Refer to [`Self::with_kept_input_placements`] for more information.
     keeps_input_placements: bool,
 
+    /// Whether the callee's compiled calling convention can omit public inputs it never reads. Backends resolve which
+    /// inputs qualify for the target and retain the logical call signature. This takes part in equality and hashing,
+    /// while rendering shows the logical signature.
+    prunes_unused_inputs: bool,
+
     /// Effective boundary sharding of each callee input without a sharding override, by position, for a call that a
     /// program transform derives from another call, or [`None`] for a call of a compiled function, whose declared input
     /// types define it. Refer to [`Self::boundary_input_sharding`] for more information.
@@ -186,6 +191,7 @@ impl<T: Type> CallOperation<T> {
             output_shardings: None,
             mesh: None,
             keeps_input_placements: false,
+            prunes_unused_inputs: false,
             derived_input_shardings: None,
             function_mesh: None,
             marker: PhantomData,
@@ -226,6 +232,14 @@ impl<T: Type> CallOperation<T> {
     #[inline]
     pub fn with_kept_input_placements(mut self) -> Self {
         self.keeps_input_placements = true;
+        self
+    }
+
+    /// Allows the backend to omit public inputs that the callee never reads. The call keeps its logical input types
+    /// and arity, and the backend determines which inputs can be omitted for its target.
+    #[inline]
+    pub fn with_pruned_unused_inputs(mut self) -> Self {
+        self.prunes_unused_inputs = true;
         self
     }
 
@@ -313,17 +327,16 @@ impl<T: Type> CallOperation<T> {
     /// Returns `derived` with the boundary shardings of this call at the positions that `input_indices` and
     /// `output_indices` select. An index of [`None`] gives the derived position no override. The derived call inherits
     /// this call's mesh, if any, because it executes part of the same callee on the devices that the callee names. It
-    /// also inherits whether this call keeps the placement of its inputs. The derived call retains the function mesh
-    /// of `derived` (refer to [`Self::function_mesh`]). A caller can copy a function mesh to a transformed call
-    /// explicitly.
+    /// also inherits the input placement and pruning policies. The derived call retains the function mesh of `derived`.
+    /// A caller can copy a function mesh to a transformed call explicitly.
     ///
-    /// `boundary` is the effective boundary sharding of each input of this call without an override (refer to
-    /// `effective_input_boundary`), which the derived call receives as its own at the selected positions, so that a
-    /// call that a program transform creates places the inputs of the original call as that call does, and leaves the
-    /// inputs that the transform adds (e.g., residuals, tangents of inactive inputs, or cotangent references) where
-    /// they are, as the declared types of its callee, which are only traced types, say nothing about where an execution
-    /// of the original function places them. [`None`] keeps the kind of this call, for a derived call whose callee
-    /// keeps the declared input types of the callee of this call (i.e., a pruned call).
+    /// `boundary` is the effective boundary sharding of each input of this call without an override, which the derived
+    /// call receives as its own at the selected positions, so that a call that a program transform creates places the
+    /// inputs of the original call as that call does, and leaves the inputs that the transform adds (e.g., residuals,
+    /// tangents of inactive inputs, or cotangent references) where they are, as the declared types of its callee, which
+    /// are only traced types, say nothing about where an execution of the original function places them. [`None`] keeps
+    /// the kind of this call, for a derived call whose callee keeps the declared input types of the callee of this call
+    /// (i.e., a pruned call).
     fn with_derived_boundary_shardings<
         U: Type,
         I: IntoIterator<Item = Option<usize>>,
@@ -340,8 +353,12 @@ impl<T: Type> CallOperation<T> {
         let derived_input_shardings = boundary.map(|boundary| {
             input_indices.iter().map(|index| index.and_then(|index| boundary.get(index)?.clone())).collect()
         });
-        let derived =
-            CallOperation { keeps_input_placements: self.keeps_input_placements, derived_input_shardings, ..derived };
+        let derived = CallOperation {
+            keeps_input_placements: self.keeps_input_placements,
+            prunes_unused_inputs: self.prunes_unused_inputs,
+            derived_input_shardings,
+            ..derived
+        };
         let Some(mesh) = &self.mesh else {
             return derived;
         };
@@ -486,6 +503,13 @@ impl<T: Type> CallOperation<T> {
     #[inline]
     pub fn keeps_input_placements(&self) -> bool {
         self.keeps_input_placements
+    }
+
+    /// Returns whether the callee can omit unread public inputs. Refer to [`Self::with_pruned_unused_inputs`]
+    /// for more information.
+    #[inline]
+    pub fn prunes_unused_inputs(&self) -> bool {
+        self.prunes_unused_inputs
     }
 
     /// Returns the effective boundary sharding of each callee input without a sharding override, by position, for a
@@ -1539,18 +1563,27 @@ impl<T: Type + Hash> Hash for CallOperation<T> {
         self.capture_count.hash(state);
         self.marker.hash(state);
         self.output_types.hash(state);
+
         if let Some(shardings) = &self.input_shardings {
             shardings.hash(state);
         }
+
         if let Some(shardings) = &self.output_shardings {
             shardings.hash(state);
         }
+
         if let Some(mesh) = &self.mesh {
             mesh.hash(state);
         }
+
         if self.keeps_input_placements {
             self.keeps_input_placements.hash(state);
         }
+
+        if self.prunes_unused_inputs {
+            "prunes_unused_inputs".hash(state);
+        }
+
         if let Some(shardings) = &self.derived_input_shardings {
             shardings.hash(state);
         }
@@ -2254,6 +2287,7 @@ where
 
         let operation = Self {
             keeps_input_placements: self.keeps_input_placements,
+            prunes_unused_inputs: self.prunes_unused_inputs,
             derived_input_shardings,
             function_mesh: self.function_mesh.clone(),
             ..operation
@@ -2363,6 +2397,7 @@ where
 
         let operation = Self {
             keeps_input_placements: self.keeps_input_placements,
+            prunes_unused_inputs: self.prunes_unused_inputs,
             derived_input_shardings,
             function_mesh: self.function_mesh.clone(),
             ..operation
@@ -2814,6 +2849,7 @@ where
         let mut transposed_call =
             CallOperation::new(0).with_callee_region(transposed_callee.program().entry_region_ref())?;
         transposed_call.keeps_input_placements = self.keeps_input_placements();
+        transposed_call.prunes_unused_inputs = self.prunes_unused_inputs();
         transposed_call.function_mesh = self.function_mesh.clone();
 
         // The known input values keep the effective boundary of the call, which, in the tangent call of a
@@ -4270,6 +4306,18 @@ mod tests {
             std::fmt::from_fn(|formatter| pinned.render(formatter, 0)).to_string(),
             "call [capture_count=1, devices=[0, 1], keeps_input_placements=true]",
         );
+    }
+
+    #[test]
+    fn test_call_operation_with_pruned_unused_inputs() {
+        let plain = CallOperation::<ArrayIrType>::new(0);
+        let pruned = plain.clone().with_pruned_unused_inputs();
+        assert!(!plain.prunes_unused_inputs());
+        assert!(pruned.prunes_unused_inputs());
+        assert_ne!(plain, pruned);
+
+        let derived = pruned.with_derived_boundary_shardings(plain, None, [], []);
+        assert!(derived.prunes_unused_inputs());
     }
 
     #[test]
@@ -6466,6 +6514,7 @@ mod tests {
             output_shardings: _,
             mesh: _,
             keeps_input_placements: _,
+            prunes_unused_inputs: _,
             derived_input_shardings: _,
             function_mesh: _,
         } = &plain;
@@ -6482,6 +6531,7 @@ mod tests {
         let pinned =
             CallOperation::<ArrayIrType>::new(1).with_boundary(Some(&device_mesh), vec![None, None], vec![None]);
         let dispatched = CallOperation::<ArrayIrType>::new(1).with_kept_input_placements();
+        let pruned = plain.clone().with_pruned_unused_inputs();
         let placed = CallOperation::<ArrayIrType>::new(1).with_boundary(
             Some(&device_mesh),
             vec![None, Some(sharded.clone())],
@@ -6495,6 +6545,8 @@ mod tests {
         let derived = CallOperation::<ArrayIrType>::new(1).with_derived_input_shardings(vec![None, Some(replicated)]);
         assert_ne!(hash(&pinned), hash(&plain));
         assert_ne!(hash(&dispatched), hash(&plain));
+        assert_ne!(hash(&pruned), hash(&plain));
+        assert_ne!(hash(&pruned), hash(&dispatched));
         assert_ne!(hash(&placed), hash(&plain));
         assert_ne!(hash(&placed), hash(&moved));
         assert_ne!(hash(&derived), hash(&plain));
