@@ -204,7 +204,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             ));
         }
 
-        let backend_config = mlir_context.dictionary_attribute(&attributes);
+        let configuration = mlir_context.dictionary_attribute(&attributes);
         let value = if data_type == DataType::I1 {
             value.widen_i1_to_i8(block, location)?
         } else {
@@ -233,7 +233,7 @@ impl LowerableOperation for PrintOperation<ArrayType> {
             &[value, input_token],
             PRINT_CUSTOM_CALL_TARGET,
             true,
-            Some(backend_config.as_ref()),
+            Some(configuration.as_ref()),
             CustomCallApiVersion::TypedFfi,
             &[],
             Some(memory_layouts),
@@ -262,43 +262,30 @@ impl LowerableOperation for PrintOperation<ArrayType> {
 pub fn ensure_print_handler_is_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
 
-    if platform_name.eq_ignore_ascii_case("cpu") {
-        client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
-        return Ok(client.register_ffi_handler(
-            PRINT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_print_for_host as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
+    let handler: XLA_FFI_Handler = if platform_name.eq_ignore_ascii_case("cpu") {
+        handle_print_for_host
+    } else if platform_name.eq_ignore_ascii_case("cuda") {
+        handle_print_for_cuda
+    } else if platform_name.eq_ignore_ascii_case("rocm") {
+        handle_print_for_rocm
+    } else {
+        // XLA supplies device pointers on GPU platforms. Each supported GPU handler uses its driver to copy
+        // the operand to host memory on the invocation's stream.
+        return Err(PjrtError::unimplemented(format!(
+            "the `{PRINT_CUSTOM_CALL_TARGET}` handler cannot read operand buffers of the `{platform_name}` platform",
+        ))
+        .into());
+    };
 
-    if platform_name.eq_ignore_ascii_case("cuda") {
-        client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
-        return Ok(client.register_ffi_handler(
-            PRINT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_print_for_cuda as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
+    client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
+    client.register_ffi_handler(
+        PRINT_CUSTOM_CALL_TARGET,
+        platform_name,
+        FfiHandler::from(handler),
+        FfiHandlerTraits::NONE,
+    )?;
 
-    if platform_name.eq_ignore_ascii_case("rocm") {
-        client.register_ffi_type(PRINT_SINK_TYPE_NAME, PRINT_SINK_TYPE_ID, FfiTypeInformation::new(None))?;
-        return Ok(client.register_ffi_handler(
-            PRINT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_print_for_rocm as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
-
-    // There is no handler that serves every plugin with the FFI extension, because a handler must read its operand,
-    // which is a device pointer on GPU backends, and XLA offers no in-program host copy for the operand of a handler.
-    // The plugins with the FFI extension are XLA's own CPU, CUDA and ROCm backends, which are all handled above.
-    Err(PjrtError::unimplemented(format!(
-        "the `{PRINT_CUSTOM_CALL_TARGET}` handler cannot read operand buffers of the `{platform_name}` platform",
-    ))
-    .into())
+    Ok(())
 }
 
 /// Returns the built-in print provider without loading a PJRT plugin. Its runtimes attach `sink` to the executions
@@ -1491,7 +1478,7 @@ mod tests {
     #[test]
     fn test_decode_print_attributes() -> Result<(), Error> {
         let client = cpu_client(1);
-        let module = |backend_config: &str| {
+        let module = |configuration: &str| {
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2xf64>) -> tensor<2xf64> {
@@ -1503,7 +1490,7 @@ mod tests {
                   }
                 }
             "#}
-            .replace("__CONFIG__", backend_config)
+            .replace("__CONFIG__", configuration)
         };
 
         // Unrelated attributes are ignored.
@@ -1518,7 +1505,7 @@ mod tests {
         assert_eq!(outputs?, vec![vec![1.5, 2.5]]);
         assert_eq!(prints.take_lines(), vec!["x: [1.5, 2.5]"]);
 
-        for (backend_config, expected) in [
+        for (configuration, expected) in [
             ("{}", "missing required `label` string attribute in the `ryft.print` custom call"),
             ("{label = 1 : i32}", "expected the `label` attribute of the `ryft.print` custom call to be a string"),
             ("{label = \"x\", data_type = \"f32\"}", "unsupported data type `f32` for the `ryft.print` custom call"),
@@ -1526,7 +1513,7 @@ mod tests {
             let prints = PrintCapture::new();
             let capture = PrintCaptureExecution::new(client, &prints)?;
             let outputs =
-                execute_print_module(client, &module(backend_config), Some(capture.context()?), capture.options());
+                execute_print_module(client, &module(configuration), Some(capture.context()?), capture.options());
             assert!(matches!(
                 outputs,
                 Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. })) if message == expected,

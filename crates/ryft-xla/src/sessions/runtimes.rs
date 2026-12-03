@@ -10,6 +10,8 @@ use ryft_core::{CustomCallAttribute, CustomCallOperation, DeviceMesh};
 use ryft_pjrt::extensions::ffi::{FfiTypeId, FfiUserData};
 use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
+use crate::operations::assertions::assertion_runtime_provider;
+use crate::operations::debugging::print_runtime_provider;
 use crate::{Error, ExecutionError, Platform};
 
 /// Represents errors produced while declaring [`RuntimeRequirement`]s, configuring [`RuntimeExtensions`], initializing
@@ -605,8 +607,8 @@ impl RuntimeExtensions {
         let mut configuration = Self::empty();
         for provider in [
             ordered_io_runtime_provider(std::iter::empty::<String>()),
-            crate::operations::debugging::print_runtime_provider(None),
-            crate::operations::assertions::assertion_runtime_provider(),
+            print_runtime_provider(None),
+            assertion_runtime_provider(),
         ] {
             configuration = configuration.with_provider(provider).unwrap();
         }

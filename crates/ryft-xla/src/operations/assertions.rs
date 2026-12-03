@@ -509,41 +509,36 @@ impl DimensionArithmetic {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Registers the [`ASSERT_CUSTOM_CALL_TARGET`] handler with the plugin backing `client`. Registration is lazy and
 /// repeated for each session. XLA accepts re-registration of an identical handler, so no process-global bookkeeping is
-/// needed. The CPU handler reads scalar operands directly. The CUDA handler copies them through the invocation's CUDA
-/// stream before applying the same validation and diagnostic logic.
+/// needed. The CPU handler reads its operands from host memory. The CUDA and ROCm handlers copy them to the host
+/// through the invocation's CUDA or HIP stream before applying the same validation and diagnostic logic.
 pub fn ensure_assertion_handler_is_registered(client: &Client<'_>) -> Result<(), Error> {
     let platform_name = client.platform_name()?.into_owned();
 
-    if platform_name.eq_ignore_ascii_case("cpu") {
-        return Ok(client.register_ffi_handler(
-            ASSERT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_assertion_for_host as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
+    let handler: XLA_FFI_Handler = if platform_name.eq_ignore_ascii_case("cpu") {
+        handle_assertion_for_host
+    } else if platform_name.eq_ignore_ascii_case("cuda") {
+        handle_assertion_for_cuda
+    } else if platform_name.eq_ignore_ascii_case("rocm") {
+        handle_assertion_for_rocm
+    } else {
+        // XLA supplies device pointers on GPU platforms, so each supported GPU handler needs a driver that can
+        // copy its operands to the host on the invocation's stream.
+        return Err(PjrtError::unimplemented(format!(
+            "compiled runtime assertions are not supported on XLA platform `{platform_name}`",
+        ))
+        .into());
+    };
 
-    // TODO(eaplatanios): Can we add support for ROCm like we did for `debugging.rs`?
-    if platform_name.eq_ignore_ascii_case("cuda") {
-        return Ok(client.register_ffi_handler(
-            ASSERT_CUSTOM_CALL_TARGET,
-            platform_name,
-            FfiHandler::from(handle_assertion_for_cuda as XLA_FFI_Handler),
-            FfiHandlerTraits::NONE,
-        )?);
-    }
+    client.register_ffi_handler(
+        ASSERT_CUSTOM_CALL_TARGET,
+        platform_name,
+        FfiHandler::from(handler),
+        FfiHandlerTraits::NONE,
+    )?;
 
-    // There is no handler that serves every plugin with the FFI extension, because a handler must read its operand,
-    // which is a device pointer on GPU backends, and XLA offers no in-program host copy for the operand of a handler.
-    // The plugins with the FFI extension are XLA's own CPU, CUDA and ROCm backends, which are all handled above.
-    Err(PjrtError::unimplemented(format!(
-        "compiled runtime assertions are not supported on XLA platform `{platform_name}`",
-    ))
-    .into())
+    Ok(())
 }
 
 /// Returns the built-in assertion provider without loading a PJRT plugin.
@@ -566,14 +561,6 @@ impl RuntimeProvider for AssertionRuntimeProvider {
         requirement: &RuntimeRequirement,
     ) -> Result<Arc<dyn RuntimeExtension>, Error> {
         requirement.validate_builtin(self.identifier())?;
-
-        // TODO(eaplatanios): Can we add support for ROCm like we did for `debugging.rs`?
-        let platform_name = client.platform_name()?;
-        let supported = platform_name.eq_ignore_ascii_case("cpu") || platform_name.eq_ignore_ascii_case("cuda");
-        if !supported {
-            return Err(ExecutionError::UnsupportedAssertionPlatform { platform: platform_name.into_owned() }.into());
-        }
-
         ensure_assertion_handler_is_registered(client)?;
         Ok(Arc::new(AssertionRuntime))
     }
@@ -583,6 +570,8 @@ impl RuntimeProvider for AssertionRuntimeProvider {
 struct AssertionRuntime;
 
 impl RuntimeExtension for AssertionRuntime {}
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Memory location of the scalar buffers passed to one assertion callback.
 #[derive(Copy, Clone)]
@@ -1107,6 +1096,16 @@ unsafe extern "C" fn handle_assertion_for_cuda(call_frame: *mut XLA_FFI_CallFram
     unsafe {
         handle_assertion_for_memory(call_frame, |call_frame| {
             Ok(AssertionBufferMemory::Device(DeviceDriver::Cuda, call_frame.context()?.stream()?))
+        })
+    }
+}
+
+/// XLA FFI handler for [`ASSERT_CUSTOM_CALL_TARGET`] custom calls whose operands live in ROCm device memory.
+unsafe extern "C" fn handle_assertion_for_rocm(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+    // SAFETY: XLA keeps the call frame and its HIP stream valid for the duration of this invocation.
+    unsafe {
+        handle_assertion_for_memory(call_frame, |call_frame| {
+            Ok(AssertionBufferMemory::Device(DeviceDriver::Rocm, call_frame.context()?.stream()?))
         })
     }
 }
@@ -1773,6 +1772,8 @@ mod tests {
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
     use ryft_pjrt::{ExecutionDeviceInputs, Program};
 
+    #[cfg(feature = "rocm-10")]
+    use crate::Platform;
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
     use crate::operations::debugging::ensure_print_handler_is_registered;
     use crate::sessions::tests::{boolean_vector, domain_mesh, f32_vector, read_first_shard, replicated_scalar_type};
@@ -1786,11 +1787,16 @@ mod tests {
 
     use super::*;
 
-    /// Compiles the StableHLO `module`, whose `@main` function takes no arguments, after replacing each `__TARGET__`
-    /// with [`ASSERT_CUSTOM_CALL_TARGET`], and executes it once on one CPU device.
+    /// Registers the assertion handler and runs `module` on one CPU device.
     fn execute_assertion_module(module: &str) -> Result<(), Error> {
         let client = cpu_client(1);
         ensure_assertion_handler_is_registered(client)?;
+        execute_assertion_module_on(client, module)
+    }
+
+    /// Compiles the StableHLO `module`, whose `@main` function takes no arguments, after replacing each `__TARGET__`
+    /// with [`ASSERT_CUSTOM_CALL_TARGET`], and executes it once on `client` with an already registered handler.
+    fn execute_assertion_module_on(client: &'static Client<'static>, module: &str) -> Result<(), Error> {
         let program = Program::Mlir { bytecode: module.replace("__TARGET__", ASSERT_CUSTOM_CALL_TARGET).into_bytes() };
         let executable = client.compile(&program, &test_compilation_options(client, None))?;
         let inputs = ExecutionDeviceInputs { inputs: &[], ..Default::default() };
@@ -3579,14 +3585,41 @@ mod tests {
 
     #[test]
     fn test_assertion_runtime_provider() -> Result<(), Error> {
-        let client = execution_client();
         let provider = assertion_runtime_provider();
         assert_eq!(provider.identifier(), ASSERT_CUSTOM_CALL_TARGET);
 
-        // Repeated initialization registers the same handler again, which XLA accepts.
         let requirement = RuntimeRequirement::builtin(ASSERT_CUSTOM_CALL_TARGET);
-        provider.initialize(client, &requirement)?;
-        provider.initialize(client, &requirement)?;
+        let module = indoc! {r#"
+            module {
+              func.func @main() {
+                %predicate = stablehlo.constant dense<false> : tensor<i1>
+                %observed = stablehlo.constant dense<7> : tensor<i64>
+                %token = stablehlo.create_token : !stablehlo.token
+                %0 = stablehlo.custom_call @"__TARGET__"(%predicate, %observed, %token)
+                  {api_version = 4 : i32, backend_config = {kind = "generic", message = "m", label_count = 1,
+                    label_0 = "observed"}, has_side_effect = true}
+                  : (tensor<i1>, tensor<i64>, !stablehlo.token) -> !stablehlo.token
+                return
+              }
+            }
+        "#};
+        let client = execution_client();
+        for client in [
+            client,
+            #[cfg(feature = "rocm-10")]
+            Platform::Rocm.client(None)?,
+        ] {
+            // Repeated initialization registers the same handler again, which XLA accepts.
+            provider.initialize(client, &requirement)?;
+            provider.initialize(client, &requirement)?;
+
+            // Reading the predicate and the observation exercises the client's memory path in the handler.
+            assert!(matches!(
+                execute_assertion_module_on(client, module),
+                Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                    if message == "assertion failed: m; observed=7",
+            ));
+        }
 
         let requirement = RuntimeRequirement::new(ASSERT_CUSTOM_CALL_TARGET, 2)?;
         assert!(matches!(

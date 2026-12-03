@@ -53,12 +53,12 @@ impl MemoryLoweringExtension for Memory {
         location: L,
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         check_count!("input", input_values, 1, ProgramError);
-        let empty_backend_configuration = mlir_context.string_attribute("");
+        let empty_configuration = mlir_context.string_attribute("");
         let mut operation = stable_hlo::custom_call(
             input_values,
             "annotate_device_placement",
             true,
-            Some(empty_backend_configuration.as_ref()),
+            Some(empty_configuration.as_ref()),
             CustomCallApiVersion::Original,
             &[],
             None,

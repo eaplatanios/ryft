@@ -395,7 +395,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         location,
     )?;
 
-    let backend_config = mlir_context.dictionary_attribute(&attributes);
+    let configuration = mlir_context.dictionary_attribute(&attributes);
 
     // Supply complete layouts, with dense row-major storage for unspecified layouts.
     let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
@@ -471,7 +471,7 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
         lowered_inputs.as_slice(),
         operation.target_name(),
         operation.has_side_effect(),
-        Some(backend_config.as_ref()),
+        Some(configuration.as_ref()),
         CustomCallApiVersion::TypedFfi,
         &[],
         memory_layouts,

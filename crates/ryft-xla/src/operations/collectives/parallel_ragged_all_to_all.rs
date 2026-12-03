@@ -536,7 +536,7 @@ fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c, O: ProgramLow
         ))
     })?;
 
-    let backend_config = mlir_context.dictionary_attribute(&[
+    let configuration = mlir_context.dictionary_attribute(&[
         mlir_context.named_attribute(mlir_context.identifier("replica_groups"), replica_groups.as_ref()),
         mlir_context.named_attribute(
             mlir_context.identifier("channel_id"),
@@ -549,7 +549,7 @@ fn emit_parallel_ragged_all_to_all_custom_call<'b, 'c: 'b, 't: 'c, O: ProgramLow
         inputs,
         "ragged_all_to_all",
         false,
-        Some(backend_config.as_ref()),
+        Some(configuration.as_ref()),
         CustomCallApiVersion::TypedFfi,
         &[],
         None,
