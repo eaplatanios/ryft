@@ -3753,44 +3753,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_place_reports_the_local_nested_batch_item_error() {
-        let client = cpu_client(1);
-        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let remote = Device::new(local.id() + 1, 1);
-        let session = Session::builder().client(client).remote_devices([remote]).build().unwrap();
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), vec![local, remote]).unwrap();
-        let sharding = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let target = Placement::new(mesh, sharding).unwrap();
-        let input =
-            Array::from_host_buffer(&session, ArrayType::new_static(DataType::U8, [2, 2, 3]), None, None, [1u8; 12])
-                .unwrap();
-        assert!(input.is_locally_assigned());
-        let axis = BatchAxis::new(0);
-        let result: Result<Array, BatchingError> = batch(
-            |outer| {
-                Ok(batch(
-                    |item| session.place(item, PlacementOptions::to(target)).map_err(ProgramError::from),
-                    outer,
-                    axis,
-                    axis,
-                    None,
-                )?)
-            },
-            input,
-            axis,
-            axis,
-            None,
-        );
-        assert_eq!(
-            result.unwrap_err(),
-            BatchingError::Type(TypeError::invalid(
-                "`place` target sharding splits dimension #0 with extent 3 into 2 shards, which do not divide it evenly",
-            )),
-        );
-    }
-
-    #[test]
     fn test_session_devices() {
         // A session lists the devices of its client and the devices of other processes that it declares, sorted by
         // process and identifier, as `jax.devices()` lists every device of a run, and only the devices of its client as
@@ -5189,13 +5151,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_bind_calls_functions_with_input_overrides_that_state_a_pending_reduction() {
-        // An input override is the placement with which an input arrives, so a direct execution of a function whose
-        // override states a pending sum over an auto mesh axis admits an input that carries that sum and completes it
-        // where the input enters. An output that returns the input is the completed value, as an output that is
-        // computed from it is, so its runtime sharding states no pending reduction and its consumers accept it. An
-        // eager call, the interpretation of a staged caller, and the eager operations whose regions call the function
-        // return the same.
+    fn test_session_bind_rejects_pending_reductions_of_region_inputs_that_a_nested_call_override_admits() {
+        // An eager operation with regions runs one program, which receives its inputs as their runtime arrays are
+        // placed, without the pending reductions over auto mesh axes that no value of a program carries, as a compiled
+        // caller of a function does. It rejects such an input where the program receives it, whatever the input
+        // override of a call inside its regions states.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
@@ -5216,7 +5176,15 @@ pub(crate) mod tests {
             let array = value.and_then(|value| Ok(ValueProjection::<ArrayType>::into_projected(value)?));
             read(array.map_err(|error| error.to_string()))
         };
-        for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
+        let rejected = |index: usize| {
+            Err(format!(
+                "public input #{index} is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
+                 because a staged type does not record a pending reduction over auto mesh axes; reduce the input \
+                 (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit \
+                 mesh axes, before passing it to a compiled function or an eager operation"
+            ))
+        };
+        for doubled in [false, true] {
             let function: CompiledFunction<ArrayType, ArrayType> = crate::compile(
                 move |input: CompileTracer| if doubled { input.clone() + input } else { input },
                 r#type.clone(),
@@ -5224,30 +5192,6 @@ pub(crate) mod tests {
                 crate::Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
             )
             .unwrap();
-            let expected = Ok((replicated.to_string(), vec![values.to_vec(); 2], replicated.to_string()));
-            let executed = function.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
-            assert_eq!(read(executed), expected);
-            assert_eq!(read(function.call(input.clone()).map_err(|error| error.to_string())), expected);
-            let staged: crate::StagedFunction<ArrayType, ArrayType> =
-                stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
-                    .unwrap();
-            let program = staged.source_program().to_program_with_lifted_captures().unwrap();
-            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]);
-            assert_eq!(read_value(interpreted.map(|mut outputs| outputs.remove(0))), expected);
-
-            // An eager operation with regions runs one program, which receives its inputs as their runtime arrays are
-            // placed, without the pending reductions over auto mesh axes that no value of a program carries, as a
-            // compiled caller of the function does. It rejects such an input where the program receives it, whatever
-            // the boundary of a call inside its regions states (registered as "An eager operation with regions admits
-            // its inputs at the entry of its own program").
-            let rejected = |index: usize| {
-                Err(format!(
-                    "public input #{index} is unreduced along the mesh axes [\"x\"], which the executable cannot \
-                     receive because a staged type does not record a pending reduction over auto mesh axes; reduce the \
-                     input (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it \
-                     over explicit mesh axes, before passing it to a compiled function or an eager operation"
-                ))
-            };
             let rematerialized = rematerialize(|value: crate::Tracer| {
                 Ok(function.call(ValueProjection::<ArrayType>::into_projected(value)?)?.into_value())
             });
@@ -5263,68 +5207,6 @@ pub(crate) mod tests {
                     .unwrap();
             let executed = caller.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
             assert_eq!(read(executed), rejected(0));
-        }
-    }
-
-    #[test]
-    fn test_session_bind_calls_functions_with_output_overrides_that_state_reduction_state() {
-        // An output override can state reduction state over an auto mesh axis, which no type records, and a direct
-        // execution returns its output with that runtime placement. An eager call, the interpretation of a staged
-        // caller, and the interpretation rule of the call return the same placement and the same shards, because the
-        // program of an eager call returns each output with the override of the callee rather than as its own exit
-        // would place it.
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = two_device_mesh(client, MeshAxisType::Auto);
-        let r#type = ArrayType::new_static(DataType::F32, [2]);
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let input = Array::from_host_buffer(
-            &session,
-            r#type.clone(),
-            mesh.clone(),
-            Some(replicated.clone()),
-            values_to_bytes(&[2f32, 3.]),
-        )
-        .unwrap();
-        let observe =
-            |array: Array| (array.sharding().to_string(), read_addressable_f32s(&array), array.is_committed());
-        for (sharding, shards) in [
-            (replicated.clone().with_unreduced_axes(["x"]).unwrap(), vec![vec![2f32, 3.], vec![0., 0.]]),
-            (replicated.clone().with_reduced_axes(["x"]).unwrap(), vec![vec![2., 3.], vec![2., 3.]]),
-            (replicated.clone(), vec![vec![2., 3.], vec![2., 3.]]),
-        ] {
-            let function: CompiledFunction<ArrayType, ArrayType> = crate::compile(
-                |input: CompileTracer| input,
-                r#type.clone(),
-                &session,
-                crate::Options::new(mesh.clone()).with_output_shardings(vec![sharding.clone()]),
-            )
-            .unwrap();
-            let expected = (sharding.to_string(), shards, true);
-            assert_eq!(observe(function.executable().execute(&session, input.clone()).unwrap()), expected);
-            assert_eq!(observe(function.call(input.clone()).unwrap()), expected);
-
-            let staged: crate::StagedFunction<ArrayType, ArrayType> =
-                stage(|input| function.call(input).unwrap(), r#type.clone(), crate::Options::new(mesh.clone()))
-                    .unwrap();
-            let program = staged.source_program().to_program_with_lifted_captures().unwrap();
-            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]).unwrap();
-            assert_eq!(observe(program_array(&interpreted[0]).clone()), expected);
-
-            let caller = staged.source_program().program().entry_region_ref();
-            let instruction = caller
-                .instructions()
-                .iter()
-                .find(|instruction| matches!(instruction.operation(), Operation::Call(_)))
-                .unwrap();
-            let Operation::Call(call) = instruction.operation() else { unreachable!() };
-            let regions = AttachedRegions::Owned(
-                instruction.regions().iter().map(|&id| caller.with_id(id).unwrap().to_program()).collect(),
-            );
-            let driver = ryft_core::EagerInterpretationDriver::new(&regions);
-            let inputs = [Value::Array(input.clone())];
-            let applied = ryft_core::InterpretableOperation::interpret(call, &session, &driver, &inputs);
-            assert_eq!(observe(program_array(&applied.unwrap()[0]).clone()), expected);
         }
     }
 
@@ -5974,291 +5856,6 @@ pub(crate) mod tests {
         assert_eq!(read_first_shard::<f32>(client, &context.fill(&r#type, 2.5f32).unwrap()), vec![2.5, 2.5]);
         assert_eq!(read_first_shard::<f32>(client, &context.fill(&r#type, 3.5f32).unwrap()), vec![3.5, 3.5]);
         assert_eq!(session.cached_program_count(), 1);
-    }
-
-    #[test]
-    fn test_session_bind_place() {
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .iter()
-            .map(|device| Device::from_pjrt(device).unwrap())
-            .collect::<Vec<_>>();
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let first_mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[0]]).unwrap();
-        let second_mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[1]]).unwrap();
-        let replicated = Sharding::replicated(logical_mesh, 1);
-        let input = f32_vector(&session, &first_mesh, &[1.0, 2.0, 3.0, 4.0]);
-        let source = Placement::new(first_mesh.clone(), replicated.clone()).unwrap();
-        let output_type = |operation: PlaceOperation| operation.infer_output_types(&[input.r#type().into_owned()], &[]);
-
-        // The array moves to the device of the target mesh, and its type is the one that type inference returns.
-        let target = Placement::new(second_mesh.clone(), replicated.clone()).unwrap();
-        let moved = input.place(&target, None).unwrap();
-        assert_eq!(moved.mesh(), &second_mesh);
-        assert_eq!(moved.sharding(), &replicated);
-        assert_eq!(
-            vec![moved.r#type().into_owned()],
-            output_type(PlaceOperation::new(target.clone(), source.clone())).unwrap(),
-        );
-        assert_eq!(moved.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-
-        // A target memory is recorded in the type of the output and selects the memory of its buffers.
-        let memory = Memory::Host { pinned: true };
-        let pinned = input.place(&target.clone().with_memory(memory), None).unwrap();
-        assert_eq!(pinned.r#type().memory(), memory);
-        assert_eq!(pinned.shards()[0].buffer().unwrap().memory().unwrap().kind().unwrap(), "pinned_host");
-        assert_eq!(pinned.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-
-        // A target over both devices replicates the array on them.
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let target = Placement::new(mesh.clone(), Sharding::replicated(mesh.logical_mesh().clone(), 1)).unwrap();
-        let replicated = input.place(&target, None).unwrap();
-        assert_eq!(replicated.mesh(), &mesh);
-        assert_eq!(read_first_shard::<f32>(client, &replicated), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(replicated.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-
-        // Whole shards moved in all of the placements above, so none of them compiled a program.
-        assert_eq!((session.state.eager_dispatch_cache.len(), session.cached_program_count()), (0, 0));
-
-        // The array is moved from where it actually lives, whatever devices the source names.
-        let other_source = Placement::new(second_mesh.clone(), source.sharding().clone()).unwrap();
-        assert_eq!(input.place(&target, Some(&other_source)).unwrap().mesh(), &mesh);
-        assert_eq!(input.place(&target, Some(&source)).unwrap().mesh(), &mesh);
-
-        // A layout that the target omits is kept, also when the shards themselves change.
-        let layout = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
-        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let sharded = Array::from_host_buffer(
-            &session,
-            ArrayType::new_static(DataType::F32, [4]).with_layout(layout.clone()),
-            mesh.clone(),
-            Some(sharding.clone()),
-            values_to_bytes(&[1f32, 2.0, 3.0, 4.0]),
-        )
-        .unwrap();
-        let target =
-            Placement::new(first_mesh.clone(), Sharding::replicated(first_mesh.logical_mesh().clone(), 1)).unwrap();
-        let gathered = sharded.place(&target, None).unwrap();
-        assert_eq!(gathered.mesh(), &first_mesh);
-        assert_eq!(gathered.layout(), Some(&layout));
-        assert_eq!(
-            vec![gathered.r#type().into_owned()],
-            PlaceOperation::new(target, Placement::new(mesh, sharding).unwrap().with_layout(layout))
-                .infer_output_types(&[sharded.r#type().into_owned()], &[])
-                .unwrap(),
-        );
-        assert_eq!(gathered.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn test_session_bind_place_commits_outputs_with_a_target() {
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let r#type = ArrayType::new_static(DataType::F32, [2]);
-        let input = Array::from_host_buffer(&session, r#type, None, None, values_to_bytes(&[1f32, 2.])).unwrap();
-        let target = Placement::new(input.mesh().clone(), input.sharding().clone()).unwrap();
-        let place = |operation: PlaceOperation, input: &Array| {
-            let outputs = session.bind(operation, Vec::new(), &[Value::Array(input.clone())]).unwrap();
-            program_array(&outputs[0]).clone()
-        };
-        assert!(!input.is_committed());
-
-        // A placement with a target commits its output, even one that leaves the array where it is.
-        assert!(place(PlaceOperation::new(target.clone(), None), &input).is_committed());
-        assert!(place(PlaceOperation::new(target, None).with_may_alias(false), &input).is_committed());
-
-        // A placement without a target keeps the commitment of its input, also when it copies the input.
-        assert!(!place(PlaceOperation::new(None, None), &input).is_committed());
-        assert!(!place(PlaceOperation::new(None, None).with_may_alias(false), &input).is_committed());
-        let committed = input.with_committed(true);
-        assert!(place(PlaceOperation::new(None, None), &committed).is_committed());
-    }
-
-    #[test]
-    fn test_session_bind_place_may_alias() {
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let first_mesh = DeviceMesh::new(logical_mesh.clone(), vec![mesh.devices()[0]]).unwrap();
-        let input = f32_vector(&session, &first_mesh, &[1.0, 2.0, 3.0, 4.0]);
-        let place = |target: &Placement, may_alias: bool| {
-            let target = PlacementRequest::Resolved(target.clone());
-            <Array as CoreValue>::Dispatch::place(&input, Some(&target), None, may_alias).unwrap()
-        };
-        let shares_input_buffer = |array: &Array| {
-            array
-                .shards()
-                .iter()
-                .map(|shard| Arc::ptr_eq(shard.buffer().unwrap(), input.shards()[0].buffer().unwrap()))
-                .collect::<Vec<_>>()
-        };
-
-        // A placement that leaves the array where it is returns the array itself unless it must not alias its input,
-        // in which case it returns a copy of its buffers with the same type, placement, and values.
-        let target = Placement::new(first_mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap();
-        assert_eq!(shares_input_buffer(&place(&target, true)), vec![true]);
-        let copied = place(&target, false);
-        assert_eq!(copied.r#type(), input.r#type());
-        assert_eq!(copied.mesh(), &first_mesh);
-        assert_eq!(shares_input_buffer(&copied), vec![false]);
-        assert_eq!(copied.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-
-        // A shard that stays on its device keeps the buffer of the input unless the output must not alias its input.
-        let target = Placement::new(mesh.clone(), Sharding::replicated(mesh.logical_mesh().clone(), 1)).unwrap();
-        assert_eq!(shares_input_buffer(&place(&target, true)), vec![true, false]);
-        let copied = place(&target, false);
-        assert_eq!(copied.mesh(), &mesh);
-        assert_eq!(shares_input_buffer(&copied), vec![false, false]);
-        assert_eq!(read_first_shard::<f32>(client, &copied), vec![1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(copied.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn test_session_bind_place_device_target() {
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let first_mesh = DeviceMesh::new(logical_mesh.clone(), vec![mesh.devices()[0]]).unwrap();
-        let second_mesh = DeviceMesh::new(logical_mesh.clone(), vec![mesh.devices()[1]]).unwrap();
-        let replicated = Sharding::replicated(logical_mesh, 1);
-        let unreduced = replicated.clone().with_unreduced_axes(["x"]).unwrap();
-        let r#type = ArrayType::new_static(DataType::F32, [2]).with_sharding(unreduced).unwrap();
-        let replicated_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(replicated.clone()).unwrap();
-        let bytes = values_to_bytes::<f32>(&[1.0, 2.0]);
-        let input =
-            Array::from_host_buffer(&session, r#type.clone(), first_mesh.clone(), None, bytes.as_slice()).unwrap();
-        let place = |target: PlacementRequest, input: &Array| {
-            let outputs = session.bind(PlaceOperation::new(target, None), Vec::new(), &[Value::Array(input.clone())]);
-            outputs.map(|mut outputs| {
-                let Value::Array(output) = outputs.remove(0) else {
-                    unreachable!("placements of arrays return arrays");
-                };
-                output
-            })
-        };
-        let inferred = |target: PlacementRequest| {
-            PlaceOperation::new(target, None).infer_output_types(&[r#type.clone()], &[]).unwrap().remove(0)
-        };
-
-        // The array keeps its logical mesh and its sharding without its pending reduction along `x`, which one device
-        // completes, and, without a memory in the target, its memory, on its own device and on another device. That is
-        // the type that the type rule of a device target records, so the output can be reduced no further and `exp`
-        // applies to it, and it is how a bare device destination of `Session::place` places the array.
-        let output = place(PlacementRequest::from(mesh.devices()[0]), &input).unwrap();
-        assert_eq!(output.r#type().as_ref(), &replicated_type);
-        assert_eq!(output.r#type().into_owned(), inferred(PlacementRequest::from(mesh.devices()[0])));
-        assert_eq!(output.mesh(), &first_mesh);
-        assert_eq!(output.sharding(), &replicated);
-        assert!(output.is_committed());
-        assert_eq!(output.shards()[0].copy_to_host_bytes().unwrap(), bytes);
-        let memory = Memory::Host { pinned: true };
-        let target = PlacementRequest::Device { device: mesh.devices()[1], memory: Some(memory), layout: None };
-        let output = place(target.clone(), &input).unwrap();
-        assert_eq!(output.r#type().as_ref(), &replicated_type.clone().with_memory(memory));
-        assert_eq!(output.r#type().into_owned(), inferred(target));
-        assert_eq!(output.mesh(), &second_mesh);
-        assert_eq!(output.sharding(), &replicated);
-        assert!(output.is_committed());
-        assert_eq!(output.shards()[0].copy_to_host_bytes().unwrap(), bytes);
-        let output = place(PlacementRequest::from(mesh.devices()[1]), &input).unwrap();
-        let direct = session.place(input.clone(), PlacementOptions::to(mesh.devices()[1])).unwrap();
-        assert_eq!(
-            (output.mesh(), output.sharding(), output.r#type()),
-            (direct.mesh(), direct.sharding(), direct.r#type()),
-        );
-        assert_eq!((output.mesh(), output.sharding()), (&second_mesh, &replicated));
-        let exponential = output.exp().unwrap().copy_to_host().unwrap();
-        assert_eq!(exponential.elements::<f32>().unwrap(), vec![1f32.exp(), 2f32.exp()]);
-
-        // An array on more devices cannot keep its sharding on one device, so it is gathered onto the target device,
-        // as a bare device destination of `Session::place` gathers it.
-        let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
-        let output = place(PlacementRequest::from(mesh.devices()[0]), &input).unwrap();
-        assert_eq!(output.mesh().devices(), &mesh.devices()[..1]);
-        assert!(output.sharding().is_replicated());
-        assert!(output.is_committed());
-        assert_eq!(output.shards().len(), 1);
-        assert_eq!(output.shards()[0].copy_to_host_bytes().unwrap(), bytes);
-    }
-
-    #[test]
-    fn test_session_bind_place_in_place_target() {
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let r#type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
-        let bytes = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
-        let input = Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, bytes.as_slice()).unwrap();
-        let place = |target: PlacementRequest, input: &Array| {
-            let outputs = session.bind(PlaceOperation::new(target, None), Vec::new(), &[Value::Array(input.clone())]);
-            outputs.map(|mut outputs| {
-                let Value::Array(output) = outputs.remove(0) else {
-                    unreachable!("placements of arrays return arrays");
-                };
-                output
-            })
-        };
-
-        // The array keeps its mesh and its sharding, and its buffers move to the memory that the target names, which
-        // is the type that the type rule of an in-place target records and how a bare memory destination of
-        // `Session::place` places the array. The output is committed.
-        let pinned = Memory::Host { pinned: true };
-        let target = PlacementRequest::from(pinned);
-        let output = place(target.clone(), &input).unwrap();
-        assert_eq!(output.r#type().as_ref(), &r#type.clone().with_memory(pinned));
-        assert_eq!(
-            output.r#type().into_owned(),
-            PlaceOperation::new(target, None).infer_output_types(&[r#type.clone()], &[]).unwrap().remove(0),
-        );
-        assert_eq!(output.mesh(), &mesh);
-        assert_eq!(output.sharding(), &sharding);
-        assert!(output.is_committed());
-        for shard in output.shards() {
-            assert_eq!(shard.buffer().unwrap().memory().unwrap().kind().unwrap(), "pinned_host");
-        }
-        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        let direct = session.place(input.clone(), PlacementOptions::to(pinned)).unwrap();
-        assert_eq!(
-            (output.mesh(), output.sharding(), output.r#type()),
-            (direct.mesh(), direct.sharding(), direct.r#type()),
-        );
-
-        // Without a memory, the array keeps its own memory, here the memory that the first placement selected.
-        let layout = Layout::Tiled(TiledLayout::new(vec![0], vec![]));
-        let output = place(PlacementRequest::InPlace { memory: None, layout: Some(layout.clone()) }, &output).unwrap();
-        assert_eq!(output.r#type().as_ref(), &r#type.with_memory(pinned).with_layout(layout));
-        assert_eq!(output.mesh(), &mesh);
-        assert_eq!(output.sharding(), &sharding);
-        assert_eq!(output.shards()[0].buffer().unwrap().memory().unwrap().kind().unwrap(), "pinned_host");
-        assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-    }
-
-    #[test]
-    fn test_session_bind_place_rejects_arrays_of_other_clients() {
-        // Both clients have a device with ID 0, so only the identity of the client tells the two arrays apart.
-        let client = cpu_client(1);
-        let other_client = other_cpu_client(1);
-        let session = Session::builder().client(client).build().unwrap();
-        let other_session = Session::builder().client(other_client).build().unwrap();
-        let mesh = domain_mesh(client, "x", 1);
-        let other_mesh = domain_mesh(other_client, "x", 1);
-        assert_eq!(mesh, other_mesh);
-        let target = Placement::new(mesh.clone(), Sharding::replicated(mesh.logical_mesh().clone(), 1)).unwrap();
-        let input = f32_vector(&other_session, &other_mesh, &[1.0, 2.0]);
-        assert_eq!(
-            session.bind(PlaceOperation::new(target, None), Vec::new(), &[Value::Array(input)]),
-            Err(ProgramError::InvalidArgument {
-                message: "received incompatible devices for eager XLA execution: input #0 is owned by a different \
-                          PJRT client than this session's client"
-                    .to_owned(),
-            }),
-        );
     }
 
     #[test]

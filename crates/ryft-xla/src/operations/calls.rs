@@ -77,6 +77,7 @@
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1358,20 +1359,17 @@ fn lower_boundary_constraint<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
     lower_declared_sharding_constraint(context, value, array_type, &declared, CALL_OPERATION_NAME)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Name of the [`ExportedCallOperation`].
 pub const EXPORTED_CALL_OPERATION_NAME: &str = "exported_call";
 
-/// Call of an [`ExportedFunction`] inside a trace, which [`ExportedFunction::call`] binds (refer to the
-/// [module documentation](self#calls-of-exported-functions) for its lowering, its transforms, and its limitations).
-///
+/// Call of an [`ExportedFunction`] inside a trace, which [`ExportedFunction::call`] binds. Refer to the
+/// [module documentation](self#calls-of-exported-functions) for its lowering, its transforms, and its limitations.
 /// The call takes the public inputs of the exported function, each of which must have the data type and the static
 /// shape of the corresponding exported input type, and it returns values of the exported output types. Its effects are
 /// those that the exported function records. Two calls are equal, and hash equally, when the SHA-256 digests of the
 /// records of their exported functions are equal, and these records include the digests of the modules and of the
-/// hidden inputs of the functions. The calls of one exported function in a module therefore share the private functions
-/// that lowering imports for it.
+/// hidden inputs of the functions. The calls of one exported function in a module therefore share the private
+/// functions that lowering imports for it.
 #[derive(Clone, Debug)]
 pub struct ExportedCallOperation {
     /// Exported function that this operation calls.
@@ -1382,15 +1380,15 @@ pub struct ExportedCallOperation {
 }
 
 impl ExportedCallOperation {
-    /// Creates a call of `function`.
+    /// Creates a new [`ExportedCallOperation`] for `function`.
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::UnsupportedDynamicCall`] when `function` has bounded dynamic shapes, and the errors of
-    /// computing the digest of its record.
+    /// Returns [`ExportError::UnsupportedDynamicCall`] when `function` has bounded dynamic shapes, and the errors
+    /// of computing the digest of its record.
     pub fn new(function: Arc<ExportedFunction>) -> Result<Self, Error> {
         // TODO(eaplatanios): Support callees with bounded dynamic shapes, which needs the extent scalars of the
-        // boundary of the callee to be computed from, and returned into, the dimensions of the caller.
+        //  boundary of the callee to be computed from, and returned into, the dimensions of the caller.
         if function
             .logical_input_types()
             .iter()
@@ -1399,25 +1397,27 @@ impl ExportedCallOperation {
         {
             return Err(ExportError::UnsupportedDynamicCall.into());
         }
+
         let digest = function.record_digest()?;
+
         Ok(Self { function, digest })
     }
 
-    /// Returns the exported function that this operation calls.
+    /// Returns the [`ExportedFunction`] that this operation calls.
     #[inline]
     pub fn function(&self) -> &ExportedFunction {
         &self.function
     }
 
-    /// Lowers the hidden input `value` of an exported function to a constant in `block`, in the memory that its type
-    /// declares. XLA aborts on any FP6 constant, including one that it creates by folding a conversion, so an FP6
+    /// Lowers the hidden input `value` of an [`ExportedFunction`] to a constant in `block`, in the memory that its type
+    /// declares. XLA aborts on any `FP6` constant, including one that it creates by folding a conversion, so an `FP6`
     /// hidden input is lowered as an exact `f32` constant in device memory that converts to its data type behind an
     /// optimization barrier, and the converted value then moves to the declared memory.
     ///
     /// # Errors
     ///
-    /// Returns [`LoweringError::UnsupportedDataType`] for an FP6 hidden input without elements, because XLA crashes
-    /// while compiling any computed empty FP6 array.
+    /// Returns [`LoweringError::UnsupportedDataType`] for an `FP6` hidden input without elements, because XLA crashes
+    /// while compiling any computed empty `FP6` array.
     fn lower_hidden_input<'b, 'c: 'b, 't: 'c>(
         value: &CoreArray,
         block: &mut BlockRef<'b, 'c, 't>,
@@ -1445,6 +1445,7 @@ impl ExportedCallOperation {
         let tensor_type = r#type.lower(mlir_context, location)?;
         let value = block.append_operation(stable_hlo::convert(barrier.result(0)?.as_ref(), tensor_type, location)?)?;
         let value = value.result(0)?.as_ref();
+
         match r#type.memory() {
             Memory::Device => Ok(value),
             memory => Ok(memory.lower_transfer(&[value], block, mlir_context, location)?[0]),
@@ -1468,7 +1469,7 @@ impl Hash for ExportedCallOperation {
     }
 }
 
-impl std::fmt::Display for ExportedCallOperation {
+impl Display for ExportedCallOperation {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
@@ -1492,7 +1493,8 @@ impl CoreOperation for ExportedCallOperation {
         let exported_input_types = self.function.input_types();
         if input_types.len() != exported_input_types.len() {
             return Err(TypeError::invalid(format!(
-                "`{EXPORTED_CALL_OPERATION_NAME}` takes {} input(s), but it received {}",
+                "`{}` takes {} input(s), but it received {}",
+                EXPORTED_CALL_OPERATION_NAME,
                 exported_input_types.len(),
                 input_types.len(),
             )));
@@ -1505,8 +1507,8 @@ impl CoreOperation for ExportedCallOperation {
                 || input_type.static_shape() != exported_type.static_shape()
             {
                 return Err(TypeError::invalid(format!(
-                    "input {index} of `{EXPORTED_CALL_OPERATION_NAME}` has the type `{input_type}`, but the exported \
-                     function takes `{exported_type}`",
+                    "input {index} of `{EXPORTED_CALL_OPERATION_NAME}` has the type `{input_type}`, \
+                     but the exported function takes `{exported_type}`",
                 )));
             }
         }
@@ -1517,6 +1519,7 @@ impl CoreOperation for ExportedCallOperation {
     fn effects(&self) -> Cow<'_, Effects> {
         let boundary_mapping = self.function.boundary_mapping();
         let mut classes = EffectClasses::NONE;
+
         if boundary_mapping.has_ordered_io() {
             let class = if boundary_mapping.has_device_ordered_io() {
                 EffectClass::DeviceOrderedIo
@@ -1564,21 +1567,23 @@ impl<C: Domain<Type = Type>> InterpretableOperation<C> for ExportedCallOperation
         driver: &D,
         inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
+        // TODO(eaplatanios): Why can we not support eager interpretation of exported functions?
         let _ = (context, driver, inputs);
         Err(ProgramError::UnsupportedOperation {
             message: format!(
-                "`{EXPORTED_CALL_OPERATION_NAME}` runs only through a session or a staging context, which lower its \
-                 exported module",
+                "`{EXPORTED_CALL_OPERATION_NAME}` runs only through a session or a staging context, \
+                 which lower its exported module",
             ),
         })
     }
 }
 
-// Partial evaluation uses the default fold-or-residualize policy. A call whose inputs are all known executes or stages
-// through the parent context when it can, and a pure call remains residual when an eager parent cannot execute it.
 impl<C: Context<Type = Type, Operation: From<ExportedCallOperation>>> PartiallyEvaluatableOperation<C>
     for ExportedCallOperation
 {
+    // Partial evaluation uses the default fold-or-residualize policy. A call whose inputs are all known executes
+    // or stages through the parent context when it can, and a pure call remains residual when an eager parent cannot
+    // execute it.
 }
 
 impl<C: Context<Type = Type, Operation: From<ExportedCallOperation>>> BatchableOperation<C, ArrayIrBatchingPolicy>
@@ -1591,15 +1596,16 @@ impl<C: Context<Type = Type, Operation: From<ExportedCallOperation>>> BatchableO
         inputs: &[ArrayIrBatch<C::Value>],
     ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
         // An exported function is opaque and region free, so a call whose inputs are all replicated computes what each
-        // batch item computes on its own, and it is bound unchanged, as JAX binds a primitive without a batching rule
-        // when no input is mapped. A mapped input has no rule, as in JAX.
+        // batch item computes on its own, and it is bound unchanged. A mapped input has no rule.
         let _ = driver;
         if let Some((index, mapped)) = inputs.iter().enumerate().find(|(_, input)| !input.batch_axis().is_replicated())
         {
             return Err(BatchingError::UnsupportedOperation {
                 message: format!(
-                    "`{EXPORTED_CALL_OPERATION_NAME}` has no batching rule for input {index} mapped at batch {}, \
-                     because exported functions are opaque; export the batched function instead",
+                    "`{}` has no batching rule for input {} mapped at batch {}, because exported functions are opaque; \
+                     export the batched function instead",
+                    EXPORTED_CALL_OPERATION_NAME,
+                    index,
                     mapped.batch_axis(),
                 ),
             });
@@ -1617,7 +1623,7 @@ impl_differentiable_operation! {
         C: Context<Type = Type, Operation: From<ExportedCallOperation>>,
     {
         |operation, context, _driver, inputs| {
-            // An exported function carries no forward mode rule, as in JAX, so only calls whose tangents are all zero
+            // An exported function carries no forward mode rule, so only calls whose tangents are all zero
             // are differentiable in forward mode.
             if inputs.iter().any(|input| !input.tangent().is_zero()) {
                 return Err(ProgramError::UnsupportedOperation {
@@ -1654,11 +1660,12 @@ impl LowerableOperation for ExportedCallOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let _ = input_types;
         let function = self.function.as_ref();
+
         check_count!("input", input_values, function.input_types().len(), ProgramError);
         check_count!("output", output_types, function.output_types().len(), ProgramError);
 
         // TODO(eaplatanios): Support calls inside manual regions, which needs the module of the callee to be lowered
-        // or rewritten for the local shards of the region instead of for the whole mesh.
+        //  or rewritten for the local shards of the region instead of for the whole mesh.
         if context.manual_shard_map_boundary().is_some() {
             return Err(LoweringError::UnsupportedOperation {
                 operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
@@ -1685,8 +1692,8 @@ impl LowerableOperation for ExportedCallOperation {
             None => {
                 return Err(LoweringError::UnsupportedOperation {
                     operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
-                    reason: "a lowering without a target platform cannot select among the platforms of the exported \
-                             function"
+                    reason: "a lowering without a target platform cannot select among the platforms \
+                             of the exported function"
                         .to_string(),
                 }
                 .into());
@@ -1711,8 +1718,8 @@ impl LowerableOperation for ExportedCallOperation {
 
         let symbol = ExportedModuleFunction::require(&self.function, self.digest, "main", context.program())?;
 
-        // The entry function of the exported module takes its hidden inputs and the public inputs that it reads, in
-        // logical order, then the ordered I/O token, and then the platform index.
+        // The entry function of the exported module takes its hidden inputs and the public inputs that it reads,
+        // in logical order, then the ordered I/O token, and then the platform index.
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let boundary_mapping = function.boundary_mapping();
         let hidden_input_count = function.hidden_input_count();
@@ -1723,12 +1730,13 @@ impl LowerableOperation for ExportedCallOperation {
             };
 
             // TODO(eaplatanios): Pass the hidden inputs of the callee as hidden inputs of the caller, uploaded once
-            // per load, instead of embedding them as constants of the module of the caller, which copies their data
-            // into every caller and turns sharded data into full-size literals.
+            //  per load, instead of embedding them as constants of the module of the caller, which copies their data
+            //  into every caller and turns sharded data into full-size literals.
             let value = match index.checked_sub(hidden_input_count) {
                 Some(public_index) => input_values[public_index],
                 None => Self::lower_hidden_input(&function.hidden_inputs()[index], &mut block, mlir_context, location)?,
             };
+
             let value = match shardy_partitioner {
                 true => context.lower_sharding_constraint(
                     &function.expected_input_shardings()[*slot].with_unconstrained_dimensions_replicated(),
@@ -1739,6 +1747,7 @@ impl LowerableOperation for ExportedCallOperation {
                 )?,
                 false => value,
             };
+
             arguments.push(value);
         }
 
@@ -1779,6 +1788,7 @@ impl LowerableOperation for ExportedCallOperation {
             },
             location,
         )?)?;
+
         let mut results = (0..result_types.len())
             .map(|index| Ok(call.result(index)?.as_ref()))
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1816,38 +1826,39 @@ impl LowerableOperation for ExportedCallOperation {
 /// Key of the private function that lowering imports for a function of the module of an exported function.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ExportedModuleFunctionKey {
-    /// SHA-256 digest of the record of the exported function.
-    digest: [u8; 32],
-
     /// Symbol of the function in the exported module.
     name: String,
+
+    /// SHA-256 digest of the record of the exported function.
+    digest: [u8; 32],
 }
 
 /// Function of the module of an exported function, which lowering imports as a private function of the module of a
 /// caller. Every function of the exported module is imported this way, and each import renames the references to the
 /// other functions to the symbols that the module of the caller holds them under.
 struct ExportedModuleFunction {
+    /// Symbol of the function in the exported module.
+    name: String,
+
     /// Exported function whose module holds the function.
     function: Arc<ExportedFunction>,
 
     /// SHA-256 digest of the record of [`Self::function`].
     digest: [u8; 32],
-
-    /// Symbol of the function in the exported module.
-    name: String,
 }
 
 impl ExportedModuleFunction {
-    /// Returns the symbol of the private function that the module of `context` holds for the function named
-    /// `name` of the module of `function`, whose record has the SHA-256 digest `digest`, and registers that private
-    /// function when the module holds none yet.
+    // TODO(eaplatanios): Make `name` the first argument of this function.
+    /// Returns the symbol of the private function that the module of `context` holds for the function named `name` of
+    /// the module of `function`, whose record has the SHA-256 digest `digest`, and registers that private function when
+    /// the module holds none yet.
     fn require(
         function: &Arc<ExportedFunction>,
         digest: [u8; 32],
         name: &str,
         context: &ProgramLoweringContext,
     ) -> Result<Rc<str>, Error> {
-        let key = ExportedModuleFunctionKey { digest, name: name.to_string() };
+        let key = ExportedModuleFunctionKey { name: name.to_string(), digest };
 
         // The symbols of the private functions that lowering imports from exported modules derive from `exported`.
         let symbol = match name {
@@ -1856,9 +1867,10 @@ impl ExportedModuleFunction {
         };
 
         let body = || {
-            let program = Self { function: function.clone(), digest, name: name.to_string() };
+            let program = Self { name: name.to_string(), function: function.clone(), digest };
             Ok(PrivateFunctionBody::Program(Rc::new(program)))
         };
+
         Ok(Rc::clone(context.require_function(key, &symbol, body)?.symbol()))
     }
 }
@@ -1872,10 +1884,13 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
         location: LocationRef<'c, 't>,
     ) -> Result<func::DetachedFuncOperation<'c, 't>, Error> {
         let _ = location;
+        // TODO(eaplatanios): Inline this closure.
         let malformed = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
+
         mlir_context.load_dialect(DialectHandle::func()?)?;
         mlir_context.load_dialect(DialectHandle::stable_hlo()?)?;
         mlir_context.load_dialect(DialectHandle::shardy()?)?;
+
         let module = self.function.deserialize_module(mlir_context)?;
         if self.name == "main" {
             self.function.validate_module(&module)?;
@@ -1951,8 +1966,8 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
 
         let function = function.ok_or_else(|| malformed(format!("the module has no function `@{}`", self.name)))?;
 
-        // SAFETY: The results of a `func.func` are not referenced, so removing it leaves no dangling reference, and its
-        // handle is transferred to the returned operation, whose drop destroys it, so the detached operation that
+        // SAFETY: The results of a `func.func` are not referenced, so removing it leaves no dangling reference, and
+        // its handle is transferred to the returned operation, whose drop destroys it, so the detached operation that
         // `remove_operation` returns is forgotten rather than dropped.
         let function = unsafe {
             let (_, detached) = body.remove_operation(function)?;
@@ -1962,11 +1977,15 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
             std::mem::forget(detached);
             func::DetachedFuncOperation::from_c_api(handle, mlir_context)?
         };
+
         let mut function = function;
         function.set_attribute("sym_visibility", mlir_context.symbol_visibility_attribute(SymbolVisibility::Private));
         Ok(function)
     }
 }
+
+// TODO(eaplatanios): Make a pass over the `tests` module making sure that all the code in it complies with all of our
+//  conventions around test naming, placement, coverage, non-redundancy, code style, code comments, documentation, etc.
 
 #[cfg(test)]
 mod tests {
@@ -2000,11 +2019,11 @@ mod tests {
     };
     use crate::operations::debugging::PrintCapture;
     use crate::sessions::tests::{
-        domain_mesh, f32_scalar, f32_vector, read_first_shard, read_sharded_f32_array, two_device_mesh,
+        domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, read_sharded_f32_array, two_device_mesh,
     };
     use crate::tests::{
-        PrintCaptureExecution, cpu_client, execution_client, session_with_print_capture, test_compilation_options,
-        values_from_bytes, values_to_bytes,
+        PrintCaptureExecution, cpu_client, execution_client, read_addressable_f32s, session_with_print_capture,
+        test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
         CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions, FromPjrt,
@@ -2412,6 +2431,106 @@ mod tests {
     }
 
     #[test]
+    fn test_call_operation_interpretation_completes_the_pending_reductions_that_input_overrides_admit()
+    -> Result<(), Error> {
+        // An input override is the placement with which an input arrives, so a direct execution of a function whose
+        // override states a pending sum over an auto mesh axis admits an input that carries that sum and completes it
+        // where the input enters. An output that returns the input is the completed value, as an output computed from
+        // it is, so its runtime sharding states no pending reduction and its consumers accept it. An eager call and the
+        // interpretation of a staged caller return the same.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let sharding = replicated.clone().with_unreduced_axes(["x"])?;
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let shards = mesh.devices().iter().map(|device| (device.id(), Arc::<[u8]>::from(values_to_bytes(&[1f32, 2.]))));
+        let input = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(sharding.clone()), shards)?;
+        let read = |array: Result<Array, String>| {
+            let array = array?;
+            let sine = array.sin().map_err(|error| error.to_string())?;
+            Ok::<_, String>((array.sharding().to_string(), read_addressable_f32s(&array), sine.sharding().to_string()))
+        };
+        let read_value = |value: Result<Value, ProgramError>| {
+            let array = value.and_then(|value| Ok(ValueProjection::<ArrayType>::into_projected(value)?));
+            read(array.map_err(|error| error.to_string()))
+        };
+        for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                move |input: CompileTracer| if doubled { input.clone() + input } else { input },
+                r#type.clone(),
+                &session,
+                Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
+            )?;
+            let expected = Ok((replicated.to_string(), vec![values.to_vec(); 2], replicated.to_string()));
+            let executed = function.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
+            assert_eq!(read(executed), expected);
+            assert_eq!(read(function.call(input.clone()).map_err(|error| error.to_string())), expected);
+            let staged: StagedFunction<ArrayType, ArrayType> =
+                stage(|input| function.call(input).unwrap(), r#type.clone(), Options::new(mesh.clone()))?;
+            let program = staged.source_program().to_program_with_lifted_captures()?;
+            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]);
+            assert_eq!(read_value(interpreted.map(|mut outputs| outputs.remove(0))), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_operation_interpretation_returns_outputs_with_the_reduction_state_of_output_overrides()
+    -> Result<(), Error> {
+        // An output override can state reduction state over an auto mesh axis, which no type records, and a direct
+        // execution returns its output with that runtime placement. An eager call, the interpretation of a staged
+        // caller, and the interpretation rule of the call return the same placement and the same shards, because the
+        // program of an eager call returns each output with the override of the callee rather than as its own exit
+        // would place it.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let input = Array::from_host_buffer(
+            &session,
+            r#type.clone(),
+            mesh.clone(),
+            Some(replicated.clone()),
+            values_to_bytes(&[2f32, 3.]),
+        )?;
+        let observe =
+            |array: Array| (array.sharding().to_string(), read_addressable_f32s(&array), array.is_committed());
+        for (sharding, shards) in [
+            (replicated.clone().with_unreduced_axes(["x"])?, vec![vec![2f32, 3.], vec![0., 0.]]),
+            (replicated.clone().with_reduced_axes(["x"])?, vec![vec![2., 3.], vec![2., 3.]]),
+            (replicated.clone(), vec![vec![2., 3.], vec![2., 3.]]),
+        ] {
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |input: CompileTracer| input,
+                r#type.clone(),
+                &session,
+                Options::new(mesh.clone()).with_output_shardings(vec![sharding.clone()]),
+            )?;
+            let expected = (sharding.to_string(), shards, true);
+            assert_eq!(observe(function.executable().execute(&session, input.clone())?), expected);
+            assert_eq!(observe(function.call(input.clone())?), expected);
+
+            let staged: StagedFunction<ArrayType, ArrayType> =
+                stage(|input| function.call(input).unwrap(), r#type.clone(), Options::new(mesh.clone()))?;
+            let program = staged.source_program().to_program_with_lifted_captures()?;
+            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())])?;
+            assert_eq!(observe(program_array(&interpreted[0]).clone()), expected);
+
+            let (operation, callee) = first_call(staged.source_program().program())?;
+            let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
+            let applied = operation.interpret(
+                &session,
+                &EagerInterpretationDriver::new(&regions),
+                &[Value::Array(input.clone())],
+            )?;
+            assert_eq!(observe(program_array(&applied[0]).clone()), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_call_operation_interpretation_binds_the_captures_that_nested_regions_read() -> Result<(), Error> {
         // The body of a scan in the callee of a call reads a capture of the callee through a capture constant (refer to
         // `used_captures`), which the lowering of the whole callee binds to the input that the call receives
@@ -2655,9 +2774,8 @@ mod tests {
     #[test]
     fn test_call_operation_partial_evaluation_keeps_known_calls_whole_in_rematerialized_bodies() {
         // A rematerialized body squares its input inside a `call` operation and squares the output of the call
-        // outside of it. Linearizing it with the default policy, which saves nothing, saves only the input. Its pure
-        // primal call, whose inputs are all known, keeps its boundary, and the residual body replays that call to
-        // recompute the multiplication.
+        // outside of it. Linearizing it with `NothingSavable` saves only the input. Its pure primal call, whose inputs
+        // are all known, keeps its boundary, and the residual body replays that call to recompute the multiplication.
         let scalar_type = Type::from(ArrayType::scalar(DataType::F64));
         let callee = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -5916,7 +6034,7 @@ mod tests {
         assert_eq!(require(&exported, digest, "main.cpu")?, "exported.main.cpu");
         assert_eq!(require(&other, other_digest, "main")?, "exported_1");
         assert_eq!(require(&other, other_digest, "main.cpu")?, "exported.main.cpu_1");
-        let key = ExportedModuleFunctionKey { digest, name: "main.cpu".to_string() };
+        let key = ExportedModuleFunctionKey { name: "main.cpu".to_string(), digest };
         assert_eq!(
             lowering_context.registered_function(&key).map(|function| function.symbol().to_string()),
             Some("exported.main.cpu".to_string()),
@@ -5953,11 +6071,11 @@ mod tests {
         let module = mlir_context.module(location)?;
         module.body()?.append_operation(exported.mesh().lower(location)?)?;
         for (name, symbol) in [("main", "exported"), ("callee_0", "exported.callee_0")] {
-            let key = ExportedModuleFunctionKey { digest, name: name.to_string() };
+            let key = ExportedModuleFunctionKey { name: name.to_string(), digest };
             let registered = lowering_context.registered_function(&key).map(|function| function.symbol().to_string());
             assert_eq!(registered.as_deref(), if name == "main" { None } else { Some(symbol) });
             assert_eq!(&*ExportedModuleFunction::require(&exported, digest, name, &lowering_context)?, symbol);
-            let function = ExportedModuleFunction { function: exported.clone(), digest, name: name.to_string() };
+            let function = ExportedModuleFunction { name: name.to_string(), function: exported.clone(), digest };
             let function =
                 function.lower_private_function(symbol, &lowering_context, &mlir_context, location.as_ref())?;
             module.body()?.append_operation(function)?;

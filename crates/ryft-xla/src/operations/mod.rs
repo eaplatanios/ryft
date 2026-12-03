@@ -1526,7 +1526,7 @@ mod tests {
         ExternalReferenceBinding, FlatProgram, LiftedCustomRules, Log, LogicalMesh, MaybeZero, Memory, MeshAxis,
         MeshAxisType, Operation as CoreOperation, OperationPayloadProjection, OrOperation, PRINT_OPERATION_NAME,
         ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
+        ProjectedContext, RAGGED_DOT_OPERATION_NAME, REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME,
         RNG_BIT_GENERATOR_OPERATION_NAME, RaggedDotDimensionNumbers, RandomAlgorithm, ReductionKind,
         ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult,
         ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
@@ -1552,7 +1552,10 @@ mod tests {
         static_sharded_array_type, test_manual_mesh, test_vector_type, unproject_plain_program,
     };
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
-    use crate::sessions::tests::{domain_mesh, read_booleans, read_first_shard, replicated_scalar_type};
+    use crate::sessions::tests::{
+        boolean_scalar, boolean_vector, domain_mesh, f32_scalar, f64_vector, read_booleans, read_first_shard,
+        replicated_scalar_type,
+    };
     use crate::tests::{
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
         vector_type,
@@ -2650,7 +2653,7 @@ mod tests {
             AttentionImplementation::Automatic,
         );
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        assert_eq!(lowered.stable_hlo().matches("stablehlo.composite \"xla.scaled_dot\"").count(), 999);
+        assert_eq!(lowered.stable_hlo().matches("stablehlo.composite \"xla.scaled_dot\"").count(), 1);
         assert_eq!(lowered.stable_hlo().matches("__cudnn$fmha").count(), 0);
         let compiled = session.compile_program(&lowered).unwrap();
         let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
@@ -2880,7 +2883,7 @@ mod tests {
         // only its reference, and every other operation has no reference inputs.
         let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
         let read = Operation::<Constant>::ReferenceRead(ReferenceReadOperation::new().with_transforms(vec![transform]));
-        assert_eq!(read.base_input_count(), 999);
+        assert_eq!(read.base_input_count(), 1);
         assert_eq!(Operation::<Constant>::ReferenceFreeze(ReferenceFreezeOperation::new()).base_input_count(), 1);
         assert_eq!(Operation::<Constant>::from(AddOperation::<ArrayType>::new()).base_input_count(), 0);
     }
@@ -2948,10 +2951,12 @@ mod tests {
         // their scalar `i64` representation.
         let context = MlirContext::new();
         let location = context.unknown_location().as_ref();
+        let module = context.module(location)?;
         let array_type = ArrayType::scalar(DataType::I64);
         let rows_type = DimensionType::new("rows", DimensionBounds::new(0, Some(9))?);
         let columns_type = DimensionType::new("columns", DimensionBounds::new(0, Some(5))?);
-        let block = context.block(&[(array_type.lower(&context, location)?, location); 3]);
+        let tensor_type = array_type.lower(&context, location)?;
+        let block = context.block(&[(tensor_type, location); 3]);
         let array = block.argument(0)?.as_ref();
         let rows = block.argument(1)?.as_ref();
         let columns = block.argument(2)?.as_ref();
@@ -2967,10 +2972,27 @@ mod tests {
         let sum_types = addition.infer_output_types(&dimension_types, &[])?;
         let sum = addition.lower(&mut lowering_context, &[rows, columns], &dimension_types, &sum_types)?;
         assert_eq!(sum.len(), 1);
+        block.as_ref().append_operation(func::r#return(&[negated[0], sum[0]], location)?)?;
+        let mut region = context.region();
+        region.append_block(block)?;
+        let attributes = func::FuncAttributes {
+            arguments: vec![tensor_type.into(); 3],
+            results: vec![tensor_type.into(); 2],
+            ..Default::default()
+        };
+        module.body()?.append_operation(func::func("main", attributes, region, location)?)?;
         assert_eq!(
-            block.to_string(),
+            module.to_string(),
             indoc! {"
-            "}
+                module {
+                  func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>, %arg2: tensor<i64>) -> \
+                      (tensor<i64>, tensor<i64>) {
+                    %0 = stablehlo.negate %arg0 : tensor<i64>
+                    %1 = stablehlo.add %arg1, %arg2 : tensor<i64>
+                    return %0, %1 : tensor<i64>, tensor<i64>
+                  }
+                }
+            "},
         );
         Ok(())
     }
@@ -3249,7 +3271,7 @@ mod tests {
         let array_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
         let operation = Operation::<Constant>::provide(ZeroOperation::new(array_type), &[]).unwrap();
         assert!(matches!(&operation, Operation::Array(ArrayOperation::Zero(_))));
-        assert_eq!(operation.to_string(), "");
+        assert_eq!(operation.to_string(), "zero [type=f32[2]]");
         let dimension_type = Type::Dimension(DimensionType::from(Dimension::Static(2)));
         assert!(matches!(
             Operation::<Constant>::provide(ZeroOperation::new(dimension_type), &[]),
@@ -3263,7 +3285,7 @@ mod tests {
         let array_type = Type::Array(ArrayType::new_static(DataType::F32, [2]));
         let operation = Operation::<Constant>::provide(OneOperation::new(array_type), &[]).unwrap();
         assert!(matches!(&operation, Operation::Array(ArrayOperation::One(_))));
-        assert_eq!(operation.to_string(), "");
+        assert_eq!(operation.to_string(), "one [type=f32[2]]");
     }
 
     #[test]
@@ -3505,7 +3527,7 @@ mod tests {
         // Dimension constants lift directly into the dimension member.
         let constant: Operation<Constant> = ConstantOperation::new(DimensionValue::constant(3).unwrap()).into();
         assert!(matches!(constant, Operation::Dimension(DimensionOperation::Constant(_))));
-        assert_eq!(constant.to_string(), "");
+        assert_eq!(constant.to_string(), "constant [value=3]");
     }
 
     #[test]
@@ -3557,7 +3579,10 @@ mod tests {
         assert_eq!(
             program.to_string(),
             indoc! {"
-            "}
+                lambda %0:f8e8m0fnu[extent] .
+                let %1:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                    %2:f32[extent] = zero [type=f32[extent]] %1
+                in (%2)"},
         );
     }
 
@@ -3600,7 +3625,10 @@ mod tests {
         assert_eq!(
             program.to_string(),
             indoc! {"
-            "}
+                lambda %0:f64[3], %1:f8e8m0fnu[rows], %2:dimension<columns ∈ [1, 7)> .
+                let %3:dimension<rows ∈ [1, 5)> = dimension_size [axis=0] %1
+                    %4:f32[rows, columns] = zero [type=f32[rows, columns]] %3 %2
+                in (%4)"},
         );
     }
 
@@ -4027,6 +4055,52 @@ mod tests {
                 }
             "},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_elementwise_inputs_executes_promoted_and_broadcast_operations() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let domain = ProjectedContext::<Session, ArrayType>::new(Session::builder().client(client).build()?);
+
+        let scalar = f32_scalar(domain.parent(), &mesh, 2.0);
+        let vector = f64_vector(domain.parent(), &mesh, &[1.0, 2.0, 4.0, 8.0]);
+
+        let divide = domain.bind(DivOperation::new(), Vec::new(), &[scalar.clone(), vector.clone()])?;
+        assert_eq!(read_first_shard::<f64>(client, &divide[0]), vec![2.0, 1.0, 0.5, 0.25]);
+
+        let atan2 = domain.bind(Atan2Operation::new(), Vec::new(), &[vector.clone(), scalar.clone()])?;
+        for (actual, expected) in read_first_shard::<f64>(client, &atan2[0]).into_iter().zip([
+            1.0f64.atan2(2.0),
+            2.0f64.atan2(2.0),
+            4.0f64.atan2(2.0),
+            8.0f64.atan2(2.0),
+        ]) {
+            assert!((actual - expected).abs() < 1e-12, "got {actual}, expected {expected}");
+        }
+
+        let compare = domain.bind(
+            CompareOperation::new(ComparisonDirection::LessThan),
+            Vec::new(),
+            &[scalar.clone(), vector.clone()],
+        )?;
+        assert_eq!(read_booleans(client, &compare[0]), vec![false, false, true, true]);
+
+        let select = domain.bind(
+            SelectOperation::new(),
+            Vec::new(),
+            &[boolean_scalar(domain.parent(), &mesh, true), scalar, vector],
+        )?;
+        assert_eq!(read_first_shard::<f64>(client, &select[0]), vec![2.0, 2.0, 2.0, 2.0]);
+
+        let boolean_vector = boolean_vector(domain.parent(), &mesh, &[true, false, true, false]);
+        let and = domain.bind(
+            AndOperation::new(),
+            Vec::new(),
+            &[boolean_scalar(domain.parent(), &mesh, true), boolean_vector],
+        )?;
+        assert_eq!(read_booleans(client, &and[0]), vec![true, false, true, false]);
         Ok(())
     }
 
