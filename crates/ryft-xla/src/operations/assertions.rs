@@ -584,14 +584,12 @@ impl RuntimeExtension for AssertionRuntime {}
 /// # Parameters
 ///
 ///   - `declared_types`: Declared output types, which consume one extent input per dynamic axis, in axis order.
-///   - `dynamic_axis_count`: Number of dynamic axes across `declared_types`.
 ///   - `input_values`: Compact extent inputs of the declared dynamic axes.
 ///   - `input_types`: Dimension types of `input_values`.
 ///   - `output_types`: Refined output types, which must have the ranks of `declared_types`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
     declared_types: &[ArrayType],
-    dynamic_axis_count: usize,
     input_values: &[ValueRef<'b, 'c, 't>],
     input_types: &[Type],
     output_types: &[ArrayType],
@@ -600,7 +598,7 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
     mlir_context: &'c MlirContext<'t>,
     location: LocationRef<'c, 't>,
 ) -> Result<Option<ValueRef<'b, 'c, 't>>, Error> {
-    let checks = output_extent_checks(declared_types, dynamic_axis_count, input_types, output_types)?;
+    let checks = output_extent_checks(declared_types, input_types, output_types)?;
     check_count!("input", input_values, input_types.len(), ProgramError);
 
     let mut checked = Vec::new();
@@ -641,33 +639,46 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
 /// Returns the checks that [`lower_output_extent_validation`] emits before deduplicating them by input value. Each
 /// check covers one extent input of a declared dynamic axis whose refined output extent its own type does not prove,
 /// and consists of its index among the `input_types` of the extent inputs, the declared identity of its axis, and the
-/// refined extent. Control-flow lowering uses the same checks to decide whether to thread an assertion token.
-/// `dynamic_axis_count` is the number of dynamic axes across `declared_types`.
+/// refined extent. Control-flow lowering uses the same checks to decide whether to thread an assertion token. The input
+/// types must contain exactly one extent type for every declared dynamic axis, in output and axis order.
 pub(crate) fn output_extent_checks<'o>(
     declared_types: &'o [ArrayType],
-    dynamic_axis_count: usize,
     input_types: &[Type],
     output_types: &[ArrayType],
 ) -> Result<Vec<(usize, &'o DimensionVariable, usize)>, Error> {
     check_count!("output", output_types, declared_types.len(), ProgramError);
 
-    check_count!("input", input_types, dynamic_axis_count, ProgramError);
-
     let mut checks = Vec::new();
-    let dimensions = declared_types
-        .iter()
-        .zip(output_types)
-        .flat_map(|(declared, output)| declared.shape().dimensions().iter().zip(output.shape().dimensions()))
-        .filter_map(|(declared, output)| declared.variable().map(|variable| (variable, output)));
-    for ((variable, output), (index, input_type)) in dimensions.zip(input_types.iter().enumerate()) {
-        let input_type = <&DimensionType>::try_from(input_type)?;
-        if let Dimension::Static(extent) = *output
-            && input_type.extent() != Some(extent)
+    let mut dynamic_axes = declared_types.iter().zip(output_types).flat_map(|(declared, output)| {
+        let output_dimensions = output.shape().dimensions();
+        declared.shape().dimensions().iter().enumerate().filter_map(move |(axis, dimension)| {
+            dimension.variable().map(|variable| (variable, output_dimensions.get(axis)))
+        })
+    });
+
+    let mut visited_axes = 0;
+    let mut input_type_result = Ok(());
+    for (index, (variable, output)) in dynamic_axes.by_ref().enumerate() {
+        visited_axes = index + 1;
+        let Some(input_type) = input_types.get(index) else { break };
+        let input_type = match <&DimensionType>::try_from(input_type) {
+            Ok(input_type) => input_type,
+            Err(error) => {
+                input_type_result = Err(error);
+                break;
+            }
+        };
+
+        if let Some(Dimension::Static(extent)) = output
+            && input_type.extent() != Some(*extent)
         {
-            checks.push((index, variable, extent));
+            checks.push((index, variable, *extent));
         }
     }
 
+    // Finish the same walk after an early stop so an arity error reports the full count and takes precedence.
+    check_count!("input", input_types, visited_axes + dynamic_axes.count(), ProgramError);
+    input_type_result?;
     Ok(checks)
 }
 
@@ -1439,14 +1450,13 @@ unsafe fn handle_assertion_for_memory(
     unsafe { handle_effect_callback(call_frame, driver, evaluate) }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Validates addresses and lengths and reads the assertion buffers together.
 ///
 /// # Safety
-/// Non-empty sources with non-null pointers and lengths that fit in `isize` must be readable for the stated byte
-/// counts in `memory`. The invocation must keep them and its device stream alive through the copy, and host sources
-/// must remain immutable while being read.
+///
+/// Non-empty sources with non-null pointers and lengths that fit in `isize` must be readable for the stated byte counts
+/// in `memory`. The invocation must keep them and its device stream alive through the copy, and host sources must
+/// remain immutable while being read.
 unsafe fn buffer_bytes(
     sources: &[(*mut std::ffi::c_void, usize)],
     memory: FfiBufferMemory,
@@ -1467,6 +1477,8 @@ unsafe fn buffer_bytes(
     // ranges and a valid stream for the lifetime of the read.
     unsafe { memory.read_arrays(sources) }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the byte width of a supported assertion observation.
 fn observation_byte_count(r#type: FfiBufferType) -> Result<usize, FfiError> {
@@ -3536,7 +3548,6 @@ mod tests {
         let mut effect_tokens = EffectTokens::default();
         let validation = lower_output_extent_validation(
             &declared_types,
-            2,
             &[input, input],
             &[symbolic.clone(), symbolic.clone()],
             &output_types,
@@ -3570,7 +3581,6 @@ mod tests {
         let input = block.argument(0)?.as_ref();
         let validation = lower_output_extent_validation(
             &declared_types[..1],
-            1,
             &[input],
             &[exact],
             &output_types[..1],
@@ -3586,7 +3596,6 @@ mod tests {
         assert_eq!(
             lower_output_extent_validation(
                 &declared_types,
-                2,
                 &[input],
                 &[symbolic.clone(), symbolic],
                 &output_types,
@@ -3889,14 +3898,21 @@ mod tests {
             Type::from(DimensionType::from(Dimension::Static(5))),
             Type::from(q.clone()),
         ];
+        assert_eq!(output_extent_checks(&declared_types, &input_types, &output_types)?, vec![(0, &n.to_variable(), 3)]);
         assert_eq!(
-            output_extent_checks(&declared_types, 3, &input_types, &output_types)?,
-            vec![(0, &n.to_variable(), 3)]
+            output_extent_checks(&declared_types, &input_types[..2], &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 2 }.into()),
         );
+        let wrong_type = ArrayType::scalar(DataType::I64).into();
         assert_eq!(
-            output_extent_checks(&declared_types, 3, &input_types[..2], &output_types)
-                .map_err(|error| error.to_string()),
-            Err("invalid number of inputs; expected 3 but got 2".to_string()),
+            output_extent_checks(&declared_types, &[wrong_type], &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 1 }.into()),
+        );
+        let mut extra_input = input_types;
+        extra_input.push(q.into());
+        assert_eq!(
+            output_extent_checks(&declared_types, &extra_input, &output_types),
+            Err(ProgramError::InvalidInputCount { expected: 3, actual: 4 }.into()),
         );
         Ok(())
     }

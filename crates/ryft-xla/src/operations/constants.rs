@@ -544,7 +544,6 @@ fn dynamic_constructor_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
 
     lower_output_extent_validation(
         std::slice::from_ref(declared_type),
-        dynamic_count,
         input_values,
         input_types,
         std::slice::from_ref(output_type),

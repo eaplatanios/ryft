@@ -177,7 +177,7 @@ where
                 .collect::<Result<Vec<_>, _>>()?;
 
             let extent_types = &input_types[extent_offset..];
-            if !output_extent_checks(declared_types, dynamic_count, extent_types, &output_types)?.is_empty() {
+            if !output_extent_checks(declared_types, extent_types, &output_types)?.is_empty() {
                 return Ok(classes.union(EffectClasses::single(EffectClass::OrderedAssertion)));
             }
         }
