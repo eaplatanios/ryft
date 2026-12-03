@@ -672,17 +672,13 @@ pub(crate) fn output_extent_checks<'o>(
     Ok(checks)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Lowers the runtime check of a [`GuardOperation`] over `values`, whose actual types are `actual_types`, against
-/// the guard's `declared_types` using [`lower_type_relationship_checks`].
-///
-/// Ordered assertions and ordered I/O normally use independent token chains. A guard instead joins the assertion
-/// token into the ordered I/O chain, so every later ordered I/O effect is ordered after its check and after every
-/// earlier assertion on that chain, exactly as the input validation that it replaces precedes the region. This
-/// includes the ordered I/O effects inside the region whose input the guard checks, and it also applies to a guard
-/// that emits no check of its own because its declarations are proven. Ordinary assertions keep their independent
-/// chain.
+/// Lowers the runtime check of a [`GuardOperation`] over `values`, whose actual types are `actual_types`, against the
+/// guard's `declared_types` using [`lower_type_relationship_checks`]. Ordered assertions and ordered I/O normally use
+/// independent token chains. A guard instead joins the assertion token into the ordered I/O chain, so every later
+/// ordered I/O effect is ordered after its check and after every earlier assertion on that chain, exactly as the input
+/// validation that it replaces precedes the region. This includes the ordered I/O effects inside the region whose input
+/// the guard checks, and it also applies to a guard that emits no check of its own because its declarations are proven.
+/// Ordinary assertions keep their independent chain.
 ///
 /// # Parameters
 ///
@@ -713,10 +709,10 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
     )?;
 
     // Later ordered I/O of both ordered I/O classes, which share one token slot, follows the check, because the
-    // assertion token joins the I/O chain. Every scope that threads the assertion token also threads that chain, as
-    // `EffectClassesExtension::threaded_token_classes` guarantees. A guard that emits no check still joins the
-    // assertions that precede it, since its ordered effect follows them. Unordered effects have no token and are not
-    // ordered after the check.
+    // assertion token joins the I/O chain. Every scope that threads the assertion token also threads that chain,
+    // as `EffectClassesExtension::threaded_token_classes` guarantees. A guard that emits no check still joins the
+    // assertions that precede it, since its ordered effect follows them. Unordered effects have no token and are
+    // not ordered after the check.
     let assertion = if guarded {
         Some(effect_tokens.get_or_create(EffectClass::OrderedAssertion, block, location)?)
     } else {
@@ -733,6 +729,8 @@ pub(crate) fn lower_guard<'b, 'c: 'b, 't: 'c>(
 
     Ok(())
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Lowers runtime assertions that `values`, whose actual types are `actual_types`, satisfy the relationships that
 /// `declared_types` express, and returns whether it emitted any. Every occurrence of a declared dimension identity
