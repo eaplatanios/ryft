@@ -43,11 +43,26 @@
 //!     the exported module is validated against the contract of the exported function before it is imported. The mesh
 //!     of the exported module is not imported, because the shardings of its functions refer to the mesh of the caller,
 //!     which must have the topology of the logical mesh of the exported function.
-//!   - The call passes the hidden inputs of the exported function as constants of the module of the caller, followed by
-//!     the public inputs that the exported module reads, the ordered I/O token of the caller when the exported function
-//!     has ordered effects, and the index of the platform that the caller is lowered for when the exported function was
-//!     exported for several platforms. When Shardy partitions the exported module, the inputs and the outputs of the
-//!     call are constrained to the shardings that the exported function records.
+//!   - The call passes the hidden inputs of the exported function, followed by the public inputs that the exported
+//!     module reads, the `i32` extent of each bounded dynamic dimension of these inputs, the ordered I/O token of the
+//!     caller when the exported function has ordered effects, and the index of the platform that the caller is lowered
+//!     for when the exported function was exported for several platforms. When Shardy partitions the exported module,
+//!     the inputs and the outputs of the call are constrained to the shardings that the exported function records.
+//!   - The operation takes the hidden inputs as its leading inputs, which [`ExportedFunction::call`] lifts as
+//!     [`HostConstant`](crate::HostConstant)s. Lowering passes every host constant of a program to its executable as a
+//!     hidden input, as it passes a retained array, so the data of a hidden input never becomes a literal of the module
+//!     of the caller. Compiling the caller uploads each host constant onto the mesh of the caller with its recorded
+//!     sharding, once for every function compiled on that mesh, an eager call uploads it once onto the default mesh of
+//!     its session (or onto the recorded logical mesh over the first devices of the session when the session has no
+//!     default mesh of that topology), a function that the module shares between calls receives it as a trailing
+//!     argument, the body of a manual region receives it as a replicated operand of its manual computation, and
+//!     exporting the caller records its host value as a hidden input of the caller without reading it back.
+//!   - A public input with bounded dynamic dimensions is cast to its exported input type and passed at the static shape
+//!     of its bounds, with its padding set to zeros, as an execution of the exported function receives it. The call
+//!     returns the `i64` extent of each bounded dynamic dimension of the outputs after their arrays, which is set on
+//!     each output again before the output is cast to the output type of the call. A caller whose own types are static
+//!     but that calls a bounded dynamic exported function is a bounded dynamic program, which Shardy does not
+//!     partition, because the module of the exported function becomes part of its module.
 //!   - The ordered I/O token that the call returns becomes the ordered I/O token of the caller, so the ordered effects
 //!     of the exported function stay in program order with those of the caller.
 //!
@@ -65,18 +80,30 @@
 //!
 //! ## Limitations
 //!
-//! A call cannot appear inside a manual region (e.g., the body of a `shard_map`), because the exported module is
-//! partitioned over the whole mesh, and an exported function with bounded dynamic shapes cannot be called. The hidden
-//! inputs of an exported function become constants of the module of the caller, so they are repeated in that module
-//! as literals of their full arrays rather than uploaded once, as loading uploads them. The assertions of an exported
-//! function are ordered among themselves but not with the assertions of the caller. A module that Shardy partitions
-//! can only be called from a module that Shardy partitions too, which lowering does not check, so such a call from a
-//! plugin without Shardy fails when the caller is compiled. A function exported with a positive VJP order is called
-//! through a composite, whose interaction with the ordered effects of the function is not verified.
+//! A call inside a manual region (e.g., the body of a `shard_map`) runs the exported module once per device on the
+//! local shards of the region, through the import that a call outside the region uses, and its boundary constraints
+//! name only the free mesh axes of the region. Lowering accepts such a call only when Shardy partitions the exported
+//! module, when no sharding that the exported function records for its inputs, outputs, and hidden inputs and no
+//! sharding in its module names a mesh axis that the region binds, when the module holds no manual computation, and
+//! when the function has no I/O effects and no assertions, whose host callbacks a partitioned export wraps in manual
+//! computations of its own. Every other call inside a manual region is rejected with the reason. A function exported
+//! for one device cannot be called once per shard of a region over another mesh either, because the mesh of an
+//! exported function must have the topology of the mesh of its caller, inside a region as outside of it.
+//!
+//! The uploads of a hidden input live as long as the exported function or a program that holds it, and an eager call
+//! whose public inputs are committed to other devices than those of the upload moves the hidden input to them on every
+//! call. A call inside a manual region receives the whole hidden input on every device, as the hidden input of a
+//! function that the region calls is replicated over the manual axes of the region. The assertions of an exported
+//! function are ordered among themselves but not with the assertions of the caller. A module that Shardy partitions can
+//! only be called from a module that Shardy partitions too, which lowering does not check, so such a call from a plugin
+//! without Shardy fails when the caller is compiled. A function exported with a positive Vector-Jacobian Product (VJP)
+//! order is called through a composite, whose interaction with the ordered effects of the function is not verified.
+//! Each call of a function that defines dimensions in its outputs has its own fresh dimensions, so the eager calls
+//! of such a function miss the eager dispatch cache of their session.
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -84,14 +111,15 @@ use std::sync::Arc;
 
 use ryft_core::macros::{check_count, impl_differentiable_operation, impl_reference_dischargeable_operation};
 use ryft_core::{
-    Array as CoreArray, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayType, AtomId, AttachedRegions, BatchableOperation,
-    BatchingContext, BatchingDriver, BatchingError, CALL_OPERATION_NAME, CallOperation, CompositeKey,
-    ConstantOperation, Context, ConvertElementType, CustomCallOperation, DataType, Device, DeviceMesh,
-    DifferentiationDual, Domain, EagerContext, EffectClass, EffectClasses, Effects, FillLikeOperation, FlatProgram,
-    GatherMode, GatherOperation, InterpretableOperation, InterpretationDriver, Memory, Operation as CoreOperation,
+    Array as CoreArray, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayType, ArrayTypeRefinements, AtomId, AttachedRegions,
+    BatchableOperation, BatchingContext, BatchingDriver, BatchingError, CALL_OPERATION_NAME, CallOperation,
+    CallTypeBindings, CompositeKey, ConstantOperation, Context, CustomCallOperation, DataType, Device, DeviceMesh,
+    DifferentiationDual, EagerContext, EffectClass, EffectClasses, Effects, FillLikeOperation, FlatProgram, GatherMode,
+    GatherOperation, InterpretableOperation, InterpretationDriver, LogicalMesh, Operation as CoreOperation,
     OperationFormatter, Parameterized, PartiallyEvaluatableOperation, Program, ProgramError, Region as CoreRegion,
     RegionId, RegionInterface, RegionPlacementRequests, RegionRef, RegionRole, ShardMapOperation, Sharding, Transform,
-    TransformArtifact, Type as CoreType, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value as CoreValue,
+    TransformArtifact, Type as CoreType, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram,
+    Value as CoreValue,
 };
 use ryft_mlir::dialects::{func, stable_hlo};
 use ryft_mlir::{
@@ -107,12 +135,11 @@ use crate::lowering::programs::{
     RegionLoweringExtension, RegionPlacementRequestsExtension, RegionReadAnalysis,
 };
 use crate::lowering::rules::LoweringRules;
-use crate::lowering::values::ArrayLiteralLoweringExtension;
 use crate::operations::control_flow::lowered_effect_classes;
 use crate::operations::sharding::constrain_sharding::lower_declared_sharding_constraint;
 use crate::{
     Array, ArrayTypeLoweringExtension, Constant, Error, ExportError, ExportedFunction, LowerableOperation,
-    LoweringContext, LoweringError, MemoryLoweringExtension, OpenDimensions, Operation, ProgramLoweringOperation,
+    LoweringContext, LoweringError, OpenDimensions, Operation, PhysicalStoragePadding, ProgramLoweringOperation,
     Session, Type, TypeLoweringExtension, Value,
 };
 
@@ -814,13 +841,14 @@ impl CallProgramKey {
         let mut session_constants = Vec::new();
         for region in program.regions() {
             for atom in region.atoms() {
-                match atom.as_constant() {
-                    Some(Constant::Captured(_)) => has_captured_constants = true,
-                    Some(Constant::Session(constant)) => {
-                        let position = session_constants.len();
-                        session_constants.push(*first_positions.entry(constant.identity()).or_insert(position));
-                    }
-                    _ => {}
+                let Some(constant) = atom.as_constant() else {
+                    continue;
+                };
+                if let Constant::Captured(_) = constant {
+                    has_captured_constants = true;
+                } else if let Some(constant) = constant.session_constant() {
+                    let position = session_constants.len();
+                    session_constants.push(*first_positions.entry(constant).or_insert(position));
                 }
             }
         }
@@ -1364,12 +1392,20 @@ pub const EXPORTED_CALL_OPERATION_NAME: &str = "exported_call";
 
 /// Call of an [`ExportedFunction`] inside a trace, which [`ExportedFunction::call`] binds. Refer to the
 /// [module documentation](self#calls-of-exported-functions) for its lowering, its transforms, and its limitations.
-/// The call takes the public inputs of the exported function, each of which must have the data type and the static
-/// shape of the corresponding exported input type, and it returns values of the exported output types. Its effects are
-/// those that the exported function records. Two calls are equal, and hash equally, when the SHA-256 digests of the
-/// records of their exported functions are equal, and these records include the digests of the modules and of the
-/// hidden inputs of the functions. The calls of one exported function in a module therefore share the private
-/// functions that lowering imports for it.
+/// The call takes the hidden inputs of the exported function, which [`ExportedFunction::call`] passes as host
+/// constants, followed by its public inputs. Each input must have the data type of the corresponding exported input
+/// type and a shape that instantiates its shape (i.e., the same static extents, and for each bounded dynamic dimension,
+/// an extent or a dimension within its bounds, consistently across the inputs that share it). It returns values of the
+/// exported output types, whose dimensions shared with the inputs are those of the inputs and whose other bounded
+/// dynamic dimensions are fresh dimensions of the call, as for a [`CallOperation`]. When inputs vary along manual mesh
+/// axes (e.g., inside the body of a `shard_map`), every output varies along all of these axes, with its sharding
+/// re-expressed over the mesh of these inputs, as the outputs of a [`CallOperation`] do (refer to
+/// [`CallOperation::vary_output_types`]). Its effects are those that the exported function records.
+///
+/// Two calls are equal, and hash equally, when the SHA-256 digests of the records of their exported functions are
+/// equal, and these records include the digests of the modules and of the hidden inputs of the functions, and when they
+/// define the same fresh dimensions. The calls of one exported function in a module share the private functions that
+/// lowering imports for it, which are keyed by the digest alone.
 #[derive(Clone, Debug)]
 pub struct ExportedCallOperation {
     /// Exported function that this operation calls.
@@ -1377,30 +1413,25 @@ pub struct ExportedCallOperation {
 
     /// SHA-256 digest of the record of [`Self::function`], which identifies it.
     digest: [u8; 32],
+
+    /// Fresh caller identities of the dimensions that the exported function defines in its outputs, or [`None`] when
+    /// its outputs only forward the identities of its public inputs.
+    bindings: Option<CallTypeBindings<ArrayType>>,
 }
 
 impl ExportedCallOperation {
-    /// Creates a new [`ExportedCallOperation`] for `function`.
+    /// Creates a new [`ExportedCallOperation`] for `function`. The dimensions that `function` defines in its outputs
+    /// (i.e., the bounded dynamic dimensions of its outputs that none of its public inputs has) receive fresh
+    /// identities here, so that every call has its own, as every call of a staged program has.
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::UnsupportedDynamicCall`] when `function` has bounded dynamic shapes, and the errors
-    /// of computing the digest of its record.
+    /// Returns the errors of computing the digest of the record of `function` and of renaming the identities of its
+    /// output types.
     pub fn new(function: Arc<ExportedFunction>) -> Result<Self, Error> {
-        // TODO(eaplatanios): Support callees with bounded dynamic shapes, which needs the extent scalars of the
-        //  boundary of the callee to be computed from, and returned into, the dimensions of the caller.
-        if function
-            .logical_input_types()
-            .iter()
-            .chain(function.output_types())
-            .any(|r#type| r#type.static_shape().is_none())
-        {
-            return Err(ExportError::UnsupportedDynamicCall.into());
-        }
-
         let digest = function.record_digest()?;
-
-        Ok(Self { function, digest })
+        let bindings = CallTypeBindings::fresh(function.input_types(), function.output_types())?;
+        Ok(Self { function, digest, bindings })
     }
 
     /// Returns the [`ExportedFunction`] that this operation calls.
@@ -1408,55 +1439,12 @@ impl ExportedCallOperation {
     pub fn function(&self) -> &ExportedFunction {
         &self.function
     }
-
-    /// Lowers the hidden input `value` of an [`ExportedFunction`] to a constant in `block`, in the memory that its type
-    /// declares. XLA aborts on any `FP6` constant, including one that it creates by folding a conversion, so an `FP6`
-    /// hidden input is lowered as an exact `f32` constant in device memory that converts to its data type behind an
-    /// optimization barrier, and the converted value then moves to the declared memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LoweringError::UnsupportedDataType`] for an `FP6` hidden input without elements, because XLA crashes
-    /// while compiling any computed empty `FP6` array.
-    fn lower_hidden_input<'b, 'c: 'b, 't: 'c>(
-        value: &CoreArray,
-        block: &mut BlockRef<'b, 'c, 't>,
-        mlir_context: &'c MlirContext<'t>,
-        location: LocationRef<'c, 't>,
-    ) -> Result<ValueRef<'b, 'c, 't>, Error> {
-        let r#type = value.r#type();
-        let data_type = r#type.data_type();
-        if !matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) {
-            return value.lower_constant(block, mlir_context, location);
-        }
-
-        if r#type.element_count()? == Some(0) {
-            return Err(Error::Lowering(LoweringError::UnsupportedDataType {
-                data_type,
-                context: format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`"),
-            }));
-        }
-
-        let converted = value.convert_element_type(DataType::F32)?;
-        let elements = converted.lower_attribute(converted.r#type().lower(mlir_context, location)?, mlir_context)?;
-        let constant = block.append_operation(stable_hlo::constant(elements, location)?)?;
-        let barrier =
-            block.append_operation(stable_hlo::optimization_barrier(&[constant.result(0)?.as_ref()], location)?)?;
-        let tensor_type = r#type.lower(mlir_context, location)?;
-        let value = block.append_operation(stable_hlo::convert(barrier.result(0)?.as_ref(), tensor_type, location)?)?;
-        let value = value.result(0)?.as_ref();
-
-        match r#type.memory() {
-            Memory::Device => Ok(value),
-            memory => Ok(memory.lower_transfer(&[value], block, mlir_context, location)?[0]),
-        }
-    }
 }
 
 impl PartialEq for ExportedCallOperation {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest
+        self.digest == other.digest && self.bindings == other.bindings
     }
 }
 
@@ -1466,6 +1454,7 @@ impl Hash for ExportedCallOperation {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.digest.hash(state);
+        self.bindings.hash(state);
     }
 }
 
@@ -1484,13 +1473,18 @@ impl CoreOperation for ExportedCallOperation {
         EXPORTED_CALL_OPERATION_NAME
     }
 
+    #[inline]
+    fn defined_type_identities(&self) -> Cow<'_, [<Type as CoreType>::Identity]> {
+        self.bindings.as_ref().map_or(Cow::Borrowed(&[]), |bindings| Cow::Owned(bindings.definitions()))
+    }
+
     fn infer_output_types(
         &self,
         input_types: &[Type],
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Type>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
-        let exported_input_types = self.function.input_types();
+        let exported_input_types = self.function.logical_input_types();
         if input_types.len() != exported_input_types.len() {
             return Err(TypeError::invalid(format!(
                 "`{}` takes {} input(s), but it received {}",
@@ -1500,20 +1494,90 @@ impl CoreOperation for ExportedCallOperation {
             )));
         }
 
+        // The inputs are the hidden inputs of the exported function, which `ExportedFunction::call` passes as host
+        // constants, followed by its public inputs. Only the data type and the shape of an input are compared with the
+        // exported input type, because lowering constrains each input to the sharding with which the exported function
+        // receives it. Each input must instantiate the exported input type (e.g., with an extent within the bounds of
+        // a bounded dynamic dimension), and the inputs together must instantiate the shared dimensions of the exported
+        // input types consistently.
+        let mut actual_types = Vec::with_capacity(input_types.len());
         for (index, (input_type, exported_type)) in input_types.iter().zip(exported_input_types).enumerate() {
             let input_type = <&ArrayType>::try_from(input_type)?;
+            let actual_type = exported_type.clone().with_shape(input_type.shape().clone());
             if input_type.data_type() != exported_type.data_type()
-                || input_type.static_shape().is_none()
-                || input_type.static_shape() != exported_type.static_shape()
+                || input_type.rank() != exported_type.rank()
+                || ArrayType::derive_identity_renaming([exported_type], [&actual_type]).is_err()
             {
                 return Err(TypeError::invalid(format!(
                     "input {index} of `{EXPORTED_CALL_OPERATION_NAME}` has the type `{input_type}`, \
                      but the exported function takes `{exported_type}`",
                 )));
             }
+            actual_types.push(actual_type);
         }
 
-        Ok(self.function.output_types().iter().cloned().map(Type::from).collect())
+        // The outputs forward the dimensions of the public inputs that they share with them, and the dimensions that
+        // the exported function defines in its outputs receive the fresh identities of this call. Hidden inputs are
+        // static.
+        let hidden_input_count = self.function.hidden_input_count();
+        let (exported_input_types, actual_types) =
+            (&exported_input_types[hidden_input_count..], &actual_types[hidden_input_count..]);
+        let output_types = match &self.bindings {
+            Some(bindings) => bindings.instantiated(actual_types)?,
+            None => {
+                let renaming = ArrayType::derive_identity_renaming(exported_input_types, actual_types)?;
+                let refinements = ArrayTypeRefinements::from_local_declarations(exported_input_types, actual_types)?;
+                self.function
+                    .output_types()
+                    .iter()
+                    .map(|r#type| refinements.refine_declared(r#type, &[])?.rename_identities(&renaming))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+
+        // Inside a manual region (e.g., the body of a `shard_map`), the outputs vary along every manual mesh axis along
+        // which an input varies, as those of a `call` do, because the exported function receives a different local
+        // shard on each device. Their shardings are re-expressed over the mesh of the inputs for that, which has the
+        // topology of the mesh of the exported function when lowering accepts the call.
+        let mut variation = None::<(LogicalMesh, BTreeSet<String>)>;
+        for (index, input_type) in input_types.iter().enumerate() {
+            let input_type = <&ArrayType>::try_from(input_type)?;
+            let Some(sharding) = input_type.sharding().filter(|sharding| !sharding.varying_manual_axes().is_empty())
+            else {
+                continue;
+            };
+            let axes = sharding.varying_manual_axes();
+            match &mut variation {
+                None => variation = Some((sharding.mesh().clone(), axes.clone())),
+                Some((mesh, variation_axes)) if mesh == sharding.mesh() => variation_axes.extend(axes.iter().cloned()),
+                Some((mesh, _)) => {
+                    return Err(TypeError::invalid(format!(
+                        "input {} of `{}` varies along manual mesh axes of mesh \
+                         `{}`, but an earlier input varies along those of mesh `{}`",
+                        index,
+                        EXPORTED_CALL_OPERATION_NAME,
+                        sharding.mesh(),
+                        mesh,
+                    )));
+                }
+            }
+        }
+
+        let output_types = match &variation {
+            None => output_types.into_iter().map(Type::from).collect(),
+            Some((mesh, _)) => output_types
+                .into_iter()
+                .map(|r#type| match r#type.sharding() {
+                    Some(sharding) => {
+                        let sharding = sharding.with_mesh(mesh.clone())?;
+                        Ok(Type::from(r#type.with_sharding(sharding)?))
+                    }
+                    None => Ok(Type::from(r#type)),
+                })
+                .collect::<Result<Vec<_>, TypeError>>()?,
+        };
+
+        CallOperation::<Type>::vary_output_types(output_types, variation)
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
@@ -1545,9 +1609,11 @@ impl CoreOperation for ExportedCallOperation {
         &self,
         renaming: &TypeIdentityRenaming<<Type as CoreType>::Identity>,
     ) -> Result<Self, TypeError> {
-        // The types of an exported function that can be called are static, so they have no identities to rename.
-        let _ = renaming;
-        Ok(self.clone())
+        // Only the identities that this call defines in its outputs belong to the caller. The identities of the
+        // exported types belong to the exported function.
+        let mut renamed = self.clone();
+        renamed.bindings = self.bindings.as_ref().map(|bindings| bindings.renamed(renaming)).transpose()?;
+        Ok(renamed)
     }
 
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
@@ -1560,21 +1626,19 @@ impl CoreOperation for ExportedCallOperation {
 
 impl_reference_dischargeable_operation!(@reference_free ExportedCallOperation);
 
-impl<C: Domain<Type = Type>> InterpretableOperation<C> for ExportedCallOperation {
-    fn interpret<D: InterpretationDriver<C>>(
+impl InterpretableOperation<Session> for ExportedCallOperation {
+    #[inline]
+    fn interpret<D: InterpretationDriver<Session>>(
         &self,
-        context: &C,
+        context: &Session,
         driver: &D,
-        inputs: &[C::Value],
-    ) -> Result<Vec<C::Value>, ProgramError> {
-        // TODO(eaplatanios): Why can we not support eager interpretation of exported functions?
-        let _ = (context, driver, inputs);
-        Err(ProgramError::UnsupportedOperation {
-            message: format!(
-                "`{EXPORTED_CALL_OPERATION_NAME}` runs only through a session or a staging context, \
-                 which lower its exported module",
-            ),
-        })
+        inputs: &[Value],
+    ) -> Result<Vec<Value>, ProgramError> {
+        // Every route that runs an exported call on a session reaches `Session::bind`, which lowers the exported
+        // module into the one instruction program of the call and executes it. This rule only runs when a caller
+        // applies the operation directly, and it hands the call to the bind channel of the driver, so that it runs
+        // exactly as a call that the session binds itself.
+        driver.bind(context, Operation::ExportedCall(self.clone()), AttachedRegions::Empty, inputs)
     }
 }
 
@@ -1658,23 +1722,11 @@ impl LowerableOperation for ExportedCallOperation {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
-        let _ = input_types;
         let function = self.function.as_ref();
 
-        check_count!("input", input_values, function.input_types().len(), ProgramError);
+        check_count!("input", input_values, function.logical_input_types().len(), ProgramError);
+        check_count!("input", input_types, function.logical_input_types().len(), ProgramError);
         check_count!("output", output_types, function.output_types().len(), ProgramError);
-
-        // TODO(eaplatanios): Support calls inside manual regions, which needs the module of the callee to be lowered
-        //  or rewritten for the local shards of the region instead of for the whole mesh.
-        if context.manual_shard_map_boundary().is_some() {
-            return Err(LoweringError::UnsupportedOperation {
-                operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
-                reason: "an exported function cannot be called inside a manual region, because its module is \
-                         partitioned over the whole mesh"
-                    .to_string(),
-            }
-            .into());
-        }
 
         // The platform index selects the body of the platform that the caller is lowered for, which the exported
         // function must have been exported for. Each target platform of a module is lowered as a whole, so the index
@@ -1712,30 +1764,126 @@ impl LowerableOperation for ExportedCallOperation {
             })?;
         }
 
+        // A call inside a manual region (e.g., the body of a `shard_map`) runs the exported module on the local shards
+        // of the region, through the import that a call outside of it uses, and its boundary constraints already name
+        // only the free axes of the region. That is only well-defined when nothing at the boundary or in the module
+        // names a manual axis of the region, which a nested sharding would bind twice, and when the module has no host
+        // callbacks, which a partitioned export wraps in manual computations of its own.
+        let bound_manual_axes = context.bound_manual_axes();
+        if !bound_manual_axes.is_empty() {
+            if !shardy_partitioner {
+                return Err(LoweringError::UnsupportedOperation {
+                    operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
+                    reason: "an exported function that Shardy does not partition (e.g., one with bounded dynamic \
+                             shapes) cannot be called inside a manual region"
+                        .to_string(),
+                }
+                .into());
+            }
+
+            let boundary_mapping = function.boundary_mapping();
+            if boundary_mapping.has_ordered_io()
+                || boundary_mapping.has_unordered_io()
+                || boundary_mapping.requires_assertion_handler()
+            {
+                return Err(LoweringError::UnsupportedOperation {
+                    operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
+                    reason: "an exported function with I/O effects or assertions cannot be called inside a manual \
+                             region"
+                        .to_string(),
+                }
+                .into());
+            }
+
+            let hidden_input_shardings =
+                function.hidden_inputs().iter().map(|input| input.sharding().clone()).collect::<Vec<_>>();
+            for (kind, shardings) in [
+                ("array argument", function.expected_input_shardings()),
+                ("output", function.output_shardings()),
+                ("hidden input", hidden_input_shardings.as_slice()),
+            ] {
+                for (index, sharding) in shardings.iter().enumerate() {
+                    let Some(axis) = bound_manual_axes.iter().find(|axis| {
+                        sharding.splits_along(axis)
+                            || sharding.unreduced_axes().contains(*axis)
+                            || sharding.reduced_axes().contains(*axis)
+                    }) else {
+                        continue;
+                    };
+                    return Err(LoweringError::UnsupportedOperation {
+                        operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
+                        reason: format!(
+                            "the exported function records a sharding of {kind} {index} over the mesh axis \
+                             `{axis}`, which the manual region binds",
+                        ),
+                    }
+                    .into());
+                }
+            }
+
+            let module_shardings = function.module_shardings()?;
+            if module_shardings.has_manual_computation() {
+                return Err(LoweringError::UnsupportedOperation {
+                    operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
+                    reason: "the module of the exported function holds a manual computation, which cannot be nested \
+                             in a manual region"
+                        .to_string(),
+                }
+                .into());
+            }
+
+            if let Some(axis) = bound_manual_axes.iter().find(|axis| module_shardings.axes().contains(*axis)) {
+                return Err(LoweringError::UnsupportedOperation {
+                    operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
+                    reason: format!(
+                        "the module of the exported function holds a sharding over the mesh axis `{axis}`, which \
+                         the manual region binds",
+                    ),
+                }
+                .into());
+            }
+        }
+
         for requirement in function.runtime_requirements() {
             context.add_runtime_requirement(requirement.clone())?;
         }
 
-        let symbol = ExportedModuleFunction::require(&self.function, self.digest, "main", context.program())?;
+        let symbol = ExportedModuleFunction::require("main", &self.function, self.digest, context.program())?;
 
         // The entry function of the exported module takes its hidden inputs and the public inputs that it reads,
-        // in logical order, then the ordered I/O token, and then the platform index.
+        // in logical order, then the `i32` extent of each bounded dynamic dimension of these inputs, then the ordered
+        // I/O token, and then the platform index. The operation receives the hidden inputs as its leading inputs,
+        // which lower to hidden inputs of the caller (refer to `HostConstant`), so their data never becomes a literal
+        // of the module of the caller. A bounded dynamic input is first cast to its exported input type and then
+        // passed at the static shape of its bounds, padded with zeros, as an execution of the exported function
+        // receives it. Hidden inputs are static.
         let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
         let boundary_mapping = function.boundary_mapping();
-        let hidden_input_count = function.hidden_input_count();
         let mut arguments = Vec::with_capacity(boundary_mapping.input_array_count() + 2);
+        let mut logical_values = vec![None; boundary_mapping.input_mapping().len()];
         for (index, slot) in boundary_mapping.input_mapping().iter().enumerate() {
             let Some(slot) = slot else {
                 continue;
             };
 
-            // TODO(eaplatanios): Pass the hidden inputs of the callee as hidden inputs of the caller, uploaded once
-            //  per load, instead of embedding them as constants of the module of the caller, which copies their data
-            //  into every caller and turns sharded data into full-size literals.
-            let value = match index.checked_sub(hidden_input_count) {
-                Some(public_index) => input_values[public_index],
-                None => Self::lower_hidden_input(&function.hidden_inputs()[index], &mut block, mlir_context, location)?,
+            let exported_type = &function.logical_input_types()[index];
+            let (value, input_type) = (input_values[index], &input_types[index]);
+            let value = match input_type {
+                Type::Array(array_type) if array_type.shape() != exported_type.shape() => {
+                    let exported_type = Type::from(exported_type.clone());
+                    input_type.lower_cast(value, &exported_type, &mut block, mlir_context, location)?
+                }
+                _ => value,
             };
+            logical_values[index] = Some(value);
+
+            let value = exported_type.lower_padded_physical_storage(
+                value,
+                PhysicalStoragePadding::Constant(0.0),
+                &mut block,
+                mlir_context,
+                location,
+            )?;
 
             let value = match shardy_partitioner {
                 true => context.lower_sharding_constraint(
@@ -1749,6 +1897,13 @@ impl LowerableOperation for ExportedCallOperation {
             };
 
             arguments.push(value);
+        }
+
+        for input_dimension in boundary_mapping.input_dimensions() {
+            let value = logical_values[input_dimension.logical_input_index()].unwrap();
+            let extent =
+                block.append_operation(stable_hlo::get_dimension_size(value, input_dimension.axis(), location)?)?;
+            arguments.push(extent.result(0)?.as_ref());
         }
 
         if boundary_mapping.has_ordered_io() {
@@ -1799,12 +1954,41 @@ impl LowerableOperation for ExportedCallOperation {
             context.set_effect_token(EffectClass::OrderedIo, token);
         }
 
-        // Outputs without slots are statically shaped arrays of the zero data type, which need no data.
+        // The entry function returns the `i64` extent of each bounded dynamic dimension of its outputs after their
+        // arrays, and each extent is set on its output again, so that the extents of the outputs do not depend on how
+        // XLA propagates them out of the call.
+        let extent_type = ArrayType::scalar(DataType::I32).lower(mlir_context, location)?;
+        for output_dimension in boundary_mapping.output_dimensions() {
+            let index = output_dimension.logical_output_index();
+            let slot = boundary_mapping.output_mapping()[index].unwrap();
+            let extent = results[output_dimension.executable_output_index()];
+            let extent = block.append_operation(stable_hlo::convert(extent, extent_type, location)?)?;
+            let output = block.append_operation(stable_hlo::set_dimension_size(
+                results[slot],
+                extent.result(0)?.as_ref(),
+                function.output_types()[index].lower(mlir_context, location)?,
+                output_dimension.axis(),
+                location,
+            )?)?;
+            results[slot] = output.result(0)?.as_ref();
+        }
+
+        // Outputs without slots are statically shaped arrays of the zero data type, which need no data. An output
+        // whose type refines its exported output type (e.g., with a static extent that the inputs determine) is cast
+        // to that type.
         let mut outputs = Vec::with_capacity(output_types.len());
         for (index, slot) in boundary_mapping.output_mapping().iter().enumerate() {
+            let exported_type = &function.output_types()[index];
             let output = match slot {
                 Some(slot) => results[*slot],
-                None => function.output_types()[index].lower_i64_splat(0, &mut block, location)?,
+                None => exported_type.lower_i64_splat(0, &mut block, location)?,
+            };
+            let output = match &output_types[index] {
+                Type::Array(output_type) if output_type.shape() != exported_type.shape() => {
+                    let exported_type = Type::from(exported_type.clone());
+                    exported_type.lower_cast(output, &output_types[index], &mut block, mlir_context, location)?
+                }
+                _ => output,
             };
             let output = match shardy_partitioner && !function.open_outputs()[index] {
                 true => context.lower_sharding_constraint(
@@ -1848,14 +2032,13 @@ struct ExportedModuleFunction {
 }
 
 impl ExportedModuleFunction {
-    // TODO(eaplatanios): Make `name` the first argument of this function.
     /// Returns the symbol of the private function that the module of `context` holds for the function named `name` of
     /// the module of `function`, whose record has the SHA-256 digest `digest`, and registers that private function when
     /// the module holds none yet.
     fn require(
+        name: &str,
         function: &Arc<ExportedFunction>,
         digest: [u8; 32],
-        name: &str,
         context: &ProgramLoweringContext,
     ) -> Result<Rc<str>, Error> {
         let key = ExportedModuleFunctionKey { name: name.to_string(), digest };
@@ -1884,8 +2067,6 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
         location: LocationRef<'c, 't>,
     ) -> Result<func::DetachedFuncOperation<'c, 't>, Error> {
         let _ = location;
-        // TODO(eaplatanios): Inline this closure.
-        let malformed = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
 
         mlir_context.load_dialect(DialectHandle::func()?)?;
         mlir_context.load_dialect(DialectHandle::stable_hlo()?)?;
@@ -1904,38 +2085,48 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
             let operation_name = operation.name();
             let operation_name = operation_name
                 .as_str()
-                .map_err(|_| malformed("an operation name is not valid UTF-8".to_string()))?
+                .map_err(|_| ExportError::MalformedArtifact {
+                    reason: "an operation name is not valid UTF-8".to_string(),
+                })?
                 .to_string();
             match operation_name.as_str() {
                 "func.func" => {
                     let name = operation.string_attribute("sym_name")?.string();
-                    let name = name.as_str().map_err(|_| malformed("a symbol name is not valid UTF-8".to_string()))?;
+                    let name = name.as_str().map_err(|_| ExportError::MalformedArtifact {
+                        reason: "a symbol name is not valid UTF-8".to_string(),
+                    })?;
                     names.push(name.to_string());
                 }
                 "sdy.mesh" => {}
                 _ => {
-                    return Err(malformed(format!(
-                        "the module holds `{operation_name}` at its top level, which `{EXPORTED_CALL_OPERATION_NAME}` \
-                         cannot import",
-                    )));
+                    return Err(ExportError::MalformedArtifact {
+                        reason: format!(
+                            "the module holds `{operation_name}` at its top level, which \
+                             `{EXPORTED_CALL_OPERATION_NAME}` cannot import",
+                        ),
+                    }
+                    .into());
                 }
             }
         }
 
         let symbols = names
             .iter()
-            .map(|name| Ok(Self::require(&self.function, self.digest, name, lowering_context)?.to_string()))
+            .map(|name| Ok(Self::require(name, &self.function, self.digest, lowering_context)?.to_string()))
             .collect::<Result<Vec<_>, Error>>()?;
 
-        // The functions are renamed in two steps, through symbols that neither the exported module nor the module of
-        // the caller can hold, so that renaming one function never captures the references to another.
+        // The functions are renamed in two steps, through symbols that neither the exported module nor the module
+        // of the caller can hold, so that renaming one function never captures the references to another.
         let module_operation = module.as_operation()?;
         let temporary_symbols =
             (0..names.len()).map(|index| format!("ryft.exported.import.{index}")).collect::<Vec<_>>();
         for (old_symbols, new_symbols) in [(&names, &temporary_symbols), (&temporary_symbols, &symbols)] {
             for (old_symbol, new_symbol) in old_symbols.iter().zip(new_symbols) {
                 if !module_operation.replace_symbol(old_symbol.as_str(), new_symbol.as_str()).is_success() {
-                    return Err(malformed(format!("the references to `@{old_symbol}` cannot be renamed")));
+                    return Err(ExportError::MalformedArtifact {
+                        reason: format!("the references to `@{old_symbol}` cannot be renamed"),
+                    }
+                    .into());
                 }
             }
 
@@ -1946,7 +2137,9 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
                 }
 
                 let name = operation.string_attribute("sym_name")?.string();
-                let name = name.as_str().map_err(|_| malformed("a symbol name is not valid UTF-8".to_string()))?;
+                let name = name.as_str().map_err(|_| ExportError::MalformedArtifact {
+                    reason: "a symbol name is not valid UTF-8".to_string(),
+                })?;
                 if let Some(index) = old_symbols.iter().position(|old_symbol| old_symbol == name) {
                     operation.set_attribute("sym_name", mlir_context.string_attribute(new_symbols[index].as_str()));
                 }
@@ -1964,15 +2157,18 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
             }
         }
 
-        let function = function.ok_or_else(|| malformed(format!("the module has no function `@{}`", self.name)))?;
+        let function = function.ok_or_else(|| ExportError::MalformedArtifact {
+            reason: format!("the module has no function `@{}`", self.name),
+        })?;
 
         // SAFETY: The results of a `func.func` are not referenced, so removing it leaves no dangling reference, and
         // its handle is transferred to the returned operation, whose drop destroys it, so the detached operation that
         // `remove_operation` returns is forgotten rather than dropped.
         let function = unsafe {
             let (_, detached) = body.remove_operation(function)?;
-            let detached =
-                detached.ok_or_else(|| malformed(format!("the function `@{}` cannot be detached", self.name)))?;
+            let detached = detached.ok_or_else(|| ExportError::MalformedArtifact {
+                reason: format!("the function `@{}` cannot be detached", self.name),
+            })?;
             let handle = detached.to_c_api();
             std::mem::forget(detached);
             func::DetachedFuncOperation::from_c_api(handle, mlir_context)?
@@ -1984,34 +2180,34 @@ impl PrivateFunctionProgram for ExportedModuleFunction {
     }
 }
 
-// TODO(eaplatanios): Make a pass over the `tests` module making sure that all the code in it complies with all of our
-//  conventions around test naming, placement, coverage, non-redundancy, code style, code comments, documentation, etc.
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::macros::check_operation_transposition;
     use ryft_core::{
         AddOperation, Assert, AssertOperation, BatchAxis, BatchAxisSpecification, CaptureReference, Compare,
-        CompositeJvpRule, CompositeOperation, CompositeTransposeOperation, Condition, ConditionOperation,
-        ConvertElementTypeOperation, Cos, CustomRuleDefinition, CustomRuleRegistration, Differentiate,
-        DifferentiationTracer, Dimension as CoreDimension, DimensionBounds, DimensionType, DimensionValue,
-        DimensionVariable, DomainTracingContext, DotDimensionNumbers, DotOperation, DotsSavable,
-        EagerInterpretationDriver, EmptyRegionDriver, Fill, GatherDimensionNumbers, ImportingContext, IotaOperation,
-        Layout, LogicalMesh, Max, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NothingSavable,
-        PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder, Print, PrintOperation,
-        ProgramBuilder as CoreProgramBuilder, Reduce, ReductionKind, ReferenceNewOperation, ReferenceReadOperation,
-        RegionDriver, RematerializeOperation, ResidualInputSource, ResidualPolicyReference, SaveOnlyTheseNames,
-        ScanOptions, Shape, ShardMapBoundary, ShardMapOptions, ShardingDimension, Sin, SinOperation, StagingContext,
-        StopGradient, TagOperation, ThroughCapture, TiledLayout, UnreducedKind, ValueProjection, ZeroOperation, batch,
-        rematerialize, scan, shard_map,
+        CompositeJvpRule, CompositeOperation, CompositeTransposeOperation, Concatenate, Condition, ConditionOperation,
+        ConstrainSharding, ConvertElementType, ConvertElementTypeOperation, Cos, CustomRuleDefinition,
+        CustomRuleRegistration, Differentiate, DifferentiationTracer, Dimension as CoreDimension, DimensionBounds,
+        DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, DomainTracingContext,
+        DotDimensionNumbers, DotOperation, DotsSavable, EagerInterpretationDriver, EmptyRegionDriver, Fill,
+        GatherDimensionNumbers, ImportingContext, IotaOperation, Layout, Max, Memory, MeshAxis, MeshAxisType,
+        MulOperation, NamedComposite, NothingSavable, PartialEvaluationContext, PartialEvaluationValue, PartialTracer,
+        Place, Placeholder, Print, PrintOperation, ProgramBuilder as CoreProgramBuilder, Reduce, ReductionKind,
+        ReferenceNewOperation, ReferenceReadOperation, RegionDriver, RematerializeOperation, ResidualInputSource,
+        ResidualPolicyReference, SaveOnlyTheseNames, ScanOptions, Shape, ShardMapBoundary, ShardMapError,
+        ShardMapOptions, ShardingDimension, Sin, SinOperation, StagingContext, StopGradient, TagOperation,
+        ThroughCapture, TiledLayout, UnreducedKind, ValueProjection, ZeroOperation, batch, rematerialize, scan,
+        shard_map,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::{
         BufferSpecification, BufferType, ExecutionDeviceInputs, ExecutionFence, ExecutionInput, Program as PjrtProgram,
     };
 
+    use crate::arrays::retained::SessionConstant;
     use crate::lowering::rules::tests::test_lowering_rules;
     use crate::lowering::tests::{
         ProgramBuilder, add_call, execute_mixed_program, identity_branch, lower_replicated_shard_map_body, neg_branch,
@@ -2019,11 +2215,11 @@ mod tests {
     };
     use crate::operations::debugging::PrintCapture;
     use crate::sessions::tests::{
-        domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, read_sharded_f32_array, two_device_mesh,
+        domain_mesh, f32_scalar, f32_vector, program_array, read_sharded_f32_array, two_device_mesh,
     };
     use crate::tests::{
-        PrintCaptureExecution, cpu_client, execution_client, read_addressable_f32s, session_with_print_capture,
-        test_compilation_options, values_from_bytes, values_to_bytes,
+        PrintCaptureExecution, cpu_client, execution_client, logical_mesh_2x2, read_addressable_f32s,
+        session_with_print_capture, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
         CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions, FromPjrt,
@@ -2130,8 +2326,8 @@ mod tests {
         Ok(Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?))
     }
 
-    /// Lowers an outer program that calls each of `callees` through one `call` and sums the outputs, returning
-    /// the module text. Each callee is `f(x) = x + x`, and the outer function is `g(x) = sum_i callee_i(x)`.
+    /// Lowers an outer program that calls each of `callees` once on its input and sums the call outputs, returning the
+    /// module text.
     fn lower_call_sum_module(callees: Vec<Arc<FlatProgram<Session>>>) -> Result<String, Error> {
         let array_type = test_vector_type(4);
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -2206,6 +2402,32 @@ mod tests {
         Ok(Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?))
     }
 
+    /// Builds the flat callee over a scalar input of type `scalar_type` that adds the session constant of each of
+    /// `constants` to its input, in order.
+    fn session_constant_callee(
+        scalar_type: &Type,
+        constants: &[&RetainedArray],
+    ) -> Result<Arc<FlatProgram<Session>>, Error> {
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let mut value = builder.add_input(scalar_type.clone());
+        for constant in constants {
+            let constant = builder.add_constant(Constant::Session((*constant).clone()));
+            value = builder.add_instruction(AddOperation::new(), Vec::new(), vec![value, constant], None)?[0];
+        }
+        Ok(Arc::new(builder.build(vec![value], vec![Placeholder], vec![Placeholder])?))
+    }
+
+    /// Builds a program over a scalar input of type `scalar_type` that calls each of `callees` in order, on the output
+    /// of the previous call, and returns the output of the last one.
+    fn call_chain(scalar_type: &Type, callees: &[&Arc<FlatProgram<Session>>]) -> Result<FlatProgram<Session>, Error> {
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let mut value = builder.add_input(scalar_type.clone());
+        for callee in callees {
+            value = add_call(&mut builder, callee, vec![value]);
+        }
+        Ok(builder.build(vec![value], vec![Placeholder], vec![Placeholder])?)
+    }
+
     /// Builds a program whose one instruction is a replicated manual `shard_map` of the identity over a vector.
     fn shard_map_program() -> Result<FlatProgram<Session>, Error> {
         let vector_type = test_vector_type(4);
@@ -2243,6 +2465,80 @@ mod tests {
         )?;
         let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
         Ok((session, mesh, ExportedFunction::deserialize(&exported.serialize()?)?))
+    }
+
+    /// Returns the function that adds `capture` to an `f32` vector input of its type, staged on `mesh` and exported for
+    /// the platform of `session` with a serialization round trip, so that `capture` is its one hidden input.
+    fn exported_add_capture(session: &Session, mesh: &DeviceMesh, capture: Array) -> Result<ExportedFunction, Error> {
+        let input_type = ArrayType::new(capture.r#type().data_type(), capture.r#type().shape().clone());
+        let staged = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, captures, input| Ok(captures[0].clone() + input),
+            vec![capture],
+            input_type,
+            Options::new(mesh.clone()),
+        )?;
+        let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
+        ExportedFunction::deserialize(&exported.serialize()?)
+    }
+
+    /// Stages the function over an `f32` vector of `4 * extent` elements on the mesh `x` of four devices (i.e.,
+    /// `mesh`) that calls `exported` on each local shard of `extent` elements inside a `shard_map` that is manual over
+    /// `x` and that assembles its output from the local outputs as it splits its input.
+    fn call_in_manual_region(
+        exported: &ExportedFunction,
+        mesh: &DeviceMesh,
+        extent: usize,
+    ) -> Result<StagedFunction<ArrayType, ArrayType>, Error> {
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
+        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                Ok(shard_map(
+                    |local_input| Ok(exported.call(vec![local_input])?.remove(0)),
+                    input,
+                    manual_mesh.clone(),
+                    manual_sharding.clone(),
+                    manual_sharding.clone(),
+                    ShardMapOptions::new(),
+                )
+                .map_err(ProgramError::from)?)
+            },
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [4 * extent]),
+            Options::new(mesh.clone()),
+        )
+    }
+
+    /// Returns a session of a CPU client with one device, the mesh `x` of that device, and the function `f(x) = x + x`
+    /// over an `f32[2, n]` array whose extent `n` is in `[1, 8)`, both staged and exported for the platform of the
+    /// session and passed through a serialization round trip.
+    fn exported_bounded_dynamic_double()
+    -> Result<(Session, DeviceMesh, StagedFunction<ArrayType, ArrayType>, ExportedFunction), Error> {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(8))?);
+        let staged = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(input.clone() + input),
+            Vec::new(),
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(2), CoreDimension::Dynamic(extent)])),
+            Options::new(mesh.clone()),
+        )?;
+        let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
+        let exported = ExportedFunction::deserialize(&exported.serialize()?)?;
+        Ok((session, mesh, staged, exported))
+    }
+
+    /// Returns the `f32[2, extent]` array of `session` on `mesh` whose elements are `0, 1, 2, ...` in row-major order.
+    fn f32_matrix(session: &Session, mesh: &DeviceMesh, extent: usize) -> Result<Array, Error> {
+        let values = (0..2 * extent).map(|value| value as f32).collect::<Vec<_>>();
+        Array::from_host_buffer(
+            session,
+            ArrayType::new_static(DataType::F32, [2, extent]),
+            mesh.clone(),
+            None,
+            values_to_bytes(&values).as_slice(),
+        )
     }
 
     #[test]
@@ -2431,51 +2727,6 @@ mod tests {
     }
 
     #[test]
-    fn test_call_operation_interpretation_completes_the_pending_reductions_that_input_overrides_admit()
-    -> Result<(), Error> {
-        // An input override is the placement with which an input arrives, so a direct execution of a function whose
-        // override states a pending sum over an auto mesh axis admits an input that carries that sum and completes it
-        // where the input enters. An output that returns the input is the completed value, as an output computed from
-        // it is, so its runtime sharding states no pending reduction and its consumers accept it. An eager call and the
-        // interpretation of a staged caller return the same.
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build()?;
-        let mesh = two_device_mesh(client, MeshAxisType::Auto);
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let sharding = replicated.clone().with_unreduced_axes(["x"])?;
-        let r#type = ArrayType::new_static(DataType::F32, [2]);
-        let shards = mesh.devices().iter().map(|device| (device.id(), Arc::<[u8]>::from(values_to_bytes(&[1f32, 2.]))));
-        let input = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(sharding.clone()), shards)?;
-        let read = |array: Result<Array, String>| {
-            let array = array?;
-            let sine = array.sin().map_err(|error| error.to_string())?;
-            Ok::<_, String>((array.sharding().to_string(), read_addressable_f32s(&array), sine.sharding().to_string()))
-        };
-        let read_value = |value: Result<Value, ProgramError>| {
-            let array = value.and_then(|value| Ok(ValueProjection::<ArrayType>::into_projected(value)?));
-            read(array.map_err(|error| error.to_string()))
-        };
-        for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
-            let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |input: CompileTracer| if doubled { input.clone() + input } else { input },
-                r#type.clone(),
-                &session,
-                Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
-            )?;
-            let expected = Ok((replicated.to_string(), vec![values.to_vec(); 2], replicated.to_string()));
-            let executed = function.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
-            assert_eq!(read(executed), expected);
-            assert_eq!(read(function.call(input.clone()).map_err(|error| error.to_string())), expected);
-            let staged: StagedFunction<ArrayType, ArrayType> =
-                stage(|input| function.call(input).unwrap(), r#type.clone(), Options::new(mesh.clone()))?;
-            let program = staged.source_program().to_program_with_lifted_captures()?;
-            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]);
-            assert_eq!(read_value(interpreted.map(|mut outputs| outputs.remove(0))), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn test_call_operation_interpretation_returns_outputs_with_the_reduction_state_of_output_overrides()
     -> Result<(), Error> {
         // An output override can state reduction state over an auto mesh axis, which no type records, and a direct
@@ -2627,7 +2878,6 @@ mod tests {
                 vec![Placeholder],
             )?)
         };
-        let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
         let input = Array::from_host_buffer(&session, scalar_type, None, None, 2f32.to_ne_bytes())?;
         let inputs = [Value::Array(input)];
         let call = CallOperation::new(0);
@@ -2635,6 +2885,7 @@ mod tests {
                         before lowering";
         let bound = session.bind(Operation::Call(call.clone()), AttachedRegions::Callees(&[callee.clone()]), &inputs);
         assert!(matches!(bound, Err(ProgramError::UnsupportedOperation { message }) if message == expected));
+        let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
         let interpreted = call.interpret(&session, &EagerInterpretationDriver::new(&regions), &inputs);
         assert!(matches!(interpreted, Err(ProgramError::UnsupportedOperation { message }) if message == expected));
         Ok(())
@@ -2715,9 +2966,11 @@ mod tests {
 
     #[test]
     fn test_call_operation_partial_evaluation_keeps_callees_with_capture_constants_whole() -> Result<(), Error> {
-        // A call whose callee returns a retained capture constant keeps its boundary when every input is known, so the
-        // known program is the whole program and the residual program is empty. Only the constants of this crate can
-        // retain a capture (the array values of `ryft-core` report no capture index), so this case is tested here.
+        // A call whose callee returns a retained capture constant, with every input known, stays whole in the known
+        // program, which is then the whole program, and leaves an empty residual program. A callee that returns its
+        // input instead is partitioned the same way, so this pins the partition of such a call rather than showing
+        // that the capture constant decides it. Only the constants of this crate can retain a capture (the array
+        // values of `ryft-core` report no capture index), so this case is tested here.
         let predicate_type = Type::from(ArrayType::scalar(DataType::Boolean));
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         builder.add_input(predicate_type.clone());
@@ -2734,7 +2987,12 @@ mod tests {
         let partition =
             program.partition_with_residual_policy(&[true], &ResidualPolicyReference::new(NothingSavable))?;
         assert_eq!(partition.known_program().to_string(), program.to_string());
-        assert_eq!(partition.residual_program().instructions().len(), 0);
+        assert_eq!(
+            partition.residual_program().to_string(),
+            indoc! {"
+                lambda  .
+                in ()"},
+        );
         Ok(())
     }
 
@@ -2746,33 +3004,84 @@ mod tests {
         // of the call instead of splitting it. Only the constants of this crate can retain a capture (the array values
         // of `ryft-core` report no capture index), so this case is tested here.
         let matrix_type = Type::from(ArrayType::new_static(DataType::F32, [2, 2]));
-        let dot = DotOperation::new(DotDimensionNumbers::new(vec![1], vec![0], vec![], vec![]));
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        builder.add_input(matrix_type.clone());
-        let input = builder.add_input(matrix_type.clone());
-        let captured = builder.add_constant(Constant::Captured(CaptureReference::new(0, matrix_type.clone())));
-        let product = builder.add_instruction(dot, Vec::new(), vec![input, captured], None)?[0];
-        let output = builder.add_instruction(SinOperation::new(), Vec::new(), vec![product], None)?[0];
-        let callee =
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-        let inputs = vec![builder.add_input(matrix_type.clone()), builder.add_input(matrix_type.clone())];
-        let tangent = builder.add_input(matrix_type);
-        let callee = builder.import_program(callee);
-        let called = builder.add_instruction(Operation::Call(CallOperation::new(1)), vec![callee], inputs, None)?[0];
-        let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![called, tangent], None)?[0];
-        let program =
-            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])?;
-        let partition =
-            program.partition_with_residual_policy(&[true, true, false], &ResidualPolicyReference::new(DotsSavable))?;
-        assert_eq!(partition.known_program().instructions().len(), 1);
-        assert!(matches!(partition.known_program().instructions()[0].operation(), Operation::Call(_)));
-        assert_eq!(partition.known_program().output_ids(), partition.known_program().instructions()[0].outputs());
+        let caller = |reads_capture: bool| -> Result<FlatProgram<Session>, Error> {
+            let dot = DotOperation::new(DotDimensionNumbers::new(vec![1], vec![0], vec![], vec![]));
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let first = builder.add_input(matrix_type.clone());
+            let input = builder.add_input(matrix_type.clone());
+            let factor = match reads_capture {
+                true => builder.add_constant(Constant::Captured(CaptureReference::new(0, matrix_type.clone()))),
+                false => first,
+            };
+            let product = builder.add_instruction(dot, Vec::new(), vec![input, factor], None)?[0];
+            let output = builder.add_instruction(SinOperation::new(), Vec::new(), vec![product], None)?[0];
+            let callee =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let inputs = vec![builder.add_input(matrix_type.clone()), builder.add_input(matrix_type.clone())];
+            let tangent = builder.add_input(matrix_type.clone());
+            let callee = builder.import_program(callee);
+            let call = Operation::Call(CallOperation::new(1));
+            let called = builder.add_instruction(call, vec![callee], inputs, None)?[0];
+            let output = builder.add_instruction(MulOperation::new(), Vec::new(), vec![called, tangent], None)?[0];
+            Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])?)
+        };
+        let policy = ResidualPolicyReference::new(DotsSavable);
+        let partition = caller(true)?.partition_with_residual_policy(&[true, true, false], &policy)?;
+        assert_eq!(
+            format!("{}\n{}", partition.known_program(), partition.residual_program()),
+            indoc! {"
+                lambda %0:f32[2, 2], %1:f32[2, 2] .
+                let %2:f32[2, 2] = call [capture_count=1] %0 %1 [
+                    callee={
+                        lambda %0:f32[2, 2], %1:f32[2, 2] .
+                        let %2:f32[2, 2] = const capture#0:f32[2, 2]
+                            %3:f32[2, 2] = dot [
+                                dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], \
+                                      rhs_batching=[]),
+                            ] %1 %2
+                            %4:f32[2, 2] = sin %3
+                        in (%4)
+                    },
+                ]
+                in (%2)
+                lambda %0:f32[2, 2], %1:f32[2, 2] .
+                let %2:f32[2, 2] = mul %1 %0
+                in (%2)"},
+        );
+
+        // Without the capture constant, the residual planner splits the call, saving the product and replaying `sin`.
+        let partition = caller(false)?.partition_with_residual_policy(&[true, true, false], &policy)?;
+        assert_eq!(
+            format!("{}\n{}", partition.known_program(), partition.residual_program()),
+            indoc! {"
+                lambda %0:f32[2, 2], %1:f32[2, 2] .
+                let %2:f32[2, 2] = call [capture_count=1, derived_input_shardings=[_, _]] %0 %1 [
+                    callee={
+                        lambda %0:f32[2, 2], %1:f32[2, 2] .
+                        let %2:f32[2, 2] = dot [
+                            dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                        ] %1 %0
+                        in (%2)
+                    },
+                ]
+                in (%2)
+                lambda %0:f32[2, 2], %1:f32[2, 2] .
+                let %2:f32[2, 2] = call [derived_input_shardings=[_]] %1 [
+                    callee={
+                        lambda %0:f32[2, 2] .
+                        let %1:f32[2, 2] = sin %0
+                        in (%1)
+                    },
+                ]
+                    %3:f32[2, 2] = mul %2 %0
+                in (%3)"},
+        );
         Ok(())
     }
 
     #[test]
-    fn test_call_operation_partial_evaluation_keeps_known_calls_whole_in_rematerialized_bodies() {
+    fn test_call_operation_partial_evaluation_keeps_known_calls_whole_in_rematerialized_bodies() -> Result<(), Error> {
         // A rematerialized body squares its input inside a `call` operation and squares the output of the call
         // outside of it. Linearizing it with `NothingSavable` saves only the input. Its pure primal call, whose inputs
         // are all known, keeps its boundary, and the residual body replays that call to recompute the multiplication.
@@ -2780,11 +3089,8 @@ mod tests {
         let callee = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
             let input = builder.add_input(scalar_type.clone());
-            let squared =
-                builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-            builder
-                .build::<Vec<Constant>, Vec<Constant>>(vec![squared], vec![Placeholder], vec![Placeholder])
-                .unwrap()
+            let squared = builder.add_instruction(MulOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![squared], vec![Placeholder], vec![Placeholder])?
         };
         let function = rematerialize(move |x: Tracer| -> Result<Tracer, ProgramError> {
             let context = x.context().clone();
@@ -2793,8 +3099,8 @@ mod tests {
             Ok(outputs.remove(0))
         })
         .with_policy(NothingSavable);
-        let (_, program) = DomainTracingContext::<Session>::trace(|x: Tracer| function.call(x), scalar_type).unwrap();
-        let linearization = program.into_flat_program().linearize().unwrap();
+        let (_, program) = DomainTracingContext::<Session>::trace(|x: Tracer| function.call(x), scalar_type)?;
+        let linearization = program.into_flat_program().linearize()?;
         assert_eq!(
             format!("{}\n{}", linearization.primal(), linearization.tangent()),
             indoc! {"
@@ -2836,6 +3142,7 @@ mod tests {
                 ]
                 in (%2)"},
         );
+        Ok(())
     }
 
     #[test]
@@ -2948,6 +3255,103 @@ mod tests {
     }
 
     #[test]
+    fn test_call_operation_lower_passes_placeholders_for_unread_inputs() -> Result<(), Error> {
+        // A call that prunes the inputs that its callee never reads passes a local placeholder for each of them,
+        // without the sharding constraint that its input override requests, while the input that the callee reads is
+        // still constrained to the replicated sharding that the callee declares for it.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto)?])?;
+        let sharded = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let device_mesh = DeviceMesh::new(mesh, vec![Device::new(0, 0), Device::new(1, 0)])?;
+        let array_type = test_vector_type(4).with_sharding(replicated.clone())?;
+        let callee = {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(array_type.clone().into());
+            builder.add_input(array_type.clone().into());
+            let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None)?[0];
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?
+        };
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let inputs = vec![builder.add_input(array_type.clone().into()), builder.add_input(array_type.clone().into())];
+        let callee = builder.import_program(callee);
+        let call = CallOperation::new(0).with_pruned_unused_inputs().with_boundary(
+            Some(&device_mesh),
+            vec![None, Some(sharded)],
+            vec![None],
+        );
+        let output = builder.add_instruction(Operation::Call(call), vec![callee], inputs, None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+
+        let input_types = vec![array_type.clone(), array_type.clone()];
+        let output_types = vec![array_type];
+        let stablehlo = program.to_rendered_mlir(
+            "main",
+            &ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_input_types(&input_types)
+                .with_output_types(&output_types)
+                .without_boundary_shardings()
+                .with_exact_input_shardings(vec![Some(replicated.clone()), Some(replicated.clone())])
+                .with_exact_output_shardings(vec![Some(replicated)]),
+        )?;
+        assert_eq!(
+            stablehlo,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2]>
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.add %0, %0 : tensor<4xf32>
+                    return %2 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_operation_lower_casts_refined_inputs_and_outputs() -> Result<(), Error> {
+        // A static input of a callee whose input is bounded dynamic enters the callee padded to the largest extent of
+        // that input, with its own extent as the dynamic size. Type inference refines the output of the call to the
+        // static type of the input, so the output leaves the callee sliced back to that type.
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8))?);
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(extent)]));
+        let callee = add_self_callee(dynamic_type)?;
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(test_vector_type(4).into());
+        let output = add_call(&mut builder, &callee, vec![input]);
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {r#"
+                module {
+                  func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+                    %c = stablehlo.constant dense<4> : tensor<i32>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %0 = stablehlo.pad %arg0, %cst, low = [0], high = [3], interior = [0] : (tensor<4xf32>, tensor<f32>) -> tensor<7xf32>
+                    %1 = stablehlo.set_dimension_size %0, %c, dim = 0 : (tensor<7xf32>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<7>>
+                    %2 = stablehlo.add %1, %1 : tensor<?xf32, #stablehlo.bounds<7>>
+                    %c_0 = stablehlo.constant dense<7> : tensor<i32>
+                    %3 = stablehlo.set_dimension_size %2, %c_0, dim = 0 : (tensor<?xf32, #stablehlo.bounds<7>>, tensor<i32>) -> tensor<7xf32>
+                    %4 = stablehlo.slice %3 [0:4] : (tensor<7xf32>) -> tensor<4xf32>
+                    return %4 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
+        assert_eq!(
+            execute_f32_program(execution_client(), &program, vec![vec![1f32, -2.0, 0.5, 3.0]], None)?,
+            vec![vec![2f32, -4.0, 1.0, 6.0]],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_call_operation_lower_constrains_returned_cotangents_to_input_overrides() -> Result<(), Error> {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build()?;
@@ -2993,12 +3397,11 @@ mod tests {
     fn test_call_operation_lower_places_cotangents_at_the_cotangent_shardings_of_overrides() -> Result<(), Error> {
         // A function that moves its scalar input to device memory and returns it, compiled with an inferred boundary,
         // has the same derivatives when that boundary is stated as an input override, an output override, or both,
-        // for every reduction state of its input. A tangent has the sharding of its primal, while the cotangent of a
-        // value with a pending sum has a completed one and the reverse (refer to `Sharding::cotangent`), so the
-        // transposed call places each cotangent that crosses the boundary at the cotangent sharding of the override of
-        // its primal, and keeps each known primal value at the override itself. The inferred boundary of an input is
-        // the sharding of its type, which records reduction state over explicit axes only, so over auto axes only the
-        // runtime shardings and values that the session-level derivative paths return show it.
+        // for every reduction state of its input. Each derivative is compared with that of the function without
+        // overrides, so the matrix shows that stating the inferred boundary changes no derivative, not where the
+        // derivatives are placed. The inferred boundary of an input is the sharding of its type, which records
+        // reduction state over explicit axes only, so over auto axes only the runtime shardings and values that the
+        // session-level derivative paths return show it.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build()?;
         let describe = |array: Array| -> Result<String, Error> {
@@ -3101,7 +3504,7 @@ mod tests {
         // XLA aborts the process when it exports a sharding that introduces a pending maximum or minimum, so the
         // boundary of a nested call rejects one that its output does not carry, as the result shardings of an entry
         // function do. The caller uses the output of the call, so the override does not reach its own result shardings.
-        // An input override introduces nothing: the callee holds its input as it has entered, with the pending
+        // An input override introduces nothing, because the callee holds its input as it has entered, with the pending
         // reduction over auto mesh axes that the override states completed (refer to
         // `Sharding::without_auto_reduction_axes`), and the input of the call is a completed value of the caller, so
         // the call lowers and constrains the input replicated. Lowering alone is checked here, so that a missing
@@ -3175,16 +3578,28 @@ mod tests {
         let options = Options::new(mesh.clone()).with_output_shardings(vec![maximum.clone()]);
         let inner = stage(|x| x, typed, options)?;
         let options = Options::new(mesh.clone()).with_input_shardings(vec![maximum]);
-        lower(inner, options, false)?;
+        assert_eq!(
+            lower(inner, options, false)?,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2]>
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}], unreduced=max{"x"}>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}], unreduced=max{"x"}>}) {
+                    %0 = sdy.sharding_constraint %arg0 <@mesh, [{}], unreduced=max{"x"}> : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                }
+            "#},
+        );
         Ok(())
     }
 
     #[test]
     fn test_call_operation_lower_ignores_nested_call_capture_namespaces() -> Result<(), Error> {
         // The inner callee establishes its own two-slot capture namespace. Its first two inputs are its lifted
-        // captures, and its body resolves the constant `Captured(1)` against that prefix. Deriving the OUTER call's
-        // capture prefix from capture-constant indices anywhere in the callee arena would conflate the namespaces
-        // and reject this program with a false missing-capture error, because the operation payload is authoritative.
+        // captures, and its body resolves the constant `Captured(1)` against that prefix. Deriving the capture prefix
+        // of the outer call from capture constant indices anywhere in the callee arena would conflate the namespaces
+        // and reject this program with a false missing capture error. The capture count of the call operation is
+        // authoritative.
         let array_type = test_vector_type(4);
         let inner = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -3246,15 +3661,14 @@ mod tests {
         // the two call boundaries show.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let engine = Session::builder().client(client).build()?;
+        let session = Session::builder().client(client).build()?;
 
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding)?;
+        let input_type = ArrayType::scalar(DataType::F32).with_sharding(sharding)?;
         let inner: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))?;
-        let inner_for_outer = inner.clone();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &session, Options::new(mesh.clone()))?;
         let outer: StagedFunction<ArrayType, ArrayType> =
-            stage(move |x| inner_for_outer.call(x).unwrap(), input_type.clone(), Options::new(mesh.clone()))?;
+            stage(move |x| inner.call(x).unwrap(), input_type.clone(), Options::new(mesh.clone()))?;
         let linearization = outer.source_program().program().to_flat_program().linearize()?;
         let (primal_half, tangent_half, _, _) = linearization.into_parts();
         let jvp_compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
@@ -3285,29 +3699,19 @@ mod tests {
                 )
             },
             (input_type.clone(), input_type.clone()),
-            &engine,
+            &session,
             Options::new(mesh.clone()),
         )?;
 
         for &(primal, tangent) in &[(0.0f32, 1.0f32), (0.25, 2.0), (0.5, -0.5), (1.0, 0.7)] {
-            let primal_array = Array::from_host_buffer(
-                &engine,
-                input_type.clone(),
-                mesh.clone(),
-                None,
-                values_to_bytes::<f32>([primal].as_slice()).as_slice(),
-            )?;
-            let tangent_array = Array::from_host_buffer(
-                &engine,
-                input_type.clone(),
-                mesh.clone(),
-                None,
-                values_to_bytes::<f32>([tangent].as_slice()).as_slice(),
-            )?;
+            let primal_array =
+                Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[primal]))?;
+            let tangent_array =
+                Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[tangent]))?;
             let (jvp_primal, jvp_tangent) =
-                jvp_compiled.executable().execute(&engine, (primal_array.clone(), tangent_array.clone()))?;
-            let jvp_primal_value = read_first_shard::<f32>(client, &jvp_primal)[0];
-            let jvp_tangent_value = read_first_shard::<f32>(client, &jvp_tangent)[0];
+                jvp_compiled.executable().execute(&session, (primal_array, tangent_array))?;
+            let jvp_primal_value = jvp_primal.copy_to_host()?.elements::<f32>()?[0];
+            let jvp_tangent_value = jvp_tangent.copy_to_host()?.elements::<f32>()?[0];
             let expected_primal = primal.sin();
             let expected_tangent = primal.cos() * tangent;
 
@@ -3410,20 +3814,20 @@ mod tests {
             Ok(builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?)
         };
         let policy = ResidualPolicyReference::new(NothingSavable);
-        let warm = program(false)?.partition_with_residual_policy(&[true, false], &policy)?;
-        let partition = program(true)?.partition_with_residual_policy(&[true, false], &policy)?;
+        let without_prefix = program(false)?.partition_with_residual_policy(&[true, false], &policy)?;
+        let with_prefix = program(true)?.partition_with_residual_policy(&[true, false], &policy)?;
 
         let client = execution_client();
         ensure_print_handler_is_registered(client)?;
         let prints = PrintCapture::new();
-        let known = execute_f32_program(client, warm.known_program(), vec![vec![2.0]], Some(&prints));
+        let known = execute_f32_program(client, without_prefix.known_program(), vec![vec![2.0]], Some(&prints));
         let lines = prints.take_lines();
         let known = known?;
         assert_eq!(lines, vec!["known: 4.0"]);
-        let known_output_count = warm.outputs().iter().filter(|output| output.is_known()).count();
+        let known_output_count = without_prefix.outputs().iter().filter(|output| output.is_known()).count();
         for unknown in [3.0, 5.0] {
             let product = unknown * 4.0;
-            let inputs = warm
+            let inputs = without_prefix
                 .residual_inputs()
                 .iter()
                 .map(|source| match *source {
@@ -3434,12 +3838,12 @@ mod tests {
                     source => panic!("unexpected residual input {source:?}"),
                 })
                 .collect();
-            let outputs = execute_f32_program(client, warm.residual_program(), inputs, Some(&prints));
+            let outputs = execute_f32_program(client, without_prefix.residual_program(), inputs, Some(&prints));
             let lines = prints.take_lines();
             assert_eq!(outputs?, vec![vec![product]]);
             assert_eq!(lines, vec![format!("residual: {product:?}")]);
 
-            let inputs = partition
+            let inputs = with_prefix
                 .residual_inputs()
                 .iter()
                 .map(|source| match *source {
@@ -3448,7 +3852,7 @@ mod tests {
                     source => panic!("unexpected residual input {source:?}"),
                 })
                 .collect();
-            let outputs = execute_f32_program(client, partition.residual_program(), inputs, Some(&prints));
+            let outputs = execute_f32_program(client, with_prefix.residual_program(), inputs, Some(&prints));
             let lines = prints.take_lines();
             assert_eq!(outputs?, vec![vec![product]]);
             assert_eq!(
@@ -3560,7 +3964,7 @@ mod tests {
             Some(sharded.clone()),
             values_to_bytes(&[1i32, 2, 3, 4]),
         )?;
-        let declared = Type::Array(vector_type);
+        let declared = Type::Array(vector_type.clone());
         let derived = |shardings| CallOperation::<Type>::new(0).with_derived_input_shardings(shardings);
 
         // A call of a function compiled for an input type without a sharding places the input replicated, and an
@@ -3575,6 +3979,18 @@ mod tests {
         assert_eq!(placement(&CallOperation::new(0).with_kept_input_placements(), 0), Some(sharded.clone()));
         assert_eq!(placement(&derived(vec![None]), 0), Some(sharded.clone()));
         assert_eq!(placement(&derived(vec![Some(replicated.clone())]), 0), Some(replicated));
+
+        // A relocatable input (i.e., an uncommitted one) of a call of a `jit` dispatcher follows the call, because the
+        // executions of the dispatcher also ignore its placement, while a derived call still keeps it where it is.
+        let uncommitted =
+            Array::from_host_buffer(&session, vector_type, None, None, values_to_bytes(&[1i32, 2, 3, 4]))?;
+        assert!(uncommitted.relocatable_type().is_some());
+        let kept = CallOperation::new(0).with_kept_input_placements();
+        assert_eq!(kept.eager_input_placement(0, &uncommitted, &declared), None);
+        assert_eq!(
+            derived(vec![None]).eager_input_placement(0, &uncommitted, &declared),
+            Some(uncommitted.sharding().clone()),
+        );
 
         // A lifted capture of a call of a compiled function is placed by the executable's own rule.
         assert_eq!(placement(&CallOperation::new(1), 0), None);
@@ -3662,22 +4078,11 @@ mod tests {
         let second_replicated = Sharding::replicated(second_mesh.logical_mesh().clone(), 1);
         let vector_type = ArrayType::new_static(DataType::I32, [4]);
         let uncommitted =
-            Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1i32, 2, 3, 4]))?;
+            Array::from_host_buffer(&session, vector_type, None, None, values_to_bytes(&[1i32, 2, 3, 4]))?;
         assert!(!uncommitted.is_committed());
-        let callee = {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(Type::Array(vector_type));
-            Arc::new(builder.build::<Vec<Constant>, Vec<Constant>>(
-                vec![input],
-                vec![Placeholder],
-                vec![Placeholder],
-            )?)
-        };
-        let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
         let call =
             CallOperation::new(0).with_boundary(Some(&second_mesh), Vec::new(), vec![Some(second_replicated.clone())]);
-        let outputs =
-            call.interpret(&session, &EagerInterpretationDriver::new(&regions), &[Value::Array(uncommitted)])?;
+        let outputs = call.interpret(&session, &driver, &[Value::Array(uncommitted)])?;
         let [Value::Array(output)] = outputs.as_slice() else {
             panic!("expected one array output");
         };
@@ -3726,15 +4131,79 @@ mod tests {
         // An eager call places its input at the boundary of its callee, which expects it reduced, and a reshard never
         // completes a pending sum over an auto axis, so the call rejects the input as an execution of the callee does,
         // whether or not the callee names devices. A reduced input passes.
+        let expected = "public input #0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
+                        because a staged type does not record a pending reduction over auto mesh axes; reduce the \
+                        input (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it \
+                        over explicit mesh axes, before passing it to a compiled function or an eager operation";
         for function in [&plain, &overridden] {
             assert_eq!(
                 function.call(input(&replicated.clone().with_unreduced_axes(["x"])?)?).unwrap_err().to_string(),
-                "public input #0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
-                 because a staged type does not record a pending reduction over auto mesh axes; reduce the input \
-                 (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit \
-                 mesh axes, before passing it to a compiled function or an eager operation",
+                expected,
             );
             assert!(function.call(input(&replicated)?).is_ok());
+        }
+
+        // A call that keeps the placement of its input receives it at its own sharding without the pending reductions
+        // over auto mesh axes, which no type records, so it rejects the input as well.
+        let callee = {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(scalar_type.clone().into());
+            Arc::new(builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![input],
+                vec![Placeholder],
+                vec![Placeholder],
+            )?)
+        };
+        let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
+        let driver = EagerInterpretationDriver::new(&regions);
+        let kept = CallOperation::new(0).with_kept_input_placements();
+        let unreduced = Value::Array(input(&replicated.clone().with_unreduced_axes(["x"])?)?);
+        assert_eq!(kept.interpret(&session, &driver, &[unreduced]).unwrap_err().to_string(), expected);
+        assert!(kept.interpret(&session, &driver, &[Value::Array(input(&replicated)?)]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_prepared_eager_call_for_call_completes_the_pending_reductions_that_input_overrides_admit()
+    -> Result<(), Error> {
+        // An input override is the placement with which an input arrives, so a direct execution of a function whose
+        // override states a pending sum over an auto mesh axis admits an input that carries that sum and completes it
+        // where the input enters. An output that returns the input is the completed value, as an output computed from
+        // it is, so its runtime sharding states no pending reduction and its consumers accept it. An eager call and the
+        // interpretation of a staged caller return the same.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build()?;
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let sharding = replicated.clone().with_unreduced_axes(["x"])?;
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let shards = mesh.devices().iter().map(|device| (device.id(), Arc::<[u8]>::from(values_to_bytes(&[1f32, 2.]))));
+        let input = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(sharding.clone()), shards)?;
+        let read = |array: Result<Array, String>| {
+            let array = array?;
+            let sine = array.sin().map_err(|error| error.to_string())?;
+            Ok::<_, String>((array.sharding().to_string(), read_addressable_f32s(&array), sine.sharding().to_string()))
+        };
+        let read_value = |value: Result<Value, ProgramError>| {
+            let array = value.and_then(|value| Ok(ValueProjection::<ArrayType>::into_projected(value)?));
+            read(array.map_err(|error| error.to_string()))
+        };
+        for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                move |input: CompileTracer| if doubled { input.clone() + input } else { input },
+                r#type.clone(),
+                &session,
+                Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
+            )?;
+            let expected = Ok((replicated.to_string(), vec![values.to_vec(); 2], replicated.to_string()));
+            let executed = function.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
+            assert_eq!(read(executed), expected);
+            assert_eq!(read(function.call(input.clone()).map_err(|error| error.to_string())), expected);
+            let staged: StagedFunction<ArrayType, ArrayType> =
+                stage(|input| function.call(input).unwrap(), r#type.clone(), Options::new(mesh.clone()))?;
+            let program = staged.source_program().to_program_with_lifted_captures()?;
+            let interpreted = program.interpret_in_context(&session, vec![Value::Array(input.clone())]);
+            assert_eq!(read_value(interpreted.map(|mut outputs| outputs.remove(0))), expected);
         }
         Ok(())
     }
@@ -3831,10 +4300,63 @@ mod tests {
     }
 
     #[test]
+    fn test_prepared_eager_call_for_call_moves_uncommitted_inputs_to_committed_ones() -> Result<(), Error> {
+        // A call that names no devices and runs on no function mesh runs where its public inputs are. An uncommitted
+        // input follows a committed one to its devices, and the outputs are committed. Uncommitted inputs on different
+        // devices move to the default device of the session instead, and the outputs stay uncommitted.
+        let session = Session::builder().client(cpu_client(2)).build()?;
+        let devices = session.addressable_devices()?;
+        let second_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[1]])?;
+        let vector_type = ArrayType::new_static(DataType::F32, [2]);
+        let upload = |mesh: Option<&DeviceMesh>, values: [f32; 2]| {
+            Array::from_host_buffer(&session, vector_type.clone(), mesh.cloned(), None, values_to_bytes(&values))
+        };
+        let callee = {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let inputs =
+                vec![builder.add_input(vector_type.clone().into()), builder.add_input(vector_type.clone().into())];
+            Arc::new(builder.build::<Vec<Constant>, Vec<Constant>>(
+                inputs,
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )?)
+        };
+        let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
+        let driver = EagerInterpretationDriver::new(&regions);
+        let interpret = |inputs: [Array; 2]| -> Result<Vec<(Vec<Device>, bool, Vec<f32>)>, Error> {
+            let outputs = CallOperation::new(0).interpret(&session, &driver, &inputs.map(Value::Array))?;
+            outputs
+                .iter()
+                .map(|output| {
+                    let array = program_array(output);
+                    let values = array.copy_to_host()?.elements::<f32>()?;
+                    Ok((array.mesh().devices().to_vec(), array.is_committed(), values))
+                })
+                .collect()
+        };
+
+        let committed = upload(Some(&second_mesh), [1., 2.])?;
+        let uncommitted = upload(None, [3., 4.])?;
+        assert!(committed.is_committed() && !uncommitted.is_committed());
+        assert_eq!(
+            interpret([committed, uncommitted])?,
+            vec![(vec![devices[1]], true, vec![1., 2.]), (vec![devices[1]], true, vec![3., 4.])],
+        );
+
+        let elsewhere = upload(Some(&second_mesh), [3., 4.])?.with_committed(false);
+        assert_eq!(
+            interpret([upload(None, [1., 2.])?, elsewhere])?,
+            vec![(vec![devices[0]], false, vec![1., 2.]), (vec![devices[0]], false, vec![3., 4.])],
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_prepared_eager_call_for_call_runs_known_calls_on_the_function_mesh() -> Result<(), Error> {
-        // A call of a function compiled for a named mesh of the second device runs there and commits its output when
-        // an uncommitted input on the first device is applied directly, when partial evaluation applies the call on
-        // the eager known side (with and without a residual policy), and when it applies the known call of a split.
+        // A call of a function compiled for a named mesh of the second device runs there and commits its output, whose
+        // devices are named for every process and so are not locally assigned, when an uncommitted input on the first
+        // device is applied directly, when partial evaluation applies the call on the eager known side (with and
+        // without a residual policy), and when it applies the known call of a split.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build()?;
         let devices = session.addressable_devices()?;
@@ -3847,9 +4369,11 @@ mod tests {
 
         let function: CompiledFunction<ArrayType, ArrayType> =
             compile(|input: CompileTracer| input, scalar_type.clone(), &session, Options::new(mesh.clone()))?;
-        let observe =
-            |output: &Array| (output.mesh().devices().to_vec(), output.is_committed(), read_sharded_f32_array(output));
-        let expected = (mesh.devices().to_vec(), true, vec![4.0]);
+        let observe = |output: &Array| {
+            let values = read_sharded_f32_array(output);
+            (output.mesh().devices().to_vec(), output.is_committed(), output.is_locally_assigned(), values)
+        };
+        let expected = (mesh.devices().to_vec(), true, false, vec![4.0]);
         assert_eq!(observe(&function.call(input.clone())?), expected);
 
         let policy = ResidualPolicyReference::new(NothingSavable);
@@ -3879,7 +4403,7 @@ mod tests {
         let (known, unknown) = split.call_in_context(&context, (known, unknown))?;
         let known = known.into_value().into_value()?;
         let Some(Value::Array(known)) = known.as_known() else { panic!("expected the known output of the split") };
-        assert_eq!(observe(known), (mesh.devices().to_vec(), true, vec![8.0]));
+        assert_eq!(observe(known), (mesh.devices().to_vec(), true, false, vec![8.0]));
         assert!(unknown.into_value().into_value()?.is_unknown());
         Ok(())
     }
@@ -3906,6 +4430,17 @@ mod tests {
             let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
             Ok(operation.interpret(&session, &EagerInterpretationDriver::new(&regions), inputs)?)
         };
+        let placements = |outputs: Vec<Value>| {
+            outputs
+                .iter()
+                .map(|output| match output {
+                    Value::Array(array) => {
+                        (array.mesh().devices().to_vec(), array.is_committed(), array.is_locally_assigned())
+                    }
+                    _ => panic!("expected an array"),
+                })
+                .collect::<Vec<_>>()
+        };
 
         // A callee compiled for the second device that places its input there and fills a value that depends on no
         // input returns both on that device, committed, when the call is interpreted, as an execution of the callee
@@ -3919,23 +4454,19 @@ mod tests {
         let input = upload(None)?;
         let executed = function.executable().execute(&session, input.clone())?;
         let outputs = interpret(&function, &[Value::Array(input)])?;
-        let placements = outputs
-            .iter()
-            .map(|output| match output {
-                Value::Array(array) => (array.mesh().devices().to_vec(), array.is_committed()),
-                _ => panic!("expected an array"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(placements, vec![(vec![second_device], true); 2]);
+        assert_eq!(placements(outputs), vec![(vec![second_device], true, false); 2]);
         assert_eq!(
             [executed.0.mesh().devices(), executed.1.mesh().devices()],
             [std::slice::from_ref(&second_device); 2],
         );
 
-        // A callee that only moves its input to another memory names no devices, so its call runs where its public
-        // input is and commits both outputs, because the callee requests a placement. The interpreted call fills the
-        // value there too, rather than on the default device of the session, and commits both outputs whatever the
-        // commitment of the input, as an execution of the callee on those devices does.
+        // A callee that only moves its input to another memory names no devices. A committed input selects the devices
+        // of its call, while the call of an uncommitted input runs on the anonymous mesh of the function, even when the
+        // input lives on another device. Neither is locally assigned, because that mesh was given when the function
+        // was compiled rather than chosen as the default device of the session. The interpreted call fills the value
+        // on those devices too, rather than on the default device of the session, and commits both outputs whatever
+        // the commitment of the input, because the callee requests a placement, as an execution of the callee on those
+        // devices does.
         let first_device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![first_device])?;
         let memory: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
@@ -3952,17 +4483,11 @@ mod tests {
             ],
             [(std::slice::from_ref(&first_device), true); 2],
         );
-        for (input, device) in [(upload(Some(&second_mesh))?, second_device), (upload(None)?, first_device)] {
-            let outputs = interpret(&memory, &[Value::Array(input)])?;
-            let placements = outputs
-                .iter()
-                .map(|output| match output {
-                    Value::Array(array) => (array.mesh().devices().to_vec(), array.is_committed()),
-                    _ => panic!("expected an array"),
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(placements, vec![(vec![device], true); 2]);
-        }
+        let outputs = interpret(&memory, &[Value::Array(upload(Some(&second_mesh))?)])?;
+        assert_eq!(placements(outputs), vec![(vec![second_device], true, false); 2]);
+        let uncommitted = upload(Some(&second_mesh))?.with_committed(false);
+        let outputs = interpret(&memory, &[Value::Array(uncommitted)])?;
+        assert_eq!(placements(outputs), vec![(vec![first_device], true, false); 2]);
 
         // A call of a callee that names no devices rejects committed inputs on different devices from one another
         // before it runs its callee.
@@ -3972,8 +4497,6 @@ mod tests {
             &session,
             Options::new(second_mesh.clone()),
         )?;
-        let first_mesh =
-            DeviceMesh::new(LogicalMesh::single_device(), vec![Device::from_pjrt(&client.addressable_devices()?[0])?])?;
         let (first, second) = (upload(Some(&first_mesh))?, upload(Some(&second_mesh))?);
         let caller: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
             |(x, y)| pair.call((x, y)).unwrap(),
@@ -3983,26 +4506,17 @@ mod tests {
         )?;
         let (operation, callee) = first_call(caller.source_program().program())?;
         let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
-        assert_eq!(
-            operation
-                .interpret(
-                    &session,
-                    &EagerInterpretationDriver::new(&regions),
-                    &[Value::Array(first), Value::Array(second)]
-                )
-                .unwrap_err(),
-            ProgramError::InvalidArgument {
-                message: Error::from(ProgramError::InvalidArgument {
-                    message: format!(
-                        "public input #1 is committed to devices [{}], but public input #0 is committed to devices \
-                         [{}]",
-                        second_device.id(),
-                        first_mesh.devices()[0].id(),
-                    ),
-                })
-                .to_string(),
-            },
+        let interpreted = operation.interpret(
+            &session,
+            &EagerInterpretationDriver::new(&regions),
+            &[Value::Array(first), Value::Array(second)],
         );
+        let expected = format!(
+            "public input #1 is committed to devices [{}], but public input #0 is committed to devices [{}]",
+            second_device.id(),
+            first_device.id(),
+        );
+        assert!(matches!(interpreted, Err(ProgramError::InvalidArgument { ref message }) if message == &expected));
         Ok(())
     }
 
@@ -4058,10 +4572,52 @@ mod tests {
             matches!(
                 result,
                 Err(ProgramError::InvalidArgument { ref message })
-                    if message.contains("public input #0 belongs to a different PJRT client"),
+                    if message == "public input #0 belongs to a different PJRT client than the execution",
             ),
             "{result:?}",
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_call_program_key_new() -> Result<(), Error> {
+        // Separately built callees that compute the same function have equal keys, and the capture count of a callee
+        // without captured constants does not enter its key. Callees whose literals are NaNs that differ only in sign
+        // and payload render alike but have different keys.
+        let key = |literal: u32, capture_count| -> Result<CallProgramKey, Error> {
+            Ok(CallProgramKey::new(&*literal_callee(f32::from_bits(literal), false)?, capture_count))
+        };
+        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 0)?);
+        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 1)?);
+        assert!(key(0x7fc00001, 0)? != key(0xffc00002, 0)?);
+        assert!(key(0x7fc00001, 0)? != key(0x7fc00002, 0)?);
+
+        // The capture count of a callee with a captured constant enters its key, because it states which inputs the
+        // position of that constant names.
+        let scalar_type = Type::from(ArrayType::scalar(DataType::F32));
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        builder.add_input(scalar_type.clone());
+        builder.add_input(scalar_type.clone());
+        let captured = builder.add_constant(Constant::Captured(CaptureReference::new(0, scalar_type)));
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![captured], vec![Placeholder; 2], vec![Placeholder])?;
+        assert!(CallProgramKey::new(&program, 1) != CallProgramKey::new(&program, 2));
+
+        // The fill value of a `gather` is compared by its bits as well.
+        let gather = |literal: u32| -> Result<CallProgramKey, Error> {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let operand = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+            let indices = builder.add_input(ArrayType::new_static(DataType::I64, [2, 1]).into());
+            let fill = Some(Box::new(CoreArray::scalar(f32::from_bits(literal))?));
+            let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![1], vec![], vec![0]), vec![3])
+                .with_mode(GatherMode::Fill { value: fill });
+            let output = builder.add_instruction(gather, Vec::new(), vec![operand, indices], None)?[0];
+            let program =
+                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
+            Ok(CallProgramKey::new(&program, 0))
+        };
+        assert!(gather(0x7fc00001)? == gather(0x7fc00001)?);
+        assert!(gather(0x7fc00001)? != gather(0xffc00002)?);
         Ok(())
     }
 
@@ -4086,37 +4642,6 @@ mod tests {
         let caller =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert!(CallProgramKey::for_region(caller.entry_region_ref(), 0).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn test_call_program_key_new() -> Result<(), Error> {
-        // Separately built callees that compute the same function have equal keys, and the capture count of a callee
-        // without captured constants does not enter its key. Callees whose literals are NaNs that differ only in sign
-        // and payload render alike but have different keys.
-        let key = |literal: u32, capture_count| -> Result<CallProgramKey, Error> {
-            Ok(CallProgramKey::new(&*literal_callee(f32::from_bits(literal), false)?, capture_count))
-        };
-        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 0)?);
-        assert!(key(0x7fc00001, 0)? == key(0x7fc00001, 1)?);
-        assert!(key(0x7fc00001, 0)? != key(0xffc00002, 0)?);
-        assert!(key(0x7fc00001, 0)? != key(0x7fc00002, 0)?);
-
-        // The fill value of a `gather` is compared by its bits as well.
-        let gather = |literal: u32| -> Result<CallProgramKey, Error> {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let operand = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
-            let indices = builder.add_input(ArrayType::new_static(DataType::I64, [2, 1]).into());
-            let fill = Some(Box::new(CoreArray::scalar(f32::from_bits(literal))?));
-            let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![1], vec![], vec![0]), vec![3])
-                .with_mode(GatherMode::Fill { value: fill });
-            let output = builder.add_instruction(gather, Vec::new(), vec![operand, indices], None)?[0];
-            let program =
-                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-            Ok(CallProgramKey::new(&program, 0))
-        };
-        assert!(gather(0x7fc00001)? == gather(0x7fc00001)?);
-        assert!(gather(0x7fc00001)? != gather(0xffc00002)?);
         Ok(())
     }
 
@@ -4220,8 +4745,8 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
 
+        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -4253,8 +4778,8 @@ mod tests {
 
     #[test]
     fn test_register_shared_call_functions_shares_callees_with_constants() -> Result<(), Error> {
-        // An immediate constant is part of the rendering of its callee, and a captured constant names a leading input
-        // of its callee, so a repeated callee that reads either is shared like any other.
+        // An immediate constant is part of the rendering of its callee, even an unread one, and a captured constant
+        // names a leading input of its callee, so a repeated callee that holds either is shared like any other.
         let vector_type = test_vector_type(4);
         let callee = {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -4264,9 +4789,11 @@ mod tests {
                 builder.add_constant(Constant::Captured(CaptureReference::new(0, vector_type.clone().into())));
             builder.add_constant(Constant::Boolean(true));
             let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, capture], None)?[0];
-            let callee =
-                builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder]);
-            Arc::new(callee?)
+            Arc::new(builder.build::<Vec<Constant>, Vec<Constant>>(
+                vec![output],
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )?)
         };
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let capture = builder.add_input(vector_type.clone().into());
@@ -4278,6 +4805,7 @@ mod tests {
         }
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![value], vec![Placeholder; 2], vec![Placeholder])?;
+
         assert_eq!(
             program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
             indoc! {r#"
@@ -4298,82 +4826,22 @@ mod tests {
     }
 
     #[test]
-    fn test_register_shared_call_functions_passes_session_constants_to_shared_functions() -> Result<(), Error> {
+    fn test_register_shared_call_functions_distinguishes_callees_whose_session_constant_patterns_differ()
+    -> Result<(), Error> {
+        // Callees share a function only when they repeat their arrays in the same pattern, because a function has
+        // one input for each distinct array.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let [first, second] = [1.0, 2.0].map(|value| RetainedArray::new(&f32_scalar(&session, &mesh, value)));
         let scalar_type = Type::Array(first.r#type().into_owned());
-        let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
-        let add_constants = |constants: &[&RetainedArray]| -> Result<Arc<FlatProgram<Session>>, Error> {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let mut value = builder.add_input(scalar_type.clone());
-            for constant in constants {
-                let constant = builder.add_constant(Constant::Session((*constant).clone()));
-                value = builder.add_instruction(AddOperation::new(), Vec::new(), vec![value, constant], None)?[0];
-            }
-            Ok(Arc::new(builder.build(vec![value], vec![Placeholder], vec![Placeholder])?))
-        };
-        let chain = |callees: &[&Arc<FlatProgram<Session>>]| -> Result<FlatProgram<Session>, Error> {
-            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
-            let mut value = builder.add_input(scalar_type.clone());
-            for callee in callees {
-                value = add_call(&mut builder, callee, vec![value]);
-            }
-            Ok(builder.build(vec![value], vec![Placeholder], vec![Placeholder])?)
-        };
-
-        // Structurally identical callees that read different arrays share one function, which receives the array of
-        // each call as its last input. The entry function receives both arrays as hidden inputs and passes them on.
-        let program = chain(&[&add_constants(&[&first])?, &add_constants(&[&second])?])?;
-        assert_eq!(
-            program.to_rendered_mlir("main", &options)?,
-            indoc! {r#"
-                module {
-                  func.func private @callee_0(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
-                    %0 = stablehlo.add %arg0, %arg1 : tensor<f32>
-                    return %0 : tensor<f32>
-                  }
-                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<f32>) -> tensor<f32> {
-                    %0 = call @callee_0(%arg2, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    %1 = call @callee_0(%0, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    return %1 : tensor<f32>
-                  }
-                }
-            "#},
-        );
-
-        // A shared function receives the arrays that the functions which it calls read, and passes them on.
-        let inner = add_constants(&[&first])?;
-        let outer = Arc::new(chain(&[&inner, &inner])?);
-        assert_eq!(
-            chain(&[&outer, &outer])?.to_rendered_mlir("main", &options)?,
-            indoc! {r#"
-                module {
-                  func.func private @callee_0(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
-                    %0 = stablehlo.add %arg0, %arg1 : tensor<f32>
-                    return %0 : tensor<f32>
-                  }
-                  func.func private @callee_1(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
-                    %0 = call @callee_0(%arg0, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    %1 = call @callee_0(%0, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    return %1 : tensor<f32>
-                  }
-                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
-                    %0 = call @callee_1(%arg1, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    %1 = call @callee_1(%0, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-                    return %1 : tensor<f32>
-                  }
-                }
-            "#},
-        );
-
-        // Callees share a function only when they repeat their arrays in the same pattern, because a function has
-        // one input for each distinct array.
-        let (repeated, distinct) = (add_constants(&[&first, &first])?, add_constants(&[&first, &second])?);
-        assert_eq!(planned_function_count(&chain(&[&repeated, &add_constants(&[&second, &second])?])?)?, 1);
-        assert_eq!(planned_function_count(&chain(&[&distinct, &add_constants(&[&second, &first])?])?)?, 1);
-        assert_eq!(planned_function_count(&chain(&[&repeated, &distinct])?)?, 0);
+        let repeated = session_constant_callee(&scalar_type, &[&first, &first])?;
+        let distinct = session_constant_callee(&scalar_type, &[&first, &second])?;
+        let repeated_second = session_constant_callee(&scalar_type, &[&second, &second])?;
+        let distinct_reversed = session_constant_callee(&scalar_type, &[&second, &first])?;
+        assert_eq!(planned_function_count(&call_chain(&scalar_type, &[&repeated, &repeated_second])?)?, 1);
+        assert_eq!(planned_function_count(&call_chain(&scalar_type, &[&distinct, &distinct_reversed])?)?, 1);
+        assert_eq!(planned_function_count(&call_chain(&scalar_type, &[&repeated, &distinct])?)?, 0);
         Ok(())
     }
 
@@ -4468,6 +4936,8 @@ mod tests {
         // every call returns the bits of the NaN of its own callee.
         let [first, second] = [0x7fc00001u32, 0xffc00002].map(f32::from_bits);
         assert_eq!(literal_callee(first, false)?.to_string(), literal_callee(second, false)?.to_string());
+        assert_eq!(literal_callee(first, true)?.to_string(), literal_callee(second, true)?.to_string());
+
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
         let mut outputs = Vec::new();
@@ -4480,7 +4950,9 @@ mod tests {
         }
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 8])?;
+
         assert_eq!(planned_function_count(&program)?, 4);
+
         let outputs = execute_f32_program(execution_client(), &program, vec![vec![0f32]], None)?;
         let bits = outputs.iter().flatten().map(|value| value.to_bits()).collect::<Vec<_>>();
         let [first_bits, second_bits] = [first.to_bits(), second.to_bits()];
@@ -4543,6 +5015,8 @@ mod tests {
 
     #[test]
     fn test_register_shared_call_functions_excludes_dormant_regions() -> Result<(), Error> {
+        // The explicit JVP region of a `composite` is not a computation that lowering emits, so its repeated callee
+        // gets no function and adds no runtime requirement, while the repeated callee of the primal region does.
         let array_type = test_vector_type(4);
         let callee = |identifier| -> Result<Arc<FlatProgram<Session>>, Error> {
             let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
@@ -4610,7 +5084,8 @@ mod tests {
             "#},
         );
 
-        // Backend replacement also makes a source region dormant, so helper discovery must not emit its callees.
+        // Backend replacement also makes a source region dormant, so `register_shared_call_functions` must not register
+        // its callees.
         let named = NamedComposite::new(
             CompositeKey::new("ryft.tests.xla_named_square", 1),
             |types: &[Type]| Ok(types.to_vec()),
@@ -4652,8 +5127,8 @@ mod tests {
 
     #[test]
     fn test_register_shared_call_functions_skips_shard_map_bodies() -> Result<(), Error> {
-        // `count_calls` intentionally skips `shard_map` bodies, so a callee that occurs twice inside a `shard_map`
-        // body never gets a shared `func.func private @callee_*` and both occurrences inline into the
+        // `register_shared_call_functions` skips `shard_map` bodies, whose `call`s lower with shard-local types, so a
+        // callee that occurs twice inside one never gets a shared function and both occurrences inline into the
         // `sdy.manual_computation` region.
         let vector_type = test_vector_type(4);
         let callee = add_self_callee(vector_type.clone())?;
@@ -4764,7 +5239,9 @@ mod tests {
                 vec![Placeholder],
             )?)
         };
+
         assert!(callee.effects().classes().is_empty());
+
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
         let dimension = builder.add_input(m.clone().into());
@@ -4775,6 +5252,7 @@ mod tests {
             builder.add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![selected], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])?;
+
         let module = program.to_rendered_mlir(
             "main",
             &ProgramLoweringOptions::new()
@@ -4864,7 +5342,9 @@ mod tests {
                 vec![Placeholder],
             )?)
         };
+
         assert!(callee.effects().classes().is_empty());
+
         let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
         let symbolic = builder.add_input(n.clone().into());
         let exact = builder.add_input(DimensionType::from(CoreDimension::Static(2)).into());
@@ -4879,6 +5359,7 @@ mod tests {
         )?;
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![zero], vec![Placeholder; 3], vec![Placeholder])?;
+
         let output_type = ArrayType::new_static(DataType::F64, [2, 2]);
         let module = program.to_rendered_mlir(
             "main",
@@ -4917,6 +5398,64 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_shared_call() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let [first, second] = [1.0, 2.0].map(|value| RetainedArray::new(&f32_scalar(&session, &mesh, value)));
+        let scalar_type = Type::Array(first.r#type().into_owned());
+        let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
+
+        // Structurally identical callees that read different arrays share one function, which receives the array of
+        // each call as its last input. The entry function receives both arrays as hidden inputs and passes them on.
+        let first_callee = session_constant_callee(&scalar_type, &[&first])?;
+        let second_callee = session_constant_callee(&scalar_type, &[&second])?;
+        let program = call_chain(&scalar_type, &[&first_callee, &second_callee])?;
+        assert_eq!(
+            program.to_rendered_mlir("main", &options)?,
+            indoc! {r#"
+                module {
+                  func.func private @callee_0(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<f32>
+                    return %0 : tensor<f32>
+                  }
+                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>, %arg2: tensor<f32>) -> tensor<f32> {
+                    %0 = call @callee_0(%arg2, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    %1 = call @callee_0(%0, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    return %1 : tensor<f32>
+                  }
+                }
+            "#},
+        );
+
+        // A shared function receives the arrays that the functions which it calls read, and passes them on.
+        let inner = session_constant_callee(&scalar_type, &[&first])?;
+        let outer = Arc::new(call_chain(&scalar_type, &[&inner, &inner])?);
+        assert_eq!(
+            call_chain(&scalar_type, &[&outer, &outer])?.to_rendered_mlir("main", &options)?,
+            indoc! {r#"
+                module {
+                  func.func private @callee_0(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<f32>
+                    return %0 : tensor<f32>
+                  }
+                  func.func private @callee_1(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
+                    %0 = call @callee_0(%arg0, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    %1 = call @callee_0(%0, %arg1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    return %1 : tensor<f32>
+                  }
+                  func.func @main(%arg0: tensor<f32>, %arg1: tensor<f32>) -> tensor<f32> {
+                    %0 = call @callee_1(%arg1, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    %1 = call @callee_1(%0, %arg0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+                    return %1 : tensor<f32>
+                  }
+                }
+            "#},
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_read_array() -> Result<(), Error> {
         // An eager application reads every array input except a capture that its callee never reads, and never reads
         // an input that is not an array.
@@ -4944,7 +5483,6 @@ mod tests {
             operation.to_string(),
             format!("exported_call [platforms=[cpu], digest={}]", hex::encode(&digest[..8])),
         );
-        assert_eq!(operation.effects().into_owned(), Effects::explicit(EffectClasses::NONE));
 
         // Calls are equal and hash equally when their exported functions have equal records, including after another
         // serialization round trip, and calls of different functions differ.
@@ -4963,86 +5501,6 @@ mod tests {
         let operations = HashMap::from([(operation, "sine"), (other.clone(), "double")]);
         assert_eq!(operations.get(&same), Some(&"sine"));
         assert_eq!(operations.get(&other), Some(&"double"));
-        Ok(())
-    }
-
-    #[test]
-    fn test_exported_call_operation_rejects_dynamic_shapes() -> Result<(), Error> {
-        // The extents of a bounded dynamic callee cannot be computed from, and returned into, the dimensions of its
-        // caller yet.
-        let (session, mesh, _) = exported_sine(1)?;
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8))?);
-        let staged = StagedFunction::<ArrayType, ArrayType>::stage(
-            |_, _, input| Ok(input.clone() + input),
-            Vec::new(),
-            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(extent)])),
-            Options::new(mesh),
-        )?;
-        let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
-        let error = ExportedCallOperation::new(Arc::new(exported)).map(|_| ());
-        assert_eq!(error, Err(Error::Export(ExportError::UnsupportedDynamicCall)));
-        assert_eq!(
-            error.map_err(|error| error.to_string()),
-            Err("cannot call an exported function with bounded dynamic shapes inside another function".to_string()),
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_exported_call_operation_lower_hidden_input() -> Result<(), Error> {
-        // Hidden inputs lower to constants, except FP6 hidden inputs, which convert an exact `f32` constant behind a
-        // barrier, because XLA aborts on every FP6 constant, including one folded from a conversion. The `f32` constant
-        // stays in device memory, and the converted value moves to the memory of the hidden input. The operations are
-        // rendered outside any function, so their detached inputs print as unknown SSA values.
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let block = mlir_context.block_with_no_arguments();
-        let mut block_ref = block.as_ref();
-        let pinned = Memory::Host { pinned: true };
-        for value in [
-            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F32, [2]), &values_to_bytes(&[1f32, -7.5]))?,
-            CoreArray::from_logical_bytes(ArrayType::new_static(DataType::F6E2M3FN, [2]), &[0x08, 0x3f])?,
-            CoreArray::from_logical_bytes(
-                ArrayType::new_static(DataType::F6E2M3FN, [2]).with_memory(pinned),
-                &[0x08, 0x20],
-            )?,
-        ] {
-            ExportedCallOperation::lower_hidden_input(&value, &mut block_ref, &mlir_context, location)?;
-        }
-        assert_eq!(
-            block.operations()?.map(|operation| Ok(operation?.to_string())).collect::<Result<Vec<_>, Error>>()?,
-            vec![
-                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
-                "%cst = stablehlo.constant dense<[1.000000e+00, -7.500000e+00]> : tensor<2xf32>",
-                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
-                "%cst = stablehlo.constant dense<[1.000000e+00, -0.000000e+00]> : tensor<2xf32>",
-                "%0 = stablehlo.optimization_barrier <<UNKNOWN SSA VALUE>> : tensor<2xf32>",
-                "%0 = stablehlo.convert <<UNKNOWN SSA VALUE>> : (tensor<2xf32>) -> tensor<2xf6E2M3FN>",
-                "%0 = stablehlo.custom_call @annotate_device_placement(<<UNKNOWN SSA VALUE>>) {backend_config = \"\", \
-                 has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = \"pinned_host\"}} : \
-                 (tensor<2xf6E2M3FN>) -> tensor<2xf6E2M3FN>",
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_exported_call_operation_lower_hidden_input_rejects_empty_fp6() -> Result<(), Error> {
-        // XLA crashes while compiling any computed empty FP6 array, so an empty FP6 hidden input is rejected with a
-        // typed error instead of a module that would crash the process.
-        let mlir_context = MlirContext::new();
-        let location = mlir_context.unknown_location().as_ref();
-        let block = mlir_context.block_with_no_arguments();
-        for data_type in [DataType::F6E2M3FN, DataType::F6E3M2FN] {
-            let value = CoreArray::from_logical_bytes(ArrayType::new_static(data_type, [0]), &[])?;
-            let expected_context = format!("the empty hidden input of an `{EXPORTED_CALL_OPERATION_NAME}`");
-            assert!(matches!(
-                ExportedCallOperation::lower_hidden_input(&value, &mut block.as_ref(), &mlir_context, location),
-                Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
-                    if actual == data_type && context == expected_context,
-            ));
-        }
         Ok(())
     }
 
@@ -5086,6 +5544,138 @@ mod tests {
                  takes `{vector_type}`",
             ))),
         );
+
+        // An input of a bounded dynamic exported input type can have an extent within its bounds, which the outputs
+        // that share its dimension then have, or a dimension whose bounds are within its bounds, which these outputs
+        // then forward.
+        let (session, mesh, _, exported) = exported_bounded_dynamic_double()?;
+        let operation = ExportedCallOperation::new(Arc::new(exported.clone()))?;
+        let matrix_type = |dimension: CoreDimension| {
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(2), dimension]))
+        };
+        let static_type = matrix_type(CoreDimension::Static(3));
+        assert_eq!(
+            operation.infer_output_types(&[Type::from(static_type.clone())], &[]),
+            Ok(vec![Type::from(static_type)]),
+        );
+        let narrow_type =
+            matrix_type(CoreDimension::Dynamic(DimensionVariable::new("m", DimensionBounds::new(1, Some(6))?)));
+        assert_eq!(
+            operation.infer_output_types(&[Type::from(narrow_type.clone())], &[]),
+            Ok(vec![Type::from(narrow_type)]),
+        );
+        for input_type in [
+            matrix_type(CoreDimension::Dynamic(DimensionVariable::new("w", DimensionBounds::new(1, Some(9))?))),
+            matrix_type(CoreDimension::Static(8)),
+        ] {
+            assert_eq!(
+                operation.infer_output_types(&[Type::from(input_type.clone())], &[]),
+                Err(TypeError::invalid(format!(
+                    "input 0 of `{EXPORTED_CALL_OPERATION_NAME}` has the type `{input_type}`, but the exported \
+                     function takes `{}`",
+                    exported.input_types()[0],
+                ))),
+            );
+        }
+
+        // Inputs that share a dimension of the exported input types must instantiate it consistently.
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(8))?);
+        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(extent)]));
+        let sum = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
+            |_, _, (left, right)| Ok(left + right),
+            Vec::new(),
+            (vector_type.clone(), vector_type),
+            Options::new(mesh.clone()),
+        )?;
+        let operation =
+            ExportedCallOperation::new(Arc::new(session.export_staged_function(&sum, &ExportOptions::new())?))?;
+        let bounds = DimensionBounds::new(1, Some(8))?;
+        let vector_type = |name: &str| {
+            let dimension = CoreDimension::Dynamic(DimensionVariable::new(name, bounds));
+            Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])))
+        };
+        assert_eq!(
+            operation.infer_output_types(&[vector_type("p"), vector_type("q")], &[]),
+            Err(TypeError::invalid("type identity `n` is renamed to both `p` and `q`")),
+        );
+
+        // The dimensions that the exported function defines in its outputs receive fresh identities, which differ
+        // between calls, stay the same for repeated inference of one call, and which renaming renames.
+        let concatenation = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                let input = input.into_value();
+                Ok(Concatenate::concatenate([&input, &input], 1)?.into_projected()?)
+            },
+            Vec::new(),
+            exported.input_types()[0].clone(),
+            Options::new(mesh.clone()),
+        )?;
+        let concatenation = Arc::new(session.export_staged_function(&concatenation, &ExportOptions::new())?);
+        let output_type = concatenation.output_types()[0].clone();
+        let first = ExportedCallOperation::new(concatenation.clone())?;
+        let second = ExportedCallOperation::new(concatenation.clone())?;
+        let input_types = [Type::from(concatenation.input_types()[0].clone())];
+        let first_types = first.infer_output_types(&input_types, &[])?;
+        let second_types = second.infer_output_types(&input_types, &[])?;
+        assert_ne!(first, second);
+        assert_ne!(first_types, second_types);
+        assert_ne!(first_types, vec![Type::from(output_type.clone())]);
+        assert_eq!(first.infer_output_types(&input_types, &[])?, first_types);
+        assert_eq!(first.defined_type_identities().len(), 1);
+        let defined = first.defined_type_identities()[0].clone();
+        let mut renaming = TypeIdentityRenaming::new();
+        let renamed = renaming.insert_fresh(defined.clone(), &[defined.clone()])?;
+        let renamed_operation = first.rename_type_identities(&renaming)?;
+        assert_eq!(renamed_operation.defined_type_identities().as_ref(), [renamed.clone()]);
+        assert_eq!(
+            renamed_operation.infer_output_types(&input_types, &[])?,
+            first_types
+                .iter()
+                .map(|r#type| r#type.rename_identities(&renaming))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_type_inference_in_manual_regions() -> Result<(), Error> {
+        // Inside a manual region, the output of a call computed from an input that varies along a manual axis varies
+        // along it too, over the mesh of the input.
+        let (_, mesh, exported) = exported_sine(4)?;
+        let operation = ExportedCallOperation::new(Arc::new(exported.clone()))?;
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
+        let varying_type = ArrayType::new_static(DataType::F32, [4])
+            .with_sharding(Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["x"])?)?;
+        assert_eq!(
+            operation.infer_output_types(&[Type::from(varying_type.clone())], &[]),
+            Ok(vec![Type::from(varying_type)]),
+        );
+
+        // A checked `shard_map` therefore rejects an output that it declares replicated.
+        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                Ok(shard_map(
+                    |local_input| Ok(exported.call(vec![local_input])?.remove(0)),
+                    input,
+                    manual_mesh.clone(),
+                    manual_sharding.clone(),
+                    Sharding::replicated(manual_mesh.clone(), 1),
+                    ShardMapOptions::new(),
+                )
+                .map_err(ProgramError::from)?)
+            },
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [16]),
+            Options::new(mesh),
+        );
+        assert_eq!(
+            caller.map(|_| ()),
+            Err(Error::from(ProgramError::from(ShardMapError::OutputVaryingAlongUntiledManualAxis {
+                output_index: 0,
+                axis_name: "x".to_string(),
+            }))),
+        );
         Ok(())
     }
 
@@ -5106,6 +5696,7 @@ mod tests {
             let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
             Ok(ExportedCallOperation::new(Arc::new(exported))?.effects().into_owned())
         };
+        assert_eq!(effects(|input| Ok(input.sin()?))?, Effects::explicit(EffectClasses::NONE));
         assert_eq!(
             effects(|input| Ok(input.print("input")?))?,
             Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)),
@@ -5113,6 +5704,10 @@ mod tests {
         assert_eq!(
             effects(|input| Ok(input.print_with_effect_class("input", EffectClass::DeviceOrderedIo)?))?,
             Effects::explicit(EffectClasses::single(EffectClass::DeviceOrderedIo)),
+        );
+        assert_eq!(
+            effects(|input| Ok(input.print("a")?.print_with_effect_class("b", EffectClass::DeviceOrderedIo)?))?,
+            Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)),
         );
         assert_eq!(
             effects(|input| Ok(input.print_with_effect_class("input", EffectClass::UnorderedIo)?))?,
@@ -5125,21 +5720,42 @@ mod tests {
             })?,
             Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)),
         );
+        assert_eq!(
+            effects(|input| {
+                input.equal(&input)?.assert("the input must be a number", &[])?;
+                Ok(input.print("input")?)
+            })?,
+            Effects::explicit(
+                EffectClasses::single(EffectClass::OrderedIo)
+                    .union(EffectClasses::single(EffectClass::OrderedAssertion)),
+            ),
+        );
         Ok(())
     }
 
     #[test]
     fn test_exported_call_operation_interpretation() -> Result<(), Error> {
-        // Only sessions and staging contexts run calls, because they lower the exported module.
+        // The interpretation rule hands the call to the bind channel of its driver, so a call that is interpreted
+        // directly computes what a call that the session binds computes.
         let (session, mesh, exported) = exported_sine(1)?;
-        let operation = ExportedCallOperation::new(Arc::new(exported))?;
-        let input = Constant::Session(RetainedArray::new(&f32_vector(&session, &mesh, &[0.0, 0.5, 1.0, 2.0])));
+        let operation = ExportedCallOperation::new(Arc::new(exported.clone()))?;
+        let input = f32_vector(&session, &mesh, &[0.0, 0.5, 1.0, 2.0]);
+        let inputs = [Value::Array(input.clone())];
+        let regions = AttachedRegions::Empty;
+        let interpreted = operation.interpret(&session, &EagerInterpretationDriver::new(&regions), &inputs)?;
+        let [Value::Array(interpreted)] = interpreted.as_slice() else { panic!("expected one array") };
+        let bound = exported.call(vec![input])?;
+        assert_eq!(bound.len(), 1);
+        assert_eq!(interpreted.r#type(), bound[0].r#type());
+        assert_eq!(interpreted.copy_to_host()?.elements::<f32>()?, bound[0].copy_to_host()?.elements::<f32>()?);
+
+        // A driver without an active context has nothing to bind the call through.
         assert_eq!(
-            operation.interpret(&EagerContext::<Constant, Operation>::new(), &EmptyRegionDriver, &[input]),
+            operation.interpret(&session, &EmptyRegionDriver, &inputs),
             Err(ProgramError::UnsupportedOperation {
                 message: format!(
-                    "`{EXPORTED_CALL_OPERATION_NAME}` runs only through a session or a staging context, which lower \
-                     its exported module",
+                    "cannot bind `{EXPORTED_CALL_OPERATION_NAME}` through an empty region driver, which has no active \
+                     interpretation context",
                 ),
             }),
         );
@@ -5148,9 +5764,8 @@ mod tests {
 
     #[test]
     fn test_exported_call_operation_partial_evaluation() -> Result<(), Error> {
-        // Reverse mode differentiation partially evaluates the function with known primal inputs. A call whose inputs
-        // are all known folds into the known part of the function, whose outputs the part that computes the cotangents
-        // receives, so the gradient of `sum(sin(stop_gradient(x)) * x)` is `sin(x)`.
+        // Reverse mode differentiation partially evaluates the function with known primal inputs, which here include
+        // every input of the call, and the gradient of `sum(sin(stop_gradient(x)) * x)` is `sin(x)`.
         let (session, mesh, exported) = exported_sine(1)?;
         let caller = StagedFunction::<ArrayType, ArrayType>::stage(
             |_, _, input| {
@@ -5427,6 +6042,32 @@ mod tests {
     }
 
     #[test]
+    fn test_exported_call_operation_differentiation_in_reverse_mode_with_bounded_dynamic_shapes() -> Result<(), Error> {
+        // The gradient of `sum(2x * x)` is `4x`, which the exported VJP of `2x` computes for each extent of `x`. The
+        // serialization round trip gives the dimensions of the VJP other identities than those of the function.
+        let (session, mesh, original, _) = exported_bounded_dynamic_double()?;
+        let exported = session.export_staged_function(&original, &ExportOptions::new().with_vjp_order(1))?;
+        let exported = ExportedFunction::deserialize(&exported.serialize()?)?;
+        let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                Ok((exported.call(vec![input.clone()])?.remove(0) * input).reduce(&[0, 1], ReductionKind::Sum)?)
+            },
+            Vec::new(),
+            exported.input_types()[0].clone(),
+            Options::new(mesh.clone()),
+        )?;
+        let gradient = session.compile_staged_function(caller)?.gradient(&session)?;
+        for extent in [3, 5] {
+            let input = f32_matrix(&session, &mesh, extent)?;
+            let output = gradient.executable().execute(&session, input.clone())?;
+            let expected = (0..2 * extent).map(|value| 4.0 * value as f32).collect::<Vec<_>>();
+            assert_eq!(output.shape().as_slice(), [2, extent]);
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_exported_call_operation_transposition() -> Result<(), Error> {
         // An exported function is not linear, so its calls have no transposition rule.
         let (_, _, exported) = exported_sine(1)?;
@@ -5485,17 +6126,17 @@ mod tests {
             vector_type.clone(),
             Options::new(mesh.clone()),
         )?;
+        let input = f32_vector(&session, &mesh, &[0.0, 0.5, 1.0, 2.0]);
+        let expected = session.compile_staged_function(original)?.executable().execute(&session, input.clone())?;
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input.clone())?;
+        assert_eq!(output.r#type(), expected.r#type());
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
         let sine = StagedFunction::<ArrayType, ArrayType>::stage(
             |_, _, input| Ok(input.sin()?),
             Vec::new(),
             vector_type,
             Options::new(mesh.clone()),
         )?;
-        let input = f32_vector(&session, &mesh, &[0.0, 0.5, 1.0, 2.0]);
-        let expected = session.compile_staged_function(original)?.executable().execute(&session, input.clone())?;
-        let output = session.compile_staged_function(caller)?.executable().execute(&session, input.clone())?;
-        assert_eq!(output.r#type(), expected.r#type());
-        assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
         let expected = session.compile_staged_function(sine)?.executable().execute(&session, input.clone())?;
         let outputs = exported.call(vec![input])?;
         assert_eq!(outputs.len(), 1);
@@ -5759,8 +6400,9 @@ mod tests {
             ArrayType::new_static(DataType::F32, [4]),
             Options::new(mesh),
         )?;
-        let error = session.export_staged_function(&caller, &ExportOptions::new().with_platforms(["cpu", "cuda"]));
-        let error = error.map(|_| ());
+        let error = session
+            .export_staged_function(&caller, &ExportOptions::new().with_platforms(["cpu", "cuda"]))
+            .map(|_| ());
         assert_eq!(
             error,
             Err(Error::Export(ExportError::UnsupportedPlatform {
@@ -5772,42 +6414,351 @@ mod tests {
     }
 
     #[test]
-    fn test_exported_call_operation_lower_with_hidden_inputs() -> Result<(), Error> {
-        // The captured array of the exported function enters the module of the caller as a constant.
+    fn test_exported_call_operation_lower_rejects_unselectable_platforms() -> Result<(), Error> {
+        // A lowering without a target platform cannot select the body of a function exported for several platforms.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let staged = StagedFunction::<ArrayType, ArrayType>::stage(
-            |_, captures, input| Ok(captures[0].clone() + input),
-            vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])],
-            vector_type.clone(),
+        let maximum = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
+            |_, _, (left, right)| Ok(left.max(&right)?),
+            Vec::new(),
+            (vector_type.clone(), vector_type.clone()),
             Options::new(mesh.clone()),
         )?;
-        let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
-        let exported = ExportedFunction::deserialize(&exported.serialize()?)?;
-        assert_eq!(exported.hidden_input_count(), 1);
+        let exported =
+            session.export_staged_function(&maximum, &ExportOptions::new().with_platforms(["cuda", "cpu"]))?;
+        let caller = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
+            |_, _, (left, right)| Ok(exported.call(vec![left, right])?.remove(0)),
+            Vec::new(),
+            (vector_type.clone(), vector_type),
+            Options::new(mesh),
+        )?;
+        let program = caller.source_program().program().to_flat_program();
+        let lowered = program.to_rendered_mlir("main", &ProgramLoweringOptions::new());
+        assert!(matches!(
+            lowered,
+            Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                if operation == EXPORTED_CALL_OPERATION_NAME
+                    && reason == "a lowering without a target platform cannot select among the platforms of the \
+                                  exported function",
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs() -> Result<(), Error> {
+        // The captured array of the exported function enters the module of the caller as one hidden entry input
+        // before the public input, which both calls of the function receive, so the module holds no literal of its
+        // data. A second caller on the same mesh receives the same upload of it.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let capture = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        let exported = exported_add_capture(&session, &mesh, capture)?;
+        let stage_caller = || {
+            StagedFunction::<ArrayType, ArrayType>::stage(
+                |_, _, input| Ok(exported.call(vec![exported.call(vec![input])?.remove(0)])?.remove(0)),
+                Vec::new(),
+                ArrayType::new_static(DataType::F32, [4]),
+                Options::new(mesh.clone()),
+            )
+        };
+        let caller = stage_caller()?;
+        let lowered = session.lower_staged_program(caller.staged_program(), None)?;
+        assert_eq!(
+            lowered.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                    %1 = sdy.sharding_constraint %arg1 <@mesh, [{}]> : tensor<4xf32>
+                    %2 = call @exported(%0, %1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %3 = sdy.sharding_constraint %2 <@mesh, [{}]> : tensor<4xf32>
+                    %4 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                    %5 = sdy.sharding_constraint %3 <@mesh, [{}]> : tensor<4xf32>
+                    %6 = call @exported(%4, %5) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %7 = sdy.sharding_constraint %6 <@mesh, [{}]> : tensor<4xf32>
+                    return %7 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+
+        let other = session.lower_staged_program(stage_caller()?.staged_program(), None)?;
+        let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
+        let [other_binding] = other.session_constants() else { panic!("expected one hidden input") };
+        assert_eq!(binding.source(), &SessionConstant::from(exported.hidden_inputs()[0].clone()));
+        assert_eq!(binding.input(), other_binding.input());
+
+        let input = f32_vector(&session, &mesh, &[0.5, 0.5, -1.0, 2.0]);
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input.clone())?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![2.5f32, 4.5, 5.0, 10.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs_in_eager_calls() -> Result<(), Error> {
+        // An eager call lifts the hidden input in the session, which uploads it once and hands the same upload to
+        // every later call.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let exported = exported_add_capture(&session, &mesh, f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]))?;
+        let input = f32_vector(&session, &mesh, &[0.5, 0.5, -1.0, 2.0]);
+        for _ in 0..2 {
+            let outputs = exported.call(vec![input.clone()])?;
+            assert_eq!(outputs[0].copy_to_host()?.elements::<f32>()?, vec![1.5f32, 2.5, 2.0, 6.0]);
+        }
+        let lift = || -> Result<Array, Error> {
+            let Value::Array(array) = session.lift(Constant::Host(exported.hidden_inputs()[0].clone()))? else {
+                panic!("expected an array");
+            };
+            Ok(array)
+        };
+        let (first, second) = (lift()?, lift()?);
+        assert!(Arc::ptr_eq(first.shards()[0].buffer().unwrap(), second.shards()[0].buffer().unwrap()));
+        assert!(!first.is_committed());
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs_without_a_session() -> Result<(), Error> {
+        // A lowering without a session receives the hidden input as an entry argument typed and placed as the exported
+        // function records it.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let exported = exported_add_capture(&session, &mesh, f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]))?;
         let caller = StagedFunction::<ArrayType, ArrayType>::stage(
             |_, _, input| Ok(exported.call(vec![input])?.remove(0)),
             Vec::new(),
-            vector_type,
+            ArrayType::new_static(DataType::F32, [4]),
+            Options::new(mesh),
+        )?;
+        let program = caller.source_program().program().to_flat_program();
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                    %1 = sdy.sharding_constraint %arg1 <@mesh, [{}]> : tensor<4xf32>
+                    %2 = call @exported(%0, %1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %3 = sdy.sharding_constraint %2 <@mesh, [{}]> : tensor<4xf32>
+                    return %3 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_sharded_hidden_inputs() -> Result<(), Error> {
+        // A hidden input that the exported function records split over the mesh stays split in the caller, which
+        // receives it as an upload with that sharding, and the caller computes what the original function computes.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 4);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
+        let vector_type = ArrayType::new_static(DataType::F32, [8]);
+        let capture = Array::from_host_buffer(
+            &session,
+            vector_type.clone(),
+            mesh.clone(),
+            Some(split.clone()),
+            values_to_bytes(values.as_slice()),
+        )?;
+        let original = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, captures, input| Ok(captures[0].clone() * input),
+            vec![capture],
+            vector_type.clone(),
             Options::new(mesh.clone()),
         )?;
-        let caller = session.compile_staged_function(caller)?;
+        let exported = session.export_staged_function(&original, &ExportOptions::new())?;
+        let exported = ExportedFunction::deserialize(&exported.serialize()?)?;
+        assert_eq!(exported.hidden_inputs()[0].sharding(), &split);
+        let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(exported.call(vec![input])?.remove(0)),
+            Vec::new(),
+            vector_type.clone(),
+            Options::new(mesh.clone()),
+        )?;
+        let lowered = session.lower_staged_program(caller.staged_program(), None)?;
+        let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
+        assert_eq!(binding.input().sharding(), &split);
+        assert_eq!(binding.input().to_array(&session)?.shards().len(), 4);
+
+        let input = Array::from_host_buffer(&session, vector_type, mesh, None, values_to_bytes(values.as_slice()))?;
+        let expected = session.compile_staged_function(original)?.executable().execute(&session, input.clone())?;
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input)?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs_in_shared_functions() -> Result<(), Error> {
+        // A function that a module shares between calls and that calls an exported function receives the hidden input
+        // of that function as its last argument, from the hidden entry input of the module.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let exported = exported_add_capture(&session, &mesh, f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]))?;
+        let vector_type = Type::from(ArrayType::new_static(DataType::F32, [4]));
+        let callee = {
+            let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone());
+            let hidden_input = builder.add_constant(Constant::Host(exported.hidden_inputs()[0].clone()));
+            let operation = ExportedCallOperation::new(Arc::new(exported.clone()))?;
+            let output = builder.add_instruction(operation, Vec::new(), vec![hidden_input, input], None)?[0];
+            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder])?)
+        };
+        let program = call_chain(&vector_type, &[&callee, &callee])?;
+        assert_eq!(
+            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=1]>
+                  func.func private @callee_0(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = sdy.sharding_constraint %arg1 <@mesh, [{}]> : tensor<4xf32>
+                    %1 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                    %2 = call @exported(%0, %1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %3 = sdy.sharding_constraint %2 <@mesh, [{}]> : tensor<4xf32>
+                    return %3 : tensor<4xf32>
+                  }
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32>) -> tensor<4xf32> {
+                    %0 = call @callee_0(%arg1, %arg0) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    %1 = call @callee_0(%0, %arg0) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                    return %1 : tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs_in_manual_regions() -> Result<(), Error> {
+        // The body of a manual region is isolated, so the hidden input of a function called inside it enters the
+        // manual computation as a replicated operand, from the hidden entry input of the module.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 4);
+        let capture = Array::from_host_buffer(
+            &session,
+            ArrayType::new_static(DataType::F32, [4]),
+            mesh.clone(),
+            Some(Sharding::replicated(mesh.logical_mesh().clone(), 1)),
+            values_to_bytes(&[1f32, 2.0, 3.0, 4.0]),
+        )?;
+        let exported = exported_add_capture(&session, &mesh, capture)?;
+        let caller = call_in_manual_region(&exported, &mesh, 4)?;
+        assert_eq!(
+            session.lower_staged_program(caller.staged_program(), None)?.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=4]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
+                    %0 = sdy.manual_computation(%arg1, %arg0) \
+                          in_shardings=[<@mesh, [{\"x\"}]>, <@mesh, [{}], replicated={\"x\"}>] \
+                          out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} \
+                          (%arg2: tensor<4xf32>, %arg3: tensor<4xf32>) {
+                      %1 = sdy.sharding_constraint %arg3 <@mesh, [{}]> : tensor<4xf32>
+                      %2 = sdy.sharding_constraint %arg2 <@mesh, [{}]> : tensor<4xf32>
+                      %3 = func.call @exported(%1, %2) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                      sdy.return %3 : tensor<4xf32>
+                    } : (tensor<16xf32>, tensor<4xf32>) -> tensor<16xf32>
+                    return %0 : tensor<16xf32>
+                  }
+                }
+            "},
+        );
+
+        let values = (0..16).map(|value| value as f32).collect::<Vec<_>>();
+        let vector_type = ArrayType::new_static(DataType::F32, [16]);
+        let input = Array::from_host_buffer(&session, vector_type, mesh, None, values_to_bytes(values.as_slice()))?;
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input)?;
+        assert_eq!(
+            output.copy_to_host()?.elements::<f32>()?,
+            values.iter().enumerate().map(|(index, value)| value + (index % 4 + 1) as f32).collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_hidden_inputs_in_exported_callers() -> Result<(), Error> {
+        // Exporting a caller records the hidden input of the exported function that it calls as its own hidden input,
+        // with the same data, and the loaded caller computes what the compiled caller computes.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 1);
+        let exported = exported_add_capture(&session, &mesh, f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]))?;
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(exported.call(vec![input.clone()])?.remove(0) * input),
+            Vec::new(),
+            vector_type.clone(),
+            Options::new(mesh.clone()),
+        )?;
+        let exported_caller = session.export_staged_function(&caller, &ExportOptions::new())?;
+        let exported_caller = ExportedFunction::deserialize(&exported_caller.serialize()?)?;
+        let [hidden_input] = exported_caller.hidden_inputs() else { panic!("expected one hidden input") };
+        assert_eq!(hidden_input.array(), exported.hidden_inputs()[0].array());
+        assert_eq!(hidden_input.digest(), exported.hidden_inputs()[0].digest());
+
         let input = f32_vector(&session, &mesh, &[0.5, 0.5, -1.0, 2.0]);
-        let output = caller.executable().execute(&session, input.clone())?;
-        assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![1.5f32, 2.5, 2.0, 6.0]);
-        let outputs = exported.call(vec![input])?;
-        assert_eq!(outputs[0].copy_to_host()?.elements::<f32>()?, vec![1.5f32, 2.5, 2.0, 6.0]);
+        let expected = session.compile_staged_function(caller)?.executable().execute(&session, input.clone())?;
+        let loaded = session.load_exported_function::<ArrayType, ArrayType>(
+            &exported_caller,
+            &mesh,
+            &Placeholder,
+            Placeholder,
+        )?;
+        let output = loaded.execute(&session, input)?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![0.75f32, 1.25, -2.0, 12.0]);
         Ok(())
     }
 
     #[test]
     fn test_exported_call_operation_lower_with_hidden_inputs_of_narrow_types() -> Result<(), Error> {
-        // Hidden inputs on the shared `i1` carrier keep their values, and FP6 hidden inputs, whose constants abort XLA,
-        // reach the exported module as converted `f32` constants, negative zeros included, which the negative zero
-        // input of the function keeps visible in the bits of the output. A call agrees with the original function,
-        // which receives the hidden input as a buffer.
+        // Hidden inputs on the shared `i1` carrier and FP6 hidden inputs reach the exported module as buffers, bit for
+        // bit, negative zeros included, which the negative zero input of the function keeps visible in the bits of the
+        // output. A call agrees with the original function, which receives the hidden input as a buffer as well.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
@@ -5945,6 +6896,181 @@ mod tests {
     }
 
     #[test]
+    fn test_exported_call_operation_lower_with_bounded_dynamic_shapes() -> Result<(), Error> {
+        // A bounded dynamic input is cast to the exported input type, padded with zeros to its bounds, and passed with
+        // its `i32` extent, and the `i64` extent that the call returns is set on its output, which is then cast to the
+        // type of the output of the call. A caller with a smaller bound computes what the original function computes.
+        let (session, mesh, original, exported) = exported_bounded_dynamic_double()?;
+        let extent = DimensionVariable::new("m", DimensionBounds::new(1, Some(6))?);
+        let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(exported.call(vec![input])?.remove(0)),
+            Vec::new(),
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(2), CoreDimension::Dynamic(extent)])),
+            Options::new(mesh.clone()),
+        )?;
+        assert_eq!(
+            session.lower_staged_program(caller.staged_program(), None)?.stable_hlo(),
+            indoc! {"
+                module {
+                  func.func private @exported(%arg0: tensor<2x7xf32>, %arg1: tensor<i32>) -> \
+                        (tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i64>) {
+                    %0 = stablehlo.set_dimension_size %arg0, %arg1, dim = 1 : \
+                          (tensor<2x7xf32>, tensor<i32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 7>>
+                    %1 = stablehlo.add %0, %0 : tensor<2x?xf32, #stablehlo.bounds<?, 7>>
+                    %2 = stablehlo.get_dimension_size %1, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>) -> tensor<i32>
+                    %3 = stablehlo.convert %2 : (tensor<i32>) -> tensor<i64>
+                    return %1, %3 : tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i64>
+                  }
+                  func.func @main(%arg0: tensor<2x5xf32>, %arg1: tensor<i32>) -> \
+                        (tensor<2x?xf32, #stablehlo.bounds<?, 5>>, tensor<i64>) {
+                    %0 = stablehlo.set_dimension_size %arg0, %arg1, dim = 1 : \
+                          (tensor<2x5xf32>, tensor<i32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 5>>
+                    %1 = stablehlo.get_dimension_size %0, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 5>>) -> tensor<i32>
+                    %c = stablehlo.constant dense<5> : tensor<i32>
+                    %2 = stablehlo.set_dimension_size %0, %c, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 5>>, tensor<i32>) -> tensor<2x5xf32>
+                    %cst = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %3 = stablehlo.pad %2, %cst, low = [0, 0], high = [0, 2], interior = [0, 0] : \
+                          (tensor<2x5xf32>, tensor<f32>) -> tensor<2x7xf32>
+                    %4 = stablehlo.set_dimension_size %3, %1, dim = 1 : \
+                          (tensor<2x7xf32>, tensor<i32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 7>>
+                    %5 = stablehlo.get_dimension_size %4, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>) -> tensor<i32>
+                    %c_0 = stablehlo.constant dense<7> : tensor<i32>
+                    %6 = stablehlo.set_dimension_size %4, %c_0, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i32>) -> tensor<2x7xf32>
+                    %7 = stablehlo.iota dim = 1 : tensor<2x7xi32>
+                    %8 = stablehlo.broadcast_in_dim %5, dims = [] : (tensor<i32>) -> tensor<2x7xi32>
+                    %9 = stablehlo.compare LT, %7, %8, SIGNED : (tensor<2x7xi32>, tensor<2x7xi32>) -> tensor<2x7xi1>
+                    %cst_1 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %10 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f32>) -> tensor<2x7xf32>
+                    %11 = stablehlo.select %9, %6, %10 : tensor<2x7xi1>, tensor<2x7xf32>
+                    %12 = stablehlo.get_dimension_size %4, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>) -> tensor<i32>
+                    %13:2 = call @exported(%11, %12) : \
+                          (tensor<2x7xf32>, tensor<i32>) -> (tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i64>)
+                    %14 = stablehlo.convert %13#1 : (tensor<i64>) -> tensor<i32>
+                    %15 = stablehlo.set_dimension_size %13#0, %14, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i32>) -> \
+                          tensor<2x?xf32, #stablehlo.bounds<?, 7>>
+                    %16 = stablehlo.get_dimension_size %15, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>) -> tensor<i32>
+                    %c_2 = stablehlo.constant dense<7> : tensor<i32>
+                    %17 = stablehlo.set_dimension_size %15, %c_2, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 7>>, tensor<i32>) -> tensor<2x7xf32>
+                    %cst_3 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+                    %18 = stablehlo.pad %17, %cst_3, low = [0, 0], high = [0, -2], interior = [0, 0] : \
+                          (tensor<2x7xf32>, tensor<f32>) -> tensor<2x5xf32>
+                    %19 = stablehlo.set_dimension_size %18, %16, dim = 1 : \
+                          (tensor<2x5xf32>, tensor<i32>) -> tensor<2x?xf32, #stablehlo.bounds<?, 5>>
+                    %20 = stablehlo.get_dimension_size %19, dim = 1 : \
+                          (tensor<2x?xf32, #stablehlo.bounds<?, 5>>) -> tensor<i32>
+                    %21 = stablehlo.convert %20 : (tensor<i32>) -> tensor<i64>
+                    return %19, %21 : tensor<2x?xf32, #stablehlo.bounds<?, 5>>, tensor<i64>
+                  }
+                }
+            "},
+        );
+
+        let original = session.compile_staged_function(original)?;
+        let caller = session.compile_staged_function(caller)?;
+        for extent in [3, 5] {
+            let input = f32_matrix(&session, &mesh, extent)?;
+            let expected = original.executable().execute(&session, input.clone())?;
+            let output = caller.executable().execute(&session, input)?;
+            assert_eq!(output.shape().as_slice(), [2, extent]);
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_bounded_dynamic_shapes_from_static_callers() -> Result<(), Error> {
+        // A static caller passes a static input to a bounded dynamic exported function, whose module makes the module
+        // of the caller bounded dynamic, so the caller is compiled without Shardy even though its own types are static.
+        let (session, mesh, original, exported) = exported_bounded_dynamic_double()?;
+        let original = session.compile_staged_function(original)?;
+        for extent in [3, 5] {
+            let caller = StagedFunction::<ArrayType, ArrayType>::stage(
+                |_, _, input| Ok(exported.call(vec![input])?.remove(0)),
+                Vec::new(),
+                ArrayType::new_static(DataType::F32, [2, extent]),
+                Options::new(mesh.clone()),
+            )?;
+            let static_type = Type::from(ArrayType::new_static(DataType::F32, [2, extent]));
+            assert_eq!(caller.staged_program().output_types()[0], static_type);
+            let input = f32_matrix(&session, &mesh, extent)?;
+            let expected = original.executable().execute(&session, input.clone())?;
+            let output = session.compile_staged_function(caller)?.executable().execute(&session, input)?;
+            assert_eq!(output.shape().as_slice(), [2, extent]);
+            assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_bounded_dynamic_shapes_in_eager_calls() -> Result<(), Error> {
+        // An eager call of a bounded dynamic exported function computes what the original function computes, and
+        // repeated eager calls with inputs of the same type reuse one compiled program.
+        let (session, mesh, original, exported) = exported_bounded_dynamic_double()?;
+        let original = session.compile_staged_function(original)?;
+        for extent in [3, 5] {
+            let input = f32_matrix(&session, &mesh, extent)?;
+            let expected = original.executable().execute(&session, input.clone())?;
+            let outputs = exported.call(vec![input])?;
+            assert_eq!(outputs.len(), 1);
+            assert_eq!(outputs[0].shape().as_slice(), [2, extent]);
+            assert_eq!(outputs[0].copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        }
+        let statistics = session.eager_dispatch_statistics();
+        exported.call(vec![f32_matrix(&session, &mesh, 3)?])?;
+        let repeated = session.eager_dispatch_statistics();
+        assert_eq!((repeated.hits - statistics.hits, repeated.misses - statistics.misses), (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_with_bounded_dynamic_shapes_from_data_derived_extents() -> Result<(), Error> {
+        // An extent that the caller derives from data is passed to the exported function like any other extent,
+        // because the call sets the padding of its input to zeros.
+        let (session, mesh, original, exported) = exported_bounded_dynamic_double()?;
+        let extent = DimensionVariable::new("k", DimensionBounds::new(1, Some(8))?);
+        let size_type = ArrayType::scalar(DataType::I64);
+        let mut builder = CoreProgramBuilder::<Constant, Operation>::new();
+        let size = builder.add_input(size_type.clone().into());
+        let from_scalar = DimensionFromScalarOperation::new(extent.clone().into());
+        let dimension = builder.add_instruction(from_scalar, Vec::new(), vec![size], None)?[0];
+        let iota_type =
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(2), CoreDimension::Dynamic(extent)]));
+        let iota = builder.add_instruction(IotaOperation::new(iota_type, 1)?, Vec::new(), vec![dimension], None)?[0];
+        let call = ExportedCallOperation::new(Arc::new(exported))?;
+        let output = builder.add_instruction(Operation::ExportedCall(call), Vec::new(), vec![iota], None)?[0];
+        let program =
+            builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
+        let compiled = session.compile_program(&session.lower_program(&program, 0, &Options::new(mesh.clone()))?)?;
+        let original = session.compile_staged_function(original)?;
+        for extent in [3, 5] {
+            let values = (0..2).flat_map(|_| (0..extent).map(|value| value as f32)).collect::<Vec<_>>();
+            let input = Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [2, extent]),
+                mesh.clone(),
+                None,
+                values_to_bytes(&values).as_slice(),
+            )?;
+            let expected = original.executable().execute(&session, input)?;
+            let size = values_to_bytes(&[extent as i64]);
+            let size = Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size)?;
+            let outputs = session.execute_program(&compiled, vec![size])?;
+            assert_eq!(outputs[0].shape().as_slice(), [2, extent]);
+            assert_eq!(outputs[0].copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_exported_call_operation_lower_rejects_mesh_mismatches() -> Result<(), Error> {
         // The mesh of the caller must have the topology of the exported mesh.
         let (_, mesh, exported) = exported_sine(1)?;
@@ -5968,25 +7094,81 @@ mod tests {
     }
 
     #[test]
-    fn test_exported_call_operation_lower_rejects_manual_regions() -> Result<(), Error> {
-        // The module of an exported function is partitioned over the whole mesh, so it cannot run on the local shards
-        // of a manual region.
+    fn test_exported_call_operation_lower_in_manual_regions() -> Result<(), Error> {
+        // A replicated function is called once per shard inside a manual region, through the import that a call
+        // outside the region uses, and its boundary constraints name no manual axis.
+        let (session, mesh, exported) = exported_sine(4)?;
+        let caller = call_in_manual_region(&exported, &mesh, 4)?;
+        assert_eq!(
+            session.lower_staged_program(caller.staged_program(), None)?.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=4]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                    %0 = stablehlo.sine %arg0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}) {
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{\"x\"}]>] \
+                          out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg1: tensor<4xf32>) {
+                      %1 = sdy.sharding_constraint %arg1 <@mesh, [{}]> : tensor<4xf32>
+                      %2 = func.call @exported(%1) : (tensor<4xf32>) -> tensor<4xf32>
+                      sdy.return %2 : tensor<4xf32>
+                    } : (tensor<16xf32>) -> tensor<16xf32>
+                    return %0 : tensor<16xf32>
+                  }
+                }
+            "},
+        );
+
+        let values = (0..16).map(|value| value as f32 / 4.0).collect::<Vec<_>>();
+        let vector_type = ArrayType::new_static(DataType::F32, [16]);
+        let input = Array::from_host_buffer(&session, vector_type, mesh, None, values_to_bytes(values.as_slice()))?;
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input)?;
+        assert_eq!(
+            output.copy_to_host()?.elements::<f32>()?,
+            values.iter().map(|value| f32::sin(*value)).collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_in_manual_regions_over_some_mesh_axes() -> Result<(), Error> {
+        // A function split over the free axis `y` of a region that is manual over `x` alone is called with that
+        // sharding and computes what the same region computes without the export.
         let client = cpu_client(4);
         let session = Session::builder().client(client).build()?;
-        let mesh = domain_mesh(client, "x", 4);
-        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
-        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
-        let local = StagedFunction::<ArrayType, ArrayType>::stage(
-            |_, _, input| Ok(input.sin()?),
+        let devices = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
+        let mesh = DeviceMesh::new(logical_mesh_2x2(), devices)?;
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["y"])])?;
+        let square = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(input.clone() * input),
             Vec::new(),
             ArrayType::new_static(DataType::F32, [4]),
-            Options::new(mesh.clone()),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![split.clone()])
+                .with_output_shardings(vec![split]),
         )?;
-        let local = session.export_staged_function(&local, &ExportOptions::new())?;
+        let exported = session.export_staged_function(&square, &ExportOptions::new())?;
+        let exported = ExportedFunction::deserialize(&exported.serialize()?)?;
+
+        let manual_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual)?,
+            MeshAxis::new("y", 2, MeshAxisType::Auto)?,
+        ])?;
+        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let vector_type = ArrayType::new_static(DataType::F32, [8]);
         let caller = StagedFunction::<ArrayType, ArrayType>::stage(
             |_, _, input| {
                 Ok(shard_map(
-                    |local_input| Ok(local.call(vec![local_input])?.remove(0)),
+                    |local_input| Ok(exported.call(vec![local_input])?.remove(0)),
                     input,
                     manual_mesh.clone(),
                     manual_sharding.clone(),
@@ -5996,17 +7178,210 @@ mod tests {
                 .map_err(ProgramError::from)?)
             },
             Vec::new(),
-            ArrayType::new_static(DataType::F32, [16]),
+            vector_type.clone(),
+            Options::new(mesh.clone()),
+        )?;
+        let original = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                Ok(shard_map(
+                    |local_input| Ok(local_input.clone() * local_input),
+                    input,
+                    manual_mesh.clone(),
+                    manual_sharding.clone(),
+                    manual_sharding.clone(),
+                    ShardMapOptions::new(),
+                )
+                .map_err(ProgramError::from)?)
+            },
+            Vec::new(),
+            vector_type.clone(),
+            Options::new(mesh.clone()),
+        )?;
+        assert_eq!(
+            session.lower_staged_program(caller.staged_program(), None)?.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=2, \"y\"=2]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"y\"}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"y\"}]>}) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<4xf32>
+                    %1 = sdy.sharding_constraint %0 <@mesh, [{\"y\"}]> : tensor<4xf32>
+                    return %1 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<8xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\", ?}]>}) {
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{\"x\", ?}]>] \
+                          out_shardings=[<@mesh, [{\"x\", ?}]>] manual_axes={\"x\"} (%arg1: tensor<4xf32>) {
+                      %1 = sdy.sharding_constraint %arg1 <@mesh, [{\"y\"}]> : tensor<4xf32>
+                      %2 = func.call @exported(%1) : (tensor<4xf32>) -> tensor<4xf32>
+                      %3 = sdy.sharding_constraint %2 <@mesh, [{\"y\"}]> : tensor<4xf32>
+                      sdy.return %3 : tensor<4xf32>
+                    } : (tensor<8xf32>) -> tensor<8xf32>
+                    return %0 : tensor<8xf32>
+                  }
+                }
+            "},
+        );
+
+        let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
+        let input = Array::from_host_buffer(&session, vector_type, mesh, None, values_to_bytes(values.as_slice()))?;
+        let expected = session.compile_staged_function(original)?.executable().execute(&session, input.clone())?;
+        let output = session.compile_staged_function(caller)?.executable().execute(&session, input)?;
+        assert_eq!(output.copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_in_manual_regions_shares_imported_functions() -> Result<(), Error> {
+        // A call outside a manual region and a call inside it share the imported functions of the exported function.
+        let (session, mesh, exported) = exported_sine(4)?;
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
+        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let caller = StagedFunction::<(ArrayType, ArrayType), (ArrayType, ArrayType)>::stage(
+            |_, _, (global, local)| {
+                let mapped = shard_map(
+                    |local_input| Ok(exported.call(vec![local_input])?.remove(0)),
+                    global,
+                    manual_mesh.clone(),
+                    manual_sharding.clone(),
+                    manual_sharding.clone(),
+                    ShardMapOptions::new(),
+                )
+                .map_err(ProgramError::from)?;
+                Ok((mapped, exported.call(vec![local])?.remove(0)))
+            },
+            Vec::new(),
+            (ArrayType::new_static(DataType::F32, [16]), ArrayType::new_static(DataType::F32, [4])),
             Options::new(mesh),
         )?;
         assert_eq!(
-            session.compile_staged_function(caller).map(|_| ()),
+            session.lower_staged_program(caller.staged_program(), None)?.stable_hlo(),
+            indoc! {"
+                module {
+                  sdy.mesh @mesh = <[\"x\"=4]>
+                  func.func private @exported(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                    %0 = stablehlo.sine %arg0 : tensor<4xf32>
+                    %cst = stablehlo.constant dense<1.17549435E-38> : tensor<f32>
+                    %1 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                    %2 = stablehlo.abs %arg0 : tensor<4xf32>
+                    %3 = stablehlo.compare LT, %2, %1, FLOAT : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xi1>
+                    %4 = stablehlo.select %3, %arg0, %0 : tensor<4xi1>, tensor<4xf32>
+                    return %4 : tensor<4xf32>
+                  }
+                  func.func @main(%arg0: tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, \
+                        %arg1: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> \
+                        (tensor<16xf32> {sdy.sharding = #sdy.sharding<@mesh, [{\"x\"}]>}, \
+                        tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [{\"x\"}]>] \
+                          out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg2: tensor<4xf32>) {
+                      %3 = sdy.sharding_constraint %arg2 <@mesh, [{}]> : tensor<4xf32>
+                      %4 = func.call @exported(%3) : (tensor<4xf32>) -> tensor<4xf32>
+                      sdy.return %4 : tensor<4xf32>
+                    } : (tensor<16xf32>) -> tensor<16xf32>
+                    %1 = sdy.sharding_constraint %arg1 <@mesh, [{}]> : tensor<4xf32>
+                    %2 = call @exported(%1) : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0, %2 : tensor<16xf32>, tensor<4xf32>
+                  }
+                }
+            "},
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_exported_call_operation_lower_in_manual_regions_rejects_unsupported_functions() -> Result<(), Error> {
+        // Calls inside a manual region are rejected, with a reason for each case, when the exported function names a
+        // manual axis of the region at its boundary or in its module, has host callbacks, or holds a manual
+        // computation of its own.
+        let client = cpu_client(4);
+        ensure_print_handler_is_registered(client)?;
+        let session = Session::builder().client(client).build()?;
+        let mesh = domain_mesh(client, "x", 4);
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual)?])?;
+        let unsupported = |reason: &str| {
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: EXPORTED_CALL_OPERATION_NAME.to_string(),
-                reason: "an exported function cannot be called inside a manual region, because its module is \
-                         partitioned over the whole mesh"
-                    .to_string(),
-            })),
+                reason: reason.to_string(),
+            }))
+        };
+
+        // A function split over the manual axis of the region.
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
+        let square = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(input.clone() * input),
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [8]),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![split.clone()])
+                .with_output_shardings(vec![split.clone()]),
+        )?;
+        let square = session.export_staged_function(&square, &ExportOptions::new())?;
+        assert_eq!(
+            session.compile_staged_function(call_in_manual_region(&square, &mesh, 8)?).map(|_| ()),
+            unsupported(
+                "the exported function records a sharding of array argument 0 over the mesh axis `x`, which the \
+                 manual region binds",
+            ),
+        );
+
+        // A function with host callbacks.
+        let printed = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok(input.print_with_effect_class("exported", EffectClass::DeviceOrderedIo)?),
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [4]),
+            Options::new(mesh.clone()),
+        )?;
+        let printed = session.export_staged_function(&printed, &ExportOptions::new())?;
+        assert_eq!(
+            session.compile_staged_function(call_in_manual_region(&printed, &mesh, 4)?).map(|_| ()),
+            unsupported("an exported function with I/O effects or assertions cannot be called inside a manual region"),
+        );
+
+        // A replicated function whose module constrains a value to a split over the manual axis of the region.
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let constrained = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| Ok((input.clone() * input).constrain_sharding(&split)?),
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [4]),
+            Options::new(mesh.clone())
+                .with_input_shardings(vec![replicated.clone()])
+                .with_output_shardings(vec![replicated]),
+        )?;
+        let constrained = session.export_staged_function(&constrained, &ExportOptions::new())?;
+        assert_eq!(
+            session.compile_staged_function(call_in_manual_region(&constrained, &mesh, 4)?).map(|_| ()),
+            unsupported(
+                "the module of the exported function holds a sharding over the mesh axis `x`, which the manual region \
+                 binds",
+            ),
+        );
+
+        // A function whose module holds a manual computation.
+        let replicated = Sharding::replicated(manual_mesh.clone(), 1);
+        let mapped = StagedFunction::<ArrayType, ArrayType>::stage(
+            |_, _, input| {
+                Ok(shard_map(
+                    |local_input| Ok(local_input.sin()?),
+                    input,
+                    manual_mesh.clone(),
+                    replicated.clone(),
+                    replicated.clone(),
+                    ShardMapOptions::new(),
+                )
+                .map_err(ProgramError::from)?)
+            },
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, [4]),
+            Options::new(mesh.clone()),
+        )?;
+        let mapped = session.export_staged_function(&mapped, &ExportOptions::new())?;
+        assert_eq!(
+            session.compile_staged_function(call_in_manual_region(&mapped, &mesh, 4)?).map(|_| ()),
+            unsupported(
+                "the module of the exported function holds a manual computation, which cannot be nested in a manual \
+                 region",
+            ),
         );
         Ok(())
     }
@@ -6027,7 +7402,7 @@ mod tests {
         let (digest, other_digest) = (exported.record_digest()?, other.record_digest()?);
         let lowering_context = ProgramLoweringContext::new();
         let require = |function: &Arc<ExportedFunction>, digest: [u8; 32], name: &str| -> Result<String, Error> {
-            Ok(ExportedModuleFunction::require(function, digest, name, &lowering_context)?.to_string())
+            Ok(ExportedModuleFunction::require(name, function, digest, &lowering_context)?.to_string())
         };
         assert_eq!(require(&exported, digest, "main")?, "exported");
         assert_eq!(require(&exported, digest, "main")?, "exported");
@@ -6070,16 +7445,24 @@ mod tests {
         let location = mlir_context.unknown_location();
         let module = mlir_context.module(location)?;
         module.body()?.append_operation(exported.mesh().lower(location)?)?;
-        for (name, symbol) in [("main", "exported"), ("callee_0", "exported.callee_0")] {
+        let registered = |name: &str| {
             let key = ExportedModuleFunctionKey { name: name.to_string(), digest };
-            let registered = lowering_context.registered_function(&key).map(|function| function.symbol().to_string());
-            assert_eq!(registered.as_deref(), if name == "main" { None } else { Some(symbol) });
-            assert_eq!(&*ExportedModuleFunction::require(&exported, digest, name, &lowering_context)?, symbol);
-            let function = ExportedModuleFunction { name: name.to_string(), function: exported.clone(), digest };
-            let function =
-                function.lower_private_function(symbol, &lowering_context, &mlir_context, location.as_ref())?;
-            module.body()?.append_operation(function)?;
-        }
+            lowering_context.registered_function(&key).map(|function| function.symbol().to_string())
+        };
+
+        assert_eq!(registered("main"), None);
+        assert_eq!(&*ExportedModuleFunction::require("main", &exported, digest, &lowering_context)?, "exported");
+        let main = ExportedModuleFunction { name: "main".to_string(), function: exported.clone(), digest };
+        let main = main.lower_private_function("exported", &lowering_context, &mlir_context, location.as_ref())?;
+        module.body()?.append_operation(main)?;
+
+        assert_eq!(registered("callee_0"), Some("exported.callee_0".to_string()));
+        let symbol = ExportedModuleFunction::require("callee_0", &exported, digest, &lowering_context)?;
+        assert_eq!(&*symbol, "exported.callee_0");
+        let callee = ExportedModuleFunction { name: "callee_0".to_string(), function: exported.clone(), digest };
+        let callee = callee.lower_private_function(&symbol, &lowering_context, &mlir_context, location.as_ref())?;
+        module.body()?.append_operation(callee)?;
+
         assert_eq!(
             module.to_string(),
             indoc! {"
