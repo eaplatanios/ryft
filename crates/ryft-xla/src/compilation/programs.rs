@@ -470,8 +470,6 @@ impl TypedProgram for CompiledProgram {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Owned invocation contract shared by lowered and compiled artifacts. The logical boundary of a program is larger than
 /// its public one. Its logical inputs are the captures followed by the public inputs, and its logical outputs are the
 /// public outputs followed by the hidden final reference states. A bare name in this contract (e.g.,
@@ -494,8 +492,21 @@ pub struct ProgramInvocationMetadata {
     /// and the hidden final reference states after them.
     logical_output_types: Arc<[ArrayType]>,
 
-    /// Number of leading logical inputs supplied by the staged capture table and
-    /// [`LoweredProgram::session_constants`].
+    /// Runtime placement of every logical output over all mesh axes, including the auto mesh axes that output types
+    /// never record. It also covers the hidden final reference states after the public outputs. The placement of an
+    /// output flagged in [`Self::logical_open_outputs`] is only the placement that its type records. Compilation
+    /// resolves its placement over auto mesh axes from the executable.
+    logical_output_shardings: Arc<[Sharding]>,
+
+    /// Whether lowering left each logical output open over auto mesh axes, so that the compiler chooses its placement
+    /// over them, as JAX does for outputs without `out_shardings`. Compiled programs have `None` here.
+    logical_open_outputs: Option<Arc<[bool]>>,
+
+    /// Whether executions commit each logical output to its devices whatever the commitment of their inputs (refer to
+    /// [`Self::logical_committed_outputs`]).
+    logical_committed_outputs: Arc<[bool]>,
+
+    /// Number of leading logical inputs supplied by the staged capture table and [`LoweredProgram::session_constants`].
     capture_count: usize,
 
     /// Number of leading logical outputs exposed through the structured public function output.
@@ -517,35 +528,39 @@ pub struct ProgramInvocationMetadata {
     /// Whether the executable chooses the layout of each public input, or empty for no requests.
     automatic_input_layouts: Arc<[bool]>,
 
+    /// Whether the runtime type of each public output exposes the layout chosen by the executable,
+    /// or empty for no requests.
+    automatic_output_layouts: Arc<[bool]>,
+
     /// Effective sharding expected for each executable array input, in executable order, with the materialized
     /// captures first.
     executable_input_shardings: Arc<[Sharding]>,
 
-    /// Whether the runtime type of each public output exposes the layout chosen by the executable, or empty for no
-    /// requests.
-    automatic_output_layouts: Arc<[bool]>,
-
-    /// Runtime placement of every logical output over all mesh axes, including the auto mesh axes that output types
-    /// never record. It also covers the hidden final reference states after the public outputs. The placement of an
-    /// output flagged in [`Self::logical_open_outputs`] is only the placement that its type records. Compilation
-    /// resolves its placement over auto mesh axes from the executable.
-    logical_output_shardings: Arc<[Sharding]>,
-
-    /// Whether lowering left each logical output open over auto mesh axes, so that the compiler chooses its placement
-    /// over them, as JAX does for outputs without `out_shardings`. Compiled programs have `None` here.
-    logical_open_outputs: Option<Arc<[bool]>>,
-
-    /// Whether executions commit each logical output to its devices whatever the commitment of their inputs (refer to
-    /// [`Self::logical_committed_outputs`]).
-    logical_committed_outputs: Arc<[bool]>,
-
     /// Whether this invocation takes output assignment from the caller or names its devices explicitly.
     output_device_assignment: OutputDeviceAssignment,
 
-    /// Configuration key of the live execution facts that selected kernels were compiled against, absent for a
-    /// program without selected kernels.
+    /// Configuration key of the live execution facts that selected kernels were compiled against, absent for a program
+    /// without selected kernels. Lowering records it only when the module embeds a kernel (i.e., a custom call that
+    /// carries the `ryft.kernel.schema` attribute). A compiled kernel is specialized to the machine that runs it, so
+    /// the key identifies that machine by its capabilities. It is the JSON encoding that
+    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key) produces
+    /// from the live PJRT client and the devices of [`Self::mesh`]. It holds a format version, the platform name and
+    /// version, the PJRT C API version, whether the plugin has the FFI extension, the attributes of the client, and
+    /// the kind and attributes of each mesh device in mesh order. Each attribute is a name paired with its variant
+    /// and value. For example, a kernel compiled for a mesh of one CUDA device could record the following, which is
+    /// shown here with spaces and with placeholders for the version and the device kind:
+    ///
+    /// ```text
+    /// [1, "cuda", "<version>", 0, 115, true, [], [["<kind>", [["compute_capability", ["string", "12.1"]]]]]]
+    /// ```
+    ///
+    /// The key is part of the compilation key, a stored executable is loaded only by a session whose own key equals
+    /// it, and a replacement executable must record the same one. Its presence also makes every execution validate
+    /// the kernel participants of the mesh first, and it makes export reject the program.
     kernel_execution_facts: Option<Vec<u8>>,
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl ProgramInvocationMetadata {
     /// Creates the invocation contract of a program.
@@ -556,6 +571,10 @@ impl ProgramInvocationMetadata {
     ///   - `mesh`: Device mesh that the program is compiled for and executes on.
     ///   - `logical_input_types`: Effective flat input types, starting with the lowered captures.
     ///   - `logical_output_types`: Flat output types, including the hidden final reference states.
+    ///   - `logical_output_shardings`: Runtime placement of each output.
+    ///   - `logical_open_outputs`: Whether the compiler chooses the placement of each output over auto mesh axes, for a
+    ///     lowering, or [`None`] for a compiled program, whose output shardings are resolved.
+    ///   - `logical_committed_outputs`: Whether executions commit each output whatever the commitment of their inputs.
     ///   - `capture_count`: Number of leading inputs that are lowered captures.
     ///   - `output_count`: Number of public outputs.
     ///   - `reference_states`: External reference states of the program.
@@ -563,10 +582,6 @@ impl ProgramInvocationMetadata {
     ///   - `runtime_requirements`: Runtime contracts that executions of the program need.
     ///   - `donation_flags`: Donation declaration of each public input.
     ///   - `executable_input_shardings`: Sharding that each executable array input must have at the call boundary.
-    ///   - `logical_output_shardings`: Runtime placement of each output.
-    ///   - `logical_open_outputs`: Whether the compiler chooses the placement of each output over auto mesh axes, for a
-    ///     lowering, or [`None`] for a compiled program, whose output shardings are resolved.
-    ///   - `logical_committed_outputs`: Whether executions commit each output whatever the commitment of their inputs.
     ///   - `output_device_assignment`: Whether this invocation takes output assignment from the caller.
     ///   - `kernel_execution_facts`: Configuration key of the live execution facts when the module embeds kernels.
     #[allow(clippy::too_many_arguments)]
@@ -575,6 +590,9 @@ impl ProgramInvocationMetadata {
         mesh: DeviceMesh,
         logical_input_types: Arc<[ArrayType]>,
         logical_output_types: Arc<[ArrayType]>,
+        logical_output_shardings: Arc<[Sharding]>,
+        logical_open_outputs: Option<Arc<[bool]>>,
+        logical_committed_outputs: Arc<[bool]>,
         capture_count: usize,
         output_count: usize,
         reference_states: Arc<[ExternalReferenceBinding]>,
@@ -582,9 +600,6 @@ impl ProgramInvocationMetadata {
         runtime_requirements: Arc<[RuntimeRequirement]>,
         donation_flags: Arc<[bool]>,
         executable_input_shardings: Arc<[Sharding]>,
-        logical_output_shardings: Arc<[Sharding]>,
-        logical_open_outputs: Option<Arc<[bool]>>,
-        logical_committed_outputs: Arc<[bool]>,
         output_device_assignment: OutputDeviceAssignment,
         kernel_execution_facts: Option<Vec<u8>>,
     ) -> Self {
@@ -593,6 +608,9 @@ impl ProgramInvocationMetadata {
             mesh,
             logical_input_types,
             logical_output_types,
+            logical_output_shardings,
+            logical_open_outputs,
+            logical_committed_outputs,
             capture_count,
             output_count,
             reference_states,
@@ -600,11 +618,8 @@ impl ProgramInvocationMetadata {
             runtime_requirements,
             donation_flags,
             automatic_input_layouts: Arc::default(),
-            executable_input_shardings,
             automatic_output_layouts: Arc::default(),
-            logical_output_shardings,
-            logical_open_outputs,
-            logical_committed_outputs,
+            executable_input_shardings,
             output_device_assignment,
             kernel_execution_facts,
         }
@@ -648,6 +663,37 @@ impl ProgramInvocationMetadata {
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         &self.logical_output_types[..self.output_count]
+    }
+
+    /// Returns the runtime placement of every logical output over all mesh axes, including the auto mesh axes that
+    /// output types never record. It also covers the hidden final reference states after the public outputs. The
+    /// placement of an output flagged in [`Self::logical_open_outputs`] is only the placement that its type records,
+    /// and compilation resolves its placement over auto mesh axes from the executable.
+    #[inline]
+    pub(crate) fn logical_output_shardings(&self) -> &[Sharding] {
+        &self.logical_output_shardings
+    }
+
+    /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
+    /// placement over them, as JAX does for outputs without `out_shardings`, or [`None`] for a compiled program.
+    #[inline]
+    pub(crate) fn logical_open_outputs(&self) -> Option<&[bool]> {
+        self.logical_open_outputs.as_deref()
+    }
+
+    /// Returns whether executions of the program commit each program output to its devices whatever the commitment of
+    /// their inputs. This is the case for every public output of a lowering that requests a placement explicitly
+    /// anywhere (i.e., through an input or output sharding override, or through a `place` with a target or a
+    /// `constrain_sharding` in any region that it emits), as JAX commits the results of `jit` functions with explicit
+    /// shardings. It is also the case for every output, including the hidden final reference states, of a lowering
+    /// for a mesh of more than one device, as JAX commits every result of a computation on more than one device. The
+    /// arrays that a lowering captures never commit its outputs, as JAX ignores the commitment of the arrays that a
+    /// `jit` function closes over. Lowerings of the same module can differ in these flags (e.g., the identity and a
+    /// placement onto the memory that a device array is already in, which lowers to nothing), so they are part of the
+    /// compilation key, and a cached program serves only lowerings that commit the same outputs.
+    #[inline]
+    pub(crate) fn logical_committed_outputs(&self) -> &[bool] {
+        &self.logical_committed_outputs
     }
 
     /// Returns the number of leading program inputs supplied by the staged capture table, followed by the hidden
@@ -694,6 +740,11 @@ impl ProgramInvocationMetadata {
         &self.automatic_input_layouts
     }
 
+    /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
+    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
+        &self.automatic_output_layouts
+    }
+
     /// Returns the effective sharding expected for each executable array input, in executable order, with the
     /// materialized captures first.
     #[inline]
@@ -723,42 +774,6 @@ impl ProgramInvocationMetadata {
             .collect()
     }
 
-    /// Returns the public output flags requesting a compiler-selected layout, or an empty slice for no requests.
-    pub(crate) fn automatic_output_layouts(&self) -> &[bool] {
-        &self.automatic_output_layouts
-    }
-
-    /// Returns the runtime placement of every logical output over all mesh axes, including the auto mesh axes that
-    /// output types never record. It also covers the hidden final reference states after the public outputs. The
-    /// placement of an output flagged in [`Self::logical_open_outputs`] is only the placement that its type records,
-    /// and compilation resolves its placement over auto mesh axes from the executable.
-    #[inline]
-    pub(crate) fn logical_output_shardings(&self) -> &[Sharding] {
-        &self.logical_output_shardings
-    }
-
-    /// Returns whether lowering left each program output open over auto mesh axes, so that the compiler chooses its
-    /// placement over them, as JAX does for outputs without `out_shardings`, or [`None`] for a compiled program.
-    #[inline]
-    pub(crate) fn logical_open_outputs(&self) -> Option<&[bool]> {
-        self.logical_open_outputs.as_deref()
-    }
-
-    /// Returns whether executions of the program commit each program output to its devices whatever the commitment of
-    /// their inputs. This is the case for every public output of a lowering that requests a placement explicitly
-    /// anywhere (i.e., through an input or output sharding override, or through a `place` with a target or a
-    /// `constrain_sharding` in any region that it emits), as JAX commits the results of `jit` functions with explicit
-    /// shardings. It is also the case for every output, including the hidden final reference states, of a lowering
-    /// for a mesh of more than one device, as JAX commits every result of a computation on more than one device. The
-    /// arrays that a lowering captures never commit its outputs, as JAX ignores the commitment of the arrays that a
-    /// `jit` function closes over. Lowerings of the same module can differ in these flags (e.g., the identity and a
-    /// placement onto the memory that a device array is already in, which lowers to nothing), so they are part of the
-    /// compilation key, and a cached program serves only lowerings that commit the same outputs.
-    #[inline]
-    pub(crate) fn logical_committed_outputs(&self) -> &[bool] {
-        &self.logical_committed_outputs
-    }
-
     /// Returns how an invocation assigns its output devices.
     #[inline]
     pub(crate) fn output_device_assignment(&self) -> OutputDeviceAssignment {
@@ -766,7 +781,9 @@ impl ProgramInvocationMetadata {
     }
 
     /// Returns the configuration key of the live execution facts that selected kernels were compiled against, or
-    /// [`None`] for a program without selected kernels.
+    /// [`None`] for a program without selected kernels. The key encodes the platform, the plugin, and the
+    /// capabilities of each mesh device (refer to
+    /// [`KernelExecutionFacts::configuration_key`](crate::kernels::KernelExecutionFacts::configuration_key)).
     #[inline]
     pub(crate) fn kernel_execution_facts(&self) -> Option<&[u8]> {
         self.kernel_execution_facts.as_deref()
@@ -1330,6 +1347,9 @@ mod tests {
             mesh,
             logical_input_types: [].into(),
             logical_output_types: [].into(),
+            logical_output_shardings: [].into(),
+            logical_open_outputs: None,
+            logical_committed_outputs: [].into(),
             capture_count: 0,
             output_count: 0,
             reference_states: [].into(),
@@ -1337,11 +1357,8 @@ mod tests {
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
             automatic_input_layouts: [].into(),
-            executable_input_shardings: [].into(),
             automatic_output_layouts: [].into(),
-            logical_output_shardings: [].into(),
-            logical_open_outputs: None,
-            logical_committed_outputs: [].into(),
+            executable_input_shardings: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
             kernel_execution_facts: None,
         };
@@ -1422,6 +1439,9 @@ mod tests {
             mesh,
             logical_input_types: [].into(),
             logical_output_types: [].into(),
+            logical_output_shardings: [].into(),
+            logical_open_outputs: None,
+            logical_committed_outputs: [].into(),
             capture_count: 0,
             output_count: 0,
             reference_states: [].into(),
@@ -1429,11 +1449,8 @@ mod tests {
             runtime_requirements: [].into(),
             donation_flags: [false].into(),
             automatic_input_layouts: [].into(),
-            executable_input_shardings: [].into(),
             automatic_output_layouts: [].into(),
-            logical_output_shardings: [].into(),
-            logical_open_outputs: None,
-            logical_committed_outputs: [].into(),
+            executable_input_shardings: [].into(),
             output_device_assignment: OutputDeviceAssignment::Fixed,
             kernel_execution_facts: None,
         };
