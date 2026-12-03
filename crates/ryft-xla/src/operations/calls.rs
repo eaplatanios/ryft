@@ -598,23 +598,18 @@ impl<'o> PreparedEagerCall<'o> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Structural identity of a flat callee program attached behind a `call`, used to deduplicate repeated nested
-/// programs into shared private `func.func`s at lowering time.
-///
-/// Eligible programs (refer to [`Self::for_program`]) are keyed by their canonical rendering, their
+/// Structural identity of a flat callee program attached behind a `call`, used to deduplicate repeated nested programs
+/// into shared private `func.func`s at lowering time. Eligible programs are keyed by their canonical rendering, their
 /// complete flat input/output signature, and the payloads whose rendering does not identify them, which the key
-/// compares by value (refer to [`CallProgramKeyPayload`]). Type inference is deterministic and attached regions (i.e.,
-/// control-flow bodies, composite programs, and nested `call` callees) render contextually inside their instructions,
-/// so the rendering identifies the structure of a program, and the operations of every payload that it does not
-/// identify are compared by value. Two programs with equal keys therefore compute the same function and may share one
-/// emitted function. This holds even when they are distinct staged programs produced by separate transform passes
-/// (e.g., the per-block primal and pullback programs of `grad(jit(f))` over repeated blocks).
+/// compares by value. Type inference is deterministic and attached regions (i.e., control flow bodies, composite
+/// programs, and nested `call` callees) render contextually inside their instructions, so the rendering identifies the
+/// structure of a program, and the operations of every payload that it does not identify are compared by value. Two
+/// programs with equal keys therefore compute the same function and may share one emitted function. This holds even
+/// when they are distinct staged programs produced by separate transform passes (e.g., the per-block primal and
+/// pullback programs of `grad(jit(f))` over repeated blocks).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CallProgramKey {
-    /// Canonical [`Program`](ryft_core::Program) rendering (i.e., operation names, all bracketed attributes, and
-    /// attached region bodies).
+    /// Canonical [`Program`] rendering (i.e., operation names, all bracketed attributes, and attached region bodies).
     rendered: String,
 
     /// Flat input types, which together with the rendering pin the full callee signature.
@@ -628,72 +623,20 @@ pub(crate) struct CallProgramKey {
     /// identify, in the order of a depth-first walk of its instructions, compared by value.
     payloads: Vec<CallProgramKeyPayload>,
 
-    /// Number of leading inputs of the callee that are its lifted captures, which its captured constants refer to by
-    /// position, or zero when the callee has no captured constant. The rendering shows the position of a captured
-    /// constant, and this count states which inputs those positions name. Calls that lift different numbers of
-    /// captures therefore still share the function of a callee that reads none of them through a captured constant.
+    /// Number of leading inputs of the callee that are its lifted captures, which its captured constants refer to
+    /// by position, or zero when the callee has no captured constant. The rendering shows the position of a captured
+    /// constant, and this count states which inputs those positions name. Calls that lift different numbers of captures
+    /// therefore still share the function of a callee that reads none of them through a captured constant.
     capture_count: usize,
 
     /// For each session constant of the callee, in the order of its regions and of their atoms, the position of the
     /// first constant that refers to the same array. The rendering shows only the type of a session constant, and a
-    /// shared function receives the arrays as inputs (refer to [`lower_shared_call`]), so callees that read different
-    /// arrays share a function as long as they repeat their arrays in the same pattern.
+    /// shared function receives the arrays as inputs, so callees that read different arrays share a function as long
+    /// as they repeat their arrays in the same pattern.
     session_constants: Vec<usize>,
 }
 
 impl CallProgramKey {
-    /// Returns the key of `program`, a flat callee whose first `capture_count` inputs are its lifted captures, or
-    /// [`None`] when `program` is not eligible for structural deduplication and therefore always inlines.
-    ///
-    /// A program is eligible only when its key captures the full semantics needed to safely share a private function.
-    /// That holds for programs with constants and for programs with any of the operations whose payloads the key
-    /// compares by value (refer to [`CallProgramKeyPayload`]). A [`CaptureReference`](ryft_core::CaptureReference)
-    /// renders its position among the lifted captures of the callee, which are leading inputs of the shared function.
-    /// A session constant is an input of the shared function as well (refer to [`lower_shared_call`]). `shard_map`
-    /// remains outside this deduplication path because its lowering owns a separate outlined boundary.
-    fn for_program<O: ProgramLoweringOperation>(
-        program: &FlatProgram<EagerContext<Constant, O>>,
-        capture_count: usize,
-    ) -> Option<Self> {
-        let eligible = program.regions().iter().all(|region| {
-            region
-                .instructions()
-                .iter()
-                .all(|instruction| instruction.operation().projected_payload::<ShardMapOperation>().is_none())
-        });
-
-        eligible.then(|| Self::new(program, capture_count))
-    }
-
-    /// Returns the key of the callee rooted at the borrowed `region`, whose first `capture_count` inputs are its lifted
-    /// captures, or [`None`] when that callee is not eligible for structural deduplication (refer to
-    /// [`Self::for_program`]). The callee is materialized only after the eligibility check, which reads the borrowed
-    /// regions.
-    fn for_region<O: ProgramLoweringOperation>(
-        region: RegionRef<'_, Constant, O>,
-        capture_count: usize,
-    ) -> Option<Self> {
-        fn walk<O: ProgramLoweringOperation>(
-            region: RegionRef<'_, Constant, O>,
-            visited: &mut HashSet<RegionId>,
-        ) -> bool {
-            if !visited.insert(region.id()) {
-                return true;
-            }
-
-            region.instructions().iter().all(|instruction| {
-                instruction.operation().projected_payload::<ShardMapOperation>().is_none()
-                    && instruction
-                        .regions()
-                        .iter()
-                        .copied()
-                        .all(|nested| RegionRef::new(region.arena(), nested).is_ok_and(|nested| walk(nested, visited)))
-            })
-        }
-
-        walk(region, &mut HashSet::new()).then(|| Self::new(&region.to_program(), capture_count))
-    }
-
     /// Returns the key of `program`, an eligible callee whose first `capture_count` inputs are its lifted captures.
     fn new<O: ProgramLoweringOperation>(
         program: &FlatProgram<EagerContext<Constant, O>>,
@@ -710,23 +653,29 @@ impl CallProgramKey {
 
             for instruction in region.instructions() {
                 let operation = instruction.operation();
+
                 if let Some(call) = operation.projected_payload::<CallOperation<Type>>() {
                     payloads.push(CallProgramKeyPayload::Call(call.clone()));
                 }
+
                 if let Some(constant) = operation.projected_payload::<ConstantOperation<CoreArray>>() {
                     payloads.push(CallProgramKeyPayload::Literal(constant.clone()));
                 }
+
                 if let Some(fill) = operation.projected_payload::<FillLikeOperation<ArrayType>>() {
                     payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(fill.value().clone())));
                 }
+
                 if let Some(GatherMode::Fill { value: Some(value) }) =
                     operation.projected_payload::<GatherOperation>().map(GatherOperation::mode)
                 {
                     payloads.push(CallProgramKeyPayload::Literal(ConstantOperation::new(value.as_ref().clone())));
                 }
+
                 if let Some(custom_call) = operation.projected_payload::<CustomCallOperation>() {
                     payloads.push(CallProgramKeyPayload::CustomCall(custom_call.clone()));
                 }
+
                 if let Some(exported_call) = operation.projected_payload::<ExportedCallOperation>() {
                     payloads.push(CallProgramKeyPayload::ExportedCall(exported_call.clone()));
                 }
@@ -767,18 +716,69 @@ impl CallProgramKey {
             session_constants,
         }
     }
+
+    /// Returns the key of `program`, a flat callee whose first `capture_count` inputs are its lifted captures, or
+    /// [`None`] when `program` is not eligible for structural deduplication and therefore always inlines. A program is
+    /// eligible only when its key captures the full semantics needed to safely share a private function. That holds for
+    /// programs with constants and for programs with any of the operations whose payloads the key compares by value. A
+    /// [`CaptureReference`](ryft_core::CaptureReference) renders its position among the lifted captures of the callee,
+    /// which are leading inputs of the shared function. A session constant is an input of the shared function as well.
+    /// `shard_map` remains outside this deduplication path because its lowering owns a separate outlined boundary.
+    fn for_program<O: ProgramLoweringOperation>(
+        program: &FlatProgram<EagerContext<Constant, O>>,
+        capture_count: usize,
+    ) -> Option<Self> {
+        program
+            .regions()
+            .iter()
+            .all(|region| {
+                region
+                    .instructions()
+                    .iter()
+                    .all(|instruction| instruction.operation().projected_payload::<ShardMapOperation>().is_none())
+            })
+            .then(|| Self::new(program, capture_count))
+    }
+
+    /// Returns the key of the callee rooted at the borrowed `region`, whose first `capture_count` inputs are its lifted
+    /// captures, or [`None`] when that callee is not eligible for structural deduplication. The callee is materialized
+    /// only after the eligibility check, which reads the borrowed regions.
+    fn for_region<O: ProgramLoweringOperation>(
+        region: RegionRef<'_, Constant, O>,
+        capture_count: usize,
+    ) -> Option<Self> {
+        fn walk<O: ProgramLoweringOperation>(
+            region: RegionRef<'_, Constant, O>,
+            visited: &mut HashSet<RegionId>,
+        ) -> bool {
+            if !visited.insert(region.id()) {
+                return true;
+            }
+
+            region.instructions().iter().all(|instruction| {
+                instruction.operation().projected_payload::<ShardMapOperation>().is_none()
+                    && instruction
+                        .regions()
+                        .iter()
+                        .copied()
+                        .all(|nested| RegionRef::new(region.arena(), nested).is_ok_and(|nested| walk(nested, visited)))
+            })
+        }
+
+        walk(region, &mut HashSet::new()).then(|| Self::new(&region.to_program(), capture_count))
+    }
 }
 
 /// Payload of an instruction of a callee that [`CallProgramKey`] compares by value, because the rendering of the callee
 /// does not identify it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CallProgramKeyPayload {
-    /// Nested call, whose boundary lowers inside the shared function. Everything that the equality of
-    /// [`CallOperation`] compares (e.g., a mesh, an override, a kept input placement, or a derived input boundary)
-    /// must distinguish callees, including what the rendering of a call does not show.
+    /// Nested call, whose boundary lowers inside the shared function. Everything that the equality of [`CallOperation`]
+    /// compares (e.g., a mesh, an override, a kept input placement, or a derived input boundary) must distinguish
+    /// callees, including what the rendering of a call does not show.
     Call(CallOperation<Type>),
 
-    /// Literal of a constant, of a `fill_like`, or of a filling `gather`, compared by its bits (refer to
+    /// Literal of a constant, of a `fill_like`, or of a filling `gather`, compared by its bits (i.e., via
     /// [`LiteralIdentity`](ryft_core::LiteralIdentity)). The rendering shows a literal by its value, which does not
     /// distinguish the sign and payload of a NaN.
     Literal(ConstantOperation<CoreArray>),
@@ -790,6 +790,8 @@ enum CallProgramKeyPayload {
     /// Call of an exported function, whose rendering shows only a prefix of the digest that identifies the function.
     ExportedCall(ExportedCallOperation),
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Plans the shared private functions of the `call`s of `program`, which is the program that a module is lowered from,
 /// by registering a function with `lowering_context` (refer to [`ProgramLoweringContext::require_function`]) for
@@ -3879,8 +3881,15 @@ mod tests {
         let output = kept.call_in_context(&session, (on_other_device, local.clone()))?;
         assert_eq!(output.mesh().devices(), other_mesh.devices());
         assert!(output.is_committed());
-        let error = kept.call_in_context(&session, (on_other_client, local)).unwrap_err();
-        assert!(error.to_string().contains("public input #0 belongs to a different PJRT client"));
+        let result = kept.call_in_context(&session, (on_other_client, local));
+        assert!(
+            matches!(
+                result,
+                Err(ProgramError::InvalidArgument { ref message })
+                    if message.contains("public input #0 belongs to a different PJRT client"),
+            ),
+            "{result:?}",
+        );
         Ok(())
     }
 
