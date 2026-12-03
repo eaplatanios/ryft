@@ -40,7 +40,7 @@ use crate::lowering::sharding::{
 use crate::lowering::types::{ArrayTypeLoweringExtension, TypeLoweringExtension};
 use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
-use crate::operations::calls::{NamedFunctionKey, plan_call_functions};
+use crate::operations::calls::{NamedFunctionKey, register_shared_call_functions};
 use crate::{
     CompilationError, Constant, Error, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide,
     RetainedArray, RuntimeRequirement, ToPjrt, Type, normalize_runtime_requirements,
@@ -1000,9 +1000,9 @@ where
 
         // Deduplicate `call` callees that occur more than once into shared private `func.func`s, so repeated nested
         // programs (e.g., identical transformer blocks or the per-block primal and pullback programs of `grad`) lower
-        // to one function plus N `func.call`s instead of N inlined copies. Nothing is planned for programs without
+        // to one function plus N `func.call`s instead of N inlined copies. Nothing is registered for programs without
         // repeated calls, in which case every `call` inlines.
-        plan_call_functions(program, &lowering_context)?;
+        register_shared_call_functions(program, &lowering_context)?;
 
         let lower_function = |function: PrivateFunction| {
             let symbol = function.symbol();
@@ -4517,8 +4517,9 @@ const ELEMENTWISE_OPERATIONS: &[&str] = &[
 /// The repeated `call`s of `program` lower to calls of the shared functions that the module of `lowering_context`
 /// plans for them, if any, and inline otherwise. The body is lowered outside any manual region and with the
 /// `lowering_context` of the module, so that it shares the channel allocator, the mesh, and the target platform of the
-/// entry function. `program` must have no effects when it is lowered (e.g., `plan_call_functions` leaves out callees
-/// whose lowering has effects, including synthesized entry guards), because the function threads no effect token.
+/// entry function. `program` must have no effects when it is lowered (e.g., `register_shared_call_functions` leaves out
+/// callees whose lowering has effects, including synthesized entry guards), because the function threads no effect
+/// token.
 ///
 /// # Errors
 ///

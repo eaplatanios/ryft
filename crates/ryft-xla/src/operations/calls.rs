@@ -3983,9 +3983,9 @@ mod tests {
 
     #[test]
     fn test_register_shared_call_functions_shares_structurally_identical_programs() -> Result<(), Error> {
-        // Two distinct programs (i.e., separate `Arc`s) with identical structure must still deduplicate into the same
-        // single shared function as the pointer-identical case above. This is the shape produced when a transform
-        // such as `grad` linearizes each of several identical blocks into its own staged program.
+        // Separately allocated programs with identical structure still lower to a single shared function. For example,
+        // `CompiledFunction::gradient` can stage separate copies of the same primal and pullback programs for repeated
+        // blocks.
         let module =
             lower_call_sum_module(vec![add_self_callee(test_vector_type(4))?, add_self_callee(test_vector_type(4))?])?;
 

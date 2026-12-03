@@ -33,10 +33,9 @@ use ryft_core::{
     RemOperation, RematerializeOperation, ReshapeOperation, ReshardOperation, RngBitGeneratorOperation, RoundOperation,
     RsqrtOperation, SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterMode, ScatterOperation,
     ScatterReductionKind, SelectOperation, ShardMapOperation, Sharding, ShardingDimension, SignOperation, SinOperation,
-    SliceOperation, SortDirection, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation,
-    TanOperation, TanhOperation, TransferToMemoryOperation, Transform, TransformArtifact, TransposeOperation,
-    UnavailableCustomRules, UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation,
-    ZeroLikeOperation, ZeroOperation,
+    SliceOperation, SortOperation, SqrtOperation, StopGradientOperation, SubOperation, TagOperation, TanOperation,
+    TanhOperation, TransferToMemoryOperation, Transform, TransformArtifact, TransposeOperation, UnavailableCustomRules,
+    UpdateSliceOperation, Value, ValueProjection, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_kernels::KernelReferenceOperation;
 use ryft_mlir::dialects::stable_hlo::Accuracy;
@@ -303,6 +302,273 @@ where
 
     /// Portable kernel instruction whose actual body remains attached until explicit XLA compiler selection.
     Kernel(KernelOperation),
+}
+
+impl Operation {
+    /// Validates that this operation can consume a dimension that is derived from runtime data (i.e., one that
+    /// `dimension_from_scalar` produces, or that dimension arithmetic derives from such a dimension). A value with
+    /// such a dimension is bounded dynamic, so an operation can consume it only if its lowering keeps the physical
+    /// padding of that value unobservable. Compilation admits a program that derives dimensions from data only if
+    /// every operation that consumes one passes this validation. The exhaustive matches require explicit padding
+    /// rules for new operations, reduction kinds, and scatter combiners.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`], which names this operation and the reason, when this
+    /// operation cannot consume such a dimension.
+    pub(crate) fn validate_data_derived_dimension_support(&self) -> Result<(), Error> {
+        match self {
+            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
+            // padding positions.
+            Self::Zero(_)
+            | Self::DynamicOne(_)
+            | Self::DynamicIota(_)
+            | Self::Dimension(_)
+            | Self::DimensionSize(_)
+            | Self::DimensionFromScalar(_)
+            | Self::DimensionToScalar(_)
+            | Self::ParallelAllGather(_)
+            | Self::ParallelSumScatter(_)
+            | Self::ParallelAllToAll(_)
+            | Self::Compare(_)
+            | Self::Reshape(_)
+            | Self::Broadcast(_)
+            | Self::Pad(_)
+            | Self::Concatenate(_)
+            | Self::DynamicSlice(_)
+            | Self::Condition(_)
+            | Self::While(_)
+            | Self::Scan(_)
+            | Self::Rematerialize(_)
+            | Self::LinearCall(_)
+            | Self::Call(_)
+            | Self::Assert(_)
+            | Self::Composite(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedComposite(_)
+            | Self::LiftedCompositeTranspose(_) => Ok(()),
+            Self::Array(
+                ArrayOperation::Zero(_)
+                | ArrayOperation::ZeroLike(_)
+                | ArrayOperation::One(_)
+                | ArrayOperation::OneLike(_)
+                | ArrayOperation::Constant(_)
+                | ArrayOperation::Iota(_)
+                | ArrayOperation::FillLike(_)
+                | ArrayOperation::IotaLike(_)
+                | ArrayOperation::Min(_)
+                | ArrayOperation::Max(_)
+                | ArrayOperation::Clamp(_)
+                | ArrayOperation::Sign(_)
+                | ArrayOperation::Neg(_)
+                | ArrayOperation::Abs(_)
+                | ArrayOperation::Add(_)
+                | ArrayOperation::Sub(_)
+                | ArrayOperation::SaturatingSub(_)
+                | ArrayOperation::Mul(_)
+                | ArrayOperation::Div(_)
+                | ArrayOperation::Rem(_)
+                | ArrayOperation::Pow(_)
+                | ArrayOperation::Sqrt(_)
+                | ArrayOperation::Rsqrt(_)
+                | ArrayOperation::Sin(_)
+                | ArrayOperation::Cos(_)
+                | ArrayOperation::Tan(_)
+                | ArrayOperation::Tanh(_)
+                | ArrayOperation::Atan2(_)
+                | ArrayOperation::Exp(_)
+                | ArrayOperation::ExpM1(_)
+                | ArrayOperation::Log(_)
+                | ArrayOperation::Ln1p(_)
+                | ArrayOperation::LogAddExp(_)
+                | ArrayOperation::Logistic(_)
+                | ArrayOperation::Erf(_)
+                | ArrayOperation::Floor(_)
+                | ArrayOperation::Ceil(_)
+                | ArrayOperation::Round(_)
+                | ArrayOperation::Not(_)
+                | ArrayOperation::And(_)
+                | ArrayOperation::Or(_)
+                | ArrayOperation::Xor(_)
+                | ArrayOperation::Complex(_)
+                | ArrayOperation::Real(_)
+                | ArrayOperation::Imaginary(_)
+                | ArrayOperation::Conjugate(_)
+                | ArrayOperation::AxisIndex(_)
+                | ArrayOperation::ParallelReduce(_)
+                | ArrayOperation::ParallelVary(_)
+                | ArrayOperation::ParallelCast(_)
+                | ArrayOperation::ParallelAllGather(_)
+                | ArrayOperation::ParallelSumScatter(_)
+                | ArrayOperation::ParallelPermute(_)
+                | ArrayOperation::ParallelBroadcast(_)
+                | ArrayOperation::ParallelAllToAll(_)
+                | ArrayOperation::Compare(_)
+                | ArrayOperation::Select(_)
+                | ArrayOperation::Transpose(_)
+                | ArrayOperation::Reverse(_)
+                | ArrayOperation::Reshape(_)
+                | ArrayOperation::Broadcast(_)
+                | ArrayOperation::BroadcastLike(_)
+                | ArrayOperation::Pad(_)
+                | ArrayOperation::Concatenate(_)
+                | ArrayOperation::Gather(_)
+                | ArrayOperation::Slice(_)
+                | ArrayOperation::UpdateSlice(_)
+                | ArrayOperation::DynamicSlice(_)
+                | ArrayOperation::DynamicUpdateSlice(_)
+                | ArrayOperation::ConvertElementType(_)
+                | ArrayOperation::ReducePrecision(_)
+                | ArrayOperation::TransferToMemory(_)
+                | ArrayOperation::Place(_)
+                | ArrayOperation::Reshard(_)
+                | ArrayOperation::ConstrainSharding(_)
+                | ArrayOperation::Condition(_)
+                | ArrayOperation::While(_)
+                | ArrayOperation::Scan(_)
+                | ArrayOperation::StopGradient(_)
+                | ArrayOperation::Tag(_)
+                | ArrayOperation::Rematerialize(_)
+                | ArrayOperation::LinearCall(_)
+                | ArrayOperation::Assert(_)
+                | ArrayOperation::Composite(_)
+                | ArrayOperation::CompositeTranspose(_),
+            ) => {
+                // These array operations also keep physical padding unobservable.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::Reduce(operation)) => match operation.kind() {
+                ReductionKind::Sum
+                | ReductionKind::Product
+                | ReductionKind::Max
+                | ReductionKind::Min
+                | ReductionKind::Any
+                | ReductionKind::All => {
+                    // XLA masks the padding positions with the identity of the reduction.
+                    Ok(())
+                }
+                ReductionKind::Mean => {
+                    Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering")
+                }
+                ReductionKind::LogSumExp => {
+                    // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes.
+                    // XLA masks the input of each reduction with its identity, so padding in the shifted
+                    // exponentials cannot affect the sum. The rank-2 case in `data_derived_padding_fixture`
+                    // exercises the expansion with the data-derived extent on the kept axis.
+                    Ok(())
+                }
+            },
+            Self::Array(ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_)) => {
+                // XLA pads every input of the variadic reduction that these lower to with that input's own initial
+                // value along a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never
+                // beats a live element and ties only when every live element equals the identity, where index zero is
+                // correct. Dynamic axes that are not reduced pass through. `data_derived_padding_fixture` executes both
+                // configurations.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::Cumulative(_)) => {
+                // A prefix scan mixes positions only along its scanned axis, and type inference already requires that
+                // axis to be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That
+                // reasoning is the same for every combining operator, and the prefix sum in
+                // `data_derived_padding_fixture` executes this arm with the data-derived extent on the unscanned axis.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::Sort(_)) => {
+                // XLA masks padding positions with a sentinel chosen for the sort direction.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::Dot(_)) => {
+                // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::RaggedDot(_)) => {
+                Err("group-size metadata may describe positions in bounded physical padding")
+            }
+            Self::Array(ArrayOperation::ScaledDot(_)) => {
+                // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::ParallelRaggedAllToAll(_)) => {
+                Err("ragged collective metadata may address physical padding positions")
+            }
+            Self::Array(ArrayOperation::Scatter(operation))
+                if operation.kind() == ScatterReductionKind::Add
+                    && operation.mode() == ScatterMode::PromiseInBounds
+                    && operation.unique_indices()
+                    && operation.dimensions().update_window_dimensions().is_empty() =>
+            {
+                // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update
+                // positions, and the compiled slice pullback fixture checks non-maximum and empty logical extents
+                // on CPU and CUDA. Other window shapes, modes, and combiners retain their independent admission
+                // requirements.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::Scatter(operation)) => {
+                // Other scatter configurations need execution evidence for their combiner's padding behavior.
+                match operation.kind() {
+                    ScatterReductionKind::Overwrite => {
+                        Err("overwrite-scatter padding semantics have not been verified for data-derived dimensions")
+                    }
+                    ScatterReductionKind::Add => {
+                        Err("add-scatter padding semantics have not been verified for data-derived dimensions")
+                    }
+                    ScatterReductionKind::Mul => {
+                        Err("multiply-scatter padding semantics have not been verified for data-derived dimensions")
+                    }
+                    ScatterReductionKind::Min => {
+                        Err("minimum-scatter padding semantics have not been verified for data-derived dimensions")
+                    }
+                    ScatterReductionKind::Max => {
+                        Err("maximum-scatter padding semantics have not been verified for data-derived dimensions")
+                    }
+                }
+            }
+            Self::Array(ArrayOperation::RngBitGenerator(_)) => {
+                Err("random generation advances state according to physical rather than logical element count")
+            }
+            Self::Array(ArrayOperation::Dropout(_)) => {
+                Err("dropout masks are drawn according to physical rather than logical extents")
+            }
+            Self::Array(ArrayOperation::Print(_)) => Err("print exposes the physical representation of its input"),
+            Self::Array(ArrayOperation::Guard(_) | ArrayOperation::Cast(_)) => {
+                // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer
+                // is sliced or padded, and every axis that stays dynamic gets its logical size back.
+                Ok(())
+            }
+            Self::Array(ArrayOperation::CustomCall(_)) => Err("custom-call physical-padding semantics are opaque"),
+            Self::ReferenceNew(_)
+            | Self::ReferenceRead(_)
+            | Self::ReferenceWrite(_)
+            | Self::ReferenceSwap(_)
+            | Self::ReferenceAddUpdate(_)
+            | Self::ReferenceAtomicAddUpdate(_)
+            | Self::ReferenceFreeze(_) => Err("references must be discharged before bounded-dynamic XLA validation"),
+            Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
+            Self::ShardMap(_) => {
+                Err("shard-map lowering requires Shardy, which does not support bounded-dynamic tensors")
+            }
+            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
+            Self::RngBitGenerator(_) => {
+                Err("random generation advances state according to physical rather than logical element count")
+            }
+            Self::Guard(_) | Self::Cast(_) => {
+                // Entry guards and `cast`s narrow or widen bounded-dynamic values explicitly (refer to the array arms).
+                Ok(())
+            }
+            Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
+            Self::Kernel(_) => Err("kernel calls must be selected before bounded-dynamic XLA validation"),
+        }
+        .map_err(|reason| {
+            let operation_name = self.name();
+            ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{operation_name}` cannot consume data-derived dimensions during XLA lowering \
+                     because {reason}",
+                ),
+            }
+            .into()
+        })
+    }
 }
 
 impl<Payload> ReferenceAccessOperation for Operation<Payload>
@@ -810,303 +1076,6 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
 
 // TODO(eaplatanios): Review from here onwards.
 
-impl Operation {
-    /// Validates that this operation can consume a dimension that is derived from runtime data (i.e., one that
-    /// `dimension_from_scalar` produces, or that dimension arithmetic derives from such a dimension). A value with
-    /// such a dimension is bounded dynamic, so an operation can consume it only if its lowering keeps the physical
-    /// padding of that value unobservable. Compilation admits a program that derives dimensions from data only if
-    /// every operation that consumes one passes this validation. The matches are exhaustive, so that adding an
-    /// operation to this family does not compile until it is stated whether that operation passes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProgramError::UnsupportedOperation`], which names this operation and the reason, when this
-    /// operation cannot consume such a dimension.
-    pub(crate) fn validate_data_derived_dimension_support(&self) -> Result<(), Error> {
-        match self {
-            // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
-            // padding positions.
-            Self::Zero(_)
-            | Self::DynamicOne(_)
-            | Self::DynamicIota(_)
-            | Self::Dimension(_)
-            | Self::DimensionSize(_)
-            | Self::DimensionFromScalar(_)
-            | Self::DimensionToScalar(_)
-            | Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelAllToAll(_)
-            | Self::Compare(_)
-            | Self::Reshape(_)
-            | Self::Broadcast(_)
-            | Self::Pad(_)
-            | Self::Concatenate(_)
-            | Self::DynamicSlice(_)
-            | Self::Condition(_)
-            | Self::While(_)
-            | Self::Scan(_)
-            | Self::Rematerialize(_)
-            | Self::LinearCall(_)
-            | Self::Call(_)
-            | Self::Assert(_)
-            | Self::Composite(_)
-            | Self::CompositeTranspose(_)
-            | Self::LiftedComposite(_)
-            | Self::LiftedCompositeTranspose(_) => Ok(()),
-            Self::Array(operation) => Self::validate_array_data_derived_dimensions(operation),
-            Self::ReferenceNew(_)
-            | Self::ReferenceRead(_)
-            | Self::ReferenceWrite(_)
-            | Self::ReferenceSwap(_)
-            | Self::ReferenceAddUpdate(_)
-            | Self::ReferenceAtomicAddUpdate(_)
-            | Self::ReferenceFreeze(_) => Err("references must be discharged before bounded-dynamic XLA validation"),
-            Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
-            Self::ShardMap(_) => {
-                Err("shard-map lowering requires Shardy, which does not support bounded-dynamic tensors")
-            }
-            Self::ExportedCall(_) => Err("exported calls take statically shaped inputs only"),
-            Self::RngBitGenerator(_) => {
-                Err("random generation advances state according to physical rather than logical element count")
-            }
-            // Entry guards and `cast`s narrow or widen bounded-dynamic values explicitly (refer to the array arms).
-            Self::Guard(_) | Self::Cast(_) => Ok(()),
-            Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-            Self::Kernel(_) => Err("kernel calls must be selected before bounded-dynamic XLA validation"),
-        }
-        .map_err(|reason| {
-            let operation_name = self.name();
-            ProgramError::UnsupportedOperation {
-                message: format!(
-                    "operation `{operation_name}` cannot consume data-derived dimensions during XLA lowering \
-                     because {reason}",
-                ),
-            }
-            .into()
-        })
-    }
-
-    /// Validates that a homogeneous array operation can consume data-derived dimensions (i.e., that its lowering keeps
-    /// the physical padding of bounded dynamic values unobservable), and returns the reason when it cannot. Keeping
-    /// this match exhaustive makes a newly added operation a compile-time inventory update rather than silently
-    /// assuming that arbitrary padding is safe.
-    fn validate_array_data_derived_dimensions(
-        operation: &ArrayOperation<crate::values::ArrayConstant>,
-    ) -> Result<(), &'static str> {
-        match operation {
-            ArrayOperation::Zero(_)
-            | ArrayOperation::ZeroLike(_)
-            | ArrayOperation::One(_)
-            | ArrayOperation::OneLike(_)
-            | ArrayOperation::Constant(_)
-            | ArrayOperation::Iota(_)
-            | ArrayOperation::FillLike(_)
-            | ArrayOperation::IotaLike(_)
-            | ArrayOperation::Min(_)
-            | ArrayOperation::Max(_)
-            | ArrayOperation::Clamp(_)
-            | ArrayOperation::Sign(_)
-            | ArrayOperation::Neg(_)
-            | ArrayOperation::Abs(_)
-            | ArrayOperation::Add(_)
-            | ArrayOperation::Sub(_)
-            | ArrayOperation::SaturatingSub(_)
-            | ArrayOperation::Mul(_)
-            | ArrayOperation::Div(_)
-            | ArrayOperation::Rem(_)
-            | ArrayOperation::Pow(_)
-            | ArrayOperation::Sqrt(_)
-            | ArrayOperation::Rsqrt(_)
-            | ArrayOperation::Sin(_)
-            | ArrayOperation::Cos(_)
-            | ArrayOperation::Tan(_)
-            | ArrayOperation::Tanh(_)
-            | ArrayOperation::Atan2(_)
-            | ArrayOperation::Exp(_)
-            | ArrayOperation::ExpM1(_)
-            | ArrayOperation::Log(_)
-            | ArrayOperation::Ln1p(_)
-            | ArrayOperation::LogAddExp(_)
-            | ArrayOperation::Logistic(_)
-            | ArrayOperation::Erf(_)
-            | ArrayOperation::Floor(_)
-            | ArrayOperation::Ceil(_)
-            | ArrayOperation::Round(_)
-            | ArrayOperation::Not(_)
-            | ArrayOperation::And(_)
-            | ArrayOperation::Or(_)
-            | ArrayOperation::Xor(_)
-            | ArrayOperation::Complex(_)
-            | ArrayOperation::Real(_)
-            | ArrayOperation::Imaginary(_)
-            | ArrayOperation::Conjugate(_)
-            | ArrayOperation::AxisIndex(_)
-            | ArrayOperation::ParallelReduce(_)
-            | ArrayOperation::ParallelVary(_)
-            | ArrayOperation::ParallelCast(_)
-            | ArrayOperation::ParallelAllGather(_)
-            | ArrayOperation::ParallelSumScatter(_)
-            | ArrayOperation::ParallelPermute(_)
-            | ArrayOperation::ParallelBroadcast(_)
-            | ArrayOperation::ParallelAllToAll(_)
-            | ArrayOperation::Compare(_)
-            | ArrayOperation::Select(_)
-            | ArrayOperation::Transpose(_)
-            | ArrayOperation::Reverse(_)
-            | ArrayOperation::Reshape(_)
-            | ArrayOperation::Broadcast(_)
-            | ArrayOperation::BroadcastLike(_)
-            | ArrayOperation::Pad(_)
-            | ArrayOperation::Concatenate(_)
-            | ArrayOperation::Gather(_)
-            | ArrayOperation::Slice(_)
-            | ArrayOperation::UpdateSlice(_)
-            | ArrayOperation::DynamicSlice(_)
-            | ArrayOperation::DynamicUpdateSlice(_)
-            | ArrayOperation::ConvertElementType(_)
-            | ArrayOperation::ReducePrecision(_)
-            | ArrayOperation::TransferToMemory(_)
-            | ArrayOperation::Place(_)
-            | ArrayOperation::Reshard(_)
-            | ArrayOperation::ConstrainSharding(_)
-            | ArrayOperation::Condition(_)
-            | ArrayOperation::While(_)
-            | ArrayOperation::Scan(_)
-            | ArrayOperation::StopGradient(_)
-            | ArrayOperation::Tag(_)
-            | ArrayOperation::Rematerialize(_)
-            | ArrayOperation::LinearCall(_)
-            | ArrayOperation::Assert(_)
-            | ArrayOperation::Composite(_)
-            | ArrayOperation::CompositeTranspose(_) => {
-                // StableHLO propagates the logical dynamic dimensions of these operations without inspecting physical
-                // padding positions.
-                Ok(())
-            }
-            ArrayOperation::Reduce(operation) => Self::validate_reduction_data_derived_dimensions(operation.kind()),
-            ArrayOperation::ArgMax(_) | ArrayOperation::ArgMin(_) => {
-                // XLA pads every input of the variadic reduction that these lower to with that input's own initial
-                // value along a dynamic reduced axis (i.e., the extremum identity paired with index zero), which never
-                // beats a live element and ties only when every live element equals the identity, where index zero is
-                // correct. Dynamic axes that are not reduced pass through. `data_derived_padding_fixture` executes both
-                // configurations.
-                Ok(())
-            }
-            ArrayOperation::Cumulative(_) => {
-                // A prefix scan mixes positions only along its scanned axis, and type inference already requires that
-                // axis to be static, so a data-derived extent can only sit on an axis the scan treats elementwise. That
-                // reasoning is the same for every combining operator, and the prefix sum in
-                // `data_derived_padding_fixture` executes this arm with the data-derived extent on the unscanned axis.
-                Ok(())
-            }
-            ArrayOperation::Sort(operation) => Self::validate_sort_data_derived_dimensions(operation.direction()),
-            ArrayOperation::Dot(_) => {
-                // The bounded dynamic legalizer of XLA pads the contraction positions with zeros.
-                Ok(())
-            }
-            ArrayOperation::RaggedDot(_) => {
-                Err("group-size metadata may describe positions in bounded physical padding")
-            }
-            ArrayOperation::ScaledDot(_) => {
-                // The lowering pads the inputs to their bounds with masks and restores the runtime extents afterwards.
-                Ok(())
-            }
-            ArrayOperation::ParallelRaggedAllToAll(_) => {
-                Err("ragged collective metadata may address physical padding positions")
-            }
-            ArrayOperation::Scatter(operation)
-                if operation.kind() == ScatterReductionKind::Add
-                    && operation.mode() == ScatterMode::PromiseInBounds
-                    && operation.unique_indices()
-                    && operation.dimensions().update_window_dimensions().is_empty() =>
-            {
-                // Runtime-sized slice pullbacks use unique, in-bounds point updates. XLA masks inactive update
-                // positions, and the compiled slice pullback fixture checks non-maximum and empty logical extents
-                // on CPU and CUDA. Other window shapes, modes, and combiners retain their independent admission
-                // requirements.
-                Ok(())
-            }
-            ArrayOperation::Scatter(operation) => Self::validate_scatter_data_derived_dimensions(operation.kind()),
-            ArrayOperation::RngBitGenerator(_) => {
-                Err("random generation advances state according to physical rather than logical element count")
-            }
-            ArrayOperation::Dropout(_) => {
-                Err("dropout masks are drawn according to physical rather than logical extents")
-            }
-            ArrayOperation::Print(_) => Err("print exposes the physical representation of its input"),
-            ArrayOperation::Guard(_) | ArrayOperation::Cast(_) => {
-                // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly. The physical buffer is
-                // sliced or padded, and every axis that stays dynamic gets its logical size back.
-                Ok(())
-            }
-            ArrayOperation::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-        }
-    }
-
-    /// Validates that a reduction of `kind` can consume data-derived dimensions, and returns the reason when it cannot.
-    /// The exhaustive match makes adding a reduction kind a compile-time update to this inventory instead of silently
-    /// inheriting the padding rule of another kind.
-    fn validate_reduction_data_derived_dimensions(kind: ReductionKind) -> Result<(), &'static str> {
-        match kind {
-            ReductionKind::Sum
-            | ReductionKind::Product
-            | ReductionKind::Max
-            | ReductionKind::Min
-            | ReductionKind::Any
-            | ReductionKind::All => {
-                // The bounded dynamic legalizer of XLA masks the padding positions with the identity of the reduction.
-                Ok(())
-            }
-            ReductionKind::Mean => {
-                Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering")
-            }
-            ReductionKind::LogSumExp => {
-                // A log-sum-exp `reduce` expands into maximum and summation reductions over the same axes, so it
-                // inherits the masking contract of exactly those two reduction kinds. XLA masks the operand of each
-                // reduction with the identity of that reduction, which wipes the padding positions of the shifted
-                // exponentials before they are summed. The rank-2 arm of `data_derived_padding_fixture` executes that
-                // expansion with the data-derived extent on the kept axis, which is the admission's execution evidence.
-                Ok(())
-            }
-        }
-    }
-
-    /// Validates that a sort in `direction` can consume data-derived dimensions, and returns the reason when it cannot.
-    /// Keeping the match exhaustive means that adding a sort direction fails to compile until the inventory covers it,
-    /// because ascending and descending sorts require opposite sentinels.
-    fn validate_sort_data_derived_dimensions(direction: SortDirection) -> Result<(), &'static str> {
-        match direction {
-            SortDirection::Ascending | SortDirection::Descending => {
-                // The bounded dynamic legalizer of XLA masks the padding positions with the sentinel of the direction.
-                Ok(())
-            }
-        }
-    }
-
-    /// Rejects every scatter combiner until its padding behavior has kind-specific execution evidence. The exhaustive
-    /// match deliberately forces new combiners through the same review rather than admitting them as ordinary
-    /// operations that preserve shapes.
-    fn validate_scatter_data_derived_dimensions(kind: ScatterReductionKind) -> Result<(), &'static str> {
-        match kind {
-            ScatterReductionKind::Overwrite => {
-                Err("overwrite-scatter padding semantics have not been verified for data-derived dimensions")
-            }
-            ScatterReductionKind::Add => {
-                Err("add-scatter padding semantics have not been verified for data-derived dimensions")
-            }
-            ScatterReductionKind::Mul => {
-                Err("multiply-scatter padding semantics have not been verified for data-derived dimensions")
-            }
-            ScatterReductionKind::Min => {
-                Err("minimum-scatter padding semantics have not been verified for data-derived dimensions")
-            }
-            ScatterReductionKind::Max => {
-                Err("maximum-scatter padding semantics have not been verified for data-derived dimensions")
-            }
-        }
-    }
-}
-
 impl LowerableOperation for Operation {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -1591,6 +1560,7 @@ where
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Abs, Accuracy, AddOperation, AndOperation, Array as CoreArray, ArrayIrBatch, ArrayIrBatchingPolicy,
         ArrayIrOperation, ArrayIrOperations, ArrayIrValue, ArrayOperation, ArrayOperations, ArrayReferenceTransform,
@@ -1607,24 +1577,25 @@ mod tests {
         LogicalMesh, MaybeZero, Memory, MeshAxis, MeshAxisType, MulOperation, NothingSavable,
         OffloadDotsWithNoBatchDimensions, Operation as CoreOperation, OperationPayloadProjection, OrOperation,
         ParallelReduce, PartialValue, Placeholder, Pow, ProgramBuilder as CoreProgramBuilder, ProgramError,
-        REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
-        ReferenceDischargeResult, ReferenceDischargeTarget, ReferenceFreezeOperation, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceSource, ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem,
-        RematerializationOptimizationBarrier, RematerializeOperation, ResidualPolicy, ResidualPolicyReference,
-        ResidualZeroProvider, Rsqrt, SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames,
-        ScanOperation, SelectOperation, Shape, ShardMapOptions, Sign, Sin, SinOperation, Sqrt, StagingContext,
-        StaticShape, TagOperation, Tanh, Tolerance, Tracer as CoreTracer, TracingContext, TransferToMemoryOperation,
-        TransposedProgramCotangent, Typed, TypedProgram, UnreducedKind, ValueProjection, ValueResolution,
-        WhileOperation, XorOperation, ZeroOperation, differentiable_dot_product_attention, rematerialize, shard_map,
+        REDUCE_OPERATION_NAME, REFERENCE_NEW_OPERATION_NAME, ReductionKind, ReferenceAddUpdateOperation,
+        ReferenceAtomicAddUpdateOperation, ReferenceDischargeResult, ReferenceDischargeTarget,
+        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource,
+        ReferenceSwapOperation, ReferenceType, ReferenceWriteOperation, Rem, RematerializationOptimizationBarrier,
+        RematerializeOperation, ResidualPolicy, ResidualPolicyReference, ResidualZeroProvider, Rsqrt,
+        SCATTER_OPERATION_NAME, SaveAndOffloadOnlyTheseNames, SaveFromBothPolicies, SaveOnlyTheseNames, ScanOperation,
+        ScatterDimensionNumbers, SelectOperation, Shape, ShardMapOptions, Sign, Sin, SinOperation, SortDirection, Sqrt,
+        StagingContext, StaticShape, TagOperation, Tanh, Tolerance, Tracer as CoreTracer, TracingContext,
+        TransferToMemoryOperation, TransposedProgramCotangent, Typed, TypedProgram, UnreducedKind, ValueProjection,
+        ValueResolution, WhileOperation, XorOperation, ZeroOperation, differentiable_dot_product_attention,
+        rematerialize, shard_map,
     };
     use ryft_mlir::Region as MlirRegion;
     use ryft_mlir::dialects::func;
     use ryft_pjrt::{BufferType, Client, ExecutionDeviceInputs, ExecutionInput, Program as PjrtProgram};
+
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
-    #[cfg(feature = "cuda-13")]
-    use crate::Platform;
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{
         MixedValue, ProgramBuilder as PlainProgramBuilder, UnreducedApplication, UnreducedInput, dynamic_dimension,
@@ -1641,6 +1612,9 @@ mod tests {
         Array, ArrayConstant, ArrayTracer, CompiledProgram, Constant, ExecutionArguments, FromPjrt, Options,
         ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, Type, trace_with_context,
     };
+
+    #[cfg(feature = "cuda-13")]
+    use crate::Platform;
 
     use super::*;
 
@@ -2113,21 +2087,26 @@ mod tests {
             ReductionKind::Any,
             ReductionKind::All,
         ] {
-            assert_eq!(Operation::validate_reduction_data_derived_dimensions(kind), Ok(()), "{kind:?}");
+            let reduction = Operation::from(ReduceOperation::new(vec![0], kind));
+            assert_eq!(reduction.validate_data_derived_dimension_support(), Ok(()), "{kind:?}");
         }
         assert_eq!(
-            Operation::validate_reduction_data_derived_dimensions(ReductionKind::Mean),
-            Err("mean over a dynamically sized reduction axis is not supported by the XLA lowering"),
+            Operation::from(ReduceOperation::new(vec![0], ReductionKind::Mean))
+                .validate_data_derived_dimension_support(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "operation `{REDUCE_OPERATION_NAME}` cannot consume data-derived dimensions during XLA lowering \
+                     because mean over a dynamically sized reduction axis is not supported by the XLA lowering",
+                ),
+            })),
         );
-        for direction in [SortDirection::Ascending, SortDirection::Descending] {
-            assert_eq!(Operation::validate_sort_data_derived_dimensions(direction), Ok(()), "{direction:?}");
-        }
         for operation in [
-            ArrayOperation::ArgMax(ArgMaxOperation::new(0, DataType::I32)),
-            ArrayOperation::ArgMin(ArgMinOperation::new(0, DataType::I32)),
+            Operation::from(ArgMaxOperation::new(0, DataType::I32)),
+            Operation::from(ArgMinOperation::new(0, DataType::I32)),
         ] {
-            assert_eq!(Operation::validate_array_data_derived_dimensions(&operation), Ok(()));
+            assert_eq!(operation.validate_data_derived_dimension_support(), Ok(()));
         }
+        let scatter_dimensions = ScatterDimensionNumbers::new(Vec::new(), vec![0], vec![0]);
         for (kind, combiner) in [
             (ScatterReductionKind::Overwrite, "overwrite"),
             (ScatterReductionKind::Add, "add"),
@@ -2135,29 +2114,27 @@ mod tests {
             (ScatterReductionKind::Min, "minimum"),
             (ScatterReductionKind::Max, "maximum"),
         ] {
+            let scatter = Operation::from(ScatterOperation::new(scatter_dimensions.clone(), kind));
             assert_eq!(
-                Operation::validate_scatter_data_derived_dimensions(kind).unwrap_err(),
-                format!("{combiner}-scatter padding semantics have not been verified for data-derived dimensions"),
+                scatter.validate_data_derived_dimension_support(),
+                Err(Error::from(ProgramError::UnsupportedOperation {
+                    message: format!(
+                        "operation `{SCATTER_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
+                         lowering because {combiner}-scatter padding semantics have not been verified for data-derived \
+                         dimensions",
+                    ),
+                })),
             );
         }
 
         assert_eq!(
-            Operation::validate_array_data_derived_dimensions(&ArrayOperation::ScaledDot(ScaledDotOperation::new(
+            Operation::from(ScaledDotOperation::new(
                 DotDimensionNumbers::new(vec![1], vec![1], Vec::new(), Vec::new()),
                 DataType::F32,
                 true,
                 true,
-            ))),
-            Ok(()),
-        );
-
-        // A log-sum-exp `reduce` expands into maximum and summation reductions, so it is admitted as those two
-        // reduction kinds are.
-        assert_eq!(
-            Operation::validate_array_data_derived_dimensions(&ArrayOperation::Reduce(ReduceOperation::new(
-                vec![0],
-                ReductionKind::LogSumExp,
-            ))),
+            ))
+            .validate_data_derived_dimension_support(),
             Ok(()),
         );
 
@@ -2171,9 +2148,7 @@ mod tests {
             CumulativeKind::LogSumExp,
         ] {
             assert_eq!(
-                Operation::validate_array_data_derived_dimensions(&ArrayOperation::Cumulative(
-                    CumulativeOperation::new(0, kind)
-                )),
+                Operation::from(CumulativeOperation::new(0, kind)).validate_data_derived_dimension_support(),
                 Ok(()),
                 "{kind:?}",
             );
