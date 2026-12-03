@@ -1194,48 +1194,24 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
-/// subnormal input. Setting its exponent bits to those of one yields ±(1 + fraction). Applying the sign after the
-/// subtraction also preserves a negative zero.
-fn lower_subnormal_fraction<'b, 'c: 'b, 't: 'c>(
-    bits: ValueRef<'b, 'c, 't>,
-    one_bits: ValueRef<'b, 'c, 't>,
-    one: ValueRef<'b, 'c, 't>,
-    part_tensor: TensorTypeRef<'c, 't>,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let shifted = block.append_operation(stable_hlo::or(bits, one_bits, location)?)?.result(0)?.as_ref();
-    let shifted = block
-        .append_operation(stable_hlo::bitcast_convert(shifted, part_tensor, location)?)?
-        .result(0)?
-        .as_ref();
-    let sign = block.append_operation(stable_hlo::sign(shifted, location)?)?.result(0)?.as_ref();
-    let magnitude = block.append_operation(stable_hlo::abs(shifted, location)?)?.result(0)?.as_ref();
-    let fraction = block.append_operation(stable_hlo::subtract(magnitude, one, location)?)?.result(0)?.as_ref();
-    Ok(block.append_operation(stable_hlo::multiply(fraction, sign, location)?)?.result(0)?.as_ref())
+/// Lowering of a [`CoreAccuracy`] to StableHLO.
+pub(crate) trait AccuracyLoweringExtension {
+    /// Returns the StableHLO result accuracy that requests the provided [`Accuracy`](CoreAccuracy) from the backend.
+    fn lower(self) -> Accuracy;
 }
 
-/// Broadcasts a scalar to the shape of an exemplar of the same element type, preserving its runtime extents.
-fn broadcast_scalar_like<'b, 'c: 'b, 't: 'c>(
-    scalar: ValueRef<'b, 'c, 't>,
-    exemplar: ValueRef<'b, 'c, 't>,
-    exemplar_type: &ArrayType,
-    block: &mut BlockRef<'b, 'c, 't>,
-    location: LocationRef<'c, 't>,
-) -> Result<ValueRef<'b, 'c, 't>, Error> {
-    let inputs = [ArrayType::scalar(exemplar_type.data_type()), exemplar_type.clone()];
-    let [broadcast, _] = normalize_binary_elementwise_inputs(
-        &[scalar, exemplar],
-        &inputs,
-        std::slice::from_ref(exemplar_type),
-        block,
-        block.context(),
-        location,
-    )?;
-    Ok(broadcast)
+impl AccuracyLoweringExtension for CoreAccuracy {
+    fn lower(self) -> Accuracy {
+        match self {
+            CoreAccuracy::Default => Accuracy::Default,
+            CoreAccuracy::Highest => Accuracy::Highest,
+            CoreAccuracy::Tolerance(tolerance) => Accuracy::Tolerance {
+                absolute_tolerance: tolerance.absolute(),
+                relative_tolerance: tolerance.relative(),
+                units_of_least_precision: tolerance.units_of_least_precision(),
+            },
+        }
+    }
 }
 
 /// Converts and broadcasts one implicitly compatible elementwise operand to the exact StableHLO result tensor type.
@@ -1260,6 +1236,7 @@ where
 
     let output_tensor_type = output_type.lower(mlir_context, location)?;
     let output_element_type = output_tensor_type.element_type()?;
+
     let mut input = input;
     if input_tensor_type.element_type()? != output_element_type {
         let dimensions = input_tensor_type.dimensions().collect::<Vec<_>>();
@@ -1291,84 +1268,9 @@ where
     Ok(input)
 }
 
-/// Lowering of a [`CoreAccuracy`] to StableHLO.
-pub(crate) trait AccuracyLoweringExtension {
-    /// Returns the StableHLO result accuracy that requests the provided [`CoreAccuracy`] from the backend.
-    fn lower(self) -> Accuracy;
-}
-
-impl AccuracyLoweringExtension for CoreAccuracy {
-    fn lower(self) -> Accuracy {
-        match self {
-            CoreAccuracy::Default => Accuracy::Default,
-            CoreAccuracy::Highest => Accuracy::Highest,
-            CoreAccuracy::Tolerance(tolerance) => Accuracy::Tolerance {
-                absolute_tolerance: tolerance.absolute(),
-                relative_tolerance: tolerance.relative(),
-                units_of_least_precision: tolerance.units_of_least_precision(),
-            },
-        }
-    }
-}
-
-/// Converts the inputs of an implicitly promoting elementwise operation whose promotion to `promoted` differs from a
-/// plain `stablehlo.convert`, so that the promotion agrees with an explicit element type conversion. An integer input
-/// of a floating-point operation rounds once to `promoted`, including when that type evaluates in a wider carrier, and
-/// a signed one-bit input recovers its set bit as `-1` from the predicate carrier before it widens. Every other input
-/// is returned as it is, for [`normalize_binary_elementwise_inputs`] to convert.
-fn lower_promoted_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, const N: usize>(
-    context: &mut LoweringContext<'b, 'c, 't, O>,
-    mut inputs: [ValueRef<'b, 'c, 't>; N],
-    input_types: &[ArrayType],
-    promoted: DataType,
-) -> Result<[ValueRef<'b, 'c, 't>; N], Error> {
-    check_count!("input", input_types, N, ProgramError);
-    for (input, input_type) in inputs.iter_mut().zip(input_types) {
-        let data_type = input_type.data_type();
-        if data_type.is_integer() && promoted.is_floating_point() {
-            *input = ConvertElementTypeOperation::new(promoted, false).lower(
-                context,
-                &[*input],
-                std::slice::from_ref(input_type),
-                &[input_type.clone().with_data_type(promoted)],
-            )?[0];
-        } else if data_type == DataType::I1 && promoted != DataType::I1 {
-            *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
-        }
-    }
-
-    Ok(inputs)
-}
-
-/// Normalizes both operands of one implicitly broadcasting binary elementwise operation to its exact result type.
-pub(crate) fn normalize_binary_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L>(
-    input_values: &[ValueRef<'b, 'c, 't>],
-    input_types: &[ArrayType],
-    output_types: &[ArrayType],
-    block: &mut B,
-    mlir_context: &'c MlirContext<'t>,
-    location: L,
-) -> Result<[ValueRef<'b, 'c, 't>; 2], Error>
-where
-    B: Block<'b, 'c, 't>,
-    L: Copy + Location<'c, 't>,
-{
-    check_count!("input", input_values, 2, ProgramError);
-    check_count!("output", output_types, 1, ProgramError);
-    normalize_elementwise_inputs(
-        "elementwise",
-        [input_values[0], input_values[1]],
-        input_types,
-        [&output_types[0]; 2],
-        block,
-        mlir_context,
-        location,
-    )
-}
-
-/// Converts and broadcasts each input to its target type. All target types share the inferred output shape.
-/// For bounded dynamic dimensions, each expanded input broadcasts at physical capacity before recovering the
-/// logical extents. For unbounded dimensions, StableHLO takes an explicit shape built from the inputs' runtime extents.
+/// Converts and broadcasts each input to its target type. All target types share the inferred output shape. For bounded
+/// dynamic dimensions, each expanded input broadcasts at physical capacity before recovering the logical extents. For
+/// unbounded dimensions, StableHLO takes an explicit shape built from the inputs' runtime extents.
 fn normalize_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L, const N: usize>(
     operation: &str,
     mut inputs: [ValueRef<'b, 'c, 't>; N],
@@ -1403,6 +1305,7 @@ where
                 let input_axis = output_axis.checked_sub(offset)?;
                 (input_type.shape().dimensions().get(input_axis) == Some(dimension)).then_some((input, input_axis))
             });
+
             sources.push(source.ok_or_else(|| {
                 Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: operation.to_owned(),
@@ -1432,9 +1335,10 @@ where
     for ((input, input_type), target_type) in inputs.iter_mut().zip(input_types).zip(target_types) {
         if input_type.data_type() == DataType::BF16 && matches!(target_type.data_type(), DataType::F64 | DataType::C128)
         {
-            // Native widening can flush the smallest BF16 values before they reach a real or complex F64 component.
+            // Native widening can flush the smallest BF16 values before they reach a real or complex `F64` component.
             *input = lower_bf16_to_f64(*input, input_type, &mut block.as_ref(), mlir_context, location.as_ref())?;
         }
+
         if sources.is_empty() || input_type.shape() == output_shape {
             *input = normalize_elementwise_input(*input, target_type, block, mlir_context, location)?;
             continue;
@@ -1444,15 +1348,18 @@ where
             Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: operation.to_owned(),
                 reason: format!(
-                    "cannot broadcast rank-{} `{operation}` input to rank-{} output",
+                    "cannot broadcast rank-{} `{}` input to rank-{} output",
                     input_type.rank(),
+                    operation,
                     output_shape.rank(),
                 ),
             })
         })?;
+
         let axes = (offset..output_shape.rank()).collect::<Vec<_>>();
         let converted_type = input_type.clone().with_data_type(target_type.data_type());
         let converted = normalize_elementwise_input(*input, &converted_type, block, mlir_context, location)?;
+
         if let Some(shape) = runtime_shape {
             let broadcast = block
                 .append_operation(stable_hlo::dynamic_broadcast(converted, shape, &axes, None, None, location)?)?;
@@ -1465,12 +1372,13 @@ where
             } else {
                 block.append_operation(tensor::cast(result, expected_type, location)?)?.result(0)?.as_ref()
             };
+
             continue;
         }
 
-        // A scalar broadcast to a bounded axis produces the allocation size. Broadcast the physical storage,
-        // then restore the logical extents from the operands that supplied them. Right-aligned broadcasting reads
-        // padding only outside the logical output, so the operation can expose the input capacity without filling it.
+        // A scalar broadcast to a bounded axis produces the allocation size. Broadcast the physical storage, then
+        // restore the logical extents from the operands that supplied them. Right-aligned broadcasting reads padding
+        // only outside the logical output, so the operation can expose the input capacity without filling it.
         let physical_input =
             converted_type.lower_physical_storage(converted, &mut block.as_ref(), mlir_context, location.as_ref())?;
         let physical_type = target_type.physical_bound_type()?;
@@ -1480,11 +1388,13 @@ where
             &axes,
             location,
         )?)?;
+
         let result = physical_type.lower_layout_constraint(
             broadcast.result(0)?.as_ref(),
             &mut block.as_ref(),
             location.as_ref(),
         )?;
+
         *input = target_type.restore_dynamic_dimensions(
             result,
             &sources,
@@ -1493,8 +1403,107 @@ where
             location.as_ref(),
         )?;
     }
+
     Ok(inputs)
 }
+
+/// Normalizes both operands of one implicitly broadcasting binary elementwise operation to its exact result type.
+pub(crate) fn normalize_binary_elementwise_inputs<'b, 'c: 'b, 't: 'c, B, L>(
+    input_values: &[ValueRef<'b, 'c, 't>],
+    input_types: &[ArrayType],
+    output_types: &[ArrayType],
+    block: &mut B,
+    mlir_context: &'c MlirContext<'t>,
+    location: L,
+) -> Result<[ValueRef<'b, 'c, 't>; 2], Error>
+where
+    B: Block<'b, 'c, 't>,
+    L: Copy + Location<'c, 't>,
+{
+    check_count!("input", input_values, 2, ProgramError);
+    check_count!("output", output_types, 1, ProgramError);
+    normalize_elementwise_inputs(
+        "elementwise",
+        [input_values[0], input_values[1]],
+        input_types,
+        [&output_types[0]; 2],
+        block,
+        mlir_context,
+        location,
+    )
+}
+
+/// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
+/// subnormal input. Setting its exponent bits to those of one yields ±(1 + fraction). Applying the sign after the
+/// subtraction also preserves a negative zero.
+fn lower_subnormal_fraction<'b, 'c: 'b, 't: 'c>(
+    bits: ValueRef<'b, 'c, 't>,
+    one_bits: ValueRef<'b, 'c, 't>,
+    one: ValueRef<'b, 'c, 't>,
+    part_tensor: TensorTypeRef<'c, 't>,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let shifted = block.append_operation(stable_hlo::or(bits, one_bits, location)?)?.result(0)?.as_ref();
+    let shifted = block
+        .append_operation(stable_hlo::bitcast_convert(shifted, part_tensor, location)?)?
+        .result(0)?
+        .as_ref();
+    let sign = block.append_operation(stable_hlo::sign(shifted, location)?)?.result(0)?.as_ref();
+    let magnitude = block.append_operation(stable_hlo::abs(shifted, location)?)?.result(0)?.as_ref();
+    let fraction = block.append_operation(stable_hlo::subtract(magnitude, one, location)?)?.result(0)?.as_ref();
+    Ok(block.append_operation(stable_hlo::multiply(fraction, sign, location)?)?.result(0)?.as_ref())
+}
+
+/// Converts the inputs of an implicitly promoting elementwise operation whose promotion to `promoted` differs from a
+/// plain `stablehlo.convert`, so that the promotion agrees with an explicit element type conversion. An integer input
+/// of a floating-point operation rounds once to `promoted`, including when that type evaluates in a wider carrier, and
+/// a signed one-bit input recovers its set bit as `-1` from the predicate carrier before it widens. Every other input
+/// is returned as it is, for [`normalize_binary_elementwise_inputs`] to convert.
+fn lower_promoted_inputs<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation, const N: usize>(
+    context: &mut LoweringContext<'b, 'c, 't, O>,
+    mut inputs: [ValueRef<'b, 'c, 't>; N],
+    input_types: &[ArrayType],
+    promoted: DataType,
+) -> Result<[ValueRef<'b, 'c, 't>; N], Error> {
+    check_count!("input", input_types, N, ProgramError);
+    for (input, input_type) in inputs.iter_mut().zip(input_types) {
+        let data_type = input_type.data_type();
+        if data_type.is_integer() && promoted.is_floating_point() {
+            *input = ConvertElementTypeOperation::new(promoted, false).lower(
+                context,
+                &[*input],
+                std::slice::from_ref(input_type),
+                &[input_type.clone().with_data_type(promoted)],
+            )?[0];
+        } else if data_type == DataType::I1 && promoted != DataType::I1 {
+            *input = input.widen_i1_to_i8(&mut context.block(), context.location())?;
+        }
+    }
+    Ok(inputs)
+}
+
+/// Broadcasts a scalar to the shape of an exemplar of the same element type, preserving its runtime extents.
+fn broadcast_scalar_like<'b, 'c: 'b, 't: 'c>(
+    scalar: ValueRef<'b, 'c, 't>,
+    exemplar: ValueRef<'b, 'c, 't>,
+    exemplar_type: &ArrayType,
+    block: &mut BlockRef<'b, 'c, 't>,
+    location: LocationRef<'c, 't>,
+) -> Result<ValueRef<'b, 'c, 't>, Error> {
+    let inputs = [ArrayType::scalar(exemplar_type.data_type()), exemplar_type.clone()];
+    let [broadcast, _] = normalize_binary_elementwise_inputs(
+        &[scalar, exemplar],
+        &inputs,
+        std::slice::from_ref(exemplar_type),
+        block,
+        block.context(),
+        location,
+    )?;
+    Ok(broadcast)
+}
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
