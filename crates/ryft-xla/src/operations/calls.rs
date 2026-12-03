@@ -344,23 +344,53 @@ impl<'o> PreparedEagerCall<'o> {
     ///
     /// # Errors
     ///
-    /// Returns the error of admitting an input, of selecting the default devices, or of moving an input.
+    /// Returns the error of pruning the callee for lowering, of admitting an input, of selecting the default devices,
+    /// or of moving an input.
     pub(crate) fn for_call(
         call: &CallOperation<Type>,
         session: &Session,
         inputs: &'o [Value],
         callee: RegionRef<'_, Constant, Operation>,
     ) -> Result<Self, Error> {
+        /// [`Transform`] marker under which [`PreparedEagerCall::for_call`] retains the unread input mask of a callee
+        /// with it, for the capture count, the public-input pruning policy, and the target key (refer to
+        /// [`LoweringRules::target_key`]) that its arguments name. The key is held as a [`String`] because the
+        /// region-owned cache only retains owned arguments.
+        struct UnreadCallInputsAnalysis;
+
+        impl Transform<CoreRegion<Constant, Operation>> for UnreadCallInputsAnalysis {
+            type Arguments = (usize, bool, String);
+            type Artifact = TransformArtifact<Constant, Operation, Option<Arc<[bool]>>>;
+
+            const DEFAULT_CACHE_CAPACITY: usize = 1;
+        }
+
         // The physical calling convention can omit unread static inputs. Keep their logical positions while excluding
         // them from admission and placement.
         let target_platform = session.target()?.platform_name();
         let rules = session.lowering_rules();
         let prunes_unused_inputs = call.prunes_unused_inputs() && rules.get(call.name()).is_none();
+
         let unread_inputs = if call.capture_count() != 0 || prunes_unused_inputs {
-            cached_unread_call_inputs(callee, call.capture_count(), prunes_unused_inputs, Some(target_platform), rules)?
+            // Every application reads the mask before anything else, so the callee retains it. The mask comes from the
+            // same read analysis as call lowering.
+            let capture_count = call.capture_count();
+            let arguments = (capture_count, prunes_unused_inputs, rules.target_key(target_platform).into_owned());
+            let artifact = callee.transform::<UnreadCallInputsAnalysis, _, ProgramError>(arguments, |callee, _| {
+                // A compiled callee can discard uses of a public input when it prunes nested operation boundaries.
+                let pruned = prunes_unused_inputs
+                    .then(|| callee.to_shared_program().pruned_for_lowering(Some(target_platform), rules))
+                    .transpose()?;
+                let callee = pruned.as_ref().map_or(callee, |program| program.entry_region_ref());
+                let mut analysis = RegionReadAnalysis::new(Some(target_platform), rules);
+                let unread = callee.unread_call_inputs(capture_count, prunes_unused_inputs, &mut analysis);
+                Ok(TransformArtifact::new(Vec::new(), unread))
+            })?;
+            artifact.metadata().clone()
         } else {
             None
         };
+
         let unread = unread_inputs.as_deref();
         let read_arrays = inputs.iter().enumerate().map(|(index, input)| read_array(unread, index, input));
 
@@ -1172,15 +1202,13 @@ pub(crate) fn lower_shared_call<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>
 
     let output_types = callee.output_types();
     let (mut block, mlir_context, location) = (context.block(), context.mlir_context(), context.location());
-    lower_shared_function_call(function.symbol(), &output_types, &arguments, &mut block, mlir_context, location)
+    lower_private_function_call(function.symbol(), &output_types, &arguments, &mut block, mlir_context, location)
         .map(Some)
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Calls the shared private `func.func` named `symbol` with the provided operands, which must match its inputs, and
-/// returns its results, typed by `output_types`.
-pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
+/// Emits a call to the private `func.func` named `symbol` with the provided operands, which must match its inputs,
+/// and returns its results, typed by `output_types`.
+pub(crate) fn lower_private_function_call<'b, 'c: 'b, 't: 'c>(
     symbol: &str,
     output_types: &[Type],
     input_values: &[ValueRef<'b, 'c, 't>],
@@ -1212,45 +1240,7 @@ pub(crate) fn lower_shared_function_call<'b, 'c: 'b, 't: 'c>(
     (0..output_types.len()).map(|index| Ok(operation.result(index)?.as_ref())).collect()
 }
 
-/// Caches the unread static array inputs of an eager callee for its capture count, public-input pruning policy, and
-/// target. The mask uses the same read analysis as call lowering (refer to
-/// [`RegionLoweringExtension::unread_call_inputs`]).
-///
-/// # Errors
-///
-/// Propagates errors from pruning the callee for lowering.
-fn cached_unread_call_inputs(
-    callee: RegionRef<'_, Constant, Operation>,
-    capture_count: usize,
-    prunes_unused_inputs: bool,
-    target_platform: Option<&str>,
-    rules: &LoweringRules,
-) -> Result<Option<Arc<[bool]>>, ProgramError> {
-    /// [`Transform`] marker that retains the unread input mask with a callee for its capture count, public-input
-    /// pruning policy, target, and lowering rules.
-    struct UnreadCallInputsAnalysis;
-
-    impl Transform<CoreRegion<Constant, Operation>> for UnreadCallInputsAnalysis {
-        type Arguments = (usize, bool, Option<String>);
-        type Artifact = TransformArtifact<Constant, Operation, Option<Arc<[bool]>>>;
-
-        const DEFAULT_CACHE_CAPACITY: usize = 1;
-    }
-
-    let arguments =
-        (capture_count, prunes_unused_inputs, target_platform.map(|platform| rules.target_key(platform).into_owned()));
-    let artifact = callee.transform::<UnreadCallInputsAnalysis, _, ProgramError>(arguments, |callee, _| {
-        // A compiled callee can discard uses of a public input when it prunes nested operation boundaries.
-        let pruned = prunes_unused_inputs
-            .then(|| callee.to_shared_program().pruned_for_lowering(target_platform, rules))
-            .transpose()?;
-        let callee = pruned.as_ref().map_or(callee, |program| program.entry_region_ref());
-        let mut analysis = RegionReadAnalysis::new(target_platform, rules);
-        let unread = callee.unread_call_inputs(capture_count, prunes_unused_inputs, &mut analysis);
-        Ok(TransformArtifact::new(Vec::new(), unread))
-    })?;
-    Ok(artifact.metadata().clone())
-}
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns the array at logical input `index` when the executable takes that input.
 fn read_array<'v>(unread_inputs: Option<&[bool]>, index: usize, input: &'v Value) -> Option<&'v Array> {
