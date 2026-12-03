@@ -361,21 +361,22 @@ impl CompiledProgram {
     /// requested an automatic layout and has an executable buffer records the layout selected for that buffer.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
-        &self.all_output_types()[..self.invocation_metadata.output_count()]
+        &self.logical_output_types()[..self.invocation_metadata.output_count()]
     }
-
-    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns the resolved logical output types, including hidden final reference states.
     #[inline]
-    pub(crate) fn all_output_types(&self) -> &[ArrayType] {
-        self.resolved_output_types.as_deref().unwrap_or_else(|| self.invocation_metadata.all_output_types())
+    pub(crate) fn logical_output_types(&self) -> &[ArrayType] {
+        self.resolved_output_types
+            .as_deref()
+            .unwrap_or_else(|| self.invocation_metadata.logical_output_types())
     }
 
     /// Returns the sharding with which the executable receives each public input, in logical order, including the
     /// placement over auto mesh axes that input types never record (e.g., that of an input sharding override). An input
     /// that the executable never reads has [`None`], and an input that it reads without a buffer (e.g., one of the zero
     /// data type) has the sharding of its declared type, or replication when its type records none.
+    #[inline]
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
         self.invocation_metadata.input_shardings().split_off(self.invocation_metadata.capture_count())
     }
@@ -402,17 +403,18 @@ impl CompiledProgram {
 
     /// Returns the wall-clock duration of the PJRT compilation request, if retained by the artifact.
     #[inline]
-    pub(super) fn compilation_duration(&self) -> Option<Duration> {
+    pub fn compilation_duration(&self) -> Option<Duration> {
         self.compilation_duration
     }
 
     /// Returns the shared lazy analysis result, retaining both successful queries and their original failures.
     #[inline]
-    pub(super) fn compilation_analysis(&self) -> &Arc<OnceLock<Result<CompilationAnalysis, Error>>> {
+    pub fn compilation_analysis(&self) -> &Arc<OnceLock<Result<CompilationAnalysis, Error>>> {
         &self.compilation_analysis
     }
 
-    /// Returns the backend's optimized program only when explicitly requested.
+    /// Returns the backend's optimized program.
+    #[inline]
     pub fn optimized_program(&self) -> Result<OptimizedProgram, Error> {
         Ok(OptimizedProgram::new(self.executable.executable()?.optimized_program()?))
     }
@@ -438,10 +440,11 @@ impl CompiledProgram {
 }
 
 impl TypedProgram for CompiledProgram {
+    // This is using the public logical signature in the type universe of the domain, which excludes the hidden
+    // final state output suffix appended by reference discharge, like the inherent `output_types` function.
+
     type Type = Type;
 
-    // Core reads the public logical signature in the type universe of the domain, which excludes the hidden
-    // final state output suffix appended by reference discharge, like the inherent `output_types` function.
     fn input_count(&self) -> usize {
         self.invocation_metadata.input_types.len()
     }
@@ -458,6 +461,8 @@ impl TypedProgram for CompiledProgram {
         Cow::Owned(self.output_types().iter().cloned().map(Into::into).collect())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Owned invocation contract shared by lowered and compiled artifacts.
 ///
@@ -628,10 +633,10 @@ impl ProgramInvocationMetadata {
         &self.output_types[..self.output_count]
     }
 
-    /// Returns the types of all flattened program outputs, with the public outputs from [`Self::output_types`]
-    /// followed by the hidden final state outputs appended by reference discharge.
+    /// Returns the types of the flattened logical outputs of the program, which are the public outputs from
+    /// [`Self::output_types`] followed by the hidden final state outputs appended by reference discharge.
     #[inline]
-    pub(crate) fn all_output_types(&self) -> &[ArrayType] {
+    pub(crate) fn logical_output_types(&self) -> &[ArrayType] {
         &self.output_types
     }
 

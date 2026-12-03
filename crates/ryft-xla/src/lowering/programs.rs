@@ -92,15 +92,6 @@ impl MlirProgram {
         Self { stable_hlo, boundary_mapping, runtime_requirements, mesh, platforms, unusable_donations, digest }
     }
 
-    /// Returns this program with `stable_hlo` in place of its module and with the digest of `stable_hlo` itself, for
-    /// tests that compile a module which lowering itself would never produce.
-    #[cfg(test)]
-    pub(crate) fn with_stable_hlo(mut self, stable_hlo: String) -> Self {
-        self.digest = Sha256::digest(stable_hlo.as_bytes()).into();
-        self.stable_hlo = stable_hlo;
-        self
-    }
-
     /// Returns the rendered StableHLO module of this [`MlirProgram`].
     #[inline]
     pub fn stable_hlo(&self) -> &str {
@@ -4732,6 +4723,16 @@ mod tests {
     };
 
     use super::*;
+
+    impl MlirProgram {
+        /// Returns this program with `stable_hlo` in place of its module and with the digest of `stable_hlo` itself,
+        /// for tests that compile a module which lowering itself would never produce.
+        pub(crate) fn with_stable_hlo(mut self, stable_hlo: String) -> Self {
+            self.digest = Sha256::digest(stable_hlo.as_bytes()).into();
+            self.stable_hlo = stable_hlo;
+            self
+        }
+    }
 
     /// Returns a program that calls the named composite `ryft.tests.xla_named_square` version 1 once, with a body
     /// that adds `constant` to its input. A backend implementation replaces the call on CUDA (refer to

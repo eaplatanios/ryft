@@ -213,7 +213,7 @@ impl ProgramExecutionMetadata {
         invocation: &ProgramInvocationMetadata,
     ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
         let input_types = invocation.input_types();
-        let output_types = invocation.all_output_types();
+        let output_types = invocation.logical_output_types();
         let boundary_mapping = invocation.boundary_mapping();
         let output_shardings = invocation.output_shardings();
         let mesh = invocation.mesh();
@@ -628,13 +628,18 @@ impl Session {
             program,
             &mut physical_outputs,
             fence.clone(),
-            0..program.all_output_types().len(),
+            0..program.logical_output_types().len(),
             output_assignment,
         )?;
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
         if program.execution_metadata().output_metadata.is_none() || cfg!(debug_assertions) {
-            validate_compiled_output_refinements(program, &input_refinements, program.all_output_types(), &outputs)?;
+            validate_compiled_output_refinements(
+                program,
+                &input_refinements,
+                program.logical_output_types(),
+                &outputs,
+            )?;
         }
         if physical_outputs.iter().any(Option::is_some) {
             return Err(
@@ -1298,10 +1303,10 @@ impl Session {
                     program,
                     &mut physical_outputs,
                     fence.clone(),
-                    program.invocation().output_count()..program.all_output_types().len(),
+                    program.invocation().output_count()..program.logical_output_types().len(),
                     output_assignment,
                 )?;
-                let mut hidden_outputs = (program.invocation().output_count()..program.all_output_types().len())
+                let mut hidden_outputs = (program.invocation().output_count()..program.logical_output_types().len())
                     .zip(hidden_outputs)
                     .collect::<BTreeMap<_, _>>();
                 if replacement_transactions.len() != mutated_outputs.len() {
@@ -1957,7 +1962,7 @@ impl Session {
         logical_indices
             .into_iter()
             .map(|logical_index| {
-                let output_type = &program.all_output_types()[logical_index];
+                let output_type = &program.logical_output_types()[logical_index];
                 match invocation.boundary_mapping().output_mapping()[logical_index] {
                     Some(physical_index) => {
                         let dimensions = output_type
@@ -2262,7 +2267,7 @@ fn validate_compiled_output_refinements(
         .invocation()
         .input_types()
         .iter()
-        .chain(program.all_output_types().iter())
+        .chain(program.logical_output_types().iter())
         .flat_map(CoreType::identities)
     {
         if !closed_identities.contains(identity) {

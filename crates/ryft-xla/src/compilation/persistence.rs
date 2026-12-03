@@ -878,7 +878,7 @@ impl CompiledProgram {
         let metadata = PersistentExecutableMetadata {
             schema_version: PERSISTENT_EXECUTABLE_SCHEMA_VERSION,
             compilation_options: invocation.compilation_options().encode_to_vec(),
-            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.all_output_types()),
+            signature: PersistentArraySignature::encode(invocation.input_types(), invocation.logical_output_types()),
             invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
@@ -1959,7 +1959,7 @@ mod tests {
         let stored = restored.invocation();
         let original = compiled.compiled_program().invocation();
         assert_eq!(stored.input_types(), original.input_types());
-        assert_eq!(stored.all_output_types(), original.all_output_types());
+        assert_eq!(stored.logical_output_types(), original.logical_output_types());
         assert_eq!(stored.boundary_mapping(), original.boundary_mapping());
         assert_eq!(stored.runtime_requirements(), original.runtime_requirements());
         assert_eq!(stored.donation_flags(), original.donation_flags());
@@ -2714,7 +2714,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(compiled.invocation().input_types(), &[state_type.clone(), state_type.clone()]);
-        assert_eq!(compiled.invocation().all_output_types(), &[state_type.clone(), state_type.clone()]);
+        assert_eq!(compiled.invocation().logical_output_types(), &[state_type.clone(), state_type.clone()]);
         assert_eq!(compiled.invocation().expected_input_shardings(), &[state_sharding.clone(), state_sharding]);
         assert_eq!(compiled.invocation().mesh(), &mesh);
         assert_eq!(
@@ -2725,7 +2725,7 @@ mod tests {
             Some(bytes) => {
                 let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
                 assert_eq!(restored.invocation().input_types(), compiled.invocation().input_types());
-                assert_eq!(restored.invocation().all_output_types(), compiled.invocation().all_output_types());
+                assert_eq!(restored.invocation().logical_output_types(), compiled.invocation().logical_output_types());
                 assert_eq!(restored.invocation().reference_states(), compiled.invocation().reference_states());
                 assert_eq!(
                     restored.invocation().expected_input_shardings(),
