@@ -4705,7 +4705,7 @@ mod tests {
         Program as PjrtProgram, load_cpu_plugin,
     };
 
-    use crate::lowering::rules::tests::DefaultLoweringRule;
+    use crate::lowering::rules::tests::{DefaultLoweringRule, test_lowering_rules};
     use crate::lowering::tests::{
         add_call, dynamic_dimension, neg_branch, shard_map_module, test_manual_mesh, test_matrix_type, test_sharding,
         test_vector_type, unproject_plain_program,
@@ -5897,8 +5897,11 @@ mod tests {
 
         // The signature is lowered without shardings, so that only the body can refer to a mesh.
         let lower = |target_platform| {
-            let options = ProgramLoweringOptions::new().with_target_platform(Some(target_platform));
-            program.to_mlir("main", &options.without_boundary_shardings()).unwrap()
+            let options = ProgramLoweringOptions::new()
+                .without_boundary_shardings()
+                .with_target_platform(Some(target_platform))
+                .with_lowering_rules(test_lowering_rules());
+            program.to_mlir("main", &options).unwrap()
         };
         let lowered = lower("cuda");
         assert_eq!(lowered.mesh(), None);
@@ -6313,7 +6316,8 @@ mod tests {
         let options = ProgramLoweringOptions::new()
             .without_pruning()
             .without_boundary_shardings()
-            .with_target_platforms(["cuda", "cpu"]);
+            .with_target_platforms(["cuda", "cpu"])
+            .with_lowering_rules(test_lowering_rules());
         assert_eq!(
             program.to_rendered_mlir("main", &options).unwrap(),
             indoc! {r#"
@@ -8097,16 +8101,14 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
         let program = named_square_program_with_session_constant(&constant);
+        let lowering_rules = test_lowering_rules();
         for (platform, expected) in [("cuda", vec![]), ("cpu", vec![constant])] {
-            let regions = program.entry_region_ref().emitted_regions(
-                Some(platform),
-                LoweringRules::builtin(),
-                CallTraversal::Enter,
-            );
+            let regions =
+                program.entry_region_ref().emitted_regions(Some(platform), &lowering_rules, CallTraversal::Enter);
             assert_eq!(
                 ProgramSessionConstants::from_regions(
                     regions,
-                    RegionReadAnalysis::new(Some(platform), LoweringRules::builtin())
+                    RegionReadAnalysis::new(Some(platform), &lowering_rules)
                 ),
                 ProgramSessionConstants { inputs: expected, forwarded: vec![] }
             );
@@ -8789,8 +8791,9 @@ mod tests {
         let output = builder.add_instruction(operation, regions, vec![input], None).unwrap()[0];
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder]);
         let program = program.unwrap();
+        let lowering_rules = test_lowering_rules();
         let requests = |target_platform| {
-            RegionPlacementRequests::for_lowering(program.entry_region_ref(), target_platform, LoweringRules::builtin())
+            RegionPlacementRequests::for_lowering(program.entry_region_ref(), target_platform, &lowering_rules)
                 .requests()
                 .to_vec()
         };

@@ -3364,6 +3364,14 @@ pub(crate) mod tests {
 
     use super::*;
 
+    impl SessionBuilder {
+        /// Installs `rules` for a test session that needs a specific lowering rule set.
+        pub(crate) fn with_lowering_rules(mut self, rules: LoweringRules) -> Self {
+            self.lowering_rules = rules;
+            self
+        }
+    }
+
     /// Runs a scalar body through eager rematerialization and reports its output placement and elements.
     fn bind_capture_test_body(
         session: &Session,

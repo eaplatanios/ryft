@@ -5,9 +5,6 @@
 //! backend operations. Each submodule implements [`LowerableOperation`] for one group of operations, and this module
 //! also provides the elementwise operand normalization and the result accuracy conversion that those lowerings share.
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use ryft_core::macros::check_count;
 use ryft_core::{
     AbsOperation, Accuracy as CoreAccuracy, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, Array,
@@ -46,7 +43,6 @@ use ryft_mlir::{
     Type as MlirType, Value as MlirValue, ValueRef,
 };
 
-use crate::lowering::rules::LoweringRules;
 use crate::lowering::types::ArrayTypeLoweringExtension;
 use crate::operations::manipulation::conversions::lower_bf16_to_f64;
 use crate::{
@@ -1200,23 +1196,6 @@ impl LowerableOperation for DimensionOperation<DimensionValue> {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Returns `rules` with the built-in [`LoweringRule`](crate::LoweringRule)s of this backend, which each module
-/// that owns some of them registers.
-pub(crate) fn register_builtin_lowering_rules(rules: LoweringRules) -> LoweringRules {
-    let rules = attention::register_lowering_rules(rules);
-    #[cfg(test)]
-    let rules = rules
-        .with_builtin_named_composite_rule(
-            "ryft.tests.xla_named_square",
-            Arc::new(composites::tests::SquareLoweringRule { platform: "cuda" }),
-        )
-        .with_builtin_named_composite_rule(
-            "ryft.tests.xla_cpu_named_square",
-            Arc::new(composites::tests::SquareLoweringRule { platform: "cpu" }),
-        );
-    rules
-}
-
 /// Decodes a signed subnormal as a fraction of the smallest normal value without floating-point arithmetic on the
 /// subnormal input. Setting its exponent bits to those of one yields ±(1 + fraction). Applying the sign after the
 /// subtraction also preserves a negative zero.
@@ -1519,6 +1498,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 

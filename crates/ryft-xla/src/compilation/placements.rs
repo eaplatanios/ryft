@@ -758,6 +758,7 @@ mod tests {
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
 
+    use crate::lowering::rules::tests::test_lowering_rules;
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, other_cpu_client, session_with_remote_devices, values_to_bytes};
     use crate::{
@@ -796,8 +797,9 @@ mod tests {
         let output = builder.add_instruction(operation, regions, vec![input], None).unwrap()[0];
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder]);
         let program = program.unwrap();
+        let lowering_rules = test_lowering_rules();
         let validate = |target_platform| {
-            validate_placements(&program, &mesh, true, target_platform, LoweringRules::builtin())
+            validate_placements(&program, &mesh, true, target_platform, &lowering_rules)
                 .map_err(|error| error.to_string())
         };
         assert_eq!(validate(Some("cuda")), Ok(()));

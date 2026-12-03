@@ -147,6 +147,7 @@ pub(crate) mod tests {
     use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::contexts::ProgramLoweringContext;
+    use crate::lowering::rules::tests::test_lowering_rules;
     use crate::lowering::tests::test_vector_type;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
@@ -160,9 +161,9 @@ pub(crate) mod tests {
     /// Value that composite rules see when a composite executes through the projection of the session onto arrays.
     type ArrayTracer = DomainTracer<ProjectedContext<Session, ArrayType>>;
 
-    /// [`LoweringRule`] that squares the input of the calls that it replaces, which are those of version 1 of its
-    /// named composite on `platform`. The built-in rules of test builds hold it for `ryft.tests.xla_named_square` on
-    /// CUDA and for `ryft.tests.xla_cpu_named_square` on CPU (refer to `register_builtin_lowering_rules`).
+    /// [`LoweringRule`] that squares the input of version 1 calls of its named composite on `platform`.
+    /// [`test_lowering_rules`] registers it for `ryft.tests.xla_named_square` on CUDA and for
+    /// `ryft.tests.xla_cpu_named_square` on CPU.
     pub(crate) struct SquareLoweringRule {
         /// Platform on which the rule replaces calls.
         pub(crate) platform: &'static str,
@@ -242,7 +243,8 @@ pub(crate) mod tests {
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
                     .without_boundary_shardings()
-                    .with_target_platform(target_platform),
+                    .with_target_platform(target_platform)
+                    .with_lowering_rules(test_lowering_rules()),
             )
             .map(|module| module.into_stable_hlo())
     }
@@ -786,7 +788,10 @@ pub(crate) mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let lower = |target_platform: Option<&str>| {
-            let options = ProgramLoweringOptions::new().without_pruning().with_target_platform(target_platform);
+            let options = ProgramLoweringOptions::new()
+                .without_pruning()
+                .with_target_platform(target_platform)
+                .with_lowering_rules(test_lowering_rules());
             program.to_rendered_mlir("main", &options)
         };
         assert_eq!(

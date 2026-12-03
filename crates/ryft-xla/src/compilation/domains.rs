@@ -1357,6 +1357,7 @@ mod tests {
     use crate::compilation::functions::{StatefulCompileTracer, stage};
     use crate::compilation::placements::with_input_shardings;
     use crate::compilation::tests::external_reference_read_program;
+    use crate::lowering::rules::tests::test_lowering_rules;
     use crate::sessions::tests::{
         boolean_scalar, domain_mesh, f32_scalar, f32_vector, read_first_shard, replicated_scalar_type,
         replicated_vector_type, two_device_mesh,
@@ -2704,7 +2705,7 @@ mod tests {
         // the same body is rejected when the scan iterates.
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).with_lowering_rules(test_lowering_rules()).build().unwrap();
         let scalar_type = ArrayType::scalar(DataType::I64);
         let extent = DimensionVariable::new("unbounded", DimensionBounds::unbounded());
         let body = {
@@ -3361,9 +3362,10 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
             .unwrap();
-        assert!(has_only_static_array_types(&program, Some("cuda"), LoweringRules::builtin()));
-        assert!(!has_only_static_array_types(&program, Some("cpu"), LoweringRules::builtin()));
-        assert!(!has_only_static_array_types(&program, None, LoweringRules::builtin()));
+        let lowering_rules = test_lowering_rules();
+        assert!(has_only_static_array_types(&program, Some("cuda"), &lowering_rules));
+        assert!(!has_only_static_array_types(&program, Some("cpu"), &lowering_rules));
+        assert!(!has_only_static_array_types(&program, None, &lowering_rules));
     }
 
     #[test]

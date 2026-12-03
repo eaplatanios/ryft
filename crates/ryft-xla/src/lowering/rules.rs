@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use ryft_core::CompositeKey;
 use ryft_mlir::ValueRef;
 
 use crate::lowering::contexts::LoweringRuleContext;
+use crate::operations::attention;
 use crate::{Error, Type};
 
 /// Whether and how a [`LoweringRule`] that is registered for a named composite replaces one of its calls,
@@ -95,8 +96,8 @@ impl LoweringRules {
     /// Returns the built-in rules, which are those of [`Self::default`].
     #[inline]
     pub(crate) fn builtin() -> &'static Self {
-        static BUILTIN: std::sync::LazyLock<LoweringRules> =
-            std::sync::LazyLock::new(|| crate::operations::register_builtin_lowering_rules(LoweringRules::empty()));
+        static BUILTIN: LazyLock<LoweringRules> =
+            LazyLock::new(|| attention::register_lowering_rules(LoweringRules::empty()));
         &BUILTIN
     }
 
@@ -216,8 +217,26 @@ pub(crate) mod tests {
     use crate::lowering::LoweringError;
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
     use crate::lowering::tests::{neg_branch, test_vector_type, unproject_plain_program};
+    use crate::operations::composites::tests::SquareLoweringRule;
 
     use super::*;
+
+    /// Returns the built-in rules plus the named square rules used by the CPU and CUDA lowering tests. Clones share
+    /// a rule set identity dedicated to these tests so their retained analyses use a separate cache key.
+    pub(crate) fn test_lowering_rules() -> LoweringRules {
+        static RULES: LazyLock<LoweringRules> = LazyLock::new(|| {
+            LoweringRules::default()
+                .with_named_composite_rule(
+                    "ryft.tests.xla_named_square".to_string(),
+                    Arc::new(SquareLoweringRule { platform: "cuda" }),
+                )
+                .with_named_composite_rule(
+                    "ryft.tests.xla_cpu_named_square".to_string(),
+                    Arc::new(SquareLoweringRule { platform: "cpu" }),
+                )
+        });
+        RULES.clone()
+    }
 
     /// [`LoweringRule`] that lowers every instruction as its operation family lowers it.
     pub(crate) struct DefaultLoweringRule;
@@ -319,6 +338,19 @@ pub(crate) mod tests {
             Ok(CompositeReplacement::Optional),
         ));
         assert!(matches!(DefaultLoweringRule.replacement(&key, &[], &[], None), Ok(CompositeReplacement::Optional)));
+    }
+
+    #[test]
+    fn test_lowering_rules_builtin() {
+        let builtin = LoweringRules::builtin();
+        let test_rules = test_lowering_rules();
+        for (name, platform) in [("ryft.tests.xla_named_square", "cuda"), ("ryft.tests.xla_cpu_named_square", "cpu")] {
+            let key = CompositeKey::new(name, 1);
+            assert!(builtin.named_composite_rule(&key).is_none());
+            assert!(test_rules.named_composite_rule(&key).is_some());
+            assert_ne!(builtin.target_key(platform), test_rules.target_key(platform));
+            assert_eq!(test_lowering_rules().target_key(platform), test_rules.target_key(platform));
+        }
     }
 
     #[test]
