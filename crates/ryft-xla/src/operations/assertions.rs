@@ -571,11 +571,9 @@ struct AssertionRuntime;
 
 impl RuntimeExtension for AssertionRuntime {}
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Validates the extent inputs of a complete output signature against the static extents to which type inference
-/// refined their declared dynamic axes. An exact input of a shared dimension identity refines every occurrence of that
-/// identity, so a symbolic input of another occurrence must equal the refined extent at runtime. This emits one
+/// refined their declared dynamic axes. An exact input of a shared dimension identity refines every occurrence of
+/// that identity, so a symbolic input of another occurrence must equal the refined extent at runtime. This emits one
 /// assertion per distinct pair of input value and expected extent, and none for inputs whose exact extent already
 /// proves it. Axes that remain dynamic need no check, because distinct values that share a symbolic identity are equal
 /// by construction. Each internal identity has a single defining value (i.e., the type identity signature of a
@@ -637,6 +635,8 @@ pub(crate) fn lower_output_extent_validation<'b, 'c: 'b, 't: 'c>(
 
     Ok(validation)
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns `true` if lowering an operation whose complete output signature declares `declared_types` emits runtime
 /// assertions that validate its extent inputs, as [`lower_output_extent_validation`] does. Such assertions are effects
