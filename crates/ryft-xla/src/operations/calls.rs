@@ -1,5 +1,5 @@
 //! Lowering and eager application of the calls of other functions inside programs. A call of a staged program is a
-//! [`CallOperation`] of `ryft-core`, and a call of an exported function is an [`ExportedCallOperation`] of this crate.
+//! [`CallOperation`], and a call of an exported function is an [`ExportedCallOperation`] of this crate.
 //!
 //! # Calls of Staged Programs
 //!
@@ -11,35 +11,30 @@
 //! nested call follows its caller. Each entry point of this crate honors the boundary of a call as follows:
 //!
 //!   - Lowering constrains the inputs and the outputs that have overrides where the call executes, as an execution of
-//!     the function annotates its inputs and outputs, and the module declares the mesh of these constraints (refer to
-//!     `ProgramLoweringContext::require_mesh`). Compiling a caller for other devices than those of
-//!     a call that names devices, or for the replicas of a bounded dynamic program while an override splits a value,
-//!     fails with an exact error (refer to `validate_placements`), as JAX rejects a nested `jit` with an incompatible
-//!     device assignment. Lowering emits each callee inline or, when it occurs more than once, as a call of one shared
-//!     private `func.func` (refer to `plan_call_functions`).
-//!   - Eager dispatch and eager interpretation take one placement decision for each application (refer to
-//!     `CallEagerExtension::eager_decision`), which admits the inputs as an execution does (their client, their
-//!     committed devices, and their reduction state), selects the devices of the call, moves captures and uncommitted
-//!     inputs to them, applies the input and output sharding overrides, and states whether the inputs commit the
-//!     outputs and whether this process alone chose their devices. Every other input is placed as the executable of the
-//!     callee places it (refer to [`CallOperation::boundary_input_sharding`]), which is as the callee input type
-//!     records for a function compiled for its input types (replicated for a type without a sharding), and as the input
-//!     is for a call of a `jit` dispatcher, whose executables are specialized for the placements of their inputs.
+//!     the function annotates its inputs and outputs, and the module declares the mesh of these constraints. Compiling
+//!     a caller for other devices than those of a call that names devices, or for the replicas of a bounded dynamic
+//!     program while an override splits a value, fails with an exact error. Lowering emits each callee inline or, when
+//!     it occurs more than once, as a call of one shared private `func.func`.
+//!   - Eager dispatch and eager interpretation take one placement decision for each application, which admits the
+//!     inputs as an execution does (their client, their ommitted devices, and their reduction state), selects the
+//!     devices of the call, moves captures and uncommitted inputs to them, applies the input and output sharding
+//!     overrides, and states whether the inputs commit the outputs and whether this process alone chose their devices.
+//!     Every other input is placed as the executable of the callee places it, which is as the callee input type records
+//!     for a function compiled for its input types (replicated for a type without a sharding), and as the input is for
+//!     a call of a `jit` dispatcher, whose executables are specialized for the placements of their inputs.
 //!   - A call commits its outputs when it names devices, when its callee requests any placement (including one that
 //!     only moves a value to another memory), runs on multiple devices, has a committed public input, or is applied by
-//!     a session on the named mesh of its function (refer to `commits_public_outputs`).
+//!     a session on the named mesh of its function.
 //!
 //! # Calls of Exported Functions
 //!
 //! Calls of exported functions inside traces, which are the Ryft analogue of calling a deserialized
 //! [`jax.export.Exported`](https://docs.jax.dev/en/latest/export/export.html) function inside another function.
 //!
-//! [`ExportedFunction::call`](crate::ExportedFunction::call) binds an [`ExportedCallOperation`] in the context of its
-//! inputs, so an exported function runs eagerly on the arrays of a [`Session`](crate::Session), is staged into a
-//! function that a session compiles, and composes with the transforms that the operation supports. The operation
-//! carries the [`ExportedFunction`](crate::ExportedFunction) itself, and its lowering imports the StableHLO module of
-//! that function into the module of the caller, as JAX merges the module of an exported function into the module of its
-//! caller:
+//! [`ExportedFunction::call`] binds an [`ExportedCallOperation`] in the context of its inputs, so an exported function
+//! runs eagerly on the arrays of a [`Session`], is staged into a function that a session compiles, and composes with
+//! the transforms that the operation supports. The operation carries the [`ExportedFunction`] itself, and its lowering
+//! imports the StableHLO module of that function into the module of the caller:
 //!
 //!   - Each function of the exported module becomes a private function of the module of the caller, under the symbol
 //!     `exported` for the entry function `main` and `exported.<name>` for the others, with a numeric suffix when the
@@ -52,7 +47,7 @@
 //!     the public inputs that the exported module reads, the ordered I/O token of the caller when the exported function
 //!     has ordered effects, and the index of the platform that the caller is lowered for when the exported function was
 //!     exported for several platforms. When Shardy partitions the exported module, the inputs and the outputs of the
-//!     call are constrained to the shardings that the exported function records, as JAX constrains them.
+//!     call are constrained to the shardings that the exported function records.
 //!   - The ordered I/O token that the call returns becomes the ordered I/O token of the caller, so the ordered effects
 //!     of the exported function stay in program order with those of the caller.
 //!
@@ -63,12 +58,10 @@
 //! An exported function is opaque, so the operation has only the rules that hold for any function. Partial evaluation
 //! folds a call whose inputs are all known when its parent can execute it and residualizes it otherwise, batching binds
 //! a call whose inputs are all replicated unchanged and rejects a mapped input, and forward mode replays a call whose
-//! tangents are all zero and rejects a live tangent, as JAX rejects the batching and the forward mode differentiation
-//! of an exported function. The operation is not linear, so it has no transposition rule. Reverse mode differentiation
-//! is supported for the functions that were exported with a positive VJP order, because
-//! [`ExportedFunction::call`](crate::ExportedFunction::call) then binds the operation inside a
-//! [`composite`](ryft_core::composite) whose reverse mode rule calls the exported VJP, as JAX wraps such calls in a
-//! `custom_vjp`.
+//! tangents are all zero and rejects a live tangent. The operation is not linear, so it has no transposition rule.
+//! Reverse mode differentiation is supported for the functions that were exported with a positive Vector-Jacobian
+//! Product (VJP) order, because [`ExportedFunction::call`] then binds the operation inside a
+//! [`composite`](ryft_core::composite) whose reverse mode rule calls the exported VJP.
 //!
 //! ## Limitations
 //!
@@ -123,40 +116,28 @@ use crate::{
     ProgramLoweringOperation, Session, Type, TypeLoweringExtension, Value,
 };
 
-// TODO(eaplatanios): Review this module.
-
-// Eager interpretation of a staged `call` operation over concrete [`Array`](crate::Array)s. Every route that
-// runs a call on a session reaches `Session::bind`, which compiles the callee whole through the eager dispatch cache of
-// the session and executes it on its PJRT client, as JAX dispatches a `jit` function called from eager code straight to
-// its executable. Interpreting a program on a session (e.g., the pullbacks of eager `vjp` and `grad`, partial
-// evaluation with an eager known side, or the body of a composite whose inputs refine its traced types) binds each of
-// its instructions, nested calls included, through `Context::bind`. This rule only runs when a caller applies the
-// operation directly, and it hands the call to the bind channel of the driver, so that it runs exactly as a call that
-// the session binds itself (i.e., with the same placement decision, compiled program, and outputs). The callee is
-// copied into an owned program for that bind, because the driver only lends a view of it.
 impl InterpretableOperation<Session> for CallOperation<Type> {
+    #[inline]
     fn interpret<D: InterpretationDriver<Session>>(
         &self,
         context: &Session,
         driver: &D,
         inputs: &[Value],
     ) -> Result<Vec<Value>, ProgramError> {
+        // Eager interpretation of a staged `call` operation over concrete `Array`s. Every route that runs a call on
+        // a session reaches `Session::bind`, which compiles the callee whole through the eager dispatch cache of the
+        // session and executes it on its PJRT client. Interpreting a program on a session (e.g., the pullbacks of eager
+        // `vjp` and `grad`, partial evaluation with an eager known side, or the body of a composite whose inputs refine
+        // its traced types) binds each of its instructions, nested calls included, through `Context::bind`. This rule
+        // only runs when a caller applies the operation directly, and it hands the call to the bind channel of the
+        // driver, so that it runs exactly as a call that the session binds itself (i.e., with the same placement
+        // decision, compiled program, and outputs). The callee is copied into an owned program for that bind,
+        // because the driver only lends a view of it.
         let regions = AttachedRegions::Owned(driver.region_programs());
         driver.bind(context, Operation::Call(self.clone()), regions, inputs)
     }
 }
 
-// A call of a compiled function places the values that cross the boundary of its callee as the effective boundary
-// shardings of that boundary request (i.e., its sharding overrides, refer to `CallOperation::with_boundary`, and the
-// placements of the inputs without one, refer to `CallOperation::boundary_input_sharding`), as an execution of the
-// function places its inputs and outputs. The overrides are applied at the call site, as constraints on the inputs and
-// on the outputs of the call, rather than as annotations of the callee, because the callee may be inlined or shared
-// with calls that carry other overrides. Each constraint is the sharding with which the function annotates its own
-// boundary (refer to `Sharding::with_unconstrained_dimensions_replicated`), and it is closed over auto mesh axes, so
-// that a replicated override stops the compiler from splitting the value, like the replicated output of an execution.
-// An effective input sharding without an override that the input type already has is not constrained again, unless the
-// mesh has auto axes, along which the input type cannot show where the input is (refer to
-// `CallOperation::boundary_input_sharding_constraint`).
 impl LowerableOperation for CallOperation<Type> {
     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
         &self,
@@ -165,8 +146,21 @@ impl LowerableOperation for CallOperation<Type> {
         input_types: &[Type],
         output_types: &[Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+        // A call of a compiled function places the values that cross the boundary of its callee as
+        // the effective boundary shardings of that boundary request (i.e., its sharding overrides,
+        // refer to `CallOperation::with_boundary`, and the placements of the inputs without one, refer to
+        // `CallOperation::boundary_input_sharding`), as an execution of the function places its inputs and outputs.
+        // The overrides are applied at the call site, as constraints on the inputs and on the outputs of the call,
+        // rather than as annotations of the callee, because the callee may be inlined or shared with calls that carry
+        // other overrides. Each constraint is the sharding with which the function annotates its own boundary, and it
+        // is closed over auto mesh axes, so that a replicated override stops the compiler from splitting the value,
+        // like the replicated output of an execution. An effective input sharding without an override that the input
+        // type already has is not constrained again, unless the mesh has auto axes, along which the input type cannot
+        // show where the input is.
         self.validate_region_count(context.regions().len())?;
+
         let callee_interface = context.regions()[0].interface();
+
         check_count!("input", input_values, input_types.len(), ProgramError);
         check_count!("input", input_types, callee_interface.input_types().len(), ProgramError);
         check_count!("output", output_types, callee_interface.output_types().len(), ProgramError);
@@ -193,11 +187,10 @@ impl LowerableOperation for CallOperation<Type> {
                 let declared = &context.regions()[0].interface().input_types()[index];
 
                 // The callee receives the input as its entry function holds an argument that arrives at the boundary
-                // sharding, with the reduction state over auto mesh axes that an override may state completed (refer to
-                // `Sharding::without_auto_reduction_axes`). An input is a value of the caller, which never carries such
-                // a state, because the entry of the outermost program completes it or admission rejects it, so the
-                // constraint neither introduces nor completes a reduction over auto mesh axes, of any kind. Only the
-                // outputs of a call can still introduce one (refer to `lower_boundary_constraint`).
+                // sharding, with the reduction state over auto mesh axes that an override may state completed. An input
+                // is a value of the caller, which never carries such a state, because the entry of the outermost
+                // program completes it or admission rejects it, so the constraint neither introduces nor completes
+                // a reduction over auto mesh axes, of any kind. Only the outputs of a call can still introduce one.
                 let Some(sharding) =
                     self.boundary_input_sharding_constraint(index, actual, declared).map(Cow::into_owned)
                 else {
@@ -213,12 +206,11 @@ impl LowerableOperation for CallOperation<Type> {
         let [callee] = regions.as_slice() else { unreachable!("validated call region count") };
 
         // An input whose type refines the callee input type (e.g., with a static extent for a bounded dynamic one)
-        // enters the callee at the type of the callee input, and an output leaves it at the refined type of the call
-        // (refer to `CallOperation::validate_input_types`). Neither conversion checks anything, because the call has
-        // accepted its inputs and the callee computes its outputs from them. Only shapes are converted. A difference in
-        // sharding alone (i.e., in placement, or in manual variation that a call in a `shard_map` body passes on to its
-        // outputs) lowers to nothing, because the call accepts only inputs whose values the callee input types
-        // describe.
+        // enters the callee at the type of the callee input, and an output leaves it at the refined type of the call.
+        // Neither conversion checks anything, because the call has accepted its inputs and the callee computes its
+        // outputs from them. Only shapes are converted. A difference in sharding alone (i.e., in placement, or in
+        // manual variation that a call in a `shard_map` body passes on to its outputs) lowers to nothing, because
+        // the call accepts only inputs whose values the callee input types describe.
         let callee_input_types = callee.input_types();
         let input_values = input_values
             .iter()
@@ -248,15 +240,15 @@ impl LowerableOperation for CallOperation<Type> {
             context.replace_captured_values(caller_captured_values);
             outputs?
         };
-        let output_values = output_values
+
+        output_values
             .into_iter()
             .zip(callee.output_types().iter().zip(output_types))
             .map(|(value, (declared, r#type))| match declared == r#type {
                 true => Ok(value),
                 false => declared.lower_cast(value, r#type, &mut block, mlir_context, location),
             })
-            .collect::<Result<Vec<_>, Error>>()?;
-        output_values
+            .collect::<Result<Vec<_>, Error>>()?
             .into_iter()
             .zip(output_types)
             .enumerate()
@@ -269,8 +261,8 @@ impl LowerableOperation for CallOperation<Type> {
 }
 
 /// Placement decision of one eager application of a call (i.e., an eager call of a compiled function, which
-/// `Session::bind` applies), which [`CallEagerExtension::eager_decision`] makes once from the call, its callee, and the
-/// actual inputs. It states the facts that the types of the inputs omit, and the application consumes it instead of
+/// [`Session::bind`] applies), which [`CallEagerExtension::eager_decision`] makes once from the call, its callee, and
+/// the actual inputs. It states the facts that the types of the inputs omit, and the application consumes it instead of
 /// deriving any of them again, so that it agrees with an execution of the callee. Partial evaluation, which sees types
 /// only, forwards an input through a call only where this decision returns it unchanged whatever the inputs are.
 pub(crate) struct EagerCallDecision<'o> {
@@ -289,14 +281,12 @@ pub(crate) struct EagerCallDecision<'o> {
     /// of the callee commits them.
     committed: bool,
 
-    /// Whether this process alone chose [`Self::mesh`] (refer to `Session::assigns_placement_locally`), which every
-    /// output of the application states (refer to [`Array::is_locally_assigned`]).
+    /// Whether this process alone chose [`Self::mesh`], which every output of the application states.
     locally_assigned: bool,
 
-    /// For each input, whether it is a capture that an executable of the callee has no physical input for (refer to
-    /// `unread_lifted_captures`), or [`None`] when the callee has no such capture. The application neither admits,
-    /// moves, nor requires the buffers of such a capture, as an execution of the callee does not, so [`Self::inputs`]
-    /// holds it as it arrived.
+    /// For each input, whether it is a capture that an executable of the callee has no physical input for, or [`None`]
+    /// when the callee has no such capture. The application neither admits, moves, nor requires the buffers of such a
+    /// capture, as an execution of the callee does not, so [`Self::inputs`] holds it as it arrived.
     unread_captures: Option<Arc<[bool]>>,
 }
 
@@ -332,6 +322,8 @@ impl<'o> EagerCallDecision<'o> {
         self.unread_captures.as_deref()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Eager application of a [`CallOperation`] by a [`Session`], which `Session::bind` applies to every call that a
 /// session binds, and which the interpretation of a call on a session reaches through the bind channel of its driver.
