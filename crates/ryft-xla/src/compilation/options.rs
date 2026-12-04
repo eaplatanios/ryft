@@ -549,8 +549,6 @@ pub struct CompilationOptions {
     session_options: SessionCompilationOptions,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl CompilationOptions {
     /// Constructs options for `mesh` with no sharding overrides or donation and with no per-compilation overrides of
     /// the session's [`SessionCompilationOptions`]. Where a function compiled with these options runs, and whether it
@@ -577,9 +575,9 @@ impl CompilationOptions {
 
     /// Sets the sharding overrides of the inputs, which replace the shardings of the flat input types before tracing.
     /// Executions reshard concrete inputs to them, and calls of the staged function bring their inputs to them in the
-    /// calling context (refer to the [`functions`](crate::compilation::functions) module documentation). Their number
-    /// must equal the flat input arity, and a mismatch surfaces as
+    /// calling context. Their number must equal the flat input arity, and a mismatch surfaces as
     /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch).
+    /// Refer to the [`functions`](crate::compilation::functions) module documentation for more information.
     #[inline]
     pub fn with_input_shardings(mut self, input_shardings: Vec<Sharding>) -> Self {
         self.input_shardings = Some(input_shardings);
@@ -587,11 +585,11 @@ impl CompilationOptions {
     }
 
     /// Sets the sharding overrides of the outputs. The staging entry points of the
-    /// [`functions`](crate::compilation::functions) module stage them on the outputs of the traced function, through a
-    /// `reshard` over explicit mesh axes and a `constrain_sharding` over auto mesh axes, so that calls of the staged
+    /// [`functions`](crate::compilation::functions) module stage them on the outputs of the traced function, through
+    /// a `reshard` over explicit mesh axes and a `constrain_sharding` over auto mesh axes, so that calls of the staged
     /// function return the output types that its executions return, and lowering places the executable outputs
     /// accordingly. Their number must equal the flat output arity, and a mismatch surfaces as
-    /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch).
+    /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch);
     #[inline]
     pub fn with_output_shardings(mut self, output_shardings: Vec<Sharding>) -> Self {
         self.output_shardings = Some(output_shardings);
@@ -600,10 +598,11 @@ impl CompilationOptions {
 
     /// Requests compiler-chosen layouts for the flat public inputs marked `true`. Supply one flag per public input
     /// or an empty vector to clear every request. The input type passed to lowering must have no explicit layout.
-    /// A JIT dispatcher checks any declared staged types against the incoming arrays before leaving the executable
-    /// layout open. Execution places each marked input in the layout the executable selected. Mutated references
-    /// must retain the layout of their state. These requests apply at the entry to the executable that these options
-    /// compile. Calling its staged function inside another program uses the enclosing executable's boundary.
+    /// A Just-In-Time (JIT) compilation dispatcher checks any declared staged types against the incoming arrays before
+    /// leaving the executable layout open. Execution places each marked input in the layout the executable selected.
+    /// Mutated references must retain the layout of their state. These requests apply at the entry to the executable
+    /// that these options compile. Calling its staged function inside another program uses the enclosing executable's
+    /// boundary.
     #[inline]
     pub fn with_automatic_input_layouts(mut self, automatic_input_layouts: Vec<bool>) -> Self {
         self.automatic_input_layouts = automatic_input_layouts;
@@ -638,9 +637,9 @@ impl CompilationOptions {
     }
 
     /// Records which flat public inputs the program never reads, one flag for each public input. Such an input with a
-    /// static shape has no executable input, like a capture that no emitted region reads (refer to
-    /// `used_captures`). The program of an eager call states its inputs that are captures which the callee
-    /// never reads, so that the call requires of them what an execution of the callee requires, which is nothing.
+    /// static shape has no executable input, like a capture that no emitted region reads. The program of an eager call
+    /// states its inputs that are captures which the callee never reads, so that the call requires of them what an
+    /// execution of the callee requires, which is nothing.
     #[inline]
     pub(crate) fn with_unread_inputs(mut self, unread_inputs: Arc<[bool]>) -> Self {
         self.unread_inputs = Some(unread_inputs);
@@ -648,20 +647,19 @@ impl CompilationOptions {
     }
 
     /// Sets the donation flags of the inputs from a [`Parameterized`] tree of `bool`s whose leaf structure matches the
-    /// function's flat input layout.
-    ///
-    /// Each `true` leaf marks the corresponding input as donatable, which means that the executor may reuse its device
-    /// buffer for an output, leaving the caller's runtime value in a donated state after the call returns. The tree is
-    /// flattened into [`Self::donation_flags`], and the length of the resulting vector is validated against the
-    /// function's flat public input arity at lowering time.
-    ///
-    /// A single input leaf takes a single `bool` (e.g., `with_donate(true)` for a closure with one argument), while
-    /// nested tuple or struct inputs take the matching nested tuple or struct of `bool`s.
+    /// function's flat input layout. Each `true` leaf marks the corresponding input as donatable, which means that the
+    /// executor may reuse its device buffer for an output, leaving the caller's runtime value in a donated state after
+    /// the call returns. The tree is flattened into [`Self::donation_flags`], and the length of the resulting vector is
+    /// validated against the function's flat public input arity at lowering time. A single input leaf takes a single
+    /// `bool` (e.g., `with_donate(true)` for a closure with one argument), while nested tuple or struct inputs take the
+    /// matching nested tuple or struct of `bool`s.
     #[inline]
     pub fn with_donate<P: Parameterized<bool>>(mut self, donate: P) -> Self {
         self.donation_flags = Some(donate.into_parameters().collect());
         self
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Sets whether the executable takes every public input, including those that the function never reads.
     ///
