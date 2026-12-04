@@ -879,20 +879,16 @@ impl Hash for CompilationOptions {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Cache of compilation probe results keyed by PJRT [`Client`] and shared across sessions.
-///
-/// PJRT does not expose direct APIs to query some compiler capabilities and resolved defaults, so Ryft discovers them
-/// lazily by compiling minimal synthetic MLIR modules (i.e., compilation probes) without executing them. Caching those
-/// outcomes per `'static` [`Client`] avoids repeating the dummy compilations across sessions that share the same
-/// client.
+/// Cache of compilation probe results keyed by PJRT [`Client`] and shared across sessions. PJRT does not expose direct
+/// APIs to query some compiler capabilities and resolved defaults, so Ryft discovers them lazily by compiling minimal
+/// synthetic MLIR modules (i.e., compilation probes) without executing them. Caching those outcomes per `'static`
+/// [`Client`] avoids repeating the dummy compilations across sessions that share the same client.
 struct ClientCompilationProbeCache {
     /// PJRT [`Client`] whose compiler is being probed.
     client: &'static Client<'static>,
 
     /// Cached result of [`supports_shardy`], recording whether the compiler accepts Shardy modules. A failed probe
-    /// leaves this slot empty so a later call can retry.
+    /// leaves this slot empty so that a later call can retry.
     shardy: Mutex<Option<bool>>,
 
     /// Cached result of [`probe_debug_options`], storing the client's effective [`DebugOptions`] or `None` when the
@@ -913,6 +909,8 @@ impl ClientCompilationProbeCache {
         entry
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns whether this client's compiler accepts a static Shardy module with the Shardy partitioner enabled.
 /// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
