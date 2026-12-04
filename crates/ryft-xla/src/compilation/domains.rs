@@ -13,9 +13,7 @@ use ryft_pjrt::Program as PjrtProgram;
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
-use crate::compilation::options::{
-    CompilationOptions, jit_compilation_options, resolve_shardy_debug_options, supports_shardy,
-};
+use crate::compilation::options::{ClientShardyExtension, CompilationOptions, jit_compilation_options};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
     receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
@@ -359,7 +357,7 @@ impl Session {
                     || (!options.keep_unused() && !read_inputs[capture_count + index])
             })
             .collect::<Vec<_>>();
-        let supports_shardy = supports_shardy(self.client())?;
+        let supports_shardy = self.client().supports_shardy()?;
         let use_shardy_partitioner =
             self.uses_shardy_partitioner(program, options.mesh(), supports_shardy, target_platform)?;
         let inputs = self.resolve_input_boundary(
@@ -402,7 +400,7 @@ impl Session {
             use_shardy_partitioner,
             options.feedback_directed_profile(),
         );
-        resolve_shardy_debug_options(self.client(), &mut compilation_options);
+        self.client().resolve_shardy_debug_options(&mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
@@ -3778,7 +3776,7 @@ mod tests {
             true,
             None,
         );
-        resolve_shardy_debug_options(client, &mut shardy_options);
+        client.resolve_shardy_debug_options(&mut shardy_options);
         let shardy_lowered = lowered
             .clone()
             .with_stable_hlo(annotated.into_parts().0)

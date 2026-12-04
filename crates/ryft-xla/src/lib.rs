@@ -109,7 +109,7 @@ pub(crate) mod tests {
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
-    use crate::compilation::options::resolve_shardy_debug_options;
+    use crate::compilation::options::ClientShardyExtension;
     use crate::operations::debugging::PRINT_SINK_TYPE_ID;
     use crate::sessions::runtimes::execution_context_options;
     use crate::sessions::tests::DeclareRemoteDevices;
@@ -329,7 +329,7 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         };
-        resolve_shardy_debug_options(client, &mut options);
+        client.resolve_shardy_debug_options(&mut options);
         options
     }
 

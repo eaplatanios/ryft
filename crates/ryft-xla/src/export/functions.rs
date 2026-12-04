@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
-use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
+use crate::compilation::options::{ClientShardyExtension, jit_compilation_options};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
     Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME,
@@ -1188,7 +1188,7 @@ impl Session {
                     platforms: exported.platforms().to_vec(),
                 }
             })?;
-        if exported.shardy_partitioner() && !supports_shardy(self.client())? {
+        if exported.shardy_partitioner() && !self.client().supports_shardy()? {
             return Err(ExportError::UnsupportedShardy { platform: platform.to_string() }.into());
         }
 
@@ -1211,7 +1211,7 @@ impl Session {
             exported.shardy_partitioner(),
             None,
         );
-        resolve_shardy_debug_options(self.client(), &mut compilation_options);
+        self.client().resolve_shardy_debug_options(&mut compilation_options);
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
             mesh.clone(),

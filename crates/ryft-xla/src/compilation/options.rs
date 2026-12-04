@@ -879,6 +879,205 @@ impl Hash for CompilationOptions {
     }
 }
 
+/// Extends PJRT [`Client`] with cached Shardy capability probing and debug option resolution.
+pub(crate) trait ClientShardyExtension {
+    /// Returns whether this client's compiler accepts a static Shardy module with the Shardy partitioner enabled.
+    /// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
+    fn supports_shardy(&'static self) -> Result<bool, PjrtError>;
+
+    /// Supplies this client's default debug options to MLIR export for multi-partition CPU or CUDA programs that use
+    /// Shardy and will import V3.
+    fn resolve_shardy_debug_options(&'static self, options: &mut PjrtCompilationOptions);
+}
+
+impl ClientShardyExtension for Client<'static> {
+    fn supports_shardy(&'static self) -> Result<bool, PjrtError> {
+        let entry = ClientCompilationProbeCache::for_client(self);
+        let mut cached = entry.shardy.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(supported) = *cached {
+            return Ok(supported);
+        }
+
+        // Each rank can compile against one of its own devices without coordinating with the other ranks.
+        // A client with no addressable device can still probe if it supports portable compilation.
+        let devices = self.addressable_devices()?;
+        let device = devices.first().map(|device| device.id()).transpose()?;
+        let assignment = device.map(|id| DeviceAssignment {
+            replica_count: 1,
+            computation_count: 1,
+            computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![id as i64] }],
+        });
+
+        let compile = |module: &str, shardy: bool| {
+            let options = PjrtCompilationOptions {
+                executable_build_options: Some(ExecutableCompilationOptions {
+                    device_ordinal: -1,
+                    replica_count: 1,
+                    partition_count: 1,
+                    device_assignment: assignment.clone(),
+                    use_spmd_partitioning: shardy,
+                    use_shardy_partitioner: shardy,
+                    ..Default::default()
+                }),
+                compile_portable_executable: assignment.is_none(),
+                ..Default::default()
+            };
+            self.compile(&Program::Mlir { bytecode: module.as_bytes().to_vec() }, &options).map(drop)
+        };
+
+        // Test the same identity with and, on a program rejection, without Shardy. Some plugins report an unknown
+        // dialect only on stderr and return a generic parse error to PJRT. Compiling the control distinguishes that
+        // rejection from a plugin that cannot compile even a plain module with the same device assignment.
+        let result = compile(
+            r#"module {
+                  sdy.mesh @mesh = <["x"=1]>
+                  func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> {
+                      %0 = sdy.sharding_constraint %arg0 <@mesh, [{"x"}]> : tensor<1xf32>
+                      return %0 : tensor<1xf32>
+                  }
+              }"#,
+            true,
+        );
+
+        let supported = match result {
+            Ok(()) => true,
+            Err(error) => {
+                // PJRT has no dedicated status for an unsupported input dialect. Some compilers use a general error
+                // code even for a parser diagnostic. Keep infrastructure failures visible and leave the cache empty
+                // when they occur.
+                let is_shardy_rejection = match &error {
+                    PjrtError::InvalidArgument { .. } | PjrtError::Unimplemented { .. } => true,
+                    PjrtError::Internal { message, .. }
+                    | PjrtError::Unknown { message, .. }
+                    | PjrtError::NotFound { message, .. }
+                    | PjrtError::FailedPrecondition { message, .. } => {
+                        let message = message.to_ascii_lowercase();
+                        let mentions = |terms: &[&str]| terms.iter().any(|term| message.contains(term));
+                        (mentions(&["shardy", "sdy", "spmd"])
+                            && mentions(&[
+                                "unsupported",
+                                "not support",
+                                "unregistered",
+                                "not registered",
+                                "unknown",
+                                "not found",
+                                "not implemented",
+                                "unimplemented",
+                                "disabled",
+                                "unavailable",
+                            ]))
+                            || (mentions(&["failed to parse", "failed to deserialize"])
+                                && mentions(&["stablehlo", "mlir", "module", "program"]))
+                    }
+                    _ => false,
+                };
+
+                if is_shardy_rejection {
+                    compile(
+                        r#"module {
+                            func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> {
+                                return %arg0 : tensor<1xf32>
+                            }
+                        }"#,
+                        false,
+                    )?;
+                    false
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+
+        *cached = Some(supported);
+
+        Ok(supported)
+    }
+
+    fn resolve_shardy_debug_options(&'static self, options: &mut PjrtCompilationOptions) {
+        let Some(build_options) = options.executable_build_options.as_mut() else { return };
+        if !build_options.use_shardy_partitioner
+            || build_options.partition_count <= 1
+            || build_options.debug_options.is_some()
+        {
+            return;
+        }
+
+        if !self
+            .platform_name()
+            .is_ok_and(|platform| platform.eq_ignore_ascii_case("cpu") || platform.eq_ignore_ascii_case("cuda"))
+        {
+            return;
+        }
+
+        let requested_v3 = match options.environment_option_overrides.get("xla_enable_hlo_sharding_v3") {
+            None => None,
+            Some(option) => match option.value.as_ref() {
+                Some(OptionValue::BoolField(true)) => Some(true),
+                Some(OptionValue::StringField(value)) if value == "True" => Some(true),
+                _ => return,
+            },
+        };
+
+        // TODO(eaplatanios): Remove this workaround when CPU and CUDA PJRT resolve defaults and apply option overrides
+        //  before MLIR export. Reference: https://github.com/openxla/xla/issues/52711.
+        let entry = ClientCompilationProbeCache::for_client(self);
+        let defaults = entry.defaults.get_or_init(|| {
+            /// Configuration field of XLA's `HloModuleProtoWithConfig`.
+            #[derive(Message)]
+            struct HloModuleProtoWithConfig {
+                #[prost(message, optional, tag = "2")]
+                config: Option<HloModuleConfigProto>,
+            }
+
+            /// Debug options field of XLA's `HloModuleConfigProto`.
+            #[derive(Message)]
+            struct HloModuleConfigProto {
+                #[prost(message, optional, tag = "14")]
+                debug_options: Option<DebugOptions>,
+            }
+
+            // A portable executable lets each rank query XLA's effective debug options, including resolved flags,
+            // without assigning devices or organizing collectives. Returns `None` when the plugin cannot compile the
+            // probe or does not expose an optimized HLO module with configuration.
+            let program = Program::Mlir {
+                bytecode: b"module @ryft_debug_options {
+                               func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
+                                   return %arg0 : tensor<f32>
+                               }
+                           }"
+                .to_vec(),
+            };
+
+            let options = PjrtCompilationOptions {
+                executable_build_options: Some(ExecutableCompilationOptions {
+                    device_ordinal: -1,
+                    replica_count: 1,
+                    partition_count: 1,
+                    ..Default::default()
+                }),
+                compile_portable_executable: true,
+                ..Default::default()
+            };
+
+            let loaded = self.compile(&program, &options).ok()?;
+
+            let Program::HloWithConfig { proto } = loaded.executable().ok()?.optimized_program().ok()? else {
+                return None;
+            };
+
+            HloModuleProtoWithConfig::decode(proto.as_slice()).ok()?.config?.debug_options
+        });
+
+        if let Some(defaults) = defaults
+            && requested_v3.or(defaults.xla_enable_hlo_sharding_v3) == Some(true)
+        {
+            let mut debug_options = defaults.clone();
+            debug_options.xla_enable_hlo_sharding_v3 = Some(true);
+            build_options.debug_options = Some(debug_options);
+        }
+    }
+}
+
 /// Cache of compilation probe results keyed by PJRT [`Client`] and shared across sessions. PJRT does not expose direct
 /// APIs to query some compiler capabilities and resolved defaults, so Ryft discovers them lazily by compiling minimal
 /// synthetic MLIR modules (i.e., compilation probes) without executing them. Caching those outcomes per `'static`
@@ -887,12 +1086,13 @@ struct ClientCompilationProbeCache {
     /// PJRT [`Client`] whose compiler is being probed.
     client: &'static Client<'static>,
 
-    /// Cached result of [`supports_shardy`], recording whether the compiler accepts Shardy modules. A failed probe
-    /// leaves this slot empty so that a later call can retry.
+    /// Cached result of [`ClientShardyExtension::supports_shardy`], recording whether the compiler accepts Shardy
+    /// modules. A failed probe leaves this slot empty so that a later call can retry.
     shardy: Mutex<Option<bool>>,
 
-    /// Cached result of [`probe_debug_options`], storing the client's effective [`DebugOptions`] or `None` when the
-    /// plugin cannot compile the portable probe or does not expose an optimized HLO module with configuration.
+    /// Cached result of the debug options probe in [`ClientShardyExtension::resolve_shardy_debug_options`], storing
+    /// the client's effective [`DebugOptions`] or `None` when the plugin cannot compile the portable probe or does not
+    /// expose an optimized HLO module with configuration.
     defaults: OnceLock<Option<DebugOptions>>,
 }
 
@@ -911,180 +1111,6 @@ impl ClientCompilationProbeCache {
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-/// Returns whether this client's compiler accepts a static Shardy module with the Shardy partitioner enabled.
-/// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
-pub(crate) fn supports_shardy(client: &'static Client<'static>) -> Result<bool, PjrtError> {
-    let entry = ClientCompilationProbeCache::for_client(client);
-    let mut cached = entry.shardy.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(supported) = *cached {
-        return Ok(supported);
-    }
-
-    // Each rank can compile against one of its own devices without coordinating with the other ranks.
-    // A client with no addressable device can still probe if it supports portable compilation.
-    let devices = client.addressable_devices()?;
-    let device = devices.first().map(|device| device.id()).transpose()?;
-    let assignment = device.map(|id| DeviceAssignment {
-        replica_count: 1,
-        computation_count: 1,
-        computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![id as i64] }],
-    });
-    let supported = probe_shardy(|module, shardy| {
-        let options = PjrtCompilationOptions {
-            executable_build_options: Some(ExecutableCompilationOptions {
-                device_ordinal: -1,
-                replica_count: 1,
-                partition_count: 1,
-                device_assignment: assignment.clone(),
-                use_spmd_partitioning: shardy,
-                use_shardy_partitioner: shardy,
-                ..Default::default()
-            }),
-            compile_portable_executable: assignment.is_none(),
-            ..Default::default()
-        };
-        client.compile(&Program::Mlir { bytecode: module.as_bytes().to_vec() }, &options).map(drop)
-    })?;
-    *cached = Some(supported);
-    Ok(supported)
-}
-
-/// Tests the same identity with and, on a program rejection, without Shardy. Some plugins report an unknown dialect
-/// only on stderr and return a generic parse error to PJRT. Compiling the control distinguishes that rejection from
-/// a plugin that cannot compile even a plain module with the same device assignment.
-fn probe_shardy(mut compile: impl FnMut(&str, bool) -> Result<(), PjrtError>) -> Result<bool, PjrtError> {
-    let result = compile(
-        r#"module {
-              sdy.mesh @mesh = <["x"=1]>
-              func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> {
-                  %0 = sdy.sharding_constraint %arg0 <@mesh, [{"x"}]> : tensor<1xf32>
-                  return %0 : tensor<1xf32>
-              }
-          }"#,
-        true,
-    );
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if is_shardy_program_rejection(&error) => {
-            compile(
-                "module { func.func @main(%arg0: tensor<1xf32>) -> tensor<1xf32> { return %arg0 : tensor<1xf32> } }",
-                false,
-            )?;
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// PJRT has no dedicated status for an unsupported input dialect. Some compilers use a general error code even
-/// for a parser diagnostic. Keep infrastructure failures visible and leave the cache empty when they occur.
-fn is_shardy_program_rejection(error: &PjrtError) -> bool {
-    match error {
-        PjrtError::InvalidArgument { .. } | PjrtError::Unimplemented { .. } => true,
-        PjrtError::Internal { message, .. }
-        | PjrtError::Unknown { message, .. }
-        | PjrtError::NotFound { message, .. }
-        | PjrtError::FailedPrecondition { message, .. } => {
-            let message = message.to_ascii_lowercase();
-            let mentions = |terms: &[&str]| terms.iter().any(|term| message.contains(term));
-            (mentions(&["shardy", "sdy", "spmd"])
-                && mentions(&[
-                    "unsupported",
-                    "not support",
-                    "unregistered",
-                    "not registered",
-                    "unknown",
-                    "not found",
-                    "not implemented",
-                    "unimplemented",
-                    "disabled",
-                    "unavailable",
-                ]))
-                || (mentions(&["failed to parse", "failed to deserialize"])
-                    && mentions(&["stablehlo", "mlir", "module", "program"]))
-        }
-        _ => false,
-    }
-}
-
-/// Supplies the client's default debug options to MLIR export for multi-partition CPU or CUDA programs that use
-/// Shardy and will import V3.
-pub(crate) fn resolve_shardy_debug_options(client: &'static Client<'static>, options: &mut PjrtCompilationOptions) {
-    let Some(build_options) = options.executable_build_options.as_mut() else { return };
-    if !build_options.use_shardy_partitioner
-        || build_options.partition_count <= 1
-        || build_options.debug_options.is_some()
-    {
-        return;
-    }
-    let requested_v3 = match options.environment_option_overrides.get("xla_enable_hlo_sharding_v3") {
-        None => None,
-        Some(option) => match option.value.as_ref() {
-            Some(OptionValue::BoolField(true)) => Some(true),
-            Some(OptionValue::StringField(value)) if value == "True" => Some(true),
-            _ => return,
-        },
-    };
-    if !client
-        .platform_name()
-        .is_ok_and(|platform| platform.eq_ignore_ascii_case("cpu") || platform.eq_ignore_ascii_case("cuda"))
-    {
-        return;
-    }
-
-    // TODO(eaplatanios): Remove this workaround when CPU and CUDA PJRT resolve defaults and apply option overrides
-    //  before MLIR export. Reference: https://github.com/openxla/xla/issues/52711
-    let entry = ClientCompilationProbeCache::for_client(client);
-    if let Some(defaults) = entry.defaults.get_or_init(|| probe_debug_options(client))
-        && requested_v3.or(defaults.xla_enable_hlo_sharding_v3) == Some(true)
-    {
-        let mut debug_options = defaults.clone();
-        debug_options.xla_enable_hlo_sharding_v3 = Some(true);
-        build_options.debug_options = Some(debug_options);
-    }
-}
-
-/// Reads XLA's effective debug options, including the flags that the client resolved. Returns `None` when the
-/// plugin cannot compile the probe or does not expose an optimized HLO module with configuration.
-fn probe_debug_options(client: &Client<'_>) -> Option<DebugOptions> {
-    /// Configuration field of XLA's `HloModuleProtoWithConfig`.
-    #[derive(Message)]
-    struct HloModuleProtoWithConfig {
-        #[prost(message, optional, tag = "2")]
-        config: Option<HloModuleConfigProto>,
-    }
-
-    /// Debug options field of XLA's `HloModuleConfigProto`.
-    #[derive(Message)]
-    struct HloModuleConfigProto {
-        #[prost(message, optional, tag = "14")]
-        debug_options: Option<DebugOptions>,
-    }
-
-    // A portable executable lets each rank query the defaults without assigning devices or organizing collectives.
-    let program = Program::Mlir {
-        bytecode: b"module @ryft_debug_options {
-                       func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
-                           return %arg0 : tensor<f32>
-                       }
-                   }"
-        .to_vec(),
-    };
-    let options = PjrtCompilationOptions {
-        executable_build_options: Some(ExecutableCompilationOptions {
-            device_ordinal: -1,
-            replica_count: 1,
-            partition_count: 1,
-            ..Default::default()
-        }),
-        compile_portable_executable: true,
-        ..Default::default()
-    };
-    let loaded = client.compile(&program, &options).ok()?;
-    let Program::HloWithConfig { proto } = loaded.executable().ok()?.optimized_program().ok()? else { return None };
-    HloModuleProtoWithConfig::decode(proto.as_slice()).ok()?.config?.debug_options
-}
 
 /// Overlays the selected multi-device execution mode on the base [`PjrtCompilationOptions`] template. Static programs
 /// use Shardy SPMD partitioning, while bounded dynamic programs use one fully replicated executable replica per
@@ -1214,36 +1240,8 @@ mod tests {
         let first_entry = ClientCompilationProbeCache::for_client(first);
         assert!(Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(first)));
         assert!(!Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(second)));
-        assert_eq!(supports_shardy(first), Ok(true));
+        assert_eq!(first.supports_shardy(), Ok(true));
         assert_eq!(*first_entry.shardy.lock().unwrap(), Some(true));
-    }
-
-    #[test]
-    fn test_probe_shardy() {
-        let parse_error = PjrtError::internal("Failed to parse StableHLO program.");
-        let client_error = PjrtError::unavailable("compiler service unavailable");
-        let internal_error = PjrtError::internal("Shardy worker lost its connection");
-        for (first, control, expected) in [
-            (Ok(()), None, Ok(true)),
-            (Err(parse_error.clone()), Some(Ok(())), Ok(false)),
-            (Err(PjrtError::failed_precondition("Unregistered dialect: sdy")), Some(Ok(())), Ok(false)),
-            (Err(PjrtError::unimplemented("Shardy partitioner is unavailable")), Some(Ok(())), Ok(false)),
-            (Err(parse_error), Some(Err(client_error.clone())), Err(client_error.clone())),
-            (Err(client_error.clone()), None, Err(client_error)),
-            (Err(internal_error.clone()), None, Err(internal_error)),
-        ] {
-            let mut results = [(true, first)].into_iter().chain(control.map(|result| (false, result)));
-            assert_eq!(
-                probe_shardy(|module, shardy| {
-                    let (expected_shardy, result) = results.next().unwrap();
-                    assert_eq!(shardy, expected_shardy);
-                    assert_eq!(module.contains("sdy.sharding_constraint"), shardy);
-                    result
-                }),
-                expected
-            );
-            assert!(results.next().is_none());
-        }
     }
 
     #[test]
