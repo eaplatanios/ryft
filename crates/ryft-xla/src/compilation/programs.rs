@@ -59,14 +59,6 @@ impl LoweredProgram {
         Self { program: Arc::new(program), invocation_metadata, session_constants, target_identity: None }
     }
 
-    /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
-    /// that force a compilation mode which lowering would not select.
-    #[inline]
-    pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.invocation_metadata.compilation_options = compilation_options;
-        self
-    }
-
     /// Returns this lowering with an opaque feedback-directed profile installed in its exact PJRT compilation options.
     /// The StableHLO and runtime signature are unchanged. Because canonical compilation identity includes the complete
     /// PJRT options, the returned lowering receives a distinct in-memory, persistent, and distributed cache key from
@@ -1136,6 +1128,7 @@ impl RemoteEagerOutputs {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayType, CompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
         LoweredFunction, MeshAxisType, ReferenceAddUpdate, ReferenceRead, ReferenceSource, ReferenceType, Shape,
@@ -1151,6 +1144,13 @@ mod tests {
     use super::*;
 
     impl LoweredProgram {
+        /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
+        /// that force a compilation mode which lowering would not select.
+        pub(crate) fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
+            self.invocation_metadata.compilation_options = compilation_options;
+            self
+        }
+
         /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module
         /// which lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
         pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
@@ -1175,19 +1175,49 @@ mod tests {
         }
     }
 
-    /// Lowers `f(x, z) = (sin(x), x, z)` on a mesh of two devices with an auto axis `x`, whose input override splits
-    /// `x` along that axis, which its type does not record, and replicates the bufferless `z` of the zero data type.
-    /// Returns the lowered function and the split sharding.
+    /// Returns the invocation metadata of a program on `mesh` that has no inputs and no outputs, for tests that change
+    /// one of its fields at a time.
+    fn empty_invocation_metadata(mesh: DeviceMesh) -> ProgramInvocationMetadata {
+        ProgramInvocationMetadata {
+            compilation_options: CompilationOptions::default(),
+            mesh,
+            logical_input_types: [].into(),
+            logical_output_types: [].into(),
+            logical_output_shardings: [].into(),
+            logical_open_outputs: None,
+            logical_committed_outputs: [].into(),
+            capture_count: 0,
+            output_count: 0,
+            reference_states: [].into(),
+            boundary_mapping: MlirProgramBoundaryMapping::new(&[], &[]),
+            runtime_requirements: [].into(),
+            donation_flags: [].into(),
+            automatic_input_layouts: [].into(),
+            automatic_output_layouts: [].into(),
+            executable_input_shardings: [].into(),
+            output_device_assignment: OutputDeviceAssignment::Fixed,
+            kernel_execution_facts: None,
+        }
+    }
+
+    /// Lowers `f(x, z, u) = (sin(x), x, z)` on a mesh of two devices with an auto axis `x`, whose input override splits
+    /// `x` along that axis, which its type does not record, and replicates the bufferless `z` of the zero data type and
+    /// the `u` that the function never reads. Returns the lowered function and the split sharding.
     fn lower_auto_axis_function(
         session: &Session,
         mesh: &DeviceMesh,
-    ) -> (LoweredFunction<Session, (Type, Type), (Type, Type, Type)>, Sharding) {
+    ) -> (LoweredFunction<Session, (Type, Type, Type), (Type, Type, Type)>, Sharding) {
         let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let input_types = (ArrayType::new_static(DataType::F32, [4]), ArrayType::scalar(DataType::Zero));
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![split.clone(), replicated]);
-        let staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
-            |(x, z)| (x.sin().unwrap(), x, z),
+        let input_types = (
+            ArrayType::new_static(DataType::F32, [4]),
+            ArrayType::scalar(DataType::Zero),
+            ArrayType::scalar(DataType::F32),
+        );
+        let options =
+            Options::new(mesh.clone()).with_input_shardings(vec![split.clone(), replicated.clone(), replicated]);
+        let staged = stage::<_, (ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
+            |(x, z, _)| (x.sin().unwrap(), x, z),
             input_types,
             options,
         )
@@ -1197,17 +1227,34 @@ mod tests {
     }
 
     #[test]
+    fn test_lowered_program_with_feedback_directed_profile() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, _) = lower_auto_axis_function(&session, &mesh);
+        let lowered = lowered.lowered_program();
+        let profile = FeedbackDirectedProfile::new(vec![1, 2, 3, 4]).with_version(7);
+        let profiled = lowered.clone().with_feedback_directed_profile(profile);
+
+        // The profile and its version are installed in the compilation options, and the module is unchanged.
+        let compilation_options = profiled.invocation().compilation_options();
+        assert_eq!(compilation_options.executable_build_options.as_ref().unwrap().fdo_profile, vec![1, 2, 3, 4]);
+        assert_eq!(compilation_options.profile_version, 7);
+        assert_eq!(profiled.stable_hlo(), lowered.stable_hlo());
+    }
+
+    #[test]
     fn test_lowered_program_input_shardings() {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build().unwrap();
         let (lowered, split) = lower_auto_axis_function(&session, &mesh);
 
-        // The split input keeps the placement of its override over the auto axis, and the bufferless input, which has
-        // no executable slot, reports the sharding of its declared type.
+        // The split input keeps the placement of its override over the auto axis, the bufferless input, which has no
+        // executable slot, reports the sharding of its declared type, and the input that is never read has none.
         assert_eq!(
             lowered.lowered_program().input_shardings(),
-            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0)), None],
         );
     }
 
@@ -1218,11 +1265,32 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let (lowered, split) = lower_auto_axis_function(&session, &mesh);
 
-        // The compiler chooses the placement of `sin(x)` over the auto axis, while the output that returns `x` is placed
-        // where `x` enters the executable.
+        // The compiler chooses the placement of `sin(x)` over the auto axis, while the output that returns `x` is
+        // placed where `x` enters the executable.
         assert_eq!(
             lowered.lowered_program().output_shardings(),
             vec![None, Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+        );
+    }
+
+    #[test]
+    fn test_lowered_program_required_identity() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, _) = lower_auto_axis_function(&session, &mesh);
+        let lowered = lowered.lowered_program();
+        assert_eq!(lowered.required_identity(), Ok(&TargetIdentity::new(session.target().unwrap(), &mesh).unwrap()));
+
+        // A program that is lowered for a device of another process has no target identity.
+        let remote = LoweredProgram { target_identity: None, ..lowered.clone() };
+        assert_eq!(
+            remote.required_identity(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "a program lowered for a device of another process has no target identity, so this process \
+                          cannot compile it"
+                    .to_string(),
+            })),
         );
     }
 
@@ -1232,10 +1300,13 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build().unwrap();
         let (lowered, split) = lower_auto_axis_function(&session, &mesh);
-        let compiled: CompiledFunction<Session, (Type, Type), (Type, Type, Type)> = lowered.compile(&session).unwrap();
+        let compiled: CompiledFunction<Session, (Type, Type, Type), (Type, Type, Type)> =
+            lowered.compile(&session).unwrap();
+
+        // The compiled program reports the input placements of its lowering.
         assert_eq!(
             compiled.compiled_program().input_shardings(),
-            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0))],
+            vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0)), None],
         );
     }
 
@@ -1245,7 +1316,8 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build().unwrap();
         let (lowered, split) = lower_auto_axis_function(&session, &mesh);
-        let compiled: CompiledFunction<Session, (Type, Type), (Type, Type, Type)> = lowered.compile(&session).unwrap();
+        let compiled: CompiledFunction<Session, (Type, Type, Type), (Type, Type, Type)> =
+            lowered.compile(&session).unwrap();
 
         // The compiled program reports the placement that the compiler chose for the output that lowering left open.
         assert_eq!(
@@ -1301,125 +1373,217 @@ mod tests {
         assert!(first.matches_stateless_signature(first.invocation().logical_input_types(), first.output_types()));
         assert!(first.matches_stateless_signature(second.invocation().logical_input_types(), second.output_types()));
         assert!(!first.matches_stateless_signature(other.invocation().logical_input_types(), other.output_types()));
+
+        // A program that needs a stateful call does not match, not even against its own boundary.
+        let state_type = ArrayType::scalar(DataType::F32)
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))
+            .unwrap();
+        let stateful = compile_statefully::<_, (Type, Type), Type>(
+            |(reference, update)| {
+                reference.add_update(&update)?;
+                reference.read().map_err(Into::into)
+            },
+            (Type::Reference(ReferenceType::new(state_type.clone())), Type::Array(state_type)),
+            &session,
+            Options::new(mesh.clone()),
+        )
+        .unwrap();
+        let stateful = stateful.executable().compiled_program();
+        assert!(
+            !stateful.matches_stateless_signature(stateful.invocation().logical_input_types(), stateful.output_types())
+        );
+    }
+
+    #[test]
+    fn test_program_invocation_metadata_with_automatic_layouts() {
+        let client = execution_client();
+        let metadata = empty_invocation_metadata(domain_mesh(client, "x", 1));
+        let requested = metadata.clone().with_automatic_layouts([true, false].into(), [false, true].into());
+        assert_eq!(requested.automatic_input_layouts(), &[true, false]);
+        assert_eq!(requested.automatic_output_layouts(), &[false, true]);
+
+        // Flags that request no automatic layout are recorded as no flags at all, so that they compare equal to the
+        // metadata of a program that never mentions automatic layouts.
+        let unrequested = metadata.with_automatic_layouts([false, false].into(), [false].into());
+        assert_eq!(unrequested.automatic_input_layouts(), &[] as &[bool]);
+        assert_eq!(unrequested.automatic_output_layouts(), &[] as &[bool]);
     }
 
     #[test]
     fn test_program_invocation_metadata_reference_state_input_indices() {
         let scalar = ArrayType::scalar(DataType::F32);
-        let dynamic = |upper: Option<usize>| {
-            let extent = DimensionVariable::new("n", DimensionBounds::new(0, upper).unwrap());
-            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
-        };
+        let types = [scalar.clone(), scalar.clone()];
         let capture = |output_index| ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, output_index);
         let input = |output_index| ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, output_index);
-        let indices = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], logical_output_count: usize| {
-            ProgramInvocationMetadata::reference_state_input_indices(states, input_types, 1, 1, logical_output_count)
-        };
-        let types = [scalar.clone(), scalar.clone()];
 
         // A read state has no hidden output, and each mutated state has the next one after the public outputs.
-        assert_eq!(indices(&[], &types, 1), Ok(Vec::new()));
-        assert_eq!(indices(&[capture(None), input(Some(1))], &types, 2), Ok(vec![0, 1]));
-        assert_eq!(indices(&[capture(Some(1)), input(Some(2))], &types, 3), Ok(vec![0, 1]));
+        assert_eq!(ProgramInvocationMetadata::reference_state_input_indices(&[], &types, 1, 1, 1), Ok(Vec::new()));
+        assert_eq!(
+            ProgramInvocationMetadata::reference_state_input_indices(&[capture(None), input(Some(1))], &types, 1, 1, 2),
+            Ok(vec![0, 1]),
+        );
+        assert_eq!(
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[capture(Some(1)), input(Some(2))],
+                &types,
+                1,
+                1,
+                3,
+            ),
+            Ok(vec![0, 1]),
+        );
 
         // The states of a malformed discharge are rejected before any of them is read.
-        let malformed = |message: &str| Err(Error::from(ProgramError::MalformedProgram(message.to_string())));
         assert_eq!(
             ProgramInvocationMetadata::reference_state_input_indices(&[], &types, 1, 2, 1),
-            malformed("output count 2 exceeds the complete discharged output count 1"),
+            Err(Error::from(ProgramError::MalformedProgram(
+                "output count 2 exceeds the complete discharged output count 1".to_string(),
+            ))),
         );
         assert_eq!(
-            indices(&[input(None), capture(None)], &types, 1),
-            malformed("external reference states must follow strictly increasing logical input order"),
+            ProgramInvocationMetadata::reference_state_input_indices(&[input(None), capture(None)], &types, 1, 1, 1),
+            Err(Error::from(ProgramError::MalformedProgram(
+                "external reference states must follow strictly increasing logical input order".to_string(),
+            ))),
         );
         assert_eq!(
-            indices(&[capture(None), input(None)], &types, 2),
-            malformed("hidden discharged outputs must be covered exactly once by mutated external state"),
+            ProgramInvocationMetadata::reference_state_input_indices(&[capture(None), input(None)], &types, 1, 1, 2),
+            Err(Error::from(ProgramError::MalformedProgram(
+                "hidden discharged outputs must be covered exactly once by mutated external state".to_string(),
+            ))),
         );
         assert_eq!(
-            indices(&[capture(Some(2)), input(Some(1))], &types, 3),
-            malformed("hidden discharged outputs must be covered exactly once by mutated external state"),
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[capture(Some(2)), input(Some(1))],
+                &types,
+                1,
+                1,
+                3,
+            ),
+            Err(Error::from(ProgramError::MalformedProgram(
+                "hidden discharged outputs must be covered exactly once by mutated external state".to_string(),
+            ))),
         );
         assert_eq!(
-            indices(&[input(None)], &types[..1], 1),
-            malformed("external state logical input 1 is out of range"),
+            ProgramInvocationMetadata::reference_state_input_indices(&[input(None)], &types[..1], 1, 1, 1),
+            Err(Error::from(ProgramError::MalformedProgram(
+                "external state logical input 1 is out of range".to_string(),
+            ))),
         );
 
-        // The inputs of the states must have buffers on the device and bounded extents.
-        let unsupported = |reason: &str| {
-            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason: reason.to_string() }))
-        };
+        // The inputs of the states must have buffers on the device.
         assert_eq!(
-            indices(&[capture(None)], &[ArrayType::scalar(DataType::Zero), scalar.clone()], 1),
-            unsupported(
-                "external reference state at logical input 0 cannot use a zero-space type because it has no \
-                 executable buffer",
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[capture(None)],
+                &[ArrayType::scalar(DataType::Zero), scalar.clone()],
+                1,
+                1,
+                1,
             ),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                reason: "external reference state at logical input 0 cannot use a zero-space type because it has no \
+                         executable buffer"
+                    .to_string(),
+            })),
         );
         assert_eq!(
-            indices(&[input(None)], &[scalar.clone(), scalar.clone().with_memory(Memory::Host { pinned: false })], 1),
-            unsupported("external reference state at logical input 1 must use device memory"),
-        );
-        assert_eq!(
-            indices(&[capture(None)], &[dynamic(None), scalar.clone()], 1),
-            unsupported("external reference state at logical input 0 has an unbounded dynamic dimension"),
-        );
-        assert_eq!(indices(&[capture(None)], &[dynamic(Some(4)), scalar.clone()], 1), Ok(vec![0]));
-        assert_eq!(
-            indices(&[capture(Some(1))], &[dynamic(Some(4)), scalar], 2),
-            unsupported(
-                "mutated bounded-dynamic external state input 0 is unsupported because backend alias compatibility \
-                 has not been verified",
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[input(None)],
+                &[scalar.clone(), scalar.clone().with_memory(Memory::Host { pinned: false })],
+                1,
+                1,
+                1,
             ),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                reason: "external reference state at logical input 1 must use device memory".to_string(),
+            })),
+        );
+
+        // A state with a dynamic extent must be bounded, and it can only be read.
+        let unbounded = DimensionVariable::new("n", DimensionBounds::new(0, None).unwrap());
+        let unbounded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(unbounded)]));
+        let bounded = DimensionVariable::new("n", DimensionBounds::new(0, Some(4)).unwrap());
+        let bounded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(bounded)]));
+        assert_eq!(
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[capture(None)],
+                &[unbounded, scalar.clone()],
+                1,
+                1,
+                1,
+            ),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                reason: "external reference state at logical input 0 has an unbounded dynamic dimension".to_string(),
+            })),
+        );
+        assert_eq!(
+            ProgramInvocationMetadata::reference_state_input_indices(
+                &[capture(None)],
+                &[bounded.clone(), scalar.clone()],
+                1,
+                1,
+                1,
+            ),
+            Ok(vec![0]),
+        );
+        assert_eq!(
+            ProgramInvocationMetadata::reference_state_input_indices(&[capture(Some(1))], &[bounded, scalar], 1, 1, 2),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                reason: "mutated bounded-dynamic external state input 0 is unsupported because backend alias \
+                         compatibility has not been verified"
+                    .to_string(),
+            })),
         );
     }
 
     #[test]
     fn test_program_invocation_metadata_incompatible_field() {
         let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let other_mesh = device_mesh_2x2();
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
-        let other_boundary_mapping = MlirProgramBoundaryMapping::new(&[ArrayType::scalar(DataType::F32)], &[]);
-        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let current = ProgramInvocationMetadata {
-            compilation_options: CompilationOptions::default(),
-            mesh,
-            logical_input_types: [].into(),
-            logical_output_types: [].into(),
-            logical_output_shardings: [].into(),
-            logical_open_outputs: None,
-            logical_committed_outputs: [].into(),
-            capture_count: 0,
-            output_count: 0,
-            reference_states: [].into(),
-            boundary_mapping,
-            runtime_requirements: [].into(),
-            donation_flags: [false].into(),
-            automatic_input_layouts: [].into(),
-            automatic_output_layouts: [].into(),
-            executable_input_shardings: [].into(),
-            output_device_assignment: OutputDeviceAssignment::Fixed,
-            kernel_execution_facts: None,
-        };
+        let current = empty_invocation_metadata(domain_mesh(client, "x", 1));
+        let sharding = Sharding::replicated(current.mesh.logical_mesh().clone(), 0);
         assert_eq!(current.incompatible_field(&current), None);
+
+        // Each field is reported when it is the only one on which the two programs disagree.
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata { mesh: device_mesh_2x2(), ..current.clone() }),
+            Some("device mesh"),
+        );
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata { capture_count: 1, ..current.clone() }),
+            Some("capture count"),
+        );
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata { output_count: 1, ..current.clone() }),
+            Some("output count"),
+        );
         assert_eq!(
             current.incompatible_field(&ProgramInvocationMetadata {
-                boundary_mapping: other_boundary_mapping,
+                reference_states: [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
+                ..current.clone()
+            }),
+            Some("reference-state signature"),
+        );
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata {
+                boundary_mapping: MlirProgramBoundaryMapping::new(&[ArrayType::scalar(DataType::F32)], &[]),
                 ..current.clone()
             }),
             Some("executable signature"),
         );
         assert_eq!(
             current.incompatible_field(&ProgramInvocationMetadata {
-                logical_committed_outputs: [true].into(),
+                runtime_requirements: [RuntimeRequirement::builtin("test.runtime")].into(),
                 ..current.clone()
             }),
-            Some("committed outputs"),
+            Some("runtime requirements"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { capture_count: 1, ..current.clone() }),
-            Some("capture count")
+            current.incompatible_field(&ProgramInvocationMetadata { donation_flags: [true].into(), ..current.clone() }),
+            Some("donation flags"),
+        );
+        assert_eq!(
+            current.incompatible_field(&current.clone().with_automatic_layouts([true].into(), [].into())),
+            Some("automatic input layouts"),
         );
         assert_eq!(
             current.incompatible_field(&ProgramInvocationMetadata {
@@ -1429,17 +1593,56 @@ mod tests {
             Some("input shardings"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { mesh: other_mesh, ..current.clone() }),
-            Some("device mesh")
-        );
-
-        assert_eq!(
-            current.incompatible_field(&current.clone().with_automatic_layouts([true].into(), [].into())),
-            Some("automatic input layouts"),
-        );
-        assert_eq!(
             current.incompatible_field(&current.clone().with_automatic_layouts([].into(), [true].into())),
             Some("automatic output layouts"),
+        );
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata {
+                logical_committed_outputs: [true].into(),
+                ..current.clone()
+            }),
+            Some("committed outputs"),
+        );
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata {
+                kernel_execution_facts: Some(b"changed".to_vec()),
+                ..current.clone()
+            }),
+            Some("kernel execution facts"),
+        );
+
+        // Whether an executable requires the runtime assertion handler is part of its boundary mapping.
+        assert_eq!(
+            current.incompatible_field(&ProgramInvocationMetadata {
+                boundary_mapping: current.boundary_mapping.clone().with_effects(false, false, true, false),
+                ..current.clone()
+            }),
+            Some("executable signature"),
+        );
+
+        // Boundary types compare through the persistent encoding, which numbers dimension variables canonically.
+        // Structurally identical bounded dynamic boundaries built from fresh dimension variables must be compatible
+        // even though `ArrayType` equality compares dimension variables by identity, while a genuinely different
+        // boundary must be rejected.
+        let bounds = DimensionBounds::new(0, Some(8)).unwrap();
+        let dynamic = Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("n", bounds))]);
+        let other_dynamic = Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("n", bounds))]);
+        let dynamic = ProgramInvocationMetadata {
+            logical_input_types: [ArrayType::new(DataType::F32, dynamic)].into(),
+            ..current.clone()
+        };
+        let other_dynamic = ProgramInvocationMetadata {
+            logical_input_types: [ArrayType::new(DataType::F32, other_dynamic)].into(),
+            ..current.clone()
+        };
+        assert_ne!(dynamic.logical_input_types, other_dynamic.logical_input_types);
+        assert_eq!(dynamic.incompatible_field(&other_dynamic), None);
+        assert_eq!(
+            dynamic.incompatible_field(&ProgramInvocationMetadata {
+                logical_input_types: [ArrayType::scalar(DataType::F32)].into(),
+                ..current.clone()
+            }),
+            Some("boundary types"),
         );
 
         // Output placements are compared for the outputs that a lowering leaves closed, because a compiled program
@@ -1461,39 +1664,21 @@ mod tests {
         assert_eq!(
             ProgramInvocationMetadata { logical_open_outputs: Some([true].into()), ..lowered.clone() }
                 .incompatible_field(&compiled),
-            None
+            None,
         );
         assert_eq!(
             compiled.incompatible_field(&ProgramInvocationMetadata { logical_open_outputs: None, ..lowered.clone() }),
-            None
+            None,
         );
     }
 
     #[test]
     fn test_program_invocation_metadata_validate_replacement() {
         let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
-        let current = ProgramInvocationMetadata {
-            compilation_options: CompilationOptions::default(),
-            mesh,
-            logical_input_types: [].into(),
-            logical_output_types: [].into(),
-            logical_output_shardings: [].into(),
-            logical_open_outputs: None,
-            logical_committed_outputs: [].into(),
-            capture_count: 0,
-            output_count: 0,
-            reference_states: [].into(),
-            boundary_mapping,
-            runtime_requirements: [].into(),
-            donation_flags: [false].into(),
-            automatic_input_layouts: [].into(),
-            automatic_output_layouts: [].into(),
-            executable_input_shardings: [].into(),
-            output_device_assignment: OutputDeviceAssignment::Fixed,
-            kernel_execution_facts: None,
-        };
+        let current = empty_invocation_metadata(domain_mesh(client, "x", 1));
+        assert_eq!(current.validate_replacement(&current), Ok(()));
+
+        // A replacement that disagrees on a field of the invocation contract is rejected with the name of that field.
         let replacement =
             ProgramInvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
         assert!(matches!(
@@ -1501,67 +1686,52 @@ mod tests {
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible kernel execution facts",
         ));
-        let requirements = [RuntimeRequirement::builtin("test.runtime")];
-        let replacement = ProgramInvocationMetadata { runtime_requirements: requirements.into(), ..current.clone() };
-        assert_eq!(current.incompatible_field(&replacement), Some("runtime requirements"));
-        assert!(matches!(
-            current.validate_replacement(&replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible runtime requirements",
-        ));
-        let replacement = ProgramInvocationMetadata { donation_flags: [true].into(), ..current.clone() };
-        assert!(matches!(
-            current.validate_replacement(&replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible donation flags",
-        ));
-        let replacement = ProgramInvocationMetadata { output_count: 1, ..current.clone() };
-        assert!(matches!(
-            current.validate_replacement(&replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible output count",
-        ));
-        let state = ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None);
-        let replacement = ProgramInvocationMetadata { reference_states: [state].into(), ..current.clone() };
-        assert!(matches!(
-            current.validate_replacement(&replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible reference-state signature",
-        ));
-        // Whether an executable requires the runtime assertion handler is part of its boundary mapping.
-        let asserting = current.boundary_mapping.clone().with_effects(false, false, true, false);
-        let replacement = ProgramInvocationMetadata { boundary_mapping: asserting, ..current.clone() };
-        assert!(matches!(
-            current.validate_replacement(&replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible executable signature",
-        ));
 
-        // Boundary types compare through the persistent encoding, which numbers dimension variables canonically.
-        // Structurally identical bounded dynamic boundaries built from fresh dimension variables must be compatible
-        // even though `ArrayType` equality compares dimension variables by identity, while a genuinely different
-        // boundary must be rejected.
-        let dynamic_boundary = || {
-            vec![ArrayType::new(
-                DataType::F32,
-                Shape::new(vec![Dimension::Dynamic(DimensionVariable::new(
-                    "n",
-                    DimensionBounds::new(0, Some(8)).unwrap(),
-                ))]),
-            )]
+        // A replacement must also assign its output devices as the program that it replaces does.
+        let replacement = ProgramInvocationMetadata {
+            output_device_assignment: OutputDeviceAssignment::FromCaller,
+            ..current.clone()
         };
-        let left_types = dynamic_boundary();
-        let right_types = dynamic_boundary();
-        assert_ne!(left_types, right_types);
-        let left = ProgramInvocationMetadata { logical_input_types: left_types.into(), ..current.clone() };
-        let right = ProgramInvocationMetadata { logical_input_types: right_types.into(), ..current.clone() };
-        assert!(matches!(left.validate_replacement(&right), Ok(())));
-        let static_types = vec![ArrayType::scalar(DataType::F32)];
-        let different = ProgramInvocationMetadata { logical_input_types: static_types.into(), ..current.clone() };
         assert!(matches!(
-            left.validate_replacement(&different),
+            current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible boundary types",
+                if reason == "replacement executable has incompatible output device assignment",
         ));
+    }
+
+    #[test]
+    fn test_remote_eager_outputs_new() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
+        let lowered: LoweredFunction<Session, Type, Type> = staged.lower(&session).unwrap();
+        let outputs = RemoteEagerOutputs::new(lowered.lowered_program()).unwrap();
+        assert_eq!(outputs.logical_input_shardings, vec![Some(sharding.clone())]);
+        assert_eq!(outputs.capture_count, 0);
+        assert_eq!(outputs.outputs.len(), 1);
+        assert_eq!(outputs.logical_committed_outputs.as_ref(), &[true]);
+
+        // The outputs of a program with a dynamic output cannot be described without executing it.
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(8)).unwrap());
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
+            .with_sharding(sharding)
+            .unwrap();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
+                .unwrap()
+                .into_inner();
+        let lowered: LoweredFunction<Session, Type, Type> = staged.lower(&session).unwrap();
+        assert_eq!(
+            RemoteEagerOutputs::new(lowered.lowered_program()).err(),
+            Some(Error::from(ProgramError::UnsupportedOperation {
+                message: "eager operations on a remote singleton require static outputs and no effects".to_string(),
+            })),
+        );
     }
 }
