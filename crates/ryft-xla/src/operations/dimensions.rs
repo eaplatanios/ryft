@@ -375,7 +375,9 @@ mod tests {
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client};
-    use crate::{Array, Constant, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{
+        Array, CompilationOptions, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+    };
 
     use super::*;
 
@@ -557,7 +559,7 @@ mod tests {
                 vec![Placeholder, Placeholder],
                 vec![Placeholder],
             )?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             assert_eq!(lowered.stable_hlo().matches("@ryft.assert").count(), 3, "{}", lowered.stable_hlo());
             let compiled = session.compile_program(&lowered)?;
             let input = |value: i64| {
@@ -775,7 +777,8 @@ mod tests {
         let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![dimension], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let compiled = session.compile_program(&session.lower_program(&program, 0, &Options::new(mesh.clone()))?)?;
+        let compiled =
+            session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?)?;
         let input =
             |byte: u8| Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, [byte].as_slice());
         let output = session.execute_program(&compiled, vec![input(0)?])?;
@@ -805,7 +808,7 @@ mod tests {
         let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![dimension], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert_eq!(lowered.stable_hlo().matches("@ryft.assert").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered)?;
         assert!(compiled.invocation().boundary_mapping().requires_assertion_handler());
@@ -855,7 +858,8 @@ mod tests {
         let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![dimension], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let compiled = session.compile_program(&session.lower_program(&program, 0, &Options::new(mesh.clone()))?)?;
+        let compiled =
+            session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?)?;
         let input = |value: u64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
         };
@@ -892,7 +896,7 @@ mod tests {
         let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![dimension], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
 
         // The bounds assertion runs once, on the first device of the mesh, and reports its failure like on one device.

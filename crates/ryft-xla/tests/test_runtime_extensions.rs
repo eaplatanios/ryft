@@ -14,8 +14,8 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 use ryft_xla::{
-    Array, CustomCallOperationExtension, Error, ExecutionResources, FromPjrt, Options, RuntimeError, RuntimeExtension,
-    RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, Type, Value,
+    Array, CompilationOptions, CustomCallOperationExtension, Error, ExecutionResources, FromPjrt, RuntimeError,
+    RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, Type, Value,
 };
 
 /// Native target that consumes both independently installed states.
@@ -210,7 +210,7 @@ fn staged(mesh: DeviceMesh, requirements: Vec<RuntimeRequirement>) -> StagedFunc
         move |_, _, input| Ok(CustomCall::custom_call(&operation, [&input])?.remove(0)),
         Vec::new(),
         Type::Array(r#type),
-        Options::new(mesh),
+        CompilationOptions::new(mesh),
     )
     .unwrap()
 }

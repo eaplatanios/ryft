@@ -601,8 +601,9 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompiledFunction, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, Options,
-        ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, RuntimeExtensions, Session, compile, stage,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, ExecutionError,
+        ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError,
+        RuntimeExtensions, Session, compile, stage,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -933,7 +934,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         let values = [1.5f64, 2.5];
@@ -964,7 +965,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         let values = [1.5f64, 2.5];
@@ -990,10 +991,11 @@ mod tests {
         let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
             |inputs| vec![inputs[0].clone().print("x").unwrap()],
             vec![input_type],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
-        let lowered = first.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
+        let lowered =
+            first.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = first.compile_program(&lowered)?;
         first.execute_program(&compiled, vec![f64_vector(&first, &mesh, &[1.5])])?;
         second.execute_program(&compiled, vec![f64_vector(&second, &mesh, &[2.5])])?;
@@ -1199,10 +1201,10 @@ mod tests {
                 vec![output.unwrap()]
             },
             vec![input.r#type().into_owned()],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
-        let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh))?;
+        let lowered = session.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh))?;
         assert!(lowered.stable_hlo().contains("@ryft.print"), "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered)?;
         let outputs = session.execute_program(&compiled, vec![input])?;

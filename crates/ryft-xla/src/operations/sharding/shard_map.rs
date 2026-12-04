@@ -441,9 +441,9 @@ mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayShard, ArrayTracer, Constant, DistributedRuntime, ExecutionArguments, FromPjrt,
-        Options, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions, Reference, Session,
-        TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
+        Array, ArrayConstant, ArrayShard, ArrayTracer, CompilationOptions, Constant, DistributedRuntime,
+        ExecutionArguments, FromPjrt, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions,
+        Reference, Session, TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -916,7 +916,7 @@ mod tests {
             .zip(input_bytes)
             .map(|(r#type, bytes)| Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes))
             .collect::<Result<_, _>>()?;
-        let lowered = session.lower_program(&xla_program, 0, &Options::new(mesh))?;
+        let lowered = session.lower_program(&xla_program, 0, &CompilationOptions::new(mesh))?;
         let compiled = session.compile_program(&lowered)?;
         let outputs = session.execute_program(&compiled, inputs)?;
         let outputs = outputs
@@ -998,7 +998,7 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
         };
         let execute = |program: &FlatProgram<Session>, inputs: Vec<_>| -> Result<Vec<Array>, Error> {
-            let lowered = session.lower_program(program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             Ok(session.execute_program(&compiled, inputs)?)
         };
@@ -1149,7 +1149,7 @@ mod tests {
                 ValueProjection::<ArrayType>::into_projected(output).unwrap()
             },
             items_type.clone(),
-            Options::new(explicit_mesh.clone()),
+            CompilationOptions::new(explicit_mesh.clone()),
         )
         .unwrap()
         .into_inner();
@@ -1192,7 +1192,7 @@ mod tests {
             },
             vec![Type::Reference(ReferenceType::new(referent_type.clone()))],
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let reference = ArrayReference::new(
@@ -3058,7 +3058,7 @@ mod tests {
             },
             vec![Type::Array(input_type.clone())],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let inputs = [0.25f32, 0.5, 1.0, 2.0];
         let input =
@@ -3111,7 +3111,7 @@ mod tests {
             vec![Type::Array(caller_type.clone())],
         )?;
         let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Return])?;
-        let lowered = session.lower_program(&pullback, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&pullback, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
 
         // The serialized optimized HLO module names the opcode of every instruction (e.g., of its `parameter`), so it
@@ -3182,7 +3182,7 @@ mod tests {
             },
             vec![Type::Array(input_type.clone())],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert_eq!(
             lowered.stable_hlo(),
             indoc! {"
@@ -3273,7 +3273,7 @@ mod tests {
             |inputs| program.interpret_in_context(inputs[0].context(), inputs.clone()).map_err(Into::into),
             inputs,
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let array = |values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(
@@ -3338,7 +3338,7 @@ mod tests {
             },
             input_types,
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let array = |r#type: &ArrayType, values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values).as_slice())
@@ -3411,7 +3411,7 @@ mod tests {
             },
             vec![Type::Array(array_type.clone()), reference_type.clone()],
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let array = |values: &[f32]| -> Result<Array, Error> {
             Array::from_host_buffer(
@@ -3456,7 +3456,7 @@ mod tests {
             },
             vec![cotangent_reference_type],
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let destination = ArrayReference::new(Array::from_host_buffer(
             &session,
@@ -3523,7 +3523,7 @@ mod tests {
             },
             (Type::Reference(ReferenceType::new(sharded_type.clone())), Type::Array(sharded_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         let reference = ArrayReference::new(Array::from_host_buffer(
@@ -3612,7 +3612,7 @@ mod tests {
             },
             (Type::Reference(ReferenceType::new(replicated_type.clone())), Type::Array(sharded_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         let reference = ArrayReference::new(Array::from_host_buffer(
@@ -5321,7 +5321,7 @@ mod tests {
                 ValueProjection::<ArrayType>::into_projected(output).unwrap()
             },
             input_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
         let compiled = staged.lower(&session)?.compile(&session)?;
@@ -5395,7 +5395,7 @@ mod tests {
                 input_type.clone(),
                 &session,
                 // The unread input keeps its executable input, whose annotation names the mesh of its type.
-                Options::new(device_mesh).with_keep_unused(true),
+                CompilationOptions::new(device_mesh).with_keep_unused(true),
             )
         };
 
@@ -5475,7 +5475,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(device_mesh()?),
+            CompilationOptions::new(device_mesh()?),
         )?;
         let input = Array::from_host_buffer(&session, input_type, device_mesh()?, None, 0f32.to_ne_bytes())?;
         let (unplaced, replicated) = compiled.executable().execute(&session, input)?;
@@ -5551,7 +5551,7 @@ mod tests {
                 },
                 input_type.clone().with_memory(input_memory),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let output_type = |memory: Memory| input_type.clone().with_memory(memory);
             assert_eq!(function.output_types(), &[output_type(output_memory)], "{name}");

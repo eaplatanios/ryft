@@ -416,7 +416,7 @@ mod tests {
     use crate::sessions::tests::{f64_vector, two_device_mesh};
     use crate::tests::{cpu_client, session_with_print_capture, values_to_bytes};
     use crate::{
-        Array, Constant, CustomCallOperationExtension, Error, ExecutionError, FromPjrt, Operation, Options,
+        Array, CompilationOptions, Constant, CustomCallOperationExtension, Error, ExecutionError, FromPjrt, Operation,
         PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, ensure_print_handler_is_registered,
     };
 
@@ -547,7 +547,7 @@ mod tests {
             )
             .unwrap();
         let source = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
-        let lowered = session.lower_program(&source, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&source, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let program = session.compile_program(&lowered).unwrap();
         assert!(program.invocation().boundary_mapping().has_unordered_io());
         assert!(!program.invocation().boundary_mapping().has_ordered_io());
@@ -824,7 +824,7 @@ mod tests {
             .add_instruction(Operation::ShardMap(Box::new(operation)), vec![body], vec![input], None)
             .unwrap();
         let source = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
-        let lowered = session.lower_program(&source, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&source, 0, &CompilationOptions::new(mesh)).unwrap();
         let program = session.compile_program(&lowered).unwrap();
         assert!(program.invocation().boundary_mapping().has_device_ordered_io());
         let devices = program.executable().addressable_devices().unwrap();

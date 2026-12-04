@@ -1006,8 +1006,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        compile,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
+        Session, compile,
     };
 
     use super::*;
@@ -1268,7 +1268,7 @@ mod tests {
             |value| value.reduce_product(&[0]).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let gradient = compiled.gradient(&engine)?;
 
@@ -1301,7 +1301,7 @@ mod tests {
             |value| value.reduce_product(&[0]).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let gradient = compiled.gradient(&engine)?;
 
@@ -1390,7 +1390,7 @@ mod tests {
             |value| value.reduce(&[0], ReductionKind::Mean).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(&engine, input_type, mesh, None, [])?;
         let output = compiled.executable().execute(&engine, input)?;
@@ -1419,7 +1419,7 @@ mod tests {
                 |value| value.convert_element_type(DataType::F16).unwrap().reduce(&[0], kind).unwrap(),
                 input_type.clone(),
                 &engine,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let input =
                 Array::from_host_buffer(&engine, input_type, mesh.clone(), None, values_to_bytes(&vec![input; count]))?;
@@ -1596,7 +1596,7 @@ mod tests {
             |value| value.reduce_log_sum_exp(&[0]).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let gradient = compiled.gradient(&engine)?;
 
@@ -1633,7 +1633,7 @@ mod tests {
             |value| value.reduce_log_sum_exp(&[0]).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let differentiated = compiled.jvp(&engine)?;
 
@@ -2125,7 +2125,7 @@ mod tests {
                 |value| value.reduce(&[0], kind).unwrap(),
                 input_type.clone(),
                 &engine,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let input = Array::from_host_buffer(&engine, input_type, mesh.clone(), None, values_to_bytes(&components))?;
             let output = compiled.executable().execute(&engine, input)?;

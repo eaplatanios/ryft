@@ -19,7 +19,7 @@ mod tests {
     use crate::operations::Operation;
     use crate::sessions::tests::{domain_mesh, read_first_shard};
     use crate::tests::{execution_client, values_to_bytes};
-    use crate::{Array, Constant, Error, Options, Session, Type};
+    use crate::{Array, CompilationOptions, Constant, Error, Session, Type};
 
     /// Specializes `program` at an `f64[size, 4]` input, compiles the primal of `linearization` followed by `pullback`
     /// at an all-ones output cotangent of `output_shape`, and returns the primal output and the gradient with respect
@@ -75,7 +75,7 @@ mod tests {
             },
             input_types.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         let bytes = [

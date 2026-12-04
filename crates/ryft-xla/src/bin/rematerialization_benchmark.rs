@@ -36,7 +36,7 @@ use ryft_core::{
 use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 #[cfg(feature = "cuda-13")]
 use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, load_cuda_13_plugin};
-use ryft_xla::{Array, FromPjrt, Operation, Options, Session, Tracer, Type, Value};
+use ryft_xla::{Array, CompilationOptions, FromPjrt, Operation, Session, Tracer, Type, Value};
 
 // TODO(eaplatanios): Review this module.
 
@@ -296,7 +296,7 @@ where
                 Type::from(replicated_array_type(mesh, up_shape)),
                 Type::from(replicated_array_type(mesh, down_shape)),
             ),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap()
 }

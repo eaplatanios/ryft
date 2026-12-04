@@ -346,8 +346,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayTypeLoweringExtension, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation, Options,
-        Session, compile,
+        Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt,
+        Operation, Session, compile,
     };
 
     use super::*;
@@ -829,7 +829,7 @@ mod tests {
             };
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             Ok(lowered.stable_hlo().to_string())
         }
 
@@ -891,7 +891,7 @@ mod tests {
                 |(left, right): (CompileTracer, CompileTracer)| extremum(kind, &left, &right).unwrap(),
                 types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let scanned: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
                 |(left, right): (CompileTracer, CompileTracer)| {
@@ -910,10 +910,14 @@ mod tests {
                 },
                 types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
-            let called: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-                compile(|inputs| top_level.call(inputs).unwrap(), types.clone(), &session, Options::new(mesh.clone()))?;
+            let called: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+                |inputs| top_level.call(inputs).unwrap(),
+                types.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )?;
             for (context, function) in
                 [("top level", &top_level), ("scan body", &scanned), ("called function", &called)]
             {

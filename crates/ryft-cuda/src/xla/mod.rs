@@ -740,7 +740,7 @@ mod tests {
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
     #[cfg(feature = "cuda-13")]
     use ryft_xla::{
-        Array, FromPjrt, KernelCompilerBinding, KernelExecutionFacts, KernelTarget, Options, Session, Value,
+        Array, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelExecutionFacts, KernelTarget, Session, Value,
         stage_kernel,
     };
 
@@ -1349,7 +1349,7 @@ mod tests {
             },
             vec![],
             definition.operation().input_types(),
-            Options::new(mesh.clone()).with_kernel_compiler(compiler),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler(compiler),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();

@@ -647,8 +647,8 @@ mod tests {
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::tests::{cpu_client, logical_mesh_3x2x1, mixed_axis_matrix_type, values_to_bytes};
     use crate::{
-        ArrayTracer, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
+        ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
     };
 
     use super::*;
@@ -983,7 +983,7 @@ mod tests {
             )
             .unwrap();
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, input_type, &session, Options::new(mesh)).unwrap();
+                compile(|x: CompileTracer| x.clone() + x, input_type, &session, CompilationOptions::new(mesh)).unwrap();
             let output = function.executable().execute(&session, input).unwrap();
             assert_eq!(output.sharding(), &unreduced);
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0; 4], "{axis_type:?}");
@@ -1053,7 +1053,7 @@ mod tests {
             .with_unreduced_axes(["m"])
             .unwrap();
         let input_type = test_vector_type(4).with_sharding(unreduced).unwrap();
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![split.clone()])
             .with_output_shardings(vec![split.clone()]);
         let body = |x: CompileTracer| {
@@ -1143,7 +1143,7 @@ mod tests {
         )
         .unwrap();
         for split_first in [true, false] {
-            let options = Options::new(mesh.clone())
+            let options = CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![split.clone(), input_type.sharding().unwrap().clone()])
                 .with_output_shardings(vec![split.clone()]);
             let body = move |(a, b): (CompileTracer, CompileTracer)| if split_first { a + b } else { b + a };
@@ -1198,7 +1198,7 @@ mod tests {
                 .unwrap()
         };
         for (left, right) in [(rows.clone(), columns.clone()), (columns.clone(), rows.clone())] {
-            let options = Options::new(mesh.clone())
+            let options = CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![left.clone(), right.clone()])
                 .with_output_shardings(vec![rows.clone()]);
             let body = |(a, b): (CompileTracer, CompileTracer)| a + b;
@@ -1288,7 +1288,7 @@ mod tests {
                     shards,
                 )
                 .unwrap();
-                let options = Options::new(mesh.clone()).with_input_shardings(vec![
+                let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![
                     runtime.clone(),
                     scalar_sharding.clone(),
                     scalar_sharding.clone(),
@@ -1297,7 +1297,7 @@ mod tests {
                     |x: CompileTracer| x.clone() + x,
                     test_vector_type(4),
                     &session,
-                    Options::new(mesh.clone()).with_input_shardings(vec![runtime.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![runtime.clone()]),
                 )
                 .unwrap();
                 let constructs: Vec<(&str, Construct, f32)> = vec![
@@ -1697,7 +1697,7 @@ mod tests {
                     let mut cells = Vec::new();
                     for declared in ["sum", "max", "min"] {
                         let input_type = test_vector_type(4);
-                        let options = Options::new(mesh.clone()).with_input_shardings(vec![state(carried)]);
+                        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![state(carried)]);
                         let declared_sharding = state(declared);
                         let staged: Result<crate::StagedFunction<ArrayType, ArrayType>, Error> = if site == "output" {
                             stage(|x| x, input_type, options.with_output_shardings(vec![declared_sharding]))
@@ -1812,7 +1812,7 @@ mod tests {
                 let pending = |kind: UnreducedKind| {
                     replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap()
                 };
-                let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
+                let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
                 if axis_type == MeshAxisType::Auto {
                     let output = options.clone().with_output_shardings(vec![pending(UnreducedKind::Sum)]);
                     cells.push(format!("output {}", lowered(stage(|x| x, input_type.clone(), output))));
@@ -1826,7 +1826,7 @@ mod tests {
                 cells.push(format!("constraint {axis_type:?} {}", lowered(constrained)));
                 if axis_type == MeshAxisType::Auto {
                     for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
-                        let options = Options::new(mesh.clone())
+                        let options = CompilationOptions::new(mesh.clone())
                             .with_input_shardings(vec![pending(kind)])
                             .with_output_shardings(vec![replicated.clone()]);
                         cells.push(format!("entry {kind} {}", lowered(stage(|x| x, input_type.clone(), options))));
@@ -2008,12 +2008,12 @@ mod tests {
         for data_type in [DataType::F8E4M3FN, DataType::BF16, DataType::F32, DataType::I32] {
             let input_type = ArrayType::new(data_type, Shape::new(vec![Dimension::Static(4)]));
             let (partial_mesh, replicated) = mesh(MeshAxisType::Explicit);
-            let options = Options::new(partial_mesh)
+            let options = CompilationOptions::new(partial_mesh)
                 .with_input_shardings(vec![replicated.clone().with_unreduced_axes(["x", "y"]).unwrap()])
                 .with_output_shardings(vec![replicated.with_unreduced_axes(["x"]).unwrap()]);
             let partial = lowered(stage(|x| x, input_type.clone(), options));
             let (full_mesh, replicated) = mesh(MeshAxisType::Auto);
-            let options = Options::new(full_mesh)
+            let options = CompilationOptions::new(full_mesh)
                 .with_input_shardings(vec![replicated.clone().with_unreduced_axes(["x", "y"]).unwrap()])
                 .with_output_shardings(vec![replicated]);
             let full = lowered(stage(|x| x, input_type, options));

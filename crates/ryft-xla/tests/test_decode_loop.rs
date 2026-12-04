@@ -19,8 +19,8 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 use ryft_xla::{
-    Array, CompileTracer, CompiledFunction, FromPjrt, Operation, Options, Session, StatefulCompileTracer, Type, Value,
-    compile,
+    Array, CompilationOptions, CompileTracer, CompiledFunction, FromPjrt, Operation, Session, StatefulCompileTracer,
+    Type, Value, compile,
 };
 
 /// Shape and sampling hyperparameters of the tiny decode loop demo model.
@@ -534,7 +534,7 @@ fn run_decode_loop_demo(sampling: DecodeSampling, attention: DecodeAttention) {
         |inputs| build_decode_loop(inputs, &configuration, sampling, attention),
         input_types.clone(),
         &engine,
-        Options::new(mesh.clone()),
+        CompilationOptions::new(mesh.clone()),
     )
     .unwrap();
 

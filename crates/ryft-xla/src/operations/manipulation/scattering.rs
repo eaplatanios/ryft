@@ -456,8 +456,8 @@ mod tests {
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt,
-        Type, stage,
+        Array, ArrayConstant, CompilationOptions, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+        ToPjrt, Type, stage,
     };
 
     use super::*;
@@ -1100,7 +1100,7 @@ mod tests {
                     vec![outputs.remove(0).into_value()]
                 },
                 staged_types.clone(),
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?
             .into_inner()
             .source_program()
@@ -1154,7 +1154,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap_or_else(|error| panic!("n={size} compilation: {error}"));
             let bytes = [
@@ -1320,7 +1320,7 @@ mod tests {
                 ArrayType::scalar(DataType::I32),
                 ArrayType::new_static(DataType::F64, [3, 4]),
             ],
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?
         .into_inner();
         let program = staged.source_program().program().clone();

@@ -34,9 +34,9 @@ use crate::arrays::retained::SessionConstant;
 use crate::compilation::options::{jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
-    Array, ArrayTypeLoweringExtension, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME, Error,
-    ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension, LoweredProgram, MlirProgram,
-    MlirProgramBoundaryMapping, OpenDimensions, Operation, Options, ProgramInvocationMetadata, RuntimeRequirement,
+    Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME,
+    Error, ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension, LoweredProgram, MlirProgram,
+    MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramInvocationMetadata, RuntimeRequirement,
     SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
 };
 
@@ -818,12 +818,9 @@ impl ExportedFunction {
         }
 
         let options = program.options();
-        let vjp_options = Options::new(options.mesh().clone())
+        let vjp_options = CompilationOptions::new(options.mesh().clone())
             .with_keep_unused(options.keep_unused())
-            .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
-        let vjp_options = options
-            .compiler_options()
-            .fold(vjp_options, |vjp_options, (name, value)| vjp_options.with_compiler_option(name, value.clone()));
+            .with_session_compilation_options(options.session_compilation_options().without_pjrt_compilation_options());
         let vjp_options = match (options.input_shardings(), options.output_shardings()) {
             (Some(input_shardings), Some(output_shardings)) => {
                 vjp_options.with_input_shardings([input_shardings, output_shardings].concat())
@@ -958,13 +955,13 @@ impl ExportedModuleShardings {
 
 impl Session {
     /// Exports `staged` for the platforms of `options` (refer to the [module documentation](crate::export)). The
-    /// function is lowered with the options that it retained when it was staged, for the mesh of those options, and
-    /// the result records the logical mesh and the device count of that mesh but none of its devices. The exported
-    /// function keeps the declared types of the inputs and outputs and the paths of their parameter structures, and
-    /// its module drops the inputs that the function never reads unless the options of the function keep them (refer
-    /// to [`Options::with_keep_unused`](crate::Options::with_keep_unused)). The values of the arrays that `staged`
-    /// captures and of the session constants that its lowering binds are read back to the host and become the hidden
-    /// inputs of the result, so this process must hold each of them whole.
+    /// function is lowered with the options that it retained when it was staged, for the mesh of those options, and the
+    /// result records the logical mesh and the device count of that mesh but none of its devices. The exported function
+    /// keeps the declared types of the inputs and outputs and the paths of their parameter structures, and its module
+    /// drops the inputs that the function never reads unless the options of the function keep them (refer to
+    /// [`CompilationOptions::with_keep_unused`](crate::CompilationOptions::with_keep_unused)). The values of the arrays
+    /// that `staged` captures and of the session constants that its lowering binds are read back to the host and become
+    /// the hidden inputs of the result, so this process must hold each of them whole.
     ///
     /// Whether Shardy partitions the module is decided by the plugin of this session, as for the functions that this
     /// session compiles, and not by the platforms of `options`. A module that Shardy partitions loads only on the
@@ -1034,7 +1031,7 @@ impl Session {
             return Err(ExportError::UnsupportedKernels.into());
         }
         let shardy_partitioner = invocation
-            .compilation_options()
+            .pjrt_compilation_options()
             .executable_build_options
             .as_ref()
             .is_some_and(|options| options.use_shardy_partitioner);
@@ -1208,8 +1205,12 @@ impl Session {
         let location_free_digest = Sha256::digest(stable_hlo.as_bytes()).into();
         let runtime_requirements: Arc<[RuntimeRequirement]> = exported.runtime_requirements().into();
 
-        let mut compilation_options =
-            jit_compilation_options(self.compilation_options(), mesh.devices(), exported.shardy_partitioner(), None);
+        let mut compilation_options = jit_compilation_options(
+            &self.compilation_options().effective_pjrt_compilation_options(),
+            mesh.devices(),
+            exported.shardy_partitioner(),
+            None,
+        );
         resolve_shardy_debug_options(self.client(), &mut compilation_options);
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
@@ -1436,7 +1437,7 @@ mod tests {
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::{domain_mesh, f32_vector, read_first_shard};
     use crate::tests::{cpu_client, execution_client, session_with_print_capture, values_to_bytes};
-    use crate::{FromPjrt, Options, ensure_print_handler_is_registered, stage};
+    use crate::{CompilationOptions, FromPjrt, ensure_print_handler_is_registered, stage};
 
     use super::*;
 
@@ -1497,7 +1498,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() * input,
             input_type.clone(),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![replicated.clone()])
                 .with_output_shardings(vec![replicated.clone()]),
         )
@@ -1511,7 +1512,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() * input,
             input_type.clone(),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![split.clone()])
                 .with_output_shardings(vec![split.clone()]),
         )
@@ -1527,7 +1528,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| (input.clone() * input).constrain_sharding(&split).unwrap(),
             input_type.clone(),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![replicated.clone()])
                 .with_output_shardings(vec![replicated]),
         )
@@ -1551,7 +1552,7 @@ mod tests {
                 .unwrap()
             },
             input_type,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -1615,7 +1616,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() * input,
             input_type.clone(),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![sharding.clone()])
                 .with_output_shardings(vec![sharding.clone()]),
         )
@@ -1665,7 +1666,7 @@ mod tests {
         let staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session
@@ -1745,7 +1746,7 @@ mod tests {
         let staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session
@@ -1784,7 +1785,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.clone() + input,
             dynamic_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -1831,7 +1832,7 @@ mod tests {
                 (input.clone() + input).print("doubled").unwrap()
             },
             input_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -1919,7 +1920,7 @@ mod tests {
             |_, captures, input| Ok(captures[0].clone() * input),
             vec![upload(&mesh)],
             vector_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -1957,7 +1958,7 @@ mod tests {
             |_, captures, input| Ok(captures[0].clone() + input),
             vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])],
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
-            Options::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donate(true),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -1999,7 +2000,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| (input.sin().unwrap() * input).reduce(&[0], ReductionKind::Sum).unwrap(),
             vector_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(2)).unwrap();
@@ -2073,7 +2074,7 @@ mod tests {
                 read,
                 Vec::new(),
                 reference_type,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap(),
         );
@@ -2087,8 +2088,12 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh)).unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            dynamic_type,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
         assert!(matches!(
             session.export_staged_function(&staged, &ExportOptions::new()),
             Err(Error::Export(ExportError::UnsupportedDynamicMultiDevice { device_count: 4 })),
@@ -2101,9 +2106,12 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 4);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, vector_type, Options::new(mesh.clone()))
-                .unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            vector_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
         let devices = client
             .addressable_devices()
@@ -2181,7 +2189,7 @@ mod tests {
                 (Activation::Clipped { value: sum.clone(), bound: layer.bias }, vec![layer.weights, sum])
             },
             input_types.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -2243,7 +2251,7 @@ mod tests {
         let staged = stage::<_, (Vec<ArrayType>, Vec<ArrayType>), Choice<ArrayType>>(
             |(left, right)| Choice::First(left[0].clone() + left[1].clone() + right[0].clone()),
             (vec![vector_type.clone(); 2], vec![vector_type]),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
@@ -2306,7 +2314,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.print("input").unwrap(),
             input_type,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();

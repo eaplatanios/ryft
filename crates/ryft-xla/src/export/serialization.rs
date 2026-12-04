@@ -714,7 +714,7 @@ mod tests {
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::domain_mesh;
     use crate::tests::cpu_client;
-    use crate::{ExportOptions, Options, Session, stage};
+    use crate::{CompilationOptions, ExportOptions, Session, stage};
 
     use super::*;
 
@@ -804,7 +804,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             ArrayType::new_static(DataType::F32, [2, 3]),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_automatic_input_layouts(vec![true])
                 .with_automatic_output_layouts(vec![true]),
         )
@@ -1088,7 +1088,7 @@ mod tests {
         let sum = stage::<_, ArrayType, ArrayType>(
             |input| input.reduce(&[0], ReductionKind::Sum).unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
-            Options::new(domain_mesh(session.client(), "x", 1)),
+            CompilationOptions::new(domain_mesh(session.client(), "x", 1)),
         )
         .unwrap();
         let sum = session.export_staged_function(&sum, &ExportOptions::new().with_vjp_order(1)).unwrap();
@@ -1108,7 +1108,7 @@ mod tests {
             let staged = stage::<_, ArrayType, ArrayType>(
                 |input| input.clone() + input,
                 ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)])),
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap()
@@ -1150,9 +1150,12 @@ mod tests {
 
         // So is the module of another function, whose entry function has other types than the contract describes.
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let other =
-            stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type, Options::new(mesh.clone()))
-                .unwrap();
+        let other = stage::<_, ArrayType, ArrayType>(
+            |input| input.sin().unwrap(),
+            input_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let other = session.export_staged_function(&other, &ExportOptions::new()).unwrap().serialize().unwrap();
         assert_eq!(
             load(&with_module(&bytes, &module_of(&other))),
@@ -1170,17 +1173,17 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let export = |options: Options| {
+        let export = |options: CompilationOptions| {
             let staged =
                 stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type.clone(), options).unwrap();
             session.export_staged_function(&staged, &ExportOptions::new()).unwrap().serialize().unwrap()
         };
         let sharded = export(
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![sharding.clone()])
                 .with_output_shardings(vec![sharding]),
         );
-        let replicated = export(Options::new(mesh.clone()));
+        let replicated = export(CompilationOptions::new(mesh.clone()));
         let exported = ExportedFunction::deserialize(&with_module(&sharded, &module_of(&replicated))).unwrap();
         assert_eq!(
             session

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use ryft::kernels::KernelSchedule;
 use ryft::pjrt::Value as PjrtValue;
 use ryft::xla::kernels::{KernelCompilerBinding, stage_kernel};
-use ryft::xla::{Array as XlaArray, FromPjrt, Options, Platform, RuntimeExtensions, Session, Type, Value};
+use ryft::xla::{Array as XlaArray, CompilationOptions, FromPjrt, Platform, RuntimeExtensions, Session, Type, Value};
 use ryft::{
     Array, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
     StagedFunction, kernel,
@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(stage_kernel(inputs[0].context(), &definition, &inputs)?),
         vec![],
         definition.operation().input_types(),
-        Options::new(mesh).with_kernel_compiler(binding),
+        CompilationOptions::new(mesh).with_kernel_compiler(binding),
     )?;
 
     // Step 5. Lower and compile the program. Lowering compiles the kernel with cuTile and replaces its call with a

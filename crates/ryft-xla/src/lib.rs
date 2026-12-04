@@ -9,10 +9,11 @@
 //!
 //! The entry points of the compilation lifecycle are [`stage`], which stages a function into a program without
 //! compiling it, [`compile`], which compiles one explicit abstract signature of a function, and [`jit`], which returns
-//! a dispatcher that selects and retains specializations of a function for its runtime inputs. [`Options`] configures
-//! them, and the [`compilation`] module documents the lifecycle in detail. [`Operation`] is the backend's operation
-//! family, the [`lowering`] module lowers programs of that family to MLIR, and the [`execution`] module executes
-//! compiled programs. The [`export`] module exports staged functions as portable artifacts that other processes load.
+//! a dispatcher that selects and retains specializations of a function for its runtime inputs. [`CompilationOptions`]
+//! configures them, and the [`compilation`] module documents the lifecycle in detail. [`Operation`] is the backend's
+//! operation family, the [`lowering`] module lowers programs of that family to MLIR, and the [`execution`] module
+//! executes compiled programs. The [`export`] module exports staged functions as portable artifacts that other
+//! processes load,
 //!
 //! The [`kernels`] module embeds natively compiled kernels into this lifecycle, and [`DistributedRuntime`] sets up
 //! multi-process jobs. Errors of every public entry point are reported as [`Error`].
@@ -41,11 +42,12 @@ pub use arrays::{
 pub use compilation::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics, AnalysisValue, CompilationAnalysis, CompilationError, CompilationKey,
-    CompileTracer, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey, ExecutableFunction,
-    FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis, OptimizedProgram, Options,
-    ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata, StagedFunction, StatefulCompileTracer,
-    StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue, compile, compile_statefully,
-    infer_output_types, jit, jit_statefully, stage, with_input_shardings,
+    CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
+    ExecutableFunction, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
+    OptimizedProgram, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
+    SessionCompilationOptions, StagedFunction, StatefulCompileTracer, StatefulCompiledFunction,
+    StatefulCompiledFunctionDispatcher, StatefulValue, compile, compile_statefully, infer_output_types, jit,
+    jit_statefully, stage, with_input_shardings,
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
@@ -101,7 +103,7 @@ pub(crate) mod tests {
         FfiAttribute, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput,
         FfiOutput, FfiScalar, FfiTypeId, FfiUserData, XLA_FFI_Buffer, XLA_FFI_Handler,
     };
-    use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
+    use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions};
     use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, ExecutionContext, NamedValue, load_cpu_plugin};
 
     #[cfg(feature = "cuda-13")]
@@ -315,8 +317,8 @@ pub(crate) mod tests {
     pub(crate) fn test_compilation_options(
         client: &'static Client<'static>,
         partition_count: Option<usize>,
-    ) -> CompilationOptions {
-        let mut options = CompilationOptions {
+    ) -> PjrtCompilationOptions {
+        let mut options = PjrtCompilationOptions {
             executable_build_options: Some(ExecutableCompilationOptions {
                 device_ordinal: -1,
                 replica_count: 1,

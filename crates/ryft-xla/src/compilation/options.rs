@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{Device, DeviceMesh, Parameterized, Sharding};
 use ryft_pjrt::protos::{
-    AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions, ComputationDeviceAssignment, DebugOptions,
-    DeviceAssignment, ExecutableCompilationOptions, OptionOverride, OptionValue,
+    AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions as PjrtCompilationOptions, ComputationDeviceAssignment,
+    DebugOptions, DeviceAssignment, ExecutableCompilationOptions, OptionOverride, OptionValue,
 };
 use ryft_pjrt::{Client, Error as PjrtError, Program};
 
@@ -116,12 +116,13 @@ pub enum InputExtentBucketing {
 }
 
 /// Value together with its canonical encoding, by which it is compared and hashed. The Protobuf messages that
-/// [`Options`] holds (i.e., PJRT [`CompilationOptions`] and [`OptionOverride`]s) contain maps and floating-point
-/// values, and so they implement neither [`Eq`] nor [`Hash`], which [`Options`] needs for its dispatch and cache
-/// identity. The equality that Prost derives for them also compares floating-point values numerically, which is not the
-/// identity of a compilation. Two values are therefore equal here exactly when their canonical encodings are the same
-/// bytes. The encoding is computed when the value is created or changed, and not when it is compared or hashed, because
-/// [`Options`] are compared and hashed on every dispatch of a retained function.
+/// [`SessionCompilationOptions`] holds (i.e., PJRT [`PjrtCompilationOptions`] and [`OptionOverride`]s) contain maps
+/// and floating-point values, and so they implement neither [`Eq`] nor [`Hash`], which [`SessionCompilationOptions`]
+/// and [`CompilationOptions`] need for their dispatch and cache identity. The equality that Prost derives for them
+/// also compares floating-point values numerically, which is not the identity of a compilation. Two values are
+/// therefore equal here exactly when their canonical encodings are the same bytes. The encoding is computed when the
+/// value is created or changed, and not when it is compared or hashed, because [`CompilationOptions`] are compared and
+/// hashed on every dispatch of a retained function.
 #[derive(Clone, Debug)]
 pub(crate) struct Canonical<T> {
     /// Value that this canonical form identifies.
@@ -131,10 +132,10 @@ pub(crate) struct Canonical<T> {
     canonical_bytes: Arc<[u8]>,
 }
 
-impl Canonical<CompilationOptions> {
+impl Canonical<PjrtCompilationOptions> {
     /// Creates the canonical form of `options`, whose encoding is that of [`Self::encode`].
     #[inline]
-    pub(crate) fn new(options: CompilationOptions) -> Self {
+    pub(crate) fn new(options: PjrtCompilationOptions) -> Self {
         let canonical_bytes = Self::encode(&options).into();
         Self { value: options, canonical_bytes }
     }
@@ -143,7 +144,7 @@ impl Canonical<CompilationOptions> {
     /// or hash. The encoding is deterministic even though Prost represents Protobuf maps as randomly seeded `HashMap`s.
     /// Map entries are removed from a copy before normal Protobuf encoding and appended as records that are delimited
     /// by lengths, qualified by paths, and sorted by their encoded keys and values.
-    pub(crate) fn encode(options: &CompilationOptions) -> Vec<u8> {
+    pub(crate) fn encode(options: &PjrtCompilationOptions) -> Vec<u8> {
         /// Appends one sorted protobuf map record with an explicit path and length delimiters.
         fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
             entries.sort_unstable();
@@ -316,19 +317,183 @@ impl<T> Hash for Canonical<T> {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
-/// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
-/// donation flags for each input, backend lowering choices, and policies of retained dispatch.
+/// Program-independent compiler and lowering options that apply across compilations of a [`Session`](crate::Session)
+/// and that individual compilations can override through [`CompilationOptions`].
 ///
-/// These settings supplement the PJRT options that the session supplies through
-/// [`Session::compilation_options`](crate::Session::compilation_options), which [`Self::with_compilation_options`]
-/// replaces for one compilation and to which [`Self::with_compiler_option`] adds compiler option overrides. Settings
-/// that affect compilation participate in its cache identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Options {
+/// A session stores its defaults through [`SessionBuilder::compilation_options`](crate::SessionBuilder::compilation_options)
+/// and exposes them through [`Session::compilation_options`](crate::Session::compilation_options). Every compilation of
+/// the session (i.e., compiled functions, eager operations, and loaded exported functions) starts from these settings
+/// unless [`CompilationOptions`] override them for one compilation. Settings that affect lowering or compilation
+/// participate in its cache identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SessionCompilationOptions {
     /// Explicit compiler and typed embedding used to select retained portable kernel calls.
     kernel_compiler: Option<KernelCompilerBinding>,
 
+    /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
+    /// defaults to [`RaggedDotLoweringStrategy::Decomposition`]).
+    ragged_dot_lowering_strategy: Option<RaggedDotLoweringStrategy>,
+
+    /// Optional PJRT [`PjrtCompilationOptions`] template that compilations start from.
+    pjrt_compilation_options: Option<Canonical<PjrtCompilationOptions>>,
+
+    /// Compiler option overrides that compilations add to the environment option overrides of their PJRT compilation
+    /// options (refer to [`Self::with_compiler_option`]), by option name.
+    compiler_options: Canonical<BTreeMap<String, OptionOverride>>,
+}
+
+impl SessionCompilationOptions {
+    /// Creates empty [`SessionCompilationOptions`] with no kernel compiler, no explicit ragged dot lowering strategy,
+    /// no PJRT compilation options template, and no compiler option overrides.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Selects one immutable compiler and typed embedding for portable kernel calls.
+    #[inline]
+    pub fn with_kernel_compiler(mut self, compiler: KernelCompilerBinding) -> Self {
+        self.kernel_compiler = Some(compiler);
+        self
+    }
+
+    /// Selects the backend representation used to lower ragged dots. When unset, a per-compilation override inherits
+    /// the session's setting, and a session without one defaults to [`RaggedDotLoweringStrategy::Decomposition`].
+    #[inline]
+    pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
+        self.ragged_dot_lowering_strategy = Some(strategy);
+        self
+    }
+
+    /// Supplies the PJRT [`PjrtCompilationOptions`] template that compilations start from.
+    ///
+    /// When set on a [`Session`](crate::Session), every compilation starts from this template unless its
+    /// [`CompilationOptions`] supply their own. When set on [`CompilationOptions`], this replaces the session's PJRT
+    /// template and compiler option overrides as a whole rather than merging with them. Lowering still overlays the
+    /// settings that it derives for each program (i.e., the replica and partition counts, the partitioner selection,
+    /// the assignment of the program to the devices of its mesh, and the profile of
+    /// [`CompilationOptions::with_feedback_directed_profile`]). On a session, use this function for settings that hold
+    /// across programs (e.g., operand precisions and environment option overrides) rather than settings of one
+    /// specific program signature (e.g., argument layouts). Two [`SessionCompilationOptions`] are equal only if their
+    /// PJRT compilation options have the same canonical encoding.
+    #[inline]
+    pub fn with_pjrt_compilation_options(mut self, compilation_options: PjrtCompilationOptions) -> Self {
+        self.pjrt_compilation_options = Some(Canonical::new(compilation_options));
+        self
+    }
+
+    /// Adds an override of the compiler option `name` (e.g., the XLA debug option `xla_cpu_enable_fast_math`) with
+    /// `value` to the environment option overrides of the PJRT compilation options. Unlike
+    /// [`Self::with_pjrt_compilation_options`], this keeps the rest of the options that a compilation starts from, and
+    /// an override replaces an override of the same name that those options hold. A later call for the same name
+    /// replaces the value of the earlier one. The overrides are part of every cache key of the compilation.
+    #[inline]
+    pub fn with_compiler_option(mut self, name: impl Into<String>, value: OptionValue) -> Self {
+        self.compiler_options.insert(name.into(), OptionOverride { value: Some(value) });
+        self
+    }
+
+    /// Returns the explicit compiler and typed embedding used to select retained portable kernel calls.
+    #[inline]
+    pub fn kernel_compiler(&self) -> Option<&KernelCompilerBinding> {
+        self.kernel_compiler.as_ref()
+    }
+
+    /// Returns the explicit backend representation used to lower ragged dots, or [`None`] when unset.
+    #[inline]
+    pub fn ragged_dot_lowering_strategy(&self) -> Option<RaggedDotLoweringStrategy> {
+        self.ragged_dot_lowering_strategy
+    }
+
+    /// Returns the optional PJRT [`PjrtCompilationOptions`] template.
+    #[inline]
+    pub fn pjrt_compilation_options(&self) -> Option<&PjrtCompilationOptions> {
+        self.pjrt_compilation_options.as_ref().map(|compilation_options| &compilation_options.value)
+    }
+
+    /// Returns the compiler option overrides of [`Self::with_compiler_option`] in name order.
+    #[inline]
+    pub fn compiler_options(&self) -> impl Iterator<Item = (&str, &OptionValue)> {
+        self.compiler_options
+            .value
+            .iter()
+            .filter_map(|(name, option)| option.value.as_ref().map(|value| (name.as_str(), value)))
+    }
+
+    /// Returns a copy of these options without [`Self::pjrt_compilation_options`], for derived functions (e.g.,
+    /// gradients or JVPs) whose signatures differ from the primal function and therefore cannot inherit signature-bound
+    /// PJRT fields such as argument layouts.
+    #[inline]
+    pub(crate) fn without_pjrt_compilation_options(&self) -> Self {
+        Self {
+            kernel_compiler: self.kernel_compiler.clone(),
+            ragged_dot_lowering_strategy: self.ragged_dot_lowering_strategy,
+            pjrt_compilation_options: None,
+            compiler_options: self.compiler_options.clone(),
+        }
+    }
+
+    /// Returns the effective kernel compiler obtained by layering `overrides` over `self`.
+    #[inline]
+    pub(crate) fn effective_kernel_compiler<'o>(&'o self, overrides: &'o Self) -> Option<&'o KernelCompilerBinding> {
+        overrides.kernel_compiler.as_ref().or(self.kernel_compiler.as_ref())
+    }
+
+    /// Returns the effective [`RaggedDotLoweringStrategy`] obtained by layering `overrides` over `self`, defaulting to
+    /// [`RaggedDotLoweringStrategy::Decomposition`] when neither sets one.
+    #[inline]
+    pub(crate) fn effective_ragged_dot_lowering_strategy(&self, overrides: &Self) -> RaggedDotLoweringStrategy {
+        overrides.ragged_dot_lowering_strategy.or(self.ragged_dot_lowering_strategy).unwrap_or_default()
+    }
+
+    /// Returns the effective PJRT [`PjrtCompilationOptions`] template represented by `self`, formed by taking
+    /// [`Self::pjrt_compilation_options`] (or [`PjrtCompilationOptions::default`] if unset) and layering
+    /// [`Self::compiler_options`] into its environment option overrides.
+    pub(crate) fn effective_pjrt_compilation_options(&self) -> PjrtCompilationOptions {
+        let mut options = self.pjrt_compilation_options().cloned().unwrap_or_default();
+        options.environment_option_overrides.extend(
+            self.compiler_options()
+                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value.clone()) })),
+        );
+        options
+    }
+
+    /// Resolves the PJRT [`PjrtCompilationOptions`] for one lowering by layering `overrides` and the per-program
+    /// settings derived for `devices`, `use_shardy_partitioner`, and `feedback_directed_profile` over `self`.
+    pub(crate) fn resolve_pjrt_compilation_options(
+        &self,
+        overrides: &Self,
+        devices: &[Device],
+        use_shardy_partitioner: bool,
+        feedback_directed_profile: Option<&FeedbackDirectedProfile>,
+    ) -> PjrtCompilationOptions {
+        let base = match overrides.pjrt_compilation_options() {
+            Some(compilation_options) => compilation_options.clone(),
+            None => self.effective_pjrt_compilation_options(),
+        };
+        let mut compilation_options =
+            jit_compilation_options(&base, devices, use_shardy_partitioner, feedback_directed_profile);
+        // The compiler option overrides of `overrides` win over the overrides of the same names in the options that
+        // the compilation starts from, which `jit_compilation_options` leaves unchanged.
+        compilation_options.environment_option_overrides.extend(
+            overrides
+                .compiler_options()
+                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value.clone()) })),
+        );
+        compilation_options
+    }
+}
+
+/// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
+/// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
+/// donation flags for each input, policies of retained dispatch, and per-compilation [`SessionCompilationOptions`]
+/// overrides.
+///
+/// The embedded [`SessionCompilationOptions`] supplement or replace the session defaults exposed through
+/// [`Session::compilation_options`](crate::Session::compilation_options). Settings that affect compilation participate
+/// in its cache identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompilationOptions {
     /// Concrete device mesh the compiled program runs against.
     mesh: DeviceMesh,
 
@@ -378,25 +543,18 @@ pub struct Options {
     /// Optional policy on the host for bucketing the input extents of retained JIT signatures.
     input_extent_bucketing: Option<InputExtentBucketing>,
 
-    /// Backend representation used to lower ragged dots. Defaults to [`RaggedDotLoweringStrategy::Decomposition`].
-    ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
-
-    /// Optional PJRT compilation options that this compilation starts from in place of the template of its session.
-    compilation_options: Option<Canonical<CompilationOptions>>,
-
-    /// Compiler option overrides that this compilation adds to the environment option overrides of its PJRT
-    /// compilation options (refer to [`Self::with_compiler_option`]), by option name.
-    compiler_options: Canonical<BTreeMap<String, OptionOverride>>,
+    /// Program-independent compiler and lowering overrides layered over the defaults of the session.
+    session_options: SessionCompilationOptions,
 }
 
-impl Options {
-    /// Constructs options for `mesh` with no sharding overrides or donation and with the portable decomposition of
-    /// grouped dots. Where a function compiled with these options runs, and whether it commits its results, is stated
-    /// in [Where Compiled Functions Run](crate::compilation::functions#where-compiled-functions-run).
+impl CompilationOptions {
+    /// Constructs options for `mesh` with no sharding overrides or donation and with no per-compilation overrides of
+    /// the session's [`SessionCompilationOptions`]. Where a function compiled with these options runs, and whether it
+    /// commits its results, is stated in
+    /// [Where Compiled Functions Run](crate::compilation::functions#where-compiled-functions-run).
     #[inline]
     pub fn new(mesh: DeviceMesh) -> Self {
         Self {
-            kernel_compiler: None,
             mesh,
             input_shardings: None,
             output_shardings: None,
@@ -409,15 +567,23 @@ impl Options {
             keep_unused: false,
             feedback_directed_profile: None,
             input_extent_bucketing: None,
-            ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
-            compilation_options: None,
-            compiler_options: Canonical::default(),
+            session_options: SessionCompilationOptions::new(),
         }
     }
 
-    /// Selects one immutable compiler and typed embedding for portable kernel calls in this compilation.
+    /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
+    /// session.
+    #[inline]
+    pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
+        self.session_options = session_options;
+        self
+    }
+
+    /// Selects one immutable compiler and typed embedding for portable kernel calls in this compilation, overriding
+    /// any kernel compiler configured on the session.
+    #[inline]
     pub fn with_kernel_compiler(mut self, compiler: KernelCompilerBinding) -> Self {
-        self.kernel_compiler = Some(compiler);
+        self.session_options = self.session_options.with_kernel_compiler(compiler);
         self
     }
 
@@ -522,39 +688,40 @@ impl Options {
         self
     }
 
-    /// Selects the backend representation used to lower ragged dots.
+    /// Selects the backend representation used to lower ragged dots in this compilation, overriding any strategy
+    /// configured on the session.
     #[inline]
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
-        self.ragged_dot_lowering_strategy = strategy;
+        self.session_options = self.session_options.with_ragged_dot_lowering_strategy(strategy);
         self
     }
 
-    /// Supplies the PJRT [`CompilationOptions`] that this compilation starts from, in place of the template of its
-    /// session (i.e., [`Session::compilation_options`](crate::Session::compilation_options)). This plays the role of
-    /// the `compiler_options` argument of `jax.jit`.
+    /// Supplies the PJRT [`PjrtCompilationOptions`] that this compilation starts from, in place of the PJRT template
+    /// and compiler option overrides of its session (i.e., [`Session::compilation_options`](crate::Session::compilation_options)).
+    /// This plays the role of the `compiler_options` argument of `jax.jit`.
     ///
-    /// The supplied options replace the template of the session as a whole and are not merged with it. Lowering still
+    /// The supplied options replace the session's PJRT options as a whole and are not merged with them. Lowering still
     /// overlays the settings that it derives for the program (i.e., the replica and partition counts, the partitioner
     /// selection, the assignment of the program to the devices of [`Self::mesh`], and the profile of
     /// [`Self::with_feedback_directed_profile`]). Use this function for settings of one program signature (e.g.,
     /// argument layouts and the result layout) and for compiler settings of one function (e.g., environment option
-    /// overrides). The options are part of every cache key of the compilation, and two [`Options`] are equal only if
-    /// their compilation options have the same canonical encoding.
+    /// overrides). The options are part of every cache key of the compilation, and two [`CompilationOptions`] are equal
+    /// only if their compilation options have the same canonical encoding.
     #[inline]
-    pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.compilation_options = Some(Canonical::new(compilation_options));
+    pub fn with_pjrt_compilation_options(mut self, compilation_options: PjrtCompilationOptions) -> Self {
+        self.session_options = self.session_options.with_pjrt_compilation_options(compilation_options);
         self
     }
 
     /// Adds an override of the compiler option `name` (e.g., the XLA debug option `xla_cpu_enable_fast_math`) with
     /// `value` to the environment option overrides of the PJRT compilation options of this compilation. Unlike
-    /// [`Self::with_compilation_options`], this keeps the rest of the options that the compilation starts from (i.e.,
-    /// those of [`Self::with_compilation_options`] or else the template of the session), and an override replaces
+    /// [`Self::with_pjrt_compilation_options`], this keeps the rest of the options that the compilation starts from (i.e.,
+    /// those of [`Self::with_pjrt_compilation_options`] or else the defaults of the session), and an override replaces
     /// an override of the same name that those options hold. A later call for the same name replaces the value of the
     /// earlier one. The overrides are part of every cache key of the compilation.
     #[inline]
     pub fn with_compiler_option(mut self, name: impl Into<String>, value: OptionValue) -> Self {
-        self.compiler_options.insert(name.into(), OptionOverride { value: Some(value) });
+        self.session_options = self.session_options.with_compiler_option(name, value);
         self
     }
 
@@ -584,10 +751,16 @@ impl Options {
         self
     }
 
+    /// Returns the per-compilation [`SessionCompilationOptions`] overrides layered over the defaults of the session.
+    #[inline]
+    pub fn session_compilation_options(&self) -> &SessionCompilationOptions {
+        &self.session_options
+    }
+
     /// Returns the explicit compiler and typed embedding used to select retained portable kernel calls.
     #[inline]
     pub fn kernel_compiler(&self) -> Option<&KernelCompilerBinding> {
-        self.kernel_compiler.as_ref()
+        self.session_options.kernel_compiler()
     }
 
     /// Returns the concrete device mesh the compiled program runs against.
@@ -674,31 +847,28 @@ impl Options {
         self.input_extent_bucketing
     }
 
-    /// Returns the backend representation used to lower ragged dots. Defaults to
-    /// [`RaggedDotLoweringStrategy::Decomposition`].
+    /// Returns the explicit backend representation used to lower ragged dots, or [`None`] to inherit the session's
+    /// setting.
     #[inline]
-    pub fn ragged_dot_lowering_strategy(&self) -> RaggedDotLoweringStrategy {
-        self.ragged_dot_lowering_strategy
+    pub fn ragged_dot_lowering_strategy(&self) -> Option<RaggedDotLoweringStrategy> {
+        self.session_options.ragged_dot_lowering_strategy()
     }
 
-    /// Returns the optional PJRT compilation options that this compilation starts from in place of the template of its
+    /// Returns the optional PJRT compilation options that this compilation starts from in place of the defaults of its
     /// session.
     #[inline]
-    pub fn compilation_options(&self) -> Option<&CompilationOptions> {
-        self.compilation_options.as_ref().map(|compilation_options| &compilation_options.value)
+    pub fn pjrt_compilation_options(&self) -> Option<&PjrtCompilationOptions> {
+        self.session_options.pjrt_compilation_options()
     }
 
     /// Returns the compiler option overrides of [`Self::with_compiler_option`] in name order.
     #[inline]
     pub fn compiler_options(&self) -> impl Iterator<Item = (&str, &OptionValue)> {
-        self.compiler_options
-            .value
-            .iter()
-            .filter_map(|(name, option)| option.value.as_ref().map(|value| (name.as_str(), value)))
+        self.session_options.compiler_options()
     }
 }
 
-impl Hash for Options {
+impl Hash for CompilationOptions {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // `DeviceMesh` does not derive `Hash`, so hash its logical mesh and its device order manually instead.
         // Everything else here derives `Hash` already.
@@ -714,10 +884,7 @@ impl Hash for Options {
         self.keep_unused.hash(state);
         self.feedback_directed_profile.hash(state);
         self.input_extent_bucketing.hash(state);
-        self.ragged_dot_lowering_strategy.hash(state);
-        self.kernel_compiler.hash(state);
-        self.compilation_options.hash(state);
-        self.compiler_options.hash(state);
+        self.session_options.hash(state);
     }
 }
 
@@ -765,7 +932,7 @@ pub(crate) fn supports_shardy(client: &'static Client<'static>) -> Result<bool, 
         computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![id as i64] }],
     });
     let supported = probe_shardy(|module, shardy| {
-        let options = CompilationOptions {
+        let options = PjrtCompilationOptions {
             executable_build_options: Some(ExecutableCompilationOptions {
                 device_ordinal: -1,
                 replica_count: 1,
@@ -844,7 +1011,7 @@ fn is_shardy_program_rejection(error: &PjrtError) -> bool {
 
 /// Supplies the client's default debug options to MLIR export for multi-partition CPU or CUDA programs that use
 /// Shardy and will import V3.
-pub(crate) fn resolve_shardy_debug_options(client: &'static Client<'static>, options: &mut CompilationOptions) {
+pub(crate) fn resolve_shardy_debug_options(client: &'static Client<'static>, options: &mut PjrtCompilationOptions) {
     let Some(build_options) = options.executable_build_options.as_mut() else { return };
     if !build_options.use_shardy_partitioner
         || build_options.partition_count <= 1
@@ -905,7 +1072,7 @@ fn probe_debug_options(client: &Client<'_>) -> Option<DebugOptions> {
                    }"
         .to_vec(),
     };
-    let options = CompilationOptions {
+    let options = PjrtCompilationOptions {
         executable_build_options: Some(ExecutableCompilationOptions {
             device_ordinal: -1,
             replica_count: 1,
@@ -920,7 +1087,7 @@ fn probe_debug_options(client: &Client<'_>) -> Option<DebugOptions> {
     HloModuleProtoWithConfig::decode(proto.as_slice()).ok()?.config?.debug_options
 }
 
-/// Overlays the selected multi-device execution mode on the base [`CompilationOptions`] template. Static programs
+/// Overlays the selected multi-device execution mode on the base [`PjrtCompilationOptions`] template. Static programs
 /// use Shardy SPMD partitioning, while bounded dynamic programs use one fully replicated executable replica per
 /// device because Shardy does not yet accept dynamic tensors.
 ///
@@ -929,11 +1096,11 @@ fn probe_debug_options(client: &Client<'_>) -> Option<DebugOptions> {
 /// assigns the first devices of the client, irrespective of the devices that the mesh names. Portable executables
 /// are the exception, because they are compiled for no particular device and PJRT rejects an assignment for them.
 pub(crate) fn jit_compilation_options(
-    base: &CompilationOptions,
+    base: &PjrtCompilationOptions,
     devices: &[Device],
     use_shardy_partitioner: bool,
     feedback_directed_profile: Option<&FeedbackDirectedProfile>,
-) -> CompilationOptions {
+) -> PjrtCompilationOptions {
     let mut options = base.clone();
     let executable_options = options.executable_build_options.get_or_insert_with(ExecutableCompilationOptions::default);
     if executable_options.device_ordinal == 0 {
@@ -980,7 +1147,10 @@ pub(crate) fn jit_compilation_options(
 /// sound because [`jit_compilation_options`] assigns the devices of the mesh in mesh order, so the assignment is
 /// determined by the mesh, which persistent keys identify by position as well, and by the partitioning mode, which
 /// the options still record.
-pub(crate) fn persistent_compilation_options_bytes(options: &CompilationOptions, positional_devices: bool) -> Vec<u8> {
+pub(crate) fn persistent_compilation_options_bytes(
+    options: &PjrtCompilationOptions,
+    positional_devices: bool,
+) -> Vec<u8> {
     let mut options = options.clone();
     if positional_devices
         && let Some(assignment) =
@@ -1103,8 +1273,8 @@ mod tests {
         assert_eq!(restored.digest(), profile.digest());
 
         let devices = [Device::new(0, 0), Device::new(1, 0)];
-        let baseline = jit_compilation_options(&CompilationOptions::default(), &devices, true, None);
-        let profiled = jit_compilation_options(&CompilationOptions::default(), &devices, true, Some(&profile));
+        let baseline = jit_compilation_options(&PjrtCompilationOptions::default(), &devices, true, None);
+        let profiled = jit_compilation_options(&PjrtCompilationOptions::default(), &devices, true, Some(&profile));
         assert_eq!(baseline.executable_build_options.unwrap().fdo_profile, Vec::<u8>::new());
         assert_eq!(profiled.executable_build_options.unwrap().fdo_profile, vec![1, 2, 3, 4]);
         assert_eq!(profiled.profile_version, 7);
@@ -1121,7 +1291,7 @@ mod tests {
 
     #[test]
     fn test_canonical_new() {
-        let mut left = CompilationOptions::default();
+        let mut left = PjrtCompilationOptions::default();
         left.environment_option_overrides.insert("z".into(), OptionOverride::default());
         left.environment_option_overrides.insert("a".into(), OptionOverride::default());
         left.executable_build_options = Some(ExecutableCompilationOptions {
@@ -1131,7 +1301,7 @@ mod tests {
             }),
             ..ExecutableCompilationOptions::default()
         });
-        let mut right = CompilationOptions::default();
+        let mut right = PjrtCompilationOptions::default();
         right.environment_option_overrides.insert("a".into(), OptionOverride::default());
         right.environment_option_overrides.insert("z".into(), OptionOverride::default());
         right.executable_build_options = Some(ExecutableCompilationOptions {
@@ -1147,13 +1317,154 @@ mod tests {
         assert_eq!(Canonical::new(left.clone()), Canonical::new(right.clone()));
         assert_eq!(hash_of(&Canonical::new(left.clone())), hash_of(&Canonical::new(right.clone())));
         assert_eq!(Canonical::encode(&left), Canonical::encode(&right));
-        assert_ne!(Canonical::new(left), Canonical::new(CompilationOptions::default()));
+        assert_ne!(Canonical::new(left), Canonical::new(PjrtCompilationOptions::default()));
+    }
+
+    #[test]
+    fn test_session_compilation_options_new() {
+        let options = SessionCompilationOptions::new();
+        assert_eq!(options, SessionCompilationOptions::default());
+        assert_eq!(options.kernel_compiler(), None);
+        assert_eq!(options.ragged_dot_lowering_strategy(), None);
+        assert_eq!(options.pjrt_compilation_options(), None);
+        assert_eq!(options.compiler_options().count(), 0);
+    }
+
+    #[test]
+    fn test_session_compilation_options_with_ragged_dot_lowering_strategy() {
+        let options =
+            SessionCompilationOptions::new().with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+        assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
+        // An explicit default differs from leaving the strategy unset so a per-compilation override can revert a
+        // session default back to `Decomposition`.
+        let explicit_default = SessionCompilationOptions::new()
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition);
+        assert_ne!(explicit_default, SessionCompilationOptions::new());
+        assert_ne!(hash_of(&explicit_default), hash_of(&SessionCompilationOptions::new()));
+    }
+
+    #[test]
+    fn test_session_compilation_options_with_pjrt_compilation_options() {
+        let pjrt_options =
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        let options = SessionCompilationOptions::new();
+        let configured = options.clone().with_pjrt_compilation_options(pjrt_options.clone());
+        assert_eq!(configured.pjrt_compilation_options(), Some(&pjrt_options));
+        assert_ne!(configured, options);
+        assert_ne!(hash_of(&configured), hash_of(&options));
+        assert_ne!(options.clone().with_pjrt_compilation_options(PjrtCompilationOptions::default()), options);
+    }
+
+    #[test]
+    fn test_session_compilation_options_with_compiler_option() {
+        let options = SessionCompilationOptions::new()
+            .with_compiler_option("second", OptionValue::IntField(2))
+            .with_compiler_option("first", OptionValue::BoolField(true))
+            .with_compiler_option(String::from("second"), OptionValue::StringField("3".to_string()));
+        assert_eq!(
+            options.compiler_options().collect::<Vec<_>>(),
+            vec![("first", &OptionValue::BoolField(true)), ("second", &OptionValue::StringField("3".to_string()))],
+        );
+        assert_eq!(options.pjrt_compilation_options(), None);
+    }
+
+    #[test]
+    fn test_session_compilation_options_resolution() {
+        let devices = [Device::new(0, 0)];
+        let option = |value| OptionOverride { value: Some(value) };
+        let mut session_pjrt =
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        session_pjrt
+            .environment_option_overrides
+            .insert("from_pjrt".to_string(), option(OptionValue::BoolField(true)));
+        session_pjrt
+            .environment_option_overrides
+            .insert("shared".to_string(), option(OptionValue::IntField(1)));
+        let session = SessionCompilationOptions::new()
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction)
+            .with_pjrt_compilation_options(session_pjrt)
+            .with_compiler_option("shared", OptionValue::IntField(2))
+            .with_compiler_option("from_session", OptionValue::BoolField(true));
+
+        // Unset overrides inherit session settings, while explicit overrides win (including reverting to defaults).
+        assert_eq!(
+            SessionCompilationOptions::new().effective_ragged_dot_lowering_strategy(&SessionCompilationOptions::new()),
+            RaggedDotLoweringStrategy::Decomposition,
+        );
+        assert_eq!(
+            session.effective_ragged_dot_lowering_strategy(&SessionCompilationOptions::new()),
+            RaggedDotLoweringStrategy::Instruction,
+        );
+        assert_eq!(
+            session.effective_ragged_dot_lowering_strategy(
+                &SessionCompilationOptions::new()
+                    .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
+            ),
+            RaggedDotLoweringStrategy::Decomposition,
+        );
+
+        // Effective session PJRT options layer session `compiler_options` onto session `pjrt_compilation_options`.
+        let effective = session.effective_pjrt_compilation_options();
+        assert_eq!(effective.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(
+            effective.environment_option_overrides.get("from_pjrt"),
+            Some(&option(OptionValue::BoolField(true))),
+        );
+        assert_eq!(effective.environment_option_overrides.get("shared"), Some(&option(OptionValue::IntField(2))));
+        assert_eq!(
+            effective.environment_option_overrides.get("from_session"),
+            Some(&option(OptionValue::BoolField(true))),
+        );
+
+        // Per-compilation `compiler_options` layer on top of session options, while `pjrt_compilation_options` replaces
+        // the session PJRT template and session compiler options as a whole.
+        let layered = session.resolve_pjrt_compilation_options(
+            &SessionCompilationOptions::new().with_compiler_option("shared", OptionValue::IntField(3)),
+            &devices,
+            true,
+            None,
+        );
+        assert_eq!(layered.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(layered.environment_option_overrides.get("shared"), Some(&option(OptionValue::IntField(3))));
+        assert_eq!(
+            layered.environment_option_overrides.get("from_session"),
+            Some(&option(OptionValue::BoolField(true))),
+        );
+
+        let replaced = session.resolve_pjrt_compilation_options(
+            &SessionCompilationOptions::new()
+                .with_pjrt_compilation_options(PjrtCompilationOptions {
+                    compile_portable_executable: true,
+                    ..Default::default()
+                })
+                .with_compiler_option("override_only", OptionValue::BoolField(true)),
+            &devices,
+            true,
+            None,
+        );
+        assert!(replaced.compile_portable_executable);
+        assert_eq!(replaced.matrix_unit_operand_precision, Precision::Default as i32);
+        assert_eq!(replaced.environment_option_overrides.get("from_session"), None);
+        assert_eq!(
+            replaced.environment_option_overrides.get("override_only"),
+            Some(&option(OptionValue::BoolField(true))),
+        );
+
+        // Stripping PJRT compilation options keeps the rest of the session options for derived functions.
+        let stripped = session.without_pjrt_compilation_options();
+        assert_eq!(stripped.pjrt_compilation_options(), None);
+        assert_eq!(stripped.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
+        assert_eq!(
+            stripped.compiler_options().collect::<Vec<_>>(),
+            vec![("from_session", &OptionValue::BoolField(true)), ("shared", &OptionValue::IntField(2))],
+        );
     }
 
     #[test]
     fn test_options_new() {
         let mesh = device_mesh_2x2();
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
+        assert_eq!(options.session_compilation_options(), &SessionCompilationOptions::new());
         assert_eq!(options.kernel_compiler(), None);
         assert_eq!(options.mesh(), &mesh);
         assert_eq!(options.input_shardings(), None);
@@ -1166,16 +1477,31 @@ mod tests {
         assert!(!options.keep_unused());
         assert_eq!(options.feedback_directed_profile(), None);
         assert_eq!(options.input_extent_bucketing(), None);
-        assert_eq!(options.ragged_dot_lowering_strategy(), RaggedDotLoweringStrategy::Decomposition);
-        assert_eq!(options.compilation_options(), None);
+        assert_eq!(options.ragged_dot_lowering_strategy(), None);
+        assert_eq!(options.pjrt_compilation_options(), None);
         assert_eq!(options.compiler_options().count(), 0);
+    }
+
+    #[test]
+    fn test_options_with_session_compilation_options() {
+        let session_options = SessionCompilationOptions::new()
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction)
+            .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false));
+        let options =
+            CompilationOptions::new(device_mesh_2x2()).with_session_compilation_options(session_options.clone());
+        assert_eq!(options.session_compilation_options(), &session_options);
+        assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
+        assert_eq!(
+            options.compiler_options().collect::<Vec<_>>(),
+            vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
+        );
     }
 
     #[test]
     fn test_options_with_input_shardings() {
         let mesh = device_mesh_2x2();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let options = Options::new(mesh).with_input_shardings(vec![sharding.clone()]);
+        let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone()]);
         assert_eq!(options.input_shardings(), Some([sharding].as_slice()));
         assert_eq!(options.output_shardings(), None);
     }
@@ -1184,20 +1510,20 @@ mod tests {
     fn test_options_with_output_shardings() {
         let mesh = device_mesh_2x2();
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let options = Options::new(mesh).with_output_shardings(vec![sharding.clone()]);
+        let options = CompilationOptions::new(mesh).with_output_shardings(vec![sharding.clone()]);
         assert_eq!(options.output_shardings(), Some([sharding].as_slice()));
         assert_eq!(options.input_shardings(), None);
     }
 
     #[test]
     fn test_options_with_donate() {
-        let options = Options::new(device_mesh_2x2()).with_donate((true, (false, true)));
+        let options = CompilationOptions::new(device_mesh_2x2()).with_donate((true, (false, true)));
         assert_eq!(options.donation_flags(), Some([true, false, true].as_slice()));
     }
 
     #[test]
     fn test_options_with_keep_unused() {
-        let options = Options::new(device_mesh_2x2()).with_keep_unused(true);
+        let options = CompilationOptions::new(device_mesh_2x2()).with_keep_unused(true);
         assert!(options.keep_unused());
         assert!(!options.with_keep_unused(false).keep_unused());
     }
@@ -1205,45 +1531,46 @@ mod tests {
     #[test]
     fn test_options_with_feedback_directed_profile() {
         let profile = FeedbackDirectedProfile::new(vec![1, 2, 3]);
-        let options = Options::new(device_mesh_2x2()).with_feedback_directed_profile(profile.clone());
+        let options = CompilationOptions::new(device_mesh_2x2()).with_feedback_directed_profile(profile.clone());
         assert_eq!(options.feedback_directed_profile(), Some(&profile));
     }
 
     #[test]
     fn test_options_with_input_extent_bucketing() {
-        let options = Options::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let options =
+            CompilationOptions::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         assert_eq!(options.input_extent_bucketing(), Some(InputExtentBucketing::PowerOfTwo));
     }
 
     #[test]
     fn test_options_with_ragged_dot_lowering_strategy() {
-        let options =
-            Options::new(device_mesh_2x2()).with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
-        assert_eq!(options.ragged_dot_lowering_strategy(), RaggedDotLoweringStrategy::Instruction);
+        let options = CompilationOptions::new(device_mesh_2x2())
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+        assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]
-    fn test_options_with_compilation_options() {
+    fn test_options_with_pjrt_compilation_options() {
         let compilation_options =
-            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
-        let options = Options::new(device_mesh_2x2());
-        let configured = options.clone().with_compilation_options(compilation_options.clone());
-        assert_eq!(configured.compilation_options(), Some(&compilation_options));
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        let options = CompilationOptions::new(device_mesh_2x2());
+        let configured = options.clone().with_pjrt_compilation_options(compilation_options.clone());
+        assert_eq!(configured.pjrt_compilation_options(), Some(&compilation_options));
         assert_ne!(configured, options);
         assert_ne!(hash_of(&configured), hash_of(&options));
 
         // Default options that are supplied explicitly still differ from the absence of an override, because the
         // template of the session then no longer applies.
-        assert_ne!(options.clone().with_compilation_options(CompilationOptions::default()), options);
+        assert_ne!(options.clone().with_pjrt_compilation_options(PjrtCompilationOptions::default()), options);
 
         // Options compare and hash through their canonical encoding, which does not depend on the order in which the
         // entries of their maps were inserted.
         let with_overrides = |names: [&str; 2]| {
-            let mut compilation_options = CompilationOptions::default();
+            let mut compilation_options = PjrtCompilationOptions::default();
             for name in names {
                 compilation_options.environment_option_overrides.insert(name.to_string(), OptionOverride::default());
             }
-            options.clone().with_compilation_options(compilation_options)
+            options.clone().with_pjrt_compilation_options(compilation_options)
         };
         assert_eq!(with_overrides(["first", "second"]), with_overrides(["second", "first"]));
         assert_eq!(hash_of(&with_overrides(["first", "second"])), hash_of(&with_overrides(["second", "first"])));
@@ -1252,13 +1579,13 @@ mod tests {
 
         // Compiler option overrides are kept separately from the compilation options that they are added to.
         let overridden = configured.clone().with_compiler_option("first", OptionValue::BoolField(true));
-        assert_eq!(overridden.compilation_options(), Some(&compilation_options));
+        assert_eq!(overridden.pjrt_compilation_options(), Some(&compilation_options));
         assert_ne!(overridden, configured);
     }
 
     #[test]
     fn test_options_with_compiler_option() {
-        let options = Options::new(device_mesh_2x2())
+        let options = CompilationOptions::new(device_mesh_2x2())
             .with_compiler_option("second", OptionValue::IntField(2))
             .with_compiler_option("first", OptionValue::BoolField(true))
             .with_compiler_option(String::from("second"), OptionValue::StringField("3".to_string()));
@@ -1268,28 +1595,29 @@ mod tests {
             options.compiler_options().collect::<Vec<_>>(),
             vec![("first", &OptionValue::BoolField(true)), ("second", &OptionValue::StringField("3".to_string()))],
         );
-        assert_eq!(options.compilation_options(), None);
+        assert_eq!(options.pjrt_compilation_options(), None);
 
         // Overrides compare through their encoding, so that floating-point values compare by their bits.
-        let with_double =
-            |value: f64| Options::new(device_mesh_2x2()).with_compiler_option("x", OptionValue::DoubleField(value));
+        let with_double = |value: f64| {
+            CompilationOptions::new(device_mesh_2x2()).with_compiler_option("x", OptionValue::DoubleField(value))
+        };
         assert_eq!(with_double(f64::NAN), with_double(f64::NAN));
         assert_eq!(hash_of(&with_double(f64::NAN)), hash_of(&with_double(f64::NAN)));
         assert_ne!(with_double(0.0), with_double(-0.0));
 
         // The encoding is recomputed on every change and lists the overrides in name order, so the order in which
         // they were added and an override that was replaced leave no trace.
-        let ordered = Options::new(device_mesh_2x2())
+        let ordered = CompilationOptions::new(device_mesh_2x2())
             .with_compiler_option("first", OptionValue::BoolField(true))
             .with_compiler_option("second", OptionValue::StringField("3".to_string()));
         assert_eq!(options, ordered);
         assert_eq!(hash_of(&options), hash_of(&ordered));
-        assert_ne!(options, Options::new(device_mesh_2x2()));
+        assert_ne!(options, CompilationOptions::new(device_mesh_2x2()));
     }
 
     #[test]
     fn test_options_hash() {
-        let options = Options::new(device_mesh_2x2());
+        let options = CompilationOptions::new(device_mesh_2x2());
         let donated = options.clone().with_donate(true);
         assert_eq!(hash_of(&options), hash_of(&options.clone()));
         assert_eq!(hash_of(&donated), hash_of(&options.clone().with_donate(true)));
@@ -1331,7 +1659,7 @@ mod tests {
     fn test_jit_compilation_options() {
         let devices = [Device::new(3, 0), Device::new(1, 0)];
         let base =
-            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
 
         // Static programs compile as one replica that Shardy partitions over the devices, in the provided order.
         let options = jit_compilation_options(&base, &devices, true, None);
@@ -1374,14 +1702,14 @@ mod tests {
         );
 
         // Portable executables are compiled for no particular device, so they are not pinned.
-        let portable = CompilationOptions { compile_portable_executable: true, ..Default::default() };
+        let portable = PjrtCompilationOptions { compile_portable_executable: true, ..Default::default() };
         let options = jit_compilation_options(&portable, &devices[..1], true, None);
         assert_eq!(options.executable_build_options.unwrap().device_assignment, None);
     }
 
     #[test]
     fn test_persistent_compilation_options_bytes() {
-        let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| CompilationOptions {
+        let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| PjrtCompilationOptions {
             environment_option_overrides: overrides
                 .into_iter()
                 .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value) }))
@@ -1390,7 +1718,7 @@ mod tests {
                 debug_options: Some(debug_options),
                 ..ExecutableCompilationOptions::default()
             }),
-            ..CompilationOptions::default()
+            ..PjrtCompilationOptions::default()
         };
         let baseline = options(DebugOptions::default(), Vec::new());
         let dumping = options(
@@ -1433,7 +1761,7 @@ mod tests {
 
     #[test]
     fn test_persistent_compilation_options_bytes_positional_devices() {
-        let base = CompilationOptions::default();
+        let base = PjrtCompilationOptions::default();
         let shardy = |devices: &[Device]| jit_compilation_options(&base, devices, true, None);
         let replicas = |devices: &[Device]| jit_compilation_options(&base, devices, false, None);
         let first = [Device::new(0, 0), Device::new(1, 0)];

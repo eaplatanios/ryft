@@ -1046,7 +1046,7 @@ mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, FromPjrt, Options, ProgramLoweringExtension,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, FromPjrt, ProgramLoweringExtension,
         ProgramLoweringOptions, Session, ToPjrt, Tracer,
     };
 
@@ -1355,7 +1355,7 @@ mod tests {
             vec![Placeholder],
             vec![Placeholder; 4],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         // Splitting and joining the static bit width axis preserves an independent dynamic prefix and its live bytes.
         for count in [2usize, 4] {
@@ -3608,7 +3608,7 @@ mod tests {
             |input| input.clone() + input,
             input.r#type().into_owned(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         for output in [input.cast(target.clone(), &[])?, input.cast_unchecked(target, &[])?] {
             // A single-device array has one addressable shard, whose buffer is local.
@@ -3674,7 +3674,7 @@ mod tests {
                     vec![Placeholder; 2],
                     vec![Placeholder; 3],
                 )?;
-                let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+                let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
                 assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), &[Some(0), None]);
                 assert_eq!(lowered.invocation().boundary_mapping().output_mapping(), &[None, Some(0), Some(1)]);
                 let compiled = session.compile_program(&lowered)?;
@@ -3719,7 +3719,7 @@ mod tests {
         builder.add_instruction(PrintOperation::<ArrayType>::new("layout"), vec![], vec![scalar], None)?;
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert_eq!(lowered.invocation().boundary_mapping().ordered_io_output_index(), Some(2));
         let compiled = session.compile_program(&lowered)?;
         for rows in [2, 0] {

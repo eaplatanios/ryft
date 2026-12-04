@@ -68,9 +68,9 @@
 //! paths, and the flat view of one leaf per public input or output (refer to
 //! [`ExportedFunction::flat_input_structure`]) is accepted for every exported function. Export follows the options of
 //! the staged function, so by default the module drops the inputs that it never reads (refer to
-//! [`Options::with_keep_unused`](crate::Options::with_keep_unused)), as JAX records the indices of the arguments that
-//! it keeps. The loaded function still takes every declared input and ignores the dropped ones, so its signature is
-//! the declared one either way.
+//! [`CompilationOptions::with_keep_unused`](crate::CompilationOptions::with_keep_unused)), as JAX records the indices
+//! of the arguments that it keeps. The loaded function still takes every declared input and ignores the dropped ones,
+//! so its signature is the declared one either way.
 //!
 //! # Validation
 //!
@@ -216,7 +216,7 @@ mod tests {
 
     use crate::sessions::tests::{domain_mesh, f32_vector};
     use crate::tests::cpu_client;
-    use crate::{Options, Session, StagedFunction, stage};
+    use crate::{CompilationOptions, Session, StagedFunction, stage};
 
     /// Returns a session of a CPU client with one device and a function staged on the mesh `x` of that device, which
     /// computes the elementwise sine of an `f32` vector with four elements.
@@ -227,7 +227,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| input.sin().unwrap(),
             input_type,
-            Options::new(domain_mesh(client, "x", 1)),
+            CompilationOptions::new(domain_mesh(client, "x", 1)),
         )
         .unwrap();
         (session, staged)
@@ -243,7 +243,7 @@ mod tests {
             |_, captures, input| Ok(captures[0].clone() + input),
             vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])],
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         (session, mesh, staged)

@@ -411,8 +411,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        Type, Value, compile, stage,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
+        Session, Type, Value, compile, stage,
     };
 
     use super::*;
@@ -1010,13 +1010,21 @@ mod tests {
         // The compiled `reduce_window` scan reproduces the exact prefix sums of the input, and its reverse
         // direction the exact suffix sums.
         // The traced closures of this test cannot return errors, so a failed operation panics the test.
-        let forward: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.cumulative_sum(0).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))?;
+        let forward: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.cumulative_sum(0).unwrap(),
+            input_type.clone(),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )?;
         let output = forward.executable().execute(&engine, source()?)?;
         assert_eq!(read_first_shard::<f32>(client, &output), vec![1.0, 3.0, 6.0, 10.0]);
 
-        let reverse: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.reverse_cumulative_sum(0).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))?;
+        let reverse: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.reverse_cumulative_sum(0).unwrap(),
+            input_type.clone(),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )?;
         let output = reverse.executable().execute(&engine, source()?)?;
         assert_eq!(read_first_shard::<f32>(client, &output), vec![10.0, 9.0, 7.0, 4.0]);
 
@@ -1027,7 +1035,7 @@ mod tests {
             |x| x.cumulative_sum(0).unwrap().reduce(&[0], ReductionKind::Sum).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let gradient: CompiledFunction<ArrayType, ArrayType> = total.gradient(&engine)?;
         let output = gradient.executable().execute(&engine, source()?)?;
@@ -1151,8 +1159,12 @@ mod tests {
         // The compiled guarded expansion returns `log(4)` for four equal zeros, and the same value shifted by the
         // maximum for four equal thousands, where an unshifted `sum(exp(x))` would have overflowed `f32` outright.
         // The traced closures of this test cannot return errors, so a failed operation panics the test.
-        let reduced: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.reduce_log_sum_exp(&[0]).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone()))?;
+        let reduced: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.reduce_log_sum_exp(&[0]).unwrap(),
+            input_type.clone(),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )?;
         let output = reduced.executable().execute(&engine, source([0.0; 4])?)?;
         assert_close(&read_first_shard::<f32>(client, &output), &[4.0f32.ln()]);
         let output = reduced.executable().execute(&engine, source([1000.0; 4])?)?;
@@ -1164,7 +1176,7 @@ mod tests {
             |x| x.reverse_cumulative_log_sum_exp(0).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let output = scanned.executable().execute(&engine, source([0.0; 4])?)?;
         assert_close(&read_first_shard::<f32>(client, &output), &[4.0f32.ln(), 3.0f32.ln(), 2.0f32.ln(), 0.0]);
@@ -1362,7 +1374,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |input| associative_scan(&input, 1, false, &|left, right| left.max(right)).unwrap(),
             dynamic_type,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
         let compiled: CoreCompiledFunction<Session, Type, Type> = staged.lower(&session)?.compile(&session)?;

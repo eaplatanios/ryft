@@ -4716,9 +4716,9 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt,
-        Operation, Options, PlacementOptions, PrintCapture, RetainedArray, Session, StagedFunction, ThroughSession,
-        TracedProgram, Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace,
+        Array, ArrayConstant, ArrayTracer, CompilationError, CompilationOptions, CompileTracer, CompiledFunction,
+        Constant, FromPjrt, Operation, PlacementOptions, PrintCapture, RetainedArray, Session, StagedFunction,
+        ThroughSession, TracedProgram, Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace,
         trace_with_context,
     };
 
@@ -8378,7 +8378,7 @@ mod tests {
                 |x: CompileTracer| operation(x.place(&target, None).unwrap()),
                 vector_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let program = function.source_program().program();
@@ -8839,7 +8839,7 @@ mod tests {
                 let device = Device::new(0, 0);
                 let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
                 let scalar_type = ArrayType::scalar(DataType::F32);
-                let options = Options::new(mesh.clone());
+                let options = CompilationOptions::new(mesh.clone());
                 let placing = |x: CompileTracer| x.place(&device, None).unwrap();
                 let mut function: StagedFunction<ArrayType, ArrayType> =
                     stage(placing, scalar_type.clone(), options.clone()).unwrap();

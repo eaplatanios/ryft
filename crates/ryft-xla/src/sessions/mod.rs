@@ -14,9 +14,10 @@
 //! scope, even on the same client. Refer to [`RuntimeExtensions`] for how sessions configure providers and
 //! initialize the runtime extensions required by compiled programs.
 //!
-//! [`Options`] supplies the execution [`DeviceMesh`], sharding overrides, donation flags, and backend compilation
-//! policies for a staged function. The session's default [`CompilationOptions`] supply the underlying PJRT compiler
-//! settings. [`Target`] describes the client's platform and devices without retaining live device handles.
+//! [`CompilationOptions`] supplies the execution [`DeviceMesh`], sharding overrides, donation flags, and backend
+//! compilation policies for a staged function. The session's default [`SessionCompilationOptions`] supply the
+//! program-independent compiler and lowering defaults that compilations start from. [`Target`] describes the client's
+//! platform and devices without retaining live device handles.
 //!
 //! Traces whose capture tables hold constants rather than runtime values refer to runtime arrays through
 //! [`RetainedArray`] handles. [`ThroughSession`] imports runtime [`Value`]s into such traces as handles
@@ -117,7 +118,6 @@ use ryft_core::{
     SpecializationCacheEntry, SpecializationCacheStatistics, TracingContext, Transform, TransformArtifact,
     Type as CoreType, TypeError, Typed, TypedProgram, ValueProjection, Zero, ZeroOperation, decode_logical_bytes,
 };
-use ryft_pjrt::protos::CompilationOptions;
 use ryft_pjrt::{Client, ClientOptions, Error as PjrtError, MemoryStatistics, Plugin};
 
 use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devices};
@@ -139,9 +139,9 @@ use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
-    Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompositeReplacement, Constant, Dimension,
-    DistributedRuntime, Error, FromPjrt, LiveArray, Operation, Options, PRINT_CUSTOM_CALL_TARGET, PrintSink,
-    ProgramLoweringOperation, RetainedArray, Type, Value,
+    Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompilationOptions, CompositeReplacement,
+    Constant, Dimension, DistributedRuntime, Error, FromPjrt, LiveArray, Operation, PRINT_CUSTOM_CALL_TARGET,
+    PrintSink, ProgramLoweringOperation, RetainedArray, SessionCompilationOptions, Type, Value,
 };
 
 pub mod effects;
@@ -230,10 +230,10 @@ const DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY: usize = 4096;
 /// # Shared and Selected State
 ///
 /// All handles of one session share its compilation cache, its eager dispatch cache, its runtime extensions, its
-/// retained constants, and its default [`CompilationOptions`]. Each handle additionally selects an effect scope and
-/// an optional [`DeviceMesh`]. Clones share their scope, while [`Self::with_new_effect_scope`] starts an independent
-/// sequence and retains everything else. Cached programs retain no session, so execution always uses the invoking
-/// session's scope, including for cache hits and retained compiled functions.
+/// retained constants, and its default [`SessionCompilationOptions`]. Each handle additionally selects an effect scope
+/// and an optional [`DeviceMesh`]. Clones share their scope, while [`Self::with_new_effect_scope`] starts an
+/// independent sequence and retains everything else. Cached programs retain no session, so execution always uses the
+/// invoking session's scope, including for cache hits and retained compiled functions.
 ///
 /// # Compilation Caching
 ///
@@ -309,7 +309,7 @@ impl Session {
             client_source: ClientSource::Platform(Platform::Auto),
             client_options: None,
             distributed_runtime: None,
-            compilation_options: CompilationOptions::default(),
+            compilation_options: SessionCompilationOptions::new(),
             compilation_cache: CompilationCache::new(),
             disk_cache: None,
             eager_dispatch_cache_capacity: DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY,
@@ -516,16 +516,13 @@ impl Session {
         Ok(true)
     }
 
-    /// Returns the default [`CompilationOptions`] that every compilation of this [`Session`] forwards to
-    /// [`Client::compile`]. Every compilation of the session, including those of eager operations, starts with these
-    /// options, unless its [`Options`] supply their own using [`Options::with_compilation_options`]. Lowering then
-    /// overlays the settings that it derives for each program (i.e., the replica and partition counts, the partitioner
-    /// selection, the assignment of the program to the devices of its mesh, and the feedback-directed profile of its
-    /// options). The default options therefore suit settings that hold for every program of the session (e.g., operand
-    /// precisions and environment option overrides) rather than settings of one specific program signature (e.g., input
-    /// layouts).
+    /// Returns the default [`SessionCompilationOptions`] of this [`Session`]. Every compilation of the session (i.e.,
+    /// compiled functions, eager operations, and loaded exported functions) starts from these settings unless its
+    /// [`CompilationOptions`] override them for that compilation. Lowering still overlays the settings that it derives
+    /// for each program (i.e., the replica and partition counts, the partitioner selection, the assignment of the
+    /// program to the devices of its mesh, and the feedback-directed profile of its options).
     #[inline]
-    pub fn compilation_options(&self) -> &CompilationOptions {
+    pub fn compilation_options(&self) -> &SessionCompilationOptions {
         &self.state.compilation_options
     }
 
@@ -2445,12 +2442,12 @@ impl Context for Session {
                         };
                         let options = match (input_shardings, input_placements) {
                             (Some(input_shardings), _) => {
-                                Options::new(mesh.clone()).with_input_shardings(input_shardings)
+                                CompilationOptions::new(mesh.clone()).with_input_shardings(input_shardings)
                             }
                             (None, Some(input_placements)) => {
-                                Options::new(mesh.clone()).with_input_placements(input_placements)
+                                CompilationOptions::new(mesh.clone()).with_input_placements(input_placements)
                             }
-                            (None, None) => Options::new(mesh.clone()),
+                            (None, None) => CompilationOptions::new(mesh.clone()),
                         };
 
                         // The program of a call returns each output as an execution of the callee returns it, so the
@@ -2624,9 +2621,9 @@ struct SessionState {
     /// session, including a failed read.
     target: OnceLock<Result<Target, Error>>,
 
-    /// Template of the options forwarded to [`Client::compile`], which every compilation of the session starts from.
+    /// Default [`SessionCompilationOptions`] that every compilation of the session starts from.
     /// It is immutable because the eager dispatch cache does not key its entries on it.
-    compilation_options: CompilationOptions,
+    compilation_options: SessionCompilationOptions,
 
     /// Compilation cache of the session, which [`Session::compilation_cache`] exposes. Cached artifacts contain no
     /// runtime execution association.
@@ -2722,8 +2719,8 @@ pub struct SessionBuilder {
     /// Refer to [`Self::distributed_runtime`] for more information.
     distributed_runtime: Option<DistributedRuntime>,
 
-    /// Template of the options that the session forwards to [`Client::compile`].
-    compilation_options: CompilationOptions,
+    /// Default [`SessionCompilationOptions`] of the session.
+    compilation_options: SessionCompilationOptions,
 
     /// Compilation cache of the session, before [`Self::disk_cache`] is applied to it.
     compilation_cache: CompilationCache<'static, Session>,
@@ -2842,10 +2839,10 @@ impl SessionBuilder {
         self
     }
 
-    /// Supplies the template of the options that the session forwards to [`Client::compile`].
+    /// Supplies the default [`SessionCompilationOptions`] of the session.
     /// Refer to [`Session::compilation_options`] for more information.
     #[inline]
-    pub fn compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
+    pub fn compilation_options(mut self, compilation_options: SessionCompilationOptions) -> Self {
         self.compilation_options = compilation_options;
         self
     }
@@ -3388,7 +3385,7 @@ pub(crate) mod tests {
         r#while,
     };
     use ryft_mlir::ValueRef;
-    use ryft_pjrt::protos::Precision;
+    use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OptionValue, Precision};
     use ryft_pjrt::{CpuClientOptions, ExecutionFence, load_cpu_plugin};
 
     use crate::lowering::rules::tests::IdentityLoweringRule;
@@ -3699,7 +3696,7 @@ pub(crate) mod tests {
         // A builder without any configuration builds what `Session::new` creates.
         let session: Session = Session::builder().build().unwrap();
         assert!(std::ptr::eq(session.client(), Session::new().unwrap().client()));
-        assert_eq!(session.compilation_options(), &CompilationOptions::default());
+        assert_eq!(session.compilation_options(), &SessionCompilationOptions::default());
         assert!(session.compilation_cache().disk_cache().is_none());
         assert_eq!(session.cached_program_count(), 0);
         assert!(matches!(session.device_mesh(), Err(Error::Session(SessionError::MissingMesh))));
@@ -4142,9 +4139,13 @@ pub(crate) mod tests {
         let anonymous = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[3]]).unwrap();
         let mut outcomes = Vec::new();
         for function_mesh in [mesh, other, anonymous] {
-            let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &meshed, Options::new(function_mesh))
-                    .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x: CompileTracer| x.clone() + x,
+                r#type.clone(),
+                &meshed,
+                CompilationOptions::new(function_mesh),
+            )
+            .unwrap();
             let input = Array::from_host_buffer(&plain, r#type.clone(), None, None, 3f32.to_ne_bytes()).unwrap();
             outcomes.push(session_mesh_facts(function.call(input.with_session(&meshed).unwrap())));
         }
@@ -4260,7 +4261,8 @@ pub(crate) mod tests {
         let (c0, c1) = (committed(devices[0]), committed(devices[1]));
         let host = || CoreArray::vector(vec![1f32, 2.]).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, Options::new(mesh.clone())).unwrap();
+            compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         let outcomes = vec![
             // `jax.device_put(np.array(..))` and `jnp.array(..)`: `[2] False`.
             session_mesh_facts::<Error>(Ok(upload_f32_vector(&default, &[1.0, 2.0]))),
@@ -4428,7 +4430,8 @@ pub(crate) mod tests {
             let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![own]).unwrap();
             let upload = upload_f32_vector(&default, &[1.0, 2.0]);
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, Options::new(mesh)).unwrap();
+                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh))
+                    .unwrap();
             let called = function.call(upload.clone()).unwrap();
             let executed = function.executable().execute(&default, upload.clone()).unwrap();
             let added = upload.add(&upload).unwrap();
@@ -4565,16 +4568,20 @@ pub(crate) mod tests {
     fn test_session_compilation_options() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let compilation_options =
-            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        let compilation_options = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(PjrtCompilationOptions {
+                matrix_unit_operand_precision: Precision::Highest as i32,
+                ..Default::default()
+            })
+            .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false));
         let session =
             Session::builder().client(client).compilation_options(compilation_options.clone()).build().unwrap();
         assert_eq!(
             Session::builder().client(client).build().unwrap().compilation_options(),
-            &CompilationOptions::default()
+            &SessionCompilationOptions::default(),
         );
 
-        // Every handle of a session returns the template that the session was built with.
+        // Every handle of a session returns the compilation options that the session was built with.
         assert_eq!(session.compilation_options(), &compilation_options);
         assert_eq!(session.with_new_effect_scope().compilation_options(), &compilation_options);
         assert_eq!(session.with_device_mesh(mesh).compilation_options(), &compilation_options);
@@ -5490,7 +5497,7 @@ pub(crate) mod tests {
             |x| x,
             scalar_type.clone(),
             &session,
-            Options::new(first_device.clone()),
+            CompilationOptions::new(first_device.clone()),
         )
         .unwrap();
         assert!(matches!(
@@ -5767,7 +5774,7 @@ pub(crate) mod tests {
             vec![captured.clone()],
             r#type,
             &session,
-            Options::new(first_mesh),
+            CompilationOptions::new(first_mesh),
         )
         .unwrap();
         let import = |input: &Tracer| {
@@ -5994,7 +6001,7 @@ pub(crate) mod tests {
             |input: CompileTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
-            Options::new(first_mesh.clone()),
+            CompilationOptions::new(first_mesh.clone()),
         )
         .unwrap();
         let capturing: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
@@ -6002,7 +6009,7 @@ pub(crate) mod tests {
             vec![input.place(&devices[1], None).unwrap()],
             r#type,
             &session,
-            Options::new(first_mesh),
+            CompilationOptions::new(first_mesh),
         )
         .unwrap();
         let on = |committed: bool, locally_assigned: bool, value: f32| {
@@ -6041,7 +6048,7 @@ pub(crate) mod tests {
             |input: CompileTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
-            Options::new(first_mesh.clone()),
+            CompilationOptions::new(first_mesh.clone()),
         )
         .unwrap();
         // A branch traces one of the three bodies over the value that it receives, which is a tracer whose type
@@ -6085,7 +6092,7 @@ pub(crate) mod tests {
                     },
                     (r#type.clone(), predicate_type.clone()),
                     &session,
-                    Options::new(first_mesh.clone()),
+                    CompilationOptions::new(first_mesh.clone()),
                 )
                 .unwrap();
                 let output = caller.call((input.clone(), predicate.clone())).unwrap();
@@ -6134,7 +6141,7 @@ pub(crate) mod tests {
                 move |input: CompileTracer| if doubled { input.clone() + input } else { input },
                 r#type.clone(),
                 &session,
-                Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
+                CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
             )
             .unwrap();
             let rematerialized = rematerialize(|value: Tracer| {
@@ -6147,9 +6154,13 @@ pub(crate) mod tests {
                 Value::Array(input.clone()),
             );
             assert_eq!(read_value(conditional), rejected(1));
-            let caller: CompiledFunction<ArrayType, ArrayType> =
-                compile(|input| function.call(input).unwrap(), r#type.clone(), &session, Options::new(mesh.clone()))
-                    .unwrap();
+            let caller: CompiledFunction<ArrayType, ArrayType> = compile(
+                |input| function.call(input).unwrap(),
+                r#type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
             let executed = caller.executable().execute(&session, input.clone()).map_err(|error| error.to_string());
             assert_eq!(read(executed), rejected(0));
         }
@@ -6453,7 +6464,7 @@ pub(crate) mod tests {
                 },
                 slices_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let compiled = compiled
                 .and_then(|function| function.executable().execute(&session, slices.clone()))
@@ -6488,7 +6499,7 @@ pub(crate) mod tests {
                 },
                 (carry_type.clone(), slices_type),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let compiled = compiled
                 .and_then(|function| function.executable().execute(&session, (carry.clone(), slices)))
@@ -8099,7 +8110,7 @@ pub(crate) mod tests {
             |x: CompileTracer| x.place(&target, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
             r#type,
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (output, pullback) = session
@@ -8330,7 +8341,7 @@ pub(crate) mod tests {
             |x: CompileTracer| x.mul(&x).unwrap().place(&device, None).unwrap(),
             scalar_type.clone(),
             &session,
-            Options::new(x.mesh().clone()),
+            CompilationOptions::new(x.mesh().clone()),
         )
         .unwrap();
         let wrong_seed = f32_scalar(&session, &two_device_mesh(client, MeshAxisType::Explicit), 1.0);
@@ -8494,7 +8505,7 @@ pub(crate) mod tests {
             input.add(&input).unwrap();
         });
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, Options::new(mesh.clone()));
+            jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, CompilationOptions::new(mesh.clone()));
         measure("JIT add (warm dispatch)", &mut || {
             function.execute((), input.clone()).unwrap();
         });
@@ -8526,7 +8537,7 @@ pub(crate) mod tests {
             builder.build(outputs, vec![Placeholder; 2], vec![Placeholder; 1]).unwrap()
         };
         let program = build_program();
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compilation_cache().compile(&session, &lowered).unwrap();
         measure("step: build one-instruction program", &mut || {
@@ -8746,7 +8757,11 @@ pub(crate) mod tests {
     #[test]
     fn test_session_builder_compilation_options() {
         let client = execution_client();
-        let compilation_options = CompilationOptions { compile_portable_executable: true, ..Default::default() };
+        let compilation_options =
+            SessionCompilationOptions::new().with_pjrt_compilation_options(PjrtCompilationOptions {
+                compile_portable_executable: true,
+                ..Default::default()
+            });
         let session =
             Session::builder().client(client).compilation_options(compilation_options.clone()).build().unwrap();
         assert_eq!(session.compilation_options(), &compilation_options);
@@ -8977,7 +8992,7 @@ pub(crate) mod tests {
             assert_eq!(read_addressable_f32s(&input.neg().unwrap()), vec![expected.clone()]);
 
             let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-                jit(|_, value: CompileTracer| Ok(value.neg()?), &session, Options::new(mesh.clone()));
+                jit(|_, value: CompileTracer| Ok(value.neg()?), &session, CompilationOptions::new(mesh.clone()));
             assert_eq!(read_addressable_f32s(&function.execute((), input).unwrap()), vec![expected]);
         }
     }

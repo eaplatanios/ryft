@@ -211,8 +211,8 @@ use crate::devices::{PjrtDeviceExtension, devices_span_processes};
 use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
-    CompilationError, CompiledFunction, Constant, Error, FromPjrt, LoweringError, Operation, Options, Session, ToPjrt,
-    Type, stage,
+    CompilationError, CompilationOptions, CompiledFunction, Constant, Error, FromPjrt, LoweringError, Operation,
+    Session, ToPjrt, Type, stage,
 };
 
 /// Diagnostic message for a placement that can only combine contributions it must keep separate.
@@ -1816,7 +1816,7 @@ impl Array {
         let output = builder.add_instruction(cast, Vec::new(), vec![argument], None)?[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder])?;
         let compiled = session
-            .lower_program(&program, 0, &Options::new(input.mesh().clone()))
+            .lower_program(&program, 0, &CompilationOptions::new(input.mesh().clone()))
             .and_then(|lowered| session.compilation_cache().compile(session, &lowered));
         match compiled {
             Ok(program) => {
@@ -3328,9 +3328,10 @@ impl ReshardProgram {
             return Ok(None);
         }
 
-        // Build the bare input type, which has no sharding, for tracing. The input and output shardings are attached
-        // as `sdy.sharding` attributes through `Options::with_input_shardings` and `Options::with_output_shardings`.
-        // The type keeps the memory of the array, which the identity carries over to the output.
+        // Build the bare input type, which has no sharding, for tracing. The input and output shardings
+        // are attached as `sdy.sharding` attributes through `CompilationOptions::with_input_shardings` and
+        // `CompilationOptions::with_output_shardings`. The type keeps the memory of the array, which the identity
+        // carries over to the output.
         let input_type = ArrayType::new(array.data_type(), array.shape().into()).with_memory(array.r#type().memory());
         let mesh = self.compilation_mesh()?;
         let (input, output) = if mesh == self.mesh {
@@ -3340,7 +3341,7 @@ impl ReshardProgram {
             (self.input.with_mesh(logical_mesh.clone())?, self.output.with_mesh(logical_mesh.clone())?)
         };
 
-        let options = Options::new(mesh)
+        let options = CompilationOptions::new(mesh)
             .with_input_shardings(vec![input])
             .with_output_shardings(vec![output])
             .with_donate(donate);
@@ -4327,7 +4328,7 @@ mod tests {
     use ryft_core::{
         Array as CoreArray, ConvertElementType, Dimension, DimensionBounds, DimensionVariable, Shape, StridedLayout,
     };
-    use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
+    use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions};
 
     use crate::arrays::tests::{
         explicit_mesh, first_device, pending_replicated_vector, place_through_entry_points, process_one_cpu_client,
@@ -4338,7 +4339,7 @@ mod tests {
         cpu_client, four_device_mesh_x, logical_mesh_2x2, native_buffer_addresses, peer_devices,
         session_with_remote_devices, sessions_of_processes, shard_values, values_from_bytes, values_to_bytes,
     };
-    use crate::{ExecutionError, PlacementOptions, StagedFunction, compile};
+    use crate::{ExecutionError, PlacementOptions, SessionCompilationOptions, StagedFunction, compile};
 
     #[cfg(feature = "cuda-13")]
     use crate::arrays::tests::cuda_rank_session;
@@ -4621,7 +4622,7 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(1024)).unwrap());
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let identity: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input, dynamic_type, session, Options::new(mesh.clone())).unwrap();
+            compile(|input| input, dynamic_type, session, CompilationOptions::new(mesh.clone())).unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [values.len()]);
         let input = Array::from_host_buffer(session, r#type, mesh.clone(), None, values_to_bytes(values)).unwrap();
         let padded = identity.executable().execute(session, input).unwrap();
@@ -6575,7 +6576,7 @@ mod tests {
 
         // Override the compiled layouts to use device memory. The on-device relayout requests unpinned host memory
         // for its input and output, so the resulting executable cannot be used even though it compiled.
-        let options = CompilationOptions {
+        let options = PjrtCompilationOptions {
             argument_layouts: vec![argument_shape],
             executable_build_options: Some(ExecutableCompilationOptions {
                 result_shape: Some(result_shape),
@@ -6583,7 +6584,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        let session = Session::builder().client(client).compilation_options(options).build().unwrap();
+        let session = Session::builder()
+            .client(client)
+            .compilation_options(SessionCompilationOptions::new().with_pjrt_compilation_options(options))
+            .build()
+            .unwrap();
         let r#type = ArrayType::new_static(DataType::F32, [2, 3]).with_memory(memory);
         let values = values_to_bytes(&[1f32, 2., 3., 4., 5., 6.]);
         let source = Array::from_host_buffer(&session, r#type.clone(), mesh, None, values.as_slice()).unwrap();
@@ -7361,7 +7366,7 @@ mod tests {
         let layout_resolver = cross_host_layout_resolver(client);
         let strategy = input.device_placement_strategy(&layout_resolver, &target_mesh, &replicated, 0).unwrap();
         assert!(matches!(strategy, DevicePlacementStrategy::CompiledReshardAcrossMeshes { gather: Some(_), .. }));
-        let options = Options::new(target_mesh.clone()).with_input_shardings(vec![replicated.clone()]);
+        let options = CompilationOptions::new(target_mesh.clone()).with_input_shardings(vec![replicated.clone()]);
         let identity: CompiledFunction<ArrayType, ArrayType> =
             compile(|input| input, r#type.clone(), &session, options).unwrap();
         let target = Placement::new(target_mesh.clone(), replicated.clone()).unwrap();
@@ -7405,7 +7410,7 @@ mod tests {
                 let layout = Layout::Tiled(TiledLayout::new(minor_to_major.clone(), Vec::new()));
                 let r#type =
                     ArrayType::new_static(DataType::F32, [4, 4]).with_layout(layout.clone()).with_memory(memory);
-                let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
+                let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
                 let identity: CompiledFunction<ArrayType, ArrayType> =
                     compile(|input| input, r#type.clone(), &session, options).unwrap();
                 let bytes = values_to_bytes(&values);
@@ -7478,9 +7483,13 @@ mod tests {
             // anything, because the source is committed to the device of rank 0 alone and a fixed device assignment
             // constrains committed public arguments.
             let input_type = ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(replicated).unwrap();
-            let compiled =
-                compile::<_, ArrayType, ArrayType>(|x| x.clone() + x, input_type, &session, Options::new(mesh))
-                    .unwrap();
+            let compiled = compile::<_, ArrayType, ArrayType>(
+                |x| x.clone() + x,
+                input_type,
+                &session,
+                CompilationOptions::new(mesh),
+            )
+            .unwrap();
             let expected = Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
                 index: 0,
                 actual: vec![devices[0].id()],
@@ -10186,7 +10195,7 @@ mod tests {
                             ReshardProgram { mesh: mesh.clone(), input: input.clone(), output: output.clone() };
                         let compilation_mesh = program.compilation_mesh().unwrap();
                         let logical_mesh = compilation_mesh.logical_mesh().clone();
-                        let options = Options::new(compilation_mesh)
+                        let options = CompilationOptions::new(compilation_mesh)
                             .with_input_shardings(vec![input.with_mesh(logical_mesh.clone()).unwrap()])
                             .with_output_shardings(vec![output.with_mesh(logical_mesh).unwrap()]);
                         let r#type = ArrayType::new_static(data_type, [4]);

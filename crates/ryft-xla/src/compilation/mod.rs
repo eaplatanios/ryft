@@ -30,7 +30,7 @@ pub use functions::{
     compile_statefully, infer_output_types, jit, jit_statefully, stage,
 };
 pub use keys::{CompilationKey, DispatchKey};
-pub use options::{FeedbackDirectedProfile, InputExtentBucketing, Options};
+pub use options::{CompilationOptions, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions};
 pub use placements::with_input_shardings;
 pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
@@ -38,7 +38,7 @@ pub use profile_guided::{
 };
 pub use programs::{CompiledProgram, LoweredProgram, ProgramInvocationMetadata};
 
-/// Errors from validating compilation [`Options`] and program boundaries, checking executable compatibility,
+/// Errors from validating compilation [`CompilationOptions`] and program boundaries, checking executable compatibility,
 /// encoding or restoring compilation artifacts, and interpreting [`CompilationAnalysis`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CompilationError {

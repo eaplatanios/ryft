@@ -27,7 +27,7 @@ use ryft_core::{
     Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceSource, Shape, Sharding, ShardingDimension,
     StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind,
 };
-use ryft_pjrt::protos::{CompilationOptions, DeviceAssignment};
+use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, DeviceAssignment};
 use ryft_pjrt::{BufferType, LoadOptions};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
@@ -585,7 +585,7 @@ impl PersistentInvocation {
         self,
         requester_mesh: Option<&DeviceMesh>,
         signature: PersistentArraySignature,
-        compilation_options: CompilationOptions,
+        compilation_options: PjrtCompilationOptions,
         output_device_assignment: OutputDeviceAssignment,
         identity: &TargetIdentity,
         target: &Target,
@@ -891,7 +891,7 @@ impl CompiledProgram {
         let device_assignment = self.executable().device_assignment()?;
         let metadata = PersistentExecutableMetadata {
             schema_version: PERSISTENT_EXECUTABLE_SCHEMA_VERSION,
-            compilation_options: invocation.compilation_options().encode_to_vec(),
+            compilation_options: invocation.pjrt_compilation_options().encode_to_vec(),
             signature: PersistentArraySignature::encode(
                 invocation.logical_input_types(),
                 invocation.logical_output_types(),
@@ -960,7 +960,7 @@ impl Session {
         let positional_devices = metadata.identity.identifies_devices_by_position();
         let invocation = program.invocation();
         if persistent_compilation_options_bytes(&metadata.compilation_options()?, positional_devices)
-            != persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices)
+            != persistent_compilation_options_bytes(invocation.pjrt_compilation_options(), positional_devices)
         {
             return Ok(None);
         }
@@ -968,7 +968,7 @@ impl Session {
             metadata,
             executable_bytes,
             Some(invocation.mesh()),
-            invocation.compilation_options().clone(),
+            invocation.pjrt_compilation_options().clone(),
         )
     }
 
@@ -1019,7 +1019,7 @@ impl Session {
         metadata: PersistentExecutableMetadata,
         executable_bytes: &[u8],
         mesh: Option<&DeviceMesh>,
-        compilation_options: CompilationOptions,
+        compilation_options: PjrtCompilationOptions,
     ) -> Result<Option<CompiledProgram>, Error> {
         let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
         let to_usize =
@@ -1052,7 +1052,7 @@ impl Session {
         self.ensure_runtime_requirements(invocation.runtime_requirements())?;
         let executable = self.client().deserialize_and_load_executable(
             executable_bytes,
-            Some(invocation.compilation_options()),
+            Some(invocation.pjrt_compilation_options()),
             &LoadOptions::default(),
         )?;
         let boundary_mapping = invocation.boundary_mapping();
@@ -1067,7 +1067,7 @@ impl Session {
         // PJRT assigns the devices of the options that it loads with. Options without an assignment (i.e., those of
         // portable executables) leave the assignment to PJRT, which assigns the devices that the writer recorded.
         let expected_device_assignment = match invocation
-            .compilation_options()
+            .pjrt_compilation_options()
             .executable_build_options
             .as_ref()
             .and_then(|options| options.device_assignment.as_ref())
@@ -1167,8 +1167,8 @@ impl PersistentExecutableMetadata {
     }
 
     /// Decodes the PJRT compilation options that the executable of this record was compiled with.
-    fn compilation_options(&self) -> Result<CompilationOptions, Error> {
-        CompilationOptions::decode(self.compilation_options.as_slice()).map_err(|error| {
+    fn compilation_options(&self) -> Result<PjrtCompilationOptions, Error> {
+        PjrtCompilationOptions::decode(self.compilation_options.as_slice()).map_err(|error| {
             Error::Compilation(CompilationError::InvalidPersistentExecutable {
                 reason: format!("failed to decode compilation options: {error}"),
             })
@@ -1681,7 +1681,7 @@ mod tests {
 
     use crate::compilation::CompilationError;
     use crate::compilation::functions::stage;
-    use crate::compilation::options::Options;
+    use crate::compilation::options::CompilationOptions;
     use crate::compilation::tests::external_reference_read_program;
     use crate::sessions::tests::{
         domain_mesh, f32_scalar, f64_vector, program_array, read_first_shard, replicated_scalar_type,
@@ -1718,7 +1718,7 @@ mod tests {
                     }
                 },
                 ArrayType::scalar(DataType::F32),
-                Options::new(self.local.device_mesh().unwrap().clone()),
+                CompilationOptions::new(self.local.device_mesh().unwrap().clone()),
             )
             .unwrap()
         }
@@ -1893,7 +1893,7 @@ mod tests {
             MlirProgramBoundaryMapping::new(&types, &types).with_platform_index(),
         ] {
             let invocation = ProgramInvocationMetadata::new(
-                CompilationOptions::default(),
+                PjrtCompilationOptions::default(),
                 mesh.clone(),
                 types.clone().into(),
                 types.clone().into(),
@@ -1916,7 +1916,7 @@ mod tests {
                 .decode(
                     Some(&mesh),
                     PersistentArraySignature::encode(&types, &types),
-                    CompilationOptions::default(),
+                    PjrtCompilationOptions::default(),
                     OutputDeviceAssignment::Fixed,
                     &identity,
                     target,
@@ -1962,7 +1962,7 @@ mod tests {
             add_capture,
             vec![Value::Array(capture.clone())],
             Type::Array(input_type.clone()),
-            Options::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donate(true),
         )
         .unwrap();
         let lowered = staged.lower(&session).unwrap();
@@ -2091,7 +2091,7 @@ mod tests {
             |_, _, input| Ok(input),
             vec![],
             Type::Array(ArrayType::new_static(DataType::F32, [2, 3])),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_automatic_input_layouts(vec![true])
                 .with_automatic_output_layouts(vec![true]),
         )
@@ -2103,10 +2103,10 @@ mod tests {
             .proto()
             .unwrap();
         let lowered = lowered.lowered_program().clone();
-        let mut options = lowered.invocation().compilation_options().clone();
+        let mut options = lowered.invocation().pjrt_compilation_options().clone();
         options.argument_layouts = vec![shape.clone()];
         options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
-        let compiled = session.compile_program(&lowered.with_compilation_options(options)).unwrap();
+        let compiled = session.compile_program(&lowered.with_pjrt_compilation_options(options)).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
         let restored = session.load_compiled_program(&bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().automatic_input_layouts(), &[true]);
@@ -2147,7 +2147,7 @@ mod tests {
         let input = Array::from_host_buffer(&session, input_type.clone(), None, None, values_to_bytes(&[1f32, 2., 3.]))
             .unwrap();
         assert!(!input.is_committed());
-        let restore = |options: Options, input_type: &ArrayType| {
+        let restore = |options: CompilationOptions, input_type: &ArrayType| {
             let staged = StagedFunction::<Session, Type, Type>::stage(
                 |_, _, input| Ok(input),
                 vec![],
@@ -2164,7 +2164,7 @@ mod tests {
         // A program that is deserialized on its own commits the outputs that the program that was serialized commits
         // (i.e., every output of a function with an explicit output sharding), even for an uncommitted input.
         let (compiled, restored) =
-            restore(Options::new(mesh.clone()).with_output_shardings(vec![sharding]), &input_type);
+            restore(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding]), &input_type);
         assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input.clone())]).unwrap().pop().unwrap();
@@ -2175,7 +2175,7 @@ mod tests {
 
         // Without an explicit placement, a function compiled for a named mesh of one device commits its outputs too, as
         // JAX does under `set_mesh`, and so does the program that is deserialized.
-        let (compiled, restored) = restore(Options::new(mesh.clone()), &input_type);
+        let (compiled, restored) = restore(CompilationOptions::new(mesh.clone()), &input_type);
         assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input)]).unwrap().pop().unwrap();
@@ -2184,7 +2184,7 @@ mod tests {
         // On the anonymous mesh of one device, the outputs follow the commitment of the inputs.
         let anonymous = DeviceMesh::new(LogicalMesh::single_device(), mesh.devices().to_vec()).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [3]);
-        let (compiled, restored) = restore(Options::new(anonymous), &input_type);
+        let (compiled, restored) = restore(CompilationOptions::new(anonymous), &input_type);
         assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[false]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[false]);
         let input =
@@ -2289,7 +2289,7 @@ mod tests {
                 |x| x.sin().unwrap(),
                 vector_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let statistics = session.compilation_cache().statistics();
@@ -2364,13 +2364,13 @@ mod tests {
             move |x| x.place(&placement, None).unwrap(),
             vector_type.clone(),
             &session,
-            Options::new(second_mesh.clone()),
+            CompilationOptions::new(second_mesh.clone()),
         )
         .unwrap();
         let staged = stage::<_, ArrayType, ArrayType>(
             |x| callee.call(x).unwrap(),
             vector_type.clone(),
-            Options::new(second_mesh),
+            CompilationOptions::new(second_mesh),
         )
         .unwrap()
         .into_inner();
@@ -2420,7 +2420,7 @@ mod tests {
         let program: FlatProgram<Session> = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
-        let lowered = session.lower_program(&program, 1, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
         let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
@@ -2668,7 +2668,11 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let lowered = session
-            .lower_program(&external_reference_read_program(state_type.clone()), 0, &Options::new(mesh.clone()))
+            .lower_program(
+                &external_reference_read_program(state_type.clone()),
+                0,
+                &CompilationOptions::new(mesh.clone()),
+            )
             .unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
@@ -2730,7 +2734,7 @@ mod tests {
         let program: FlatProgram<Session> = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(compiled.invocation().logical_input_types(), &[state_type.clone(), state_type.clone()]);
         assert_eq!(compiled.invocation().logical_output_types(), &[state_type.clone(), state_type.clone()]);
@@ -2782,7 +2786,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![value], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = session.serialize_program(&compiled).unwrap().unwrap();
         let (metadata, executable) = envelope_sections(&bytes);
@@ -2840,7 +2844,7 @@ mod tests {
             .add_instruction(PrintOperation::<ArrayType>::new("ordered"), Vec::new(), vec![input_atom], None)
             .unwrap();
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder], Vec::new()).unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         assert!(compiled.invocation().boundary_mapping().has_ordered_io());
         let bytes = compiled.serialize().unwrap().unwrap();
@@ -2874,10 +2878,13 @@ mod tests {
 
         let disk_cache = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let first_session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |x| x.sin().unwrap(),
+            input_type.clone(),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner();
         let first: CompiledFunction<Session, Type, Type> =
             staged.lower(&first_session).unwrap().compile(&first_session).unwrap();
         assert_eq!(first_session.compilation_cache().statistics().compilations, 1);
@@ -2885,7 +2892,7 @@ mod tests {
         drop(first_session);
 
         let second_session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
         let _restored: CompiledFunction<Session, Type, Type> =
@@ -2901,7 +2908,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let program = external_reference_read_program(replicated_scalar_type(&mesh, DataType::F32));
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         let bytes = session.serialize_program(&session.compile_program(&lowered).unwrap()).unwrap().unwrap();
         let (metadata, executable) = decode_envelope(&bytes);
         let xla_flags = std::env::var("XLA_FLAGS").unwrap_or_default();
@@ -2936,7 +2943,7 @@ mod tests {
             let axis = MeshAxis::new(axis, devices.len(), MeshAxisType::Explicit).unwrap();
             let mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap();
             let program = external_reference_read_program(replicated_vector_type(&mesh, 4));
-            session.lower_program(&program, 0, &Options::new(mesh)).unwrap()
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap()
         };
         let writer = lower("x", &devices[..2]);
         let bytes = session.serialize_program(&session.compile_program(&writer).unwrap()).unwrap().unwrap();
@@ -2945,7 +2952,7 @@ mod tests {
         let reader = lower("x", &devices[2..]);
         let restored = session.deserialize_program(&reader, &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().mesh(), reader.invocation().mesh());
-        assert_eq!(restored.invocation().compilation_options(), reader.invocation().compilation_options());
+        assert_eq!(restored.invocation().pjrt_compilation_options(), reader.invocation().pjrt_compilation_options());
         assert_eq!(
             flatten_device_assignment(&restored.executable().device_assignment().unwrap()).unwrap(),
             vec![devices[2].id() as u64, devices[3].id() as u64],
@@ -2970,7 +2977,7 @@ mod tests {
         let writer_device = Device::from_pjrt(&writer_client.addressable_devices().unwrap()[1]).unwrap();
         let writer_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![writer_device]).unwrap();
         let program = external_reference_read_program(replicated_scalar_type(&writer_mesh, DataType::F32));
-        let lowered = writer.lower_program(&program, 0, &Options::new(writer_mesh.clone())).unwrap();
+        let lowered = writer.lower_program(&program, 0, &CompilationOptions::new(writer_mesh.clone())).unwrap();
         let bytes = writer.compile_program(&lowered).unwrap().serialize().unwrap().unwrap();
         assert_eq!(writer.load_compiled_program(&bytes).unwrap().unwrap().invocation().mesh(), &writer_mesh);
 
@@ -2983,7 +2990,7 @@ mod tests {
         // A requester can still use the executable by binding its mesh position to a device the reader has.
         let reader_device = Device::from_pjrt(&reader_client.addressable_devices().unwrap()[0]).unwrap();
         let reader_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![reader_device]).unwrap();
-        let rebound = reader.lower_program(&program, 0, &Options::new(reader_mesh.clone())).unwrap();
+        let rebound = reader.lower_program(&program, 0, &CompilationOptions::new(reader_mesh.clone())).unwrap();
         assert_eq!(
             reader.restore_compiled_program(&rebound, &bytes).unwrap().unwrap().invocation().mesh(),
             &reader_mesh
@@ -2996,7 +3003,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let program = external_reference_read_program(replicated_scalar_type(&mesh, DataType::F32));
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
 
         assert!(matches!(
             session.deserialize_program(&lowered, b"truncated"),

@@ -333,7 +333,7 @@ mod tests {
 
     use crate::sessions::tests::{domain_mesh, replicated_vector_type};
     use crate::tests::{cpu_client, execution_client};
-    use crate::{Constant, Operation, Options, Session, Type};
+    use crate::{CompilationOptions, Constant, Operation, Session, Type};
 
     use super::*;
 
@@ -401,7 +401,7 @@ mod tests {
             .unwrap()
             .to_vec();
         let program: FlatProgram<Session> = builder.build(output, vec![Placeholder], vec![Placeholder]).unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         let identity = lowered.target_identity().unwrap();
         assert_eq!(identity.platform_name(), target.platform_name());
         assert_eq!(identity.platform_version(), target.platform_version());

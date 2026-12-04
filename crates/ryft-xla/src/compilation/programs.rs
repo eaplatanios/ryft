@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use ryft_core::{
     ArrayType, CallOperation, DeviceMesh, ExternalReferenceBinding, Memory, ProgramError, Sharding, TypedProgram,
 };
-use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions};
+use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 
 use crate::arrays::metadata::OutputArrayMetadata;
@@ -66,11 +66,11 @@ impl LoweredProgram {
     #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.invocation_metadata
-            .compilation_options
+            .pjrt_compilation_options
             .executable_build_options
             .get_or_insert_with(ExecutableCompilationOptions::default)
             .fdo_profile = profile.bytes().to_vec();
-        self.invocation_metadata.compilation_options.profile_version = profile.version();
+        self.invocation_metadata.pjrt_compilation_options.profile_version = profile.version();
         self
     }
 
@@ -105,8 +105,8 @@ impl LoweredProgram {
     /// Returns, for each public input, whether lowering ignored its requested donation, or an empty slice when no
     /// public input was donated. Both an explicit alias and a buffer offered to XLA for compiler-chosen sharding or
     /// layout count as usable. Refer to [`MlirProgram::unusable_donations`] for eligibility and to
-    /// [`Options::with_keep_unused`](crate::Options::with_keep_unused) for how unused inputs retain
-    /// an executable slot.
+    /// [`CompilationOptions::with_keep_unused`](crate::CompilationOptions::with_keep_unused) for how unused inputs
+    /// retain an executable slot.
     #[inline]
     pub fn unusable_donations(&self) -> &[bool] {
         self.program.unusable_donations()
@@ -474,7 +474,7 @@ impl TypedProgram for CompiledProgram {
 #[derive(Clone, Debug)]
 pub struct ProgramInvocationMetadata {
     /// Effective PJRT compilation options, including the Single Program Multiple Data (SPMD) partition count.
-    compilation_options: CompilationOptions,
+    pjrt_compilation_options: PjrtCompilationOptions,
 
     /// Concrete mesh against which the module was lowered.
     mesh: DeviceMesh,
@@ -559,7 +559,7 @@ impl ProgramInvocationMetadata {
     ///
     /// # Parameters
     ///
-    ///   - `compilation_options`: Exact options that PJRT compiles the module with.
+    ///   - `pjrt_compilation_options`: Exact options that PJRT compiles the module with.
     ///   - `mesh`: Device mesh that the program is compiled for and executes on.
     ///   - `logical_input_types`: Effective flat input types, starting with the lowered captures.
     ///   - `logical_output_types`: Flat output types, including the hidden final reference states.
@@ -579,7 +579,7 @@ impl ProgramInvocationMetadata {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn new(
-        compilation_options: CompilationOptions,
+        pjrt_compilation_options: PjrtCompilationOptions,
         mesh: DeviceMesh,
         logical_input_types: Arc<[ArrayType]>,
         logical_output_types: Arc<[ArrayType]>,
@@ -597,7 +597,7 @@ impl ProgramInvocationMetadata {
         kernel_execution_facts: Option<Vec<u8>>,
     ) -> Self {
         Self {
-            compilation_options,
+            pjrt_compilation_options,
             mesh,
             logical_input_types,
             logical_output_types,
@@ -628,8 +628,8 @@ impl ProgramInvocationMetadata {
 
     /// Returns the effective PJRT compilation options of the program.
     #[inline]
-    pub fn compilation_options(&self) -> &CompilationOptions {
-        &self.compilation_options
+    pub fn pjrt_compilation_options(&self) -> &PjrtCompilationOptions {
+        &self.pjrt_compilation_options
     }
 
     /// Returns the device mesh that the program is compiled for and executes on.
@@ -1139,15 +1139,18 @@ mod tests {
     use crate::lowering::programs::MlirProgramBoundaryMapping;
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
-    use crate::{Error, Options, Session};
+    use crate::{CompilationOptions, Error, Session};
 
     use super::*;
 
     impl LoweredProgram {
-        /// Returns this program with `compilation_options` in place of its effective compilation options, for tests
-        /// that force a compilation mode which lowering would not select.
-        pub(crate) fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-            self.invocation_metadata.compilation_options = compilation_options;
+        /// Returns this program with `pjrt_compilation_options` in place of its effective PJRT compilation options,
+        /// for tests that force a compilation mode which lowering would not select.
+        pub(crate) fn with_pjrt_compilation_options(
+            mut self,
+            pjrt_compilation_options: PjrtCompilationOptions,
+        ) -> Self {
+            self.invocation_metadata.pjrt_compilation_options = pjrt_compilation_options;
             self
         }
 
@@ -1179,7 +1182,7 @@ mod tests {
     /// one of its fields at a time.
     fn empty_invocation_metadata(mesh: DeviceMesh) -> ProgramInvocationMetadata {
         ProgramInvocationMetadata {
-            compilation_options: CompilationOptions::default(),
+            pjrt_compilation_options: PjrtCompilationOptions::default(),
             mesh,
             logical_input_types: [].into(),
             logical_output_types: [].into(),
@@ -1214,8 +1217,11 @@ mod tests {
             ArrayType::scalar(DataType::Zero),
             ArrayType::scalar(DataType::F32),
         );
-        let options =
-            Options::new(mesh.clone()).with_input_shardings(vec![split.clone(), replicated.clone(), replicated]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![
+            split.clone(),
+            replicated.clone(),
+            replicated,
+        ]);
         let staged = stage::<_, (ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
             |(x, z, _)| (x.sin().unwrap(), x, z),
             input_types,
@@ -1237,7 +1243,7 @@ mod tests {
         let profiled = lowered.clone().with_feedback_directed_profile(profile);
 
         // The profile and its version are installed in the compilation options, and the module is unchanged.
-        let compilation_options = profiled.invocation().compilation_options();
+        let compilation_options = profiled.invocation().pjrt_compilation_options();
         assert_eq!(compilation_options.executable_build_options.as_ref().unwrap().fdo_profile, vec![1, 2, 3, 4]);
         assert_eq!(compilation_options.profile_version, 7);
         assert_eq!(profiled.stable_hlo(), lowered.stable_hlo());
@@ -1336,7 +1342,7 @@ mod tests {
             },
             (Type::Reference(ReferenceType::new(state_type.clone())), Type::Array(state_type)),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let program = stateful.executable().compiled_program();
@@ -1354,10 +1360,13 @@ mod tests {
             let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
                 .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
                 .unwrap();
-            let staged =
-                stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
-                    .unwrap()
-                    .into_inner();
+            let staged = stage::<_, ArrayType, ArrayType>(
+                |input| input.clone() + input,
+                input_type,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap()
+            .into_inner();
             let compiled: CompiledFunction<Session, Type, Type> =
                 staged.lower(&session).unwrap().compile(&session).unwrap();
             compiled
@@ -1385,7 +1394,7 @@ mod tests {
             },
             (Type::Reference(ReferenceType::new(state_type.clone())), Type::Array(state_type)),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let stateful = stateful.executable().compiled_program();
@@ -1706,10 +1715,13 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            input_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner();
         let lowered: LoweredFunction<Session, Type, Type> = staged.lower(&session).unwrap();
         let outputs = RemoteEagerOutputs::new(lowered.lowered_program()).unwrap();
         assert_eq!(outputs.logical_input_shardings, vec![Some(sharding.clone())]);
@@ -1722,10 +1734,13 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
             .with_sharding(sharding)
             .unwrap();
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, input_type, Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            input_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner();
         let lowered: LoweredFunction<Session, Type, Type> = staged.lower(&session).unwrap();
         assert_eq!(
             RemoteEagerOutputs::new(lowered.lowered_program()).err(),

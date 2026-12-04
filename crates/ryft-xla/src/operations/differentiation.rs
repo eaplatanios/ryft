@@ -170,8 +170,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{
-        ArrayTypeLoweringExtension, CompiledFunction, Constant, Operation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Tracer,
+        ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant, Operation,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer,
     };
 
     use super::*;
@@ -1029,7 +1029,7 @@ mod tests {
             Vec::new(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let output = compiled.executable().execute(&session, input.clone())?;
         assert_eq!(output.copy_to_host()?.elements::<f32>()?, [0f32, 0.25, 1.0, 2.25]);
@@ -1046,7 +1046,7 @@ mod tests {
             Vec::new(),
             (input_type.clone(), input_type),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let (first, second) = variadic.executable().execute(&session, (input, other_input))?;
         assert_eq!(first.copy_to_host()?.elements::<f32>()?, values);

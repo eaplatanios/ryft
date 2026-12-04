@@ -1566,7 +1566,7 @@ mod tests {
         vector_type,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompiledProgram, Constant, ExecutionArguments, FromPjrt, Options,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledProgram, Constant, ExecutionArguments, FromPjrt,
         ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, Type, trace_with_context,
     };
 
@@ -2566,7 +2566,7 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         let program = data_derived_padding_fixture(size_type.clone(), extent);
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let execute = |size: i64| execute_like_eager(&session, client, &program, &compiled, &size_type, &mesh, size);
 
@@ -2657,7 +2657,7 @@ mod tests {
             DataType::F32,
             AttentionImplementation::Automatic,
         );
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.composite \"xla.scaled_dot\"").count(), 1);
         assert_eq!(lowered.stable_hlo().matches("__cudnn$fmha").count(), 0);
         let compiled = session.compile_program(&lowered).unwrap();
@@ -2739,7 +2739,7 @@ mod tests {
         let size_type = replicated_scalar_type(&mesh, DataType::I64);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         let program = data_derived_padding_fixture(size_type.clone(), extent);
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let execute = |size: i64| {
             let input =
@@ -2813,7 +2813,7 @@ mod tests {
                 scaled_scale_type,
                 AttentionImplementation::Fused,
             );
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
             // cuDNN accepts the NVFP4 and `f8e4m3fn` MXFP8 pairs, which lower to the block-scaled-dot custom call, but
             // not `f8e5m2` on both sides, which keeps the composite.
             let uses_custom_call = scaled_element_type != DataType::F8E5M2;

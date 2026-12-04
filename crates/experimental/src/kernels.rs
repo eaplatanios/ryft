@@ -751,7 +751,7 @@ fn execute_aot_case(
     use sha2::{Digest, Sha256};
 
     use ryft_xla::kernels::{KernelAotBundle, KernelExecutionFacts};
-    use ryft_xla::{Array as XlaArray, FromPjrt, Options};
+    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt};
 
     /// Uses the portable source codec's whole-array subset with no hidden captures or runtime references.
     #[kernel]
@@ -775,7 +775,7 @@ fn execute_aot_case(
     let bundle = KernelAotBundle::compile(
         &definition,
         &producer,
-        Options::new(mesh.clone()).with_kernel_compiler(binding.clone()),
+        CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding.clone()),
         1024,
     )
     .unwrap();
@@ -964,7 +964,9 @@ mod gpu {
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Options as MosaicOptions, Target};
     use ryft_mosaic::xla::MosaicGpuEmbedding;
     use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, stage_kernel};
-    use ryft_xla::{Array as XlaArray, CompileTracer, CompiledFunction, Error, FromPjrt, Options, Session, compile};
+    use ryft_xla::{
+        Array as XlaArray, CompilationOptions, CompileTracer, CompiledFunction, Error, FromPjrt, Session, compile,
+    };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -1079,7 +1081,7 @@ mod gpu {
             },
             input_types.clone(),
             &session,
-            Options::new(mesh.clone()).with_kernel_compiler(binding),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
         )
         .unwrap();
         let inputs = input_types
@@ -1762,7 +1764,7 @@ mod cutile {
             },
             vec![],
             case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-            ryft_xla::Options::new(mesh.clone()).with_kernel_compiler(binding),
+            ryft_xla::CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
@@ -1923,7 +1925,7 @@ mod cutile {
     fn test_shard_map_on_cuda() {
         use ryft_core::{ProjectedValue, ShardMapOptions, Sharding, ShardingDimension, Typed, shard_map};
         use ryft_xla::tracing::ArrayTracer;
-        use ryft_xla::{CompileTracer, CompiledFunction, Options, compile};
+        use ryft_xla::{CompilationOptions, CompileTracer, CompiledFunction, compile};
 
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
@@ -2004,7 +2006,7 @@ mod cutile {
                     },
                     r#type.clone(),
                     &session,
-                    Options::new(mesh.clone()).with_kernel_compiler(binding),
+                    CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
                 )
                 .unwrap();
                 let values = (0..17).map(|value| value as f32 - 8.0).collect::<Vec<_>>();
@@ -2123,7 +2125,7 @@ mod tuning {
         KernelCompilerBinding, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget, KernelTuner,
         KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningRunner, stage_kernel,
     };
-    use ryft_xla::{Array as XlaArray, FromPjrt, Options, Session, Value};
+    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -2165,7 +2167,7 @@ mod tuning {
                 },
                 vec![],
                 self.case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-                Options::new(self.mesh.clone()).with_kernel_compiler(binding),
+                CompilationOptions::new(self.mesh.clone()).with_kernel_compiler(binding),
             )
             .map_err(error)?;
             // The existing lower/compile path performs real adapter admission before artifact lookup.
@@ -2675,7 +2677,7 @@ mod triton {
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
     use ryft_triton::xla::TritonEmbedding;
     use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
-    use ryft_xla::{Array as XlaArray, FromPjrt, Options, Session, Value};
+    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -2719,7 +2721,7 @@ mod triton {
             },
             vec![],
             case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-            Options::new(mesh.clone()).with_kernel_compiler(binding),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();

@@ -153,9 +153,9 @@ mod tests {
     use crate::sessions::tests::{f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, native_buffer_addresses, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
-        ArrayTracer, CompilationError, CompileTracer, CompiledFunction, Constant, FromPjrt, Options, PlacementOptions,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, StatefulCompileTracer, TracedProgram, Type, Value,
-        compile, compile_statefully, trace,
+        ArrayTracer, CompilationError, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt,
+        PlacementOptions, ProgramLoweringExtension, ProgramLoweringOptions, Session, StatefulCompileTracer,
+        TracedProgram, Type, Value, compile, compile_statefully, trace,
     };
 
     use super::*;
@@ -642,7 +642,7 @@ mod tests {
                 },
                 r#type.clone(),
                 &session,
-                Options::new(program_mesh.clone()),
+                CompilationOptions::new(program_mesh.clone()),
             );
             let seed_type = match target.as_ref().and_then(PlacementRequest::explicit_memory) {
                 Some(memory) => r#type.clone().with_memory(memory),
@@ -671,7 +671,7 @@ mod tests {
                 },
                 (r#type.clone(), seed_type),
                 &session,
-                Options::new(program_mesh.clone()),
+                CompilationOptions::new(program_mesh.clone()),
             );
             let input = Array::from_host_buffer(
                 &session,
@@ -755,7 +755,7 @@ mod tests {
             move |input| input.place(&pinned, None).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(
             &session,
@@ -814,7 +814,7 @@ mod tests {
                 move |input: CompileTracer| place_on(&input, &staged).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
 
             let output = compiled.executable().execute(&session, input.clone())?;
@@ -844,7 +844,7 @@ mod tests {
             |input| Ok(<StatefulCompileTracer as CoreValue>::Dispatch::place(&input, Some(&target), None, true)?),
             Type::Array(input_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(&session, input_type, mesh.clone(), None, values_to_bytes(&[1f32, 2.]))?;
         let Value::Array(output) = compiled.execute_statefully_and_wait(&session, Value::Array(input))? else {
@@ -880,7 +880,7 @@ mod tests {
                 move |input: CompileTracer| place_on(&input, &PlacementRequest::from(device)).unwrap(),
                 r#type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let input = Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, bytes.clone())?;
             let output = compiled.executable().execute(&session, input.clone())?;
@@ -909,7 +909,7 @@ mod tests {
                 move |input| input.place(&target, None).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let Err(error) = compiled else {
                 panic!("compiling a placement onto another device mesh must fail");
@@ -967,7 +967,7 @@ mod tests {
                 move |input| input.place(&target, None).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
         };
 
@@ -1022,7 +1022,7 @@ mod tests {
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(
             &session,
@@ -1056,7 +1056,7 @@ mod tests {
                 move |input| input.place(&target, None).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
+                CompilationOptions::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
             )?;
             let input = Array::from_host_buffer(
                 &session,
@@ -1101,7 +1101,7 @@ mod tests {
                 move |input| input.place(&target, None).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let input = Array::from_host_buffer(
                 &session,
@@ -1148,7 +1148,7 @@ mod tests {
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
         )?;
         let input = Array::from_host_buffer(
             &session,
@@ -1192,7 +1192,7 @@ mod tests {
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
         )?;
         let values = (0..16).collect::<Vec<i32>>();
         let input = Array::from_host_buffer(
@@ -1238,7 +1238,7 @@ mod tests {
             move |input| input.place(&target, None).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
         )?;
         let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), Some(replicated.clone()), [])?;
         let output = compiled.executable().execute(&session, input.clone())?;
@@ -1253,7 +1253,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh).with_input_shardings(vec![replicated]),
+            CompilationOptions::new(mesh).with_input_shardings(vec![replicated]),
         )?;
         let output = compiled.executable().execute(&session, input)?;
         assert_eq!(output.sharding(), &sharded);
@@ -1277,7 +1277,7 @@ mod tests {
             move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
         )?;
         let input = Array::from_host_buffer(&session, input_type, mesh, Some(replicated), [])?;
         let output = compiled.executable().execute(&session, input)?;
@@ -1300,7 +1300,7 @@ mod tests {
             move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(
             &session,

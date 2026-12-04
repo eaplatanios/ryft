@@ -371,8 +371,8 @@ mod tests {
     use crate::operations::tests::execute_inputs_on_cpu_devices;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, ExecutionArguments, FromPjrt, LowerableOperation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, Tracer, trace_with_context,
+        Array, ArrayTracer, CompilationOptions, ExecutionArguments, FromPjrt, LowerableOperation,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, trace_with_context,
     };
 
     use super::*;
@@ -441,7 +441,8 @@ mod tests {
         )?;
         let session = Session::builder().client(client).build()?;
         let input = Array::from_host_buffer(&session, input_type, device_mesh.clone(), None, input.logical_bytes())?;
-        let program = session.compile_program(&session.lower_program(&program, 0, &Options::new(device_mesh))?)?;
+        let program =
+            session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
         let output = session.execute_program(&program, vec![input])?.remove(0);
         Ok(CoreArray::from_logical_bytes(output.r#type().into_owned(), &output.copy_to_host_bytes()?)?)
     }

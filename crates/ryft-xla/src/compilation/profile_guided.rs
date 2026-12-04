@@ -25,7 +25,7 @@ use ryft_pjrt::protos::{ProfileDeviceType, ProfileOptions};
 
 use crate::compilation::CompilationError;
 use crate::compilation::functions::ExecutableFunction;
-use crate::compilation::options::{FeedbackDirectedProfile, Options};
+use crate::compilation::options::{CompilationOptions, FeedbackDirectedProfile};
 use crate::compilation::programs::{CompiledProgram, LoweredProgram};
 use crate::{Array, Constant, Error, Session, Type, Value};
 
@@ -341,7 +341,7 @@ where
         session: Session,
         baseline: ExecutableFunction<In, Out>,
         lowered_program: LoweredProgram,
-        compilation_options: Options,
+        compilation_options: CompilationOptions,
         options: AdaptiveProfileGuidedOptions,
     ) -> Result<Self, Error> {
         if compilation_options.feedback_directed_profile().is_some() {

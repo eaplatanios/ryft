@@ -17,7 +17,9 @@ use ryft_core::{
 use serde::Serialize;
 
 use crate::compilation::CompilationError;
-use crate::compilation::options::{Canonical, InputExtentBucketing, Options, persistent_compilation_options_bytes};
+use crate::compilation::options::{
+    Canonical, CompilationOptions, InputExtentBucketing, persistent_compilation_options_bytes,
+};
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
@@ -54,8 +56,8 @@ pub struct DispatchKey {
     kind: DispatchKeyKind,
 
     /// Runtime placements of the public inputs of an executable specialization whose inputs are placed over auto mesh
-    /// axes, which their types never record and which the input placements of its [`Options`] carry, or [`None`] when
-    /// no input is.
+    /// axes, which their types never record and which the input placements of its [`CompilationOptions`] carry, or
+    /// [`None`] when no input is.
     placements: Option<Arc<[Option<Sharding>]>>,
 }
 
@@ -296,11 +298,11 @@ impl LoweredProgram {
             })?;
             Ok(bytes.into())
         };
-        let compilation_options = Canonical::encode(invocation.compilation_options());
+        let compilation_options = Canonical::encode(invocation.pjrt_compilation_options());
         let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
         let positional_devices = identity.identifies_devices_by_position();
         let persistent_compilation_options =
-            persistent_compilation_options_bytes(invocation.compilation_options(), positional_devices);
+            persistent_compilation_options_bytes(invocation.pjrt_compilation_options(), positional_devices);
         let location_free_digest = hex::encode(self.digest());
         let persistent_bytes =
             encode(&location_free_digest, persistent_compilation_options.as_slice(), positional_devices)?;
@@ -536,8 +538,8 @@ impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
 /// [`Session`](crate::Session).
 pub(super) fn dispatch_signature(
     inputs: DispatchInputs<'_, Value>,
-    options: &Options,
-) -> Result<(DispatchKey, Arc<[Type]>, Option<Options>), Error> {
+    options: &CompilationOptions,
+) -> Result<(DispatchKey, Arc<[Type]>, Option<CompilationOptions>), Error> {
     let mut inputs = match inputs {
         DispatchInputs::Call(mut inputs) => {
             // Available runtime values inform the staged types. The enclosing call determines actual placement.
@@ -671,7 +673,7 @@ struct PersistentKey<'o> {
 /// Applies input sharding declarations, automatic layout requests, and optional executable bucketing.
 fn normalize_dispatch_signature<T>(
     mut inputs: Vec<(Type, T)>,
-    options: &Options,
+    options: &CompilationOptions,
     bucketing: Option<InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
     apply_input_shardings(&mut inputs, options, |(r#type, _)| r#type)?;
@@ -700,7 +702,7 @@ fn normalize_dispatch_signature<T>(
 /// Buckets the effective input types in place and numbers dimension variables by first occurrence across the inputs.
 fn bucket_dispatch_signature<'t>(
     input_types: impl ExactSizeIterator<Item = &'t mut Type>,
-    options: &Options,
+    options: &CompilationOptions,
     bucketing: InputExtentBucketing,
 ) -> Result<BucketedDispatchSignature, Error> {
     if options.mesh().devices().len() > 1 {
@@ -799,7 +801,7 @@ mod tests {
     use crate::Platform;
     use crate::compilation::CompilationError;
     use crate::compilation::functions::stage;
-    use crate::compilation::options::Options;
+    use crate::compilation::options::CompilationOptions;
     use crate::compilation::tests::external_reference_read_program;
     #[cfg(feature = "cuda-13")]
     use crate::sessions::tests::replicated_vector_type;
@@ -963,12 +965,18 @@ mod tests {
         let mut committed_rows = Vec::new();
         let mut rejected_rows = Vec::new();
         for (mesh_name, mesh) in &meshes {
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, Options::new(mesh.clone()));
+            let dispatcher =
+                jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, CompilationOptions::new(mesh.clone()));
             for (input_name, input) in &inputs {
                 let aot_type = if input.is_committed() { input.r#type().into_owned() } else { vector_type.clone() };
                 let execution = observe(dispatcher.execute((), input.clone()));
                 let call = observe(dispatcher.call((), input.clone()).map_err(Error::from));
-                match compile::<_, ArrayType, ArrayType>(|x| x, aot_type, &session, Options::new(mesh.clone())) {
+                match compile::<_, ArrayType, ArrayType>(
+                    |x| x,
+                    aot_type,
+                    &session,
+                    CompilationOptions::new(mesh.clone()),
+                ) {
                     Ok(compiled) => {
                         let aot_execution = observe(compiled.executable().execute(&session, input.clone()));
                         let aot_call = observe(compiled.call(input.clone()).map_err(Error::from));
@@ -1015,13 +1023,13 @@ mod tests {
             let dispatcher = jit::<_, (), ArrayType, ArrayType>(
                 move |(), x: CompileTracer| Ok(x.place(&device, None)?),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let compiled = compile::<_, ArrayType, ArrayType>(
                 move |x: CompileTracer| x.place(&device, None).unwrap(),
                 vector_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let observations = [
@@ -1134,7 +1142,7 @@ mod tests {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
             let place = move |(), x: CompileTracer| -> Result<CompileTracer, Error> { Ok(x.place(&device, None)?) };
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, Options::new(mesh));
+            let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, CompilationOptions::new(mesh));
             let call = dispatcher.call((), uncommitted.clone()).map_err(|error| error.to_string());
             let (primal, tangent) = match differentiate_in_parent_at(uncommitted.clone())
                 .jvp(uncommitted.clone(), |x| dispatcher.call((), x).map_err(program_error))
@@ -1189,7 +1197,7 @@ mod tests {
                 Ok(inputs[1].clone())
             },
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         );
         let context = PartialEvaluationContext::new(session.clone());
         let unknown = |index| context.unknown_input(Type::Array(declared.clone()), index);
@@ -1213,7 +1221,7 @@ mod tests {
         let declared = array.r#type().into_owned().with_shape(Shape::new(vec![extent.into()]));
         let expected = Type::Array(declared.clone().with_sharding(None).unwrap());
         let input = Value::Array(array);
-        let options = Options::new(mesh);
+        let options = CompilationOptions::new(mesh);
 
         // Both paths strip the incidental sharding from the declaration and keep its symbolic extent.
         for inputs in [
@@ -1230,7 +1238,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_automatic_input_layouts(vec![true])
             .with_automatic_output_layouts(vec![true]);
         let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, options.clone());
@@ -1279,7 +1287,7 @@ mod tests {
                 assert_eq!(input.r#type().as_ref(), &normalized);
                 Ok(input)
             },
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         let declared_type = declared.clone();
         let dispatcher = dispatcher.with_staged_input_types(Some(Type::Array(declared))).unwrap();
@@ -1316,7 +1324,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(4)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
@@ -1361,7 +1369,7 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap()
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
         };
         let scope = |name: &str| Some(Provenance::scope(ProvenanceScope::new(name), Provenance::unknown()));
         let unscoped = lower(None);
@@ -1409,7 +1417,7 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
             session.compilation_key(&lowered).unwrap()
         };
         let first = key("x", &devices[..2]);
@@ -1443,7 +1451,7 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap()
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
         };
         let requirement = RuntimeRequirement::new("test.runtime", 1).unwrap();
         let first = lower(vec![requirement.clone()]);
@@ -1470,9 +1478,10 @@ mod tests {
         // that requests it lowers to the module of the identity, but it commits every output of that function.
         let session = Session::builder().client(client).build().unwrap();
         let lower = |function: fn(CompileTracer) -> CompileTracer| {
-            let staged = stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+            let staged =
+                stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
+                    .unwrap()
+                    .into_inner();
             staged.lower(&session).unwrap().lowered_program().clone()
         };
         let placed = lower(memory_placement);
@@ -1490,7 +1499,8 @@ mod tests {
             let session = Session::builder().client(client).build().unwrap();
             let compile =
                 |function: fn(CompileTracer) -> CompileTracer| -> crate::CompiledFunction<ArrayType, ArrayType> {
-                    crate::compile(function, vector_type.clone(), &session, Options::new(mesh.clone())).unwrap()
+                    crate::compile(function, vector_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                        .unwrap()
                 };
             let input = Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1f32; 4]))
                 .unwrap();
@@ -1558,7 +1568,7 @@ mod tests {
             .unwrap(),
         );
         let input_types = vec![input.r#type().into_owned()];
-        let options = Options::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
 
         let (key, staged_types, specialized_options) =
             Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), None)]), &options).unwrap();
@@ -1640,7 +1650,7 @@ mod tests {
         );
         assert_eq!(replicated_input.r#type(), tiled_input.r#type());
         let input_type = replicated_input.r#type().into_owned();
-        let options = Options::new(mesh);
+        let options = CompilationOptions::new(mesh);
         let (replicated_key, replicated_types, replicated_options) = Session::dispatch_signature(
             DispatchInputs::Values(vec![(input_type.clone(), &replicated_input)]),
             &options,
@@ -1700,8 +1710,10 @@ mod tests {
         let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
         let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session
-            .jit_with_options(move |(), inputs| trace_data_derived(extent.clone(), inputs), Options::new(mesh.clone()));
+        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
+            move |(), inputs| trace_data_derived(extent.clone(), inputs),
+            CompilationOptions::new(mesh.clone()),
+        );
 
         let call = |size: i64| {
             let size = Array::from_host_buffer(
@@ -1751,10 +1763,13 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input.clone() + input, dynamic_type, Options::new(mesh.clone()))
-                .unwrap()
-                .into_inner();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            dynamic_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         assert_eq!(session.cached_program_count(), 1);
@@ -1796,8 +1811,10 @@ mod tests {
         let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
         let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
         let extent = DimensionVariable::new("data_extent", DimensionBounds::new(1, Some(8)).unwrap());
-        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session
-            .jit_with_options(move |(), inputs| trace_data_derived(extent.clone(), inputs), Options::new(mesh.clone()));
+        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
+            move |(), inputs| trace_data_derived(extent.clone(), inputs),
+            CompilationOptions::new(mesh.clone()),
+        );
         let call = |size: i64| {
             let size = Array::from_host_buffer(
                 &session,
@@ -1870,7 +1887,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let function: CompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
             |(), input| trace(input),
-            Options::new(mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
+            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
         );
         let call = |values: &[f32]| {
             let input = f32_vector(&session, &mesh, values);
@@ -1910,8 +1927,8 @@ mod tests {
             .unwrap()
             .with_device_mesh(single_device_mesh.clone());
         let bucketing = Some(InputExtentBucketing::PowerOfTwo);
-        let bucketed_options =
-            Options::new(single_device_mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let bucketed_options = CompilationOptions::new(single_device_mesh.clone())
+            .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let dimension_type = DimensionType::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         assert!(matches!(
             normalize_dispatch_signature(vec![(dimension_type.clone().into(), ())], &bucketed_options, bucketing),
@@ -1928,7 +1945,7 @@ mod tests {
         assert_eq!(
             normalize_dispatch_signature(
                 vec![(Type::Reference(reference_type.clone()), ())],
-                &Options::new(single_device_mesh.clone()),
+                &CompilationOptions::new(single_device_mesh.clone()),
                 None
             )
             .unwrap(),
@@ -1947,7 +1964,7 @@ mod tests {
             single_device_session.lower_program(
                 &external_reference_read_program(ArrayType::scalar(DataType::F32)),
                 1,
-                &Options::new(single_device_mesh.clone())
+                &CompilationOptions::new(single_device_mesh.clone())
                     .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
@@ -1955,7 +1972,7 @@ mod tests {
         ));
 
         let multi_device_client = cpu_client(2);
-        let multi_device_options = Options::new(domain_mesh(multi_device_client, "x", 2))
+        let multi_device_options = CompilationOptions::new(domain_mesh(multi_device_client, "x", 2))
             .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(3)]));
         assert!(matches!(
@@ -1982,7 +1999,7 @@ mod tests {
     fn test_normalize_dispatch_signature_numbers_variables_by_first_occurrence() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let options = Options::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let bounds = DimensionBounds::new(0, Some(5)).unwrap();
         let vector_type =
             |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));

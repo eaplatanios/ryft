@@ -482,7 +482,7 @@ mod tests {
     };
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{CompiledFunction, Options, Session};
+    use crate::{CompilationOptions, CompiledFunction, Session};
 
     use super::*;
 
@@ -534,7 +534,7 @@ mod tests {
             Vec::new(),
             input.r#type().into_owned(),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
 
         // The `F32` consumer observes the `BF16` rounding of `sin(0.5)` and `sin(1)`, even when XLA fuses the

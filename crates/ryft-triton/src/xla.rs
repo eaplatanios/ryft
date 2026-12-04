@@ -148,8 +148,8 @@ mod tests {
         use ryft_kernels::{KernelSchedule, kernel};
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
         use ryft_xla::{
-            Array, FromPjrt, KernelCompilerBinding, Options, Platform, RuntimeExtensions, Session, Type, Value,
-            stage_kernel,
+            Array, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
+            Value, stage_kernel,
         };
 
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
@@ -227,7 +227,7 @@ mod tests {
                     },
                     vec![],
                     vec![Type::Array(r#type.clone())],
-                    Options::new(mesh.clone()).with_kernel_compiler(binding),
+                    CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
                 )
                 .unwrap();
                 let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();

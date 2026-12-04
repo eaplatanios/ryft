@@ -195,7 +195,8 @@ mod tests {
     use crate::lowering::tests::{shard_map_module, test_manual_mesh, test_vector_type};
     use crate::tests::{cpu_client, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, FromPjrt, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer, Type,
+        Array, ArrayTracer, CompilationOptions, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+        Tracer, Type,
     };
 
     use super::*;
@@ -253,7 +254,8 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         let values = (0..device_order.len() as u64).map(|index| 1000 * index).collect::<Vec<_>>();
         let input = Array::from_host_buffer(&session, input_type, device_mesh.clone(), None, values_to_bytes(&values))?;
-        let program = session.compile_program(&session.lower_program(&program, 0, &Options::new(device_mesh))?)?;
+        let program =
+            session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
         let output = session.execute_program(&program, vec![input])?.remove(0);
         Ok((module, output.copy_to_host()?.elements::<u64>()?))
     }

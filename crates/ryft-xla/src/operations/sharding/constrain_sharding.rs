@@ -70,8 +70,8 @@ mod tests {
     use crate::sessions::tests::two_device_mesh;
     use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh, shard_values, values_to_bytes};
     use crate::{
-        Array, ArrayTypeLoweringExtension, CompiledFunction, FromPjrt, LoweringError, Operation, Options, Session,
-        compile,
+        Array, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, FromPjrt, LoweringError, Operation,
+        Session, compile,
     };
 
     use super::*;
@@ -156,7 +156,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&[0f32, 1.0, 2.0, 3.0]))?;
         let output = compiled.executable().execute(&session, input)?;
@@ -191,7 +191,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(
             &session,

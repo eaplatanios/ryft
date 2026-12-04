@@ -213,7 +213,7 @@ mod tests {
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayShard, CompiledFunction, Constant, FromPjrt, Operation, Options,
+        Array, ArrayConstant, ArrayShard, CompilationOptions, CompiledFunction, Constant, FromPjrt, Operation,
         ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt, compile,
     };
 
@@ -266,7 +266,7 @@ mod tests {
             |(first, second)| first.concatenate_with([&second], 0).unwrap(),
             (input_type.clone(), input_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let first = Array::from_host_buffer(
             &session,
@@ -603,7 +603,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let bytes = [
                 values_to_bytes(&values),

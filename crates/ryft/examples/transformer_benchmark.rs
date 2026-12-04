@@ -31,7 +31,7 @@ mod benchmark {
 
     use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
     use ryft::xla::{
-        Array, CompileTracer, CompiledFunctionDispatcher, Error as XlaError, Options, Platform, Session, jit,
+        Array, CompilationOptions, CompileTracer, CompiledFunctionDispatcher, Error as XlaError, Platform, Session, jit,
     };
     use ryft::{
         Add, ArrayMemberType, ArrayOperations, ArrayType, AttentionConfiguration, AttentionInputs, DataType,
@@ -959,7 +959,7 @@ mod benchmark {
                     forward(&model, &inputs, &plan, attention, &configuration, &Unrecorded)
                 },
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let (model, inputs) = (&model, &inputs);
             let call = move || -> BenchmarkResult<(f32, f64)> {

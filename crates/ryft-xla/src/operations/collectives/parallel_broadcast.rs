@@ -165,7 +165,7 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use crate::tests::{read_addressable_f32s, values_to_bytes};
     #[cfg(feature = "cuda-13")]
-    use crate::{Array, FromPjrt, Options, Value, stage};
+    use crate::{Array, CompilationOptions, FromPjrt, Value, stage};
 
     use super::*;
 
@@ -559,7 +559,7 @@ mod tests {
                     .unwrap()
                 },
                 input_type.clone(),
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap()
             .into_inner();

@@ -47,8 +47,8 @@ mod tests {
     use crate::sessions::tests::{read_first_shard, two_device_mesh};
     use crate::tests::{cpu_client, read_addressable_f32s, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, CompileTracer, CompiledFunction, Error, FromPjrt, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, compile, trace,
+        Array, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Error, FromPjrt,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, trace,
     };
 
     /// Returns `logical_mesh` over the addressable devices of `client`.
@@ -249,7 +249,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let output = compiled.executable().execute(&session, input)?;
         assert_eq!(output.copy_to_host()?.elements::<f32>()?, vec![6.0, 12.0, 18.0, 24.0]);
@@ -318,7 +318,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let output = compiled.executable().execute(&session, input)?;
 
@@ -358,7 +358,7 @@ mod tests {
                 },
                 input_type,
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let output = compiled.executable().execute(&session, input.clone())?;
             assert_eq!(output.r#type(), reference.r#type());
@@ -389,7 +389,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         assert_eq!(session.cached_program_count(), 1, "three staged reshards should compile into one program");
 
@@ -494,7 +494,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let output = compiled.executable().execute(&session, input.clone())?;
         assert_eq!(output.r#type().sharding(), Some(&output_sharding));
@@ -635,7 +635,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let output = compiled.executable().execute(&session, input.clone())?;
         assert_eq!(output.r#type().sharding(), Some(&output_sharding));
@@ -686,7 +686,7 @@ mod tests {
             },
             input_type,
             &session,
-            Options::new(mesh).with_input_shardings(vec![input_placement.clone()]),
+            CompilationOptions::new(mesh).with_input_shardings(vec![input_placement.clone()]),
         )?;
         let gradient = compiled.executable().execute(&session, input.clone())?;
         assert_eq!(gradient.r#type(), input.r#type());

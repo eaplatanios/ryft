@@ -55,11 +55,11 @@
 //!     request devices keep their own rules, and a region operation whose input would change the type at which its
 //!     regions were traced is rejected with the remedy of placing that input on the session mesh first.
 //!
-//! These rules concern the public inputs that a function reads. By default, its executable does not take a public
-//! input of a static shape that the function never reads (refer to [`Options::with_keep_unused`]), so an execution
-//! of it does not move such an input, does not check it against the devices of the function, and does not commit
-//! its outputs because of it, whatever the placement of that input. A `call` of the function that a session applies
-//! still admits and moves every public input as stated above.
+//! These rules concern the public inputs that a function reads. By default, its executable does not take a public input
+//! of a static shape that the function never reads (refer to [`CompilationOptions::with_keep_unused`]), so an execution
+//! of it does not move such an input, does not check it against the devices of the function, and does not commit its
+//! outputs because of it, whatever the placement of that input. A `call` of the function that a session applies still
+//! admits and moves every public input as stated above.
 //!
 //! # Calling Compiled Functions
 //!
@@ -91,7 +91,7 @@
 //!
 //! A bufferless output (i.e., one of data type `Zero`) that a compiled `condition`, `scan`, or `while` returns
 //! uses the sharding recorded in its type, with replication along untracked auto mesh axes. Use
-//! [`Options::with_output_shardings`] on the enclosing function to place it along those axes. The executable
+//! [`CompilationOptions::with_output_shardings`] on the enclosing function to place it along those axes. The executable
 //! has no output buffer from which to recover an auto sharding selected inside a branch or loop body.
 //!
 //! The captured runtime arrays of the called function enter the calling context through [`ImportingContext`] and
@@ -262,7 +262,7 @@ use ryft_core::{
 };
 use ryft_pjrt::Execution;
 
-use crate::compilation::options::Options;
+use crate::compilation::options::CompilationOptions;
 use crate::compilation::placements::with_input_shardings;
 use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
@@ -299,9 +299,10 @@ pub type StatefulValue = Value;
 /// specialization, which is additionally keyed by the named axes and default mesh of the calling context and retained
 /// in a cache separate from the executables. Transformed calls therefore never evict executables, and warm executions
 /// never trace. Host side effects of the closure run once per executable specialization and once per source
-/// specialization. Both kinds of specialization stage the output sharding overrides of the dispatcher's [`Options`],
-/// and calls bring their inputs to the input sharding overrides first, so that calls and executions agree on the
-/// placement of values at the boundary (refer to the [module documentation](crate::compilation::functions)).
+/// specialization. Both kinds of specialization stage the output sharding overrides of the dispatcher's
+/// [`CompilationOptions`], and calls bring their inputs to the input sharding overrides first, so that calls and
+/// executions agree on the placement of values at the boundary (refer to the [module
+/// documentation](crate::compilation::functions)).
 pub struct CompiledFunctionDispatcher<
     F,
     Static: Clone + Debug + Eq + Hash,
@@ -483,7 +484,7 @@ where
 pub fn jit<F, Static, In, Out>(
     function: F,
     session: &Session,
-    options: Options,
+    options: CompilationOptions,
 ) -> CompiledFunctionDispatcher<
     impl Fn(
         Static,
@@ -649,7 +650,7 @@ where
 pub fn jit_statefully<F, Static, In, Out>(
     function: F,
     session: &Session,
-    options: Options,
+    options: CompilationOptions,
 ) -> StatefulCompiledFunctionDispatcher<
     impl Fn(Static, In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
     Static,
@@ -720,7 +721,7 @@ where
         captures: Vec<StatefulValue>,
         input_types: In,
         session: &Session,
-        options: Options,
+        options: CompilationOptions,
     ) -> Result<Self, Error>
     where
         F: FnOnce(
@@ -808,7 +809,7 @@ pub fn compile_statefully<F, In, Out>(
     function: F,
     input_types: In,
     session: &Session,
-    options: Options,
+    options: CompilationOptions,
 ) -> Result<StatefulCompiledFunction<In, Out>, Error>
 where
     F: FnOnce(In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
@@ -874,7 +875,12 @@ where
     ///     apply.
     ///   - `options`: Options retained for lowering and compilation.
     #[track_caller]
-    pub fn stage<F>(function: F, captures: Vec<Array>, input_types: In, options: Options) -> Result<Self, Error>
+    pub fn stage<F>(
+        function: F,
+        captures: Vec<Array>,
+        input_types: In,
+        options: CompilationOptions,
+    ) -> Result<Self, Error>
     where
         F: FnOnce(Vec<Constant>, Vec<CompileTracer>, In::To<CompileTracer>) -> Result<Out::To<CompileTracer>, Error>,
         In::Family: ParameterizedFamily<CompileTracer> + ParameterizedFamily<StatefulCompileTracer>,
@@ -1325,7 +1331,7 @@ where
         captures: Vec<Array>,
         input_types: In,
         session: &Session,
-        options: Options,
+        options: CompilationOptions,
     ) -> Result<Self, Error>
     where
         F: FnOnce(Vec<Constant>, Vec<CompileTracer>, In::To<CompileTracer>) -> Result<Out::To<CompileTracer>, Error>,
@@ -1448,31 +1454,24 @@ where
         ExecutableFunction { function: self.function.into_executable() }
     }
 
-    /// Returns the [`Options`] with which functions derived from this one (e.g., its gradient) are compiled. They keep
-    /// the options that select how programs lower and compile (i.e., the mesh, the kernel compiler, the ragged dot
-    /// lowering strategy, whether unused inputs are kept, and the compiler option overrides) and drop the ones that
-    /// describe this function's own executable (i.e., its donation flags, input extent bucketing, and feedback-directed
-    /// profile), which do not apply to a derived function. `input_shardings` and `output_shardings` are the sharding
-    /// overrides of the inputs and outputs of the derived function, which carries the overrides of this function for
-    /// the inputs and outputs that it shares with it (refer to `repeated_boundary_shardings`), so that its executable
-    /// receives each such input where an execution of this function does, rather than gathering it at its entry to
-    /// split it again at the call of this function.
+    /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
+    /// They keep the options that select how programs lower and compile (i.e., the mesh, the kernel compiler, the
+    /// ragged dot lowering strategy, whether unused inputs are kept, and the compiler option overrides) and drop the
+    /// ones that describe this function's own executable (i.e., its donation flags, input extent bucketing, and
+    /// feedback-directed profile), which do not apply to a derived function. `input_shardings` and `output_shardings`
+    /// are the sharding overrides of the inputs and outputs of the derived function, which carries the overrides of
+    /// this function for the inputs and outputs that it shares with it (refer to `repeated_boundary_shardings`), so
+    /// that its executable receives each such input where an execution of this function does, rather than gathering it
+    /// at its entry to split it again at the call of this function.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
         output_shardings: Option<Vec<Sharding>>,
-    ) -> Options {
+    ) -> CompilationOptions {
         let options = self.function.staged().options();
-        let derived = Options::new(self.mesh().clone())
+        let derived = CompilationOptions::new(self.mesh().clone())
             .with_keep_unused(options.keep_unused())
-            .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
-        let derived = match options.kernel_compiler() {
-            Some(compiler) => derived.with_kernel_compiler(compiler.clone()),
-            None => derived,
-        };
-        let derived = options
-            .compiler_options()
-            .fold(derived, |derived, (name, value)| derived.with_compiler_option(name, value.clone()));
+            .with_session_compilation_options(options.session_compilation_options().without_pjrt_compilation_options());
         let derived = match input_shardings {
             Some(shardings) => derived.with_input_shardings(shardings),
             None => derived,
@@ -1944,7 +1943,7 @@ pub fn compile<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
     function: F,
     input_types: In,
     session: &Session,
-    options: Options,
+    options: CompilationOptions,
 ) -> Result<CompiledFunction<In, Out>, Error>
 where
     F: FnOnce(In::To<CompileTracer>) -> Out::To<CompileTracer>,
@@ -1978,7 +1977,7 @@ where
 pub fn stage<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
     function: F,
     input_types: In,
-    options: Options,
+    options: CompilationOptions,
 ) -> Result<StagedFunction<In, Out>, Error>
 where
     F: FnOnce(In::To<CompileTracer>) -> Out::To<CompileTracer>,
@@ -2198,9 +2197,9 @@ where
     value.constrain_sharding(&constraint)
 }
 
-/// Stages the output sharding overrides `shardings` (i.e., [`Options::output_shardings`]) on the outputs of a traced
-/// function (refer to `place`), so that the staged function, and every call of it, has the output types that its
-/// executions return. Outputs that are not arrays are left for lowering to reject.
+/// Stages the output sharding overrides `shardings` (i.e., [`CompilationOptions::output_shardings`]) on the outputs of
+/// a traced function (refer to `place`), so that the staged function, and every call of it, has the output types that
+/// its executions return. Outputs that are not arrays are left for lowering to reject.
 fn place_outputs<V, P>(outputs: P, shardings: Option<&[Sharding]>) -> Result<P, Error>
 where
     V: CoreValue<Type = Type> + Reshard + ConstrainSharding,
@@ -2286,7 +2285,7 @@ mod tests {
     use ryft_macros::Parameterized;
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
 
-    use crate::compilation::options::Options;
+    use crate::compilation::options::CompilationOptions;
     use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{
@@ -2362,7 +2361,7 @@ mod tests {
         let function: CompiledFunctionDispatcher<_, bool, ArrayType, ArrayType> = jit(
             |apply_sine, input: CompileTracer| Ok(if apply_sine { input.sin()? } else { input }),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
 
         let input_type = replicated_vector_type(&mesh, 1);
@@ -2405,7 +2404,7 @@ mod tests {
         // Inputs whose types agree but whose placements over auto mesh axes differ get their own executables, which
         // keep each placement instead of resharding to the other, and the compiler chooses the output placements.
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, Options::new(mesh.clone()));
+            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, CompilationOptions::new(mesh.clone()));
         let sharded_output = dispatcher.execute((), sharded_input.clone()).unwrap();
         let replicated_output = dispatcher.execute((), replicated_input).unwrap();
         let _ = dispatcher.execute((), sharded_input).unwrap();
@@ -2423,14 +2422,14 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, Options::new(mesh.clone()));
+            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, CompilationOptions::new(mesh.clone()));
 
         // A call traces the closure into the calling trace, and neither lowers, compiles, nor executes it.
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| function.call((), x).unwrap().cos().unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let statistics = function.statistics();
@@ -2448,8 +2447,13 @@ mod tests {
         assert!(observed.iter().zip([0.5f32, -1.0]).all(|(observed, x)| (observed - x.sin().cos()).abs() < 1e-6));
 
         // Another call with the same types and scope reuses the staged specialization.
-        compile::<_, ArrayType, ArrayType>(|x| function.call((), x).unwrap(), input_type, &engine, Options::new(mesh))
-            .unwrap();
+        compile::<_, ArrayType, ArrayType>(
+            |x| function.call((), x).unwrap(),
+            input_type,
+            &engine,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
         let statistics = function.statistics();
         assert_eq!((statistics.staged_cache_hits, statistics.staged_cache_misses, statistics.traces), (1, 1, 1));
     }
@@ -2484,8 +2488,11 @@ mod tests {
                 x.add(&index)?
             }};
         }
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(plus_axis_index!(x)), &engine, Options::new(mesh.clone()));
+        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            |(), x: CompileTracer| Ok::<_, Error>(plus_axis_index!(x)),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        );
         let inline = batch_in_parent(
             |x| Ok(differentiate_in_parent_at(x.clone()).jvp(x, |x| Ok(plus_axis_index!(x)))?),
             xs.clone(),
@@ -2533,7 +2540,7 @@ mod tests {
                 )
             },
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| {
@@ -2549,7 +2556,7 @@ mod tests {
             },
             matrix_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(
@@ -2583,7 +2590,7 @@ mod tests {
             },
             matrix_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let input =
@@ -2621,11 +2628,15 @@ mod tests {
         let placing: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
             move |(), x: CompileTracer| Ok::<_, Error>(x.place(&target, None)?),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
         );
-        let wrapped: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| placing.call((), x).unwrap(), vector_type.clone(), &engine, Options::new(mesh.clone()))
-                .unwrap();
+        let wrapped: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| placing.call((), x).unwrap(),
+            vector_type.clone(),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         for output in
             [placing.execute((), vector.clone()).unwrap(), wrapped.executable().execute(&engine, vector).unwrap()]
         {
@@ -2642,7 +2653,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_automatic_input_layouts(vec![true])
             .with_automatic_output_layouts(vec![true]);
         let function = jit_statefully::<_, (), Type, Type>(|(), reference| Ok(reference.read()?), &session, options);
@@ -2675,7 +2686,7 @@ mod tests {
                 Ok(reference.read()?)
             },
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         let reference = ArrayReference::new(
             Array::from_host_buffer(&session, array_type.clone(), mesh.clone(), None, 1.0f32.to_ne_bytes().as_slice())
@@ -2717,7 +2728,7 @@ mod tests {
                 Ok(reference.read()?)
             },
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         let reference = ArrayReference::new(
             Array::from_host_buffer(&session, array_type.clone(), mesh.clone(), None, 1.0f32.to_ne_bytes().as_slice())
@@ -2752,7 +2763,7 @@ mod tests {
             },
             (reference_type, Type::Array(array_type.clone())),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         assert_eq!(compiled.output_types().as_ref(), &[Type::Array(array_type.clone())]);
@@ -2773,7 +2784,7 @@ mod tests {
             },
             (reference_type, Type::Array(array_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let initial =
@@ -2846,7 +2857,7 @@ mod tests {
             },
             (reference_type.clone(), Type::Array(array_type.clone()), reference_type, Type::Array(array_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -2909,7 +2920,7 @@ mod tests {
             },
             (reference_type, Type::Array(array_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -2949,7 +2960,7 @@ mod tests {
             },
             Type::Array(array_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(&session, array_type, mesh, None, 3.0f32.to_ne_bytes().as_slice()).unwrap();
@@ -2969,7 +2980,7 @@ mod tests {
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(array_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let reference = ArrayReference::new(
@@ -3004,7 +3015,7 @@ mod tests {
             },
             Type::Array(array_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(&session, array_type, mesh, None, 3.0f32.to_ne_bytes().as_slice()).unwrap();
@@ -3032,7 +3043,7 @@ mod tests {
         let dispatcher: CompiledFunctionDispatcher<_, (), (ArrayType, ArrayType), ArrayType> = jit(
             |(), (x, _): (CompileTracer, CompileTracer)| Ok::<_, Error>(x.clone() + x),
             &session,
-            Options::new(mesh).with_donate((false, true)),
+            CompilationOptions::new(mesh).with_donate((false, true)),
         );
         let output = dispatcher.execute((), (x, unread.clone())).unwrap();
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
@@ -3059,7 +3070,7 @@ mod tests {
                 Type::Array(array_type.clone()),
             ),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let program = compiled.executable().compiled_program();
@@ -3132,7 +3143,7 @@ mod tests {
             },
             reference_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let compiled_reference = ArrayReference::new(array(&scalar_type, &[3.0]));
@@ -3172,7 +3183,7 @@ mod tests {
             },
             (reference_type, Type::Array(vector_type)),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .err()
         .unwrap();
@@ -3238,7 +3249,7 @@ mod tests {
             },
             (buffer_type, seed_type),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let buffer = ArrayReference::new(array(&array_type, &[1.0, 1.0, 1.0, 1.0]));
@@ -3266,7 +3277,7 @@ mod tests {
             |input| input.reference_new().map_err(Into::into),
             Type::Array(array_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .err()
         .unwrap();
@@ -3283,7 +3294,7 @@ mod tests {
             Ok,
             Type::Reference(ReferenceType::new(array_type)),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .err()
         .unwrap();
@@ -3317,14 +3328,14 @@ mod tests {
             forward,
             Vec::new(),
             reference_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let outer = compile_statefully::<_, Type, Type>(
             move |reference| inner.call(reference)?.read().map_err(Into::into),
             reference_type,
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let reference = ArrayReference::new(
@@ -3359,14 +3370,14 @@ mod tests {
             allocate_reference,
             Vec::new(),
             Type::Array(array_type.clone()),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let error = compile_statefully::<_, Type, Type>(
             move |input| inner.call(input)?.freeze().map_err(Into::into),
             Type::Array(array_type),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .err()
         .unwrap();
@@ -3395,14 +3406,14 @@ mod tests {
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(declared_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let mutation = compile_statefully::<_, (Type, Type), ()>(
             |(reference, update)| reference.add_update(&update).map_err(Into::into),
             (Type::Reference(ReferenceType::new(declared_type.clone())), Type::Array(declared_type)),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         assert!(matches!(
             mutation,
@@ -3457,7 +3468,7 @@ mod tests {
             vec![Value::Reference(Reference::new(reference.clone(), session.clone()))],
             Type::Array(array_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let update =
@@ -3490,7 +3501,7 @@ mod tests {
                     vec![Value::Array(capture.clone())],
                     Type::Array(ArrayType::new_static(DataType::F32, [size])),
                     &session,
-                    Options::new(singleton("q")),
+                    CompilationOptions::new(singleton("q")),
                 )
                 .unwrap()
             })
@@ -3555,7 +3566,7 @@ mod tests {
             ],
             Type::Array(array_type),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         );
         assert!(matches!(
             result,
@@ -3589,7 +3600,7 @@ mod tests {
             |_, captures, x| Ok((x + captures[0].clone()).sin().unwrap()),
             vec![bias],
             input_type.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(engine.cached_program_count(), 0, "staging the inner function must not compile it");
@@ -3598,7 +3609,7 @@ mod tests {
             move |x| inner.call(x).unwrap().cos().unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(engine.cached_program_count(), 1, "only the outer program should be compiled");
@@ -3632,12 +3643,12 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
 
         let inner: StagedFunction<ArrayType, ArrayType> =
-            stage(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone())).unwrap();
+            stage(|x| x.sin().unwrap(), input_type.clone(), CompilationOptions::new(mesh.clone())).unwrap();
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             move |x| inner.call(x.clone()).unwrap() + inner.call(x).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -3671,7 +3682,7 @@ mod tests {
             |_, mut captures, ()| Ok(captures.remove(0)),
             vec![capture],
             (),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -3696,7 +3707,7 @@ mod tests {
             },
             Vec::new(),
             Type::Array(array_type.clone()),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let compiled = outer.lower(&session).unwrap().compile(&session).unwrap();
@@ -3717,7 +3728,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_scalar_type(&mesh, DataType::F32);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, Options::new(mesh.clone())).unwrap();
+            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(compiled.executable().mesh(), &mesh);
     }
 
@@ -3729,7 +3740,7 @@ mod tests {
 
         let input_type = replicated_vector_type(&mesh, 1);
         let executable: ExecutableFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type.clone(), &session, Options::new(mesh.clone()))
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
                 .unwrap()
                 .into_executable();
         let input = Array::from_host_buffer(
@@ -3757,14 +3768,18 @@ mod tests {
         let other_session = Session::builder().client(other_client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 1);
         let executable: ExecutableFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type.clone(), &session, Options::new(mesh.clone()))
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
                 .unwrap()
                 .into_executable();
         let other_input_type = replicated_vector_type(&other_mesh, 1);
-        let other_executable: ExecutableFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), other_input_type, &other_session, Options::new(other_mesh))
-                .unwrap()
-                .into_executable();
+        let other_executable: ExecutableFunction<ArrayType, ArrayType> = compile(
+            |input| input.sin().unwrap(),
+            other_input_type,
+            &other_session,
+            CompilationOptions::new(other_mesh),
+        )
+        .unwrap()
+        .into_executable();
         let input =
             Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[0.5]).as_slice())
                 .unwrap();
@@ -3802,7 +3817,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 1);
         let executable: ExecutableFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type.clone(), &session, Options::new(mesh.clone()))
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
                 .unwrap()
                 .into_executable();
         let input =
@@ -3827,7 +3842,7 @@ mod tests {
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let replicated_input_type = ArrayType::new(DataType::F32, shape).with_sharding(replicated).unwrap();
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|x| x.sin().unwrap(), replicated_input_type.clone(), &engine, options).unwrap();
 
@@ -3874,7 +3889,7 @@ mod tests {
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(array_type.clone())),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -3898,7 +3913,7 @@ mod tests {
 
         let input_type = replicated_vector_type(&mesh, 1);
         let compiled: CompiledFunction<ArrayType, ()> =
-            compile(|_| (), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|_| (), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
         let input = Array::from_host_buffer(&engine, input_type, mesh, None, values_to_bytes::<f32>(&[1.0]).as_slice())
             .unwrap();
 
@@ -3926,14 +3941,14 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
 
         let staged: StagedFunction<ArrayType, ArrayType> =
-            stage(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone())).unwrap();
+            stage(|x| x.sin().unwrap(), input_type.clone(), CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(engine.cached_program_count(), 0, "staging must not compile a PJRT executable");
 
         let staged_compiled = engine.compile_staged_function(staged).unwrap();
         assert_eq!(engine.cached_program_count(), 1, "compiling the staged handle should build exactly one executable");
 
         let direct: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         let input_value = 0.5f32;
         let make_input = || {
@@ -3961,7 +3976,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 1);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, Options::new(mesh)).unwrap();
+            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh)).unwrap();
 
         assert!(matches!(
             session.adaptive_profile_guided_recompilation(&compiled, AdaptiveProfileGuidedOptions::default()),
@@ -4065,7 +4080,7 @@ mod tests {
 
         let input_type = replicated_vector_type(&mesh, 4);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         assert_eq!(
             compiled.source_program().program().to_string(),
@@ -4083,7 +4098,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_scalar_type(&mesh, DataType::F32);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, Options::new(mesh.clone())).unwrap();
+            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(compiled.mesh(), &mesh);
     }
 
@@ -4102,7 +4117,7 @@ mod tests {
 
         // Compile the inner function `f = |x| x.sin()`.
         let inner: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         // Compile the outer function `g = |x| cos(inner(x))` by staging `inner` as one `call` and applying `cos` to
         // its output.
@@ -4110,7 +4125,7 @@ mod tests {
             move |x| inner.call(x).unwrap().cos().unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -4167,14 +4182,14 @@ mod tests {
             vec![bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             move |x| inner.call(x).unwrap().sin().unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -4223,7 +4238,7 @@ mod tests {
             vec![left_bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let right: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
@@ -4231,14 +4246,14 @@ mod tests {
             vec![right_bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             move |x| left.call(x.clone()).unwrap() + right.call(x).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -4284,7 +4299,7 @@ mod tests {
         };
         let values = [0.0f32, 0.5, 1.0, 1.5];
         let input = array(&vector_type, &values);
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
 
         // Executions reshard the replicated input to the override, and calls constrain it to the override in the
         // calling context, eagerly, inside another compilation, and under transforms.
@@ -4296,7 +4311,8 @@ mod tests {
         assert_eq!(called.r#type(), executed.r#type());
         assert_eq!(read_sharded_f32_array(&called), read_sharded_f32_array(&executed));
         let outer: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), vector_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| function.call(x).unwrap(), vector_type.clone(), &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         assert_eq!(outer.output_types(), function.output_types());
         let outer_output = outer.executable().execute(&engine, input.clone()).unwrap();
         assert_eq!(read_sharded_f32_array(&outer_output), read_sharded_f32_array(&executed));
@@ -4385,12 +4401,12 @@ mod tests {
             // is executed and when another compiled function calls it with its own placement of that type. The call
             // keeps its input where it is, and the caller computes the values that an execution of the callee does.
             let identity: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x| x, vector_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+                compile(|x| x, vector_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
             let doubled: CompiledFunction<ArrayType, ArrayType> = compile(
                 |x| identity.call(x.clone()).unwrap() + x,
                 vector_type.clone(),
                 &engine,
-                Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
+                CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
             )
             .unwrap();
             let executed = identity.executable().execute(&engine, input.clone()).unwrap();
@@ -4426,7 +4442,7 @@ mod tests {
             values_to_bytes::<f32>(&[0.0, 0.5, 1.0, 1.5]).as_slice(),
         )
         .unwrap();
-        let options = Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
 
         // The override is staged on the output of the traced function, so calls return the output types that
         // executions return, both eagerly and inside another compilation.
@@ -4438,7 +4454,8 @@ mod tests {
         assert_eq!(called.r#type(), executed.r#type());
         assert_eq!(read_sharded_f32_array(&called), read_sharded_f32_array(&executed));
         let outer: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| function.call(x).unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         assert_eq!(outer.output_types(), function.output_types());
 
         // Executable and staged specializations of a dispatcher stage the override alike.
@@ -4450,7 +4467,7 @@ mod tests {
         assert_eq!(called.r#type(), executed.r#type());
         assert_eq!(read_sharded_f32_array(&called), read_sharded_f32_array(&executed));
         let outer: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| dispatcher.call((), x).unwrap(), input_type, &engine, Options::new(mesh)).unwrap();
+            compile(|x| dispatcher.call((), x).unwrap(), input_type, &engine, CompilationOptions::new(mesh)).unwrap();
         assert_eq!(outer.output_types(), std::slice::from_ref(executed.r#type().as_ref()));
     }
 
@@ -4476,7 +4493,7 @@ mod tests {
             values_to_bytes::<f32>(&values).as_slice(),
         )
         .unwrap();
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![sharded.clone()])
             .with_output_shardings(vec![sharded.clone()]);
         let function: CompiledFunction<ArrayType, ArrayType> =
@@ -4493,7 +4510,8 @@ mod tests {
         assert_eq!(called.sharding(), &sharded);
         assert_close(read(&called), values.iter().copied().map(f32::sin).collect());
         let outer: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), vector_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| function.call(x).unwrap(), vector_type.clone(), &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         assert_eq!(outer.output_types(), function.output_types());
 
         // Forward and reverse mode differentiation agree with the uncompiled derivatives.
@@ -4512,7 +4530,7 @@ mod tests {
             |x| function.call(x).unwrap().reduce(&[0], ReductionKind::Sum).unwrap(),
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<ArrayType, ArrayType> = total.gradient(&engine).unwrap();
@@ -4559,17 +4577,25 @@ mod tests {
         let identity = |input: CompileTracer| input;
         // The caller and committed inputs provide the assignment of an anonymous function mesh.
         // The handles that originally compiled the functions do not affect that decision.
-        let shared =
-            compile::<_, ArrayType, ArrayType>(identity, scalar_type.clone(), &session, Options::new(mesh.clone()))
-                .unwrap();
-        let implicit =
-            compile::<_, ArrayType, ArrayType>(identity, scalar_type.clone(), &default, Options::new(mesh.clone()))
-                .unwrap();
+        let shared = compile::<_, ArrayType, ArrayType>(
+            identity,
+            scalar_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let implicit = compile::<_, ArrayType, ArrayType>(
+            identity,
+            scalar_type.clone(),
+            &default,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let explicit = compile::<_, ArrayType, ArrayType>(
             move |input: CompileTracer| input.place(&target, None).unwrap(),
             scalar_type.clone(),
             &default,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
 
@@ -4622,7 +4648,7 @@ mod tests {
             vec![capture.clone()],
             ty.clone(),
             &session,
-            Options::new(second.clone()),
+            CompilationOptions::new(second.clone()),
         )
         .unwrap();
 
@@ -4685,7 +4711,7 @@ mod tests {
         let wrong = upload(Some(&first), 3.0);
         let compatible = upload(Some(&renamed), 3.0);
         let replicated = Sharding::replicated(second.logical_mesh().clone(), 0);
-        let options = Options::new(second.clone());
+        let options = CompilationOptions::new(second.clone());
         for options in [
             options.clone().with_output_shardings(vec![replicated.clone()]),
             options.with_input_shardings(vec![replicated.clone(), replicated.clone()]),
@@ -4698,9 +4724,12 @@ mod tests {
                 options,
             )
             .unwrap();
-            let caller: StagedFunction<(ArrayType, ArrayType), ArrayType> =
-                stage(|inputs| function.call(inputs).unwrap(), (ty.clone(), ty.clone()), Options::new(second.clone()))
-                    .unwrap();
+            let caller: StagedFunction<(ArrayType, ArrayType), ArrayType> = stage(
+                |inputs| function.call(inputs).unwrap(),
+                (ty.clone(), ty.clone()),
+                CompilationOptions::new(second.clone()),
+            )
+            .unwrap();
             let program = caller.source_program().to_program_with_lifted_captures().unwrap();
             let invalid = (uncommitted.clone(), wrong.clone());
             let error = ExecutionError::CommittedInputDeviceMismatch {
@@ -4748,7 +4777,7 @@ mod tests {
         let ty = ArrayType::new_static(DataType::F32, [4]);
         let declared = ty.clone().with_sharding(split.clone()).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x, declared, &session, Options::new(mesh.clone())).unwrap();
+            compile(|x| x, declared, &session, CompilationOptions::new(mesh.clone())).unwrap();
         let input = Array::from_host_buffer(&session, ty, mesh, None, values_to_bytes(&[1f32, 2., 3., 4.])).unwrap();
         let callee = Arc::new(function.source_program().to_program_with_lifted_captures().unwrap());
         let regions = AttachedRegions::Callees(std::slice::from_ref(&callee));
@@ -4777,7 +4806,7 @@ mod tests {
         let ty = ArrayType::new_static(DataType::Zero, [4]);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let input = Array::from_host_buffer(&session, ty.clone(), reversed.clone(), None, []).unwrap();
-        let options = Options::new(mesh.clone()).with_output_shardings(vec![sharding]);
+        let options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding]);
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
             jit(|(), x: CompileTracer| Ok(x), &session, options.clone());
         let function: CompiledFunction<ArrayType, ArrayType> = compile(|x| x, ty, &session, options).unwrap();
@@ -4829,7 +4858,7 @@ mod tests {
                 vec![capture],
                 vector_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap();
             assert_eq!(function.output_types(), [vector_type.clone()]);
@@ -4842,9 +4871,13 @@ mod tests {
             assert_eq!(lowered.session_constants().len(), 1);
             program_counts.push(session.cached_program_count());
             let callee = function.clone();
-            let caller: CompiledFunction<ArrayType, ArrayType> =
-                compile(move |y| callee.call(y).unwrap(), pair_type.clone(), &session, Options::new(pair_mesh.clone()))
-                    .unwrap();
+            let caller: CompiledFunction<ArrayType, ArrayType> = compile(
+                move |y| callee.call(y).unwrap(),
+                pair_type.clone(),
+                &session,
+                CompilationOptions::new(pair_mesh.clone()),
+            )
+            .unwrap();
             program_counts.push(session.cached_program_count());
             for output in [
                 function.call(pair_input.clone()).unwrap(),
@@ -4875,7 +4908,7 @@ mod tests {
             vec![committed.clone(), committed.clone()],
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         assert_eq!(function.function.lowered().lowered_program().session_constants().len(), 1);
@@ -4885,7 +4918,7 @@ mod tests {
             vec![committed],
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh),
+            CompilationOptions::new(single_device_mesh),
         )
         .unwrap();
         assert_eq!(function.function.lowered().lowered_program().session_constants().len(), 0);
@@ -4920,7 +4953,7 @@ mod tests {
                 vec![capture],
                 vector_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap();
             let output = function.call(input.clone()).unwrap();
@@ -4961,7 +4994,7 @@ mod tests {
                 vec![capture],
                 vector_type.clone(),
                 &session,
-                Options::new(single(devices[0])),
+                CompilationOptions::new(single(devices[0])),
             )
             .unwrap();
             let callee = Arc::new(function.source_program().to_program_with_lifted_captures().unwrap());
@@ -5017,7 +5050,7 @@ mod tests {
                 vec![capture],
                 vector_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
         };
 
@@ -5052,7 +5085,7 @@ mod tests {
             vec![capture],
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         let output = function.executable().execute(&session, input.clone()).unwrap();
@@ -5075,7 +5108,7 @@ mod tests {
             vec![capture],
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         let output = function.executable().execute(&session, input.clone()).unwrap();
@@ -5092,7 +5125,7 @@ mod tests {
             vec![capture],
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         let output = function.executable().execute(&session, input.clone()).unwrap();
@@ -5121,7 +5154,7 @@ mod tests {
                 },
                 vector_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
         };
         let function = compile_importing(MeshAxisType::Auto).unwrap();
@@ -5129,7 +5162,7 @@ mod tests {
             |x| function.call(x).unwrap(),
             vector_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         for output in [
@@ -5177,7 +5210,7 @@ mod tests {
                 },
                 input_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap();
             let capturing: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
@@ -5185,7 +5218,7 @@ mod tests {
                 vec![capture],
                 input_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap();
             for function in [&importing, &capturing] {
@@ -5215,7 +5248,7 @@ mod tests {
             |x| x,
             declared_type.clone(),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         );
         let importing = compile::<_, ArrayType, (ArrayType, ArrayType)>(
             move |x: CompileTracer| {
@@ -5225,7 +5258,7 @@ mod tests {
             },
             declared_type,
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         );
         assert_eq!(
             identity.map(|_| ()).unwrap_err().to_string(),
@@ -5305,7 +5338,7 @@ mod tests {
                 |x: CompileTracer| ValueProjection::<ArrayType>::into_projected(function(x.into_value())).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(single_device_mesh.clone()),
+                CompilationOptions::new(single_device_mesh.clone()),
             )
             .unwrap()
         };
@@ -5379,7 +5412,7 @@ mod tests {
                 },
                 input_type.clone(),
                 &session,
-                Options::new(device_mesh),
+                CompilationOptions::new(device_mesh),
             )
             .unwrap()
         };
@@ -5418,12 +5451,16 @@ mod tests {
             |x: CompileTracer| x.place(&pinned_host, None).unwrap(),
             vector_type.clone(),
             &session,
-            Options::new(mesh(devices[0])),
+            CompilationOptions::new(mesh(devices[0])),
         )
         .unwrap();
-        let caller: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), vector_type.clone(), &session, Options::new(mesh(devices[1])))
-                .unwrap();
+        let caller: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| function.call(x).unwrap(),
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh(devices[1])),
+        )
+        .unwrap();
         let input = Array::from_host_buffer(
             &session,
             vector_type,
@@ -5471,7 +5508,7 @@ mod tests {
             move |x: CompileTracer| (x.sin().unwrap(), x.place(&second, None).unwrap()),
             vector_type.clone(),
             &session,
-            Options::new(single(devices[1])),
+            CompilationOptions::new(single(devices[1])),
         )
         .unwrap();
         let input =
@@ -5485,7 +5522,7 @@ mod tests {
                 move |x| callee.call(x).unwrap().0,
                 vector_type.clone(),
                 &session,
-                Options::new(single(device)),
+                CompilationOptions::new(single(device)),
             )
             .unwrap();
             observed.push(observe(h.executable().execute(&session, input.clone()).unwrap()));
@@ -5511,11 +5548,16 @@ mod tests {
             |x: CompileTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
             vector_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let wrapper: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| placing.call(x).unwrap().0, vector_type.clone(), &session, Options::new(mesh.clone())).unwrap();
+        let wrapper: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| placing.call(x).unwrap().0,
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let (first, second) = placing.call(input.clone()).unwrap();
         assert_eq!(
             (
@@ -5539,7 +5581,7 @@ mod tests {
         let declared = array_type.clone().with_sharding(sharding.clone()).unwrap();
         assert_eq!(declared, array_type);
 
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![sharding.clone()])
             .with_output_shardings(vec![sharding.clone()]);
         let function: CompiledFunction<ArrayType, ArrayType> =
@@ -5605,21 +5647,25 @@ mod tests {
             ("named mesh of two devices", two_devices.clone(), upload(Some(two_devices.clone()))),
             ("anonymous mesh", anonymous(devices[1]), on_device(devices[1])),
         ] {
-            let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, vector_type.clone(), &session, Options::new(mesh.clone()))
-                    .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x: CompileTracer| x.clone() + x,
+                vector_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
             let scalar_function: CompiledFunction<ArrayType, ArrayType> = compile(
                 |x: CompileTracer| x.clone() + x,
                 ArrayType::scalar(DataType::F32),
                 &session,
-                Options::new(mesh),
+                CompilationOptions::new(mesh),
             )
             .unwrap();
             let caller: CompiledFunction<ArrayType, ArrayType> = compile(
                 |x| function.call(x).unwrap(),
                 vector_type.clone(),
                 &session,
-                Options::new(anonymous(devices[0])),
+                CompilationOptions::new(anonymous(devices[0])),
             )
             .unwrap();
             for (input_name, input) in [
@@ -5871,7 +5917,8 @@ mod tests {
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical_mesh, vec![second_device]).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, Options::new(mesh)).unwrap();
+            compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, CompilationOptions::new(mesh))
+                .unwrap();
         let (output, pullback) = session
             .differentiate_at(Value::Array(upload(&[1.0, 2.0])))
             .vjp(|x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()))
@@ -5914,9 +5961,13 @@ mod tests {
         for count in [1, 2] {
             let logical = LogicalMesh::new(vec![MeshAxis::new("x", count, MeshAxisType::Explicit).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical, devices[1..=count].to_vec()).unwrap();
-            let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, vector_type.clone(), &session, Options::new(mesh.clone()))
-                    .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x: CompileTracer| x.clone() + x,
+                vector_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
             let (_, pullback) = session
                 .differentiate_at(Value::Array(upload(Some(mesh.clone()))))
                 .vjp(|x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()))
@@ -6064,19 +6115,23 @@ mod tests {
             Array::from_host_buffer(&session, r#type.clone(), mesh.cloned(), sharding.cloned(), values_to_bytes(values))
                 .unwrap()
         };
-        let compiled = |input_type: &ArrayType, options: Options| {
+        let compiled = |input_type: &ArrayType, options: CompilationOptions| {
             Callee::Compiled(compile(|x| x, input_type.clone(), &session, options).unwrap())
         };
         let inner: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| x,
             vector_type.clone(),
             &session,
-            Options::new(second_mesh.clone()).with_output_shardings(vec![second_replicated.clone()]),
+            CompilationOptions::new(second_mesh.clone()).with_output_shardings(vec![second_replicated.clone()]),
         )
         .unwrap();
-        let middle: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| inner.call(x).unwrap(), vector_type.clone(), &session, Options::new(second_mesh.clone()))
-                .unwrap();
+        let middle: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| inner.call(x).unwrap(),
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(second_mesh.clone()),
+        )
+        .unwrap();
         let canonical_mesh = |device: Device| DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
         let (first_canonical_mesh, second_canonical_mesh) = (canonical_mesh(devices[0]), canonical_mesh(devices[1]));
         // A function whose body closes over a committed array on the second device, which its program keeps as a
@@ -6094,7 +6149,7 @@ mod tests {
                 move |x: CompileTracer| ValueProjection::into_projected(body.call(x.into_value()).unwrap()).unwrap(),
                 vector_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap()
         };
@@ -6105,7 +6160,7 @@ mod tests {
             |x: CompileTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
             vector_type.clone(),
             &session,
-            Options::new(first_canonical_mesh.clone()),
+            CompilationOptions::new(first_canonical_mesh.clone()),
         )
         .unwrap();
         let values = [1.0f32, 2.0, 3.0, 4.0];
@@ -6144,7 +6199,7 @@ mod tests {
             Row {
                 name: "no overrides",
                 input_type: vector_type.clone(),
-                callee: compiled(&vector_type, Options::new(mesh.clone())),
+                callee: compiled(&vector_type, CompilationOptions::new(mesh.clone())),
                 input: upload(&vector_type, Some(&mesh), None, &values),
                 caller_mesh: mesh.clone(),
             },
@@ -6153,7 +6208,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
                 ),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
@@ -6161,7 +6216,10 @@ mod tests {
             Row {
                 name: "split output override",
                 input_type: vector_type.clone(),
-                callee: compiled(&vector_type, Options::new(mesh.clone()).with_output_shardings(vec![split.clone()])),
+                callee: compiled(
+                    &vector_type,
+                    CompilationOptions::new(mesh.clone()).with_output_shardings(vec![split.clone()]),
+                ),
                 input: upload(&vector_type, Some(&mesh), None, &values),
                 caller_mesh: mesh.clone(),
             },
@@ -6170,7 +6228,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(mesh.clone()).with_output_shardings(vec![unconstrained.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_output_shardings(vec![unconstrained.clone()]),
                 ),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
@@ -6180,7 +6238,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
                 ),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
@@ -6188,14 +6246,20 @@ mod tests {
             Row {
                 name: "input override that states the pending reduction of an input",
                 input_type: vector_type.clone(),
-                callee: compiled(&vector_type, Options::new(mesh.clone()).with_input_shardings(vec![pending_sum])),
+                callee: compiled(
+                    &vector_type,
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![pending_sum]),
+                ),
                 input: pending_sum_input,
                 caller_mesh: mesh.clone(),
             },
             Row {
                 name: "input override that states the pending maximum of an input",
                 input_type: vector_type.clone(),
-                callee: compiled(&vector_type, Options::new(mesh.clone()).with_input_shardings(vec![pending_maximum])),
+                callee: compiled(
+                    &vector_type,
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![pending_maximum]),
+                ),
                 input: pending_maximum_input,
                 caller_mesh: mesh.clone(),
             },
@@ -6204,7 +6268,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
                 ),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
@@ -6214,7 +6278,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
                 ),
                 input: upload(&vector_type, Some(&mesh), None, &values),
                 caller_mesh: mesh.clone(),
@@ -6224,7 +6288,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(second_mesh.clone()).with_output_shardings(vec![second_replicated.clone()]),
+                    CompilationOptions::new(second_mesh.clone()).with_output_shardings(vec![second_replicated.clone()]),
                 ),
                 input: upload(&vector_type, None, None, &values),
                 caller_mesh: first_mesh.clone(),
@@ -6234,7 +6298,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: compiled(
                     &vector_type,
-                    Options::new(local_mesh.clone())
+                    CompilationOptions::new(local_mesh.clone())
                         .with_output_shardings(vec![Sharding::replicated(local_mesh.logical_mesh().clone(), 1)]),
                 ),
                 input: upload(&vector_type, None, None, &values),
@@ -6245,7 +6309,7 @@ mod tests {
                 input_type: dynamic_type.clone(),
                 callee: compiled(
                     &dynamic_type,
-                    Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
                 ),
                 input: upload(&short_vector_type, Some(&mesh), None, &values[..3]),
                 caller_mesh: mesh.clone(),
@@ -6253,7 +6317,10 @@ mod tests {
             Row {
                 name: "bufferless output",
                 input_type: zero_type.clone(),
-                callee: compiled(&zero_type, Options::new(mesh.clone()).with_output_shardings(vec![split.clone()])),
+                callee: compiled(
+                    &zero_type,
+                    CompilationOptions::new(mesh.clone()).with_output_shardings(vec![split.clone()]),
+                ),
                 input: upload(&zero_type, Some(&mesh), None, &[]),
                 caller_mesh: mesh.clone(),
             },
@@ -6265,7 +6332,7 @@ mod tests {
                         |x: CompileTracer| x.place(&second_placement, None).unwrap(),
                         vector_type.clone(),
                         &session,
-                        Options::new(second_mesh.clone()),
+                        CompilationOptions::new(second_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6280,7 +6347,7 @@ mod tests {
                         |x: CompileTracer| x.place(&second_device, None).unwrap(),
                         vector_type.clone(),
                         &session,
-                        Options::new(second_mesh.clone()),
+                        CompilationOptions::new(second_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6295,7 +6362,7 @@ mod tests {
                         |x: CompileTracer| x.place(&unconstrained_placement, None).unwrap(),
                         vector_type.clone(),
                         &session,
-                        Options::new(mesh.clone()),
+                        CompilationOptions::new(mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6311,7 +6378,7 @@ mod tests {
                         vec![upload(&vector_type, Some(&second_mesh), None, &[0.0; 4])],
                         vector_type.clone(),
                         &session,
-                        Options::new(first_mesh.clone()),
+                        CompilationOptions::new(first_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6327,7 +6394,7 @@ mod tests {
                         vec![upload(&vector_type, Some(&second_canonical_mesh), None, &[0.0; 4])],
                         vector_type.clone(),
                         &session,
-                        Options::new(first_canonical_mesh.clone()),
+                        CompilationOptions::new(first_canonical_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6356,7 +6423,7 @@ mod tests {
                         |x| middle.call(x).unwrap(),
                         vector_type.clone(),
                         &session,
-                        Options::new(second_mesh.clone()),
+                        CompilationOptions::new(second_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6371,7 +6438,7 @@ mod tests {
                         |x| placing.call(x).unwrap().0,
                         vector_type.clone(),
                         &session,
-                        Options::new(first_canonical_mesh.clone()),
+                        CompilationOptions::new(first_canonical_mesh.clone()),
                     )
                     .unwrap(),
                 ),
@@ -6381,28 +6448,28 @@ mod tests {
             Row {
                 name: "declared split input of a replicated argument",
                 input_type: explicit_replicated_type.clone(),
-                callee: compiled(&split_type, Options::new(explicit_mesh.clone())),
+                callee: compiled(&split_type, CompilationOptions::new(explicit_mesh.clone())),
                 input: upload(&explicit_replicated_type, Some(&explicit_mesh), None, &values),
                 caller_mesh: explicit_mesh.clone(),
             },
             Row {
                 name: "declared split input of a split argument",
                 input_type: split_type.clone(),
-                callee: compiled(&split_type, Options::new(explicit_mesh.clone())),
+                callee: compiled(&split_type, CompilationOptions::new(explicit_mesh.clone())),
                 input: upload(&split_type, Some(&explicit_mesh), None, &values),
                 caller_mesh: explicit_mesh.clone(),
             },
             Row {
                 name: "declared replicated input over auto axes of a split argument",
                 input_type: vector_type.clone(),
-                callee: compiled(&replicated_type, Options::new(mesh.clone())),
+                callee: compiled(&replicated_type, CompilationOptions::new(mesh.clone())),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
             },
             Row {
                 name: "declared replicated input over auto axes of a replicated argument",
                 input_type: vector_type.clone(),
-                callee: compiled(&replicated_type, Options::new(mesh.clone())),
+                callee: compiled(&replicated_type, CompilationOptions::new(mesh.clone())),
                 input: upload(&vector_type, Some(&mesh), None, &values),
                 caller_mesh: mesh.clone(),
             },
@@ -6411,21 +6478,21 @@ mod tests {
             Row {
                 name: "declared unsharded input over auto axes of a split argument",
                 input_type: vector_type.clone(),
-                callee: compiled(&vector_type, Options::new(mesh.clone())),
+                callee: compiled(&vector_type, CompilationOptions::new(mesh.clone())),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
             },
             Row {
                 name: "declared unsharded input over explicit axes of a split argument",
                 input_type: split_type.clone(),
-                callee: compiled(&vector_type, Options::new(explicit_mesh.clone())),
+                callee: compiled(&vector_type, CompilationOptions::new(explicit_mesh.clone())),
                 input: upload(&split_type, Some(&explicit_mesh), None, &values),
                 caller_mesh: explicit_mesh.clone(),
             },
             Row {
                 name: "declared unsharded input over explicit axes of a replicated argument",
                 input_type: explicit_replicated_type.clone(),
-                callee: compiled(&vector_type, Options::new(explicit_mesh.clone())),
+                callee: compiled(&vector_type, CompilationOptions::new(explicit_mesh.clone())),
                 input: upload(&explicit_replicated_type, Some(&explicit_mesh), None, &values),
                 caller_mesh: explicit_mesh.clone(),
             },
@@ -6435,7 +6502,7 @@ mod tests {
                 callee: Callee::Dispatcher(jit(
                     identity,
                     &session,
-                    Options::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
                 )),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
@@ -6446,7 +6513,7 @@ mod tests {
                 callee: Callee::Dispatcher(jit(
                     identity,
                     &session,
-                    Options::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
+                    CompilationOptions::new(mesh.clone()).with_input_shardings(vec![unconstrained.clone()]),
                 )),
                 input: upload(&vector_type, Some(&mesh), None, &values),
                 caller_mesh: mesh.clone(),
@@ -6454,7 +6521,7 @@ mod tests {
             Row {
                 name: "dispatcher over auto axes",
                 input_type: vector_type.clone(),
-                callee: Callee::Dispatcher(jit(identity, &session, Options::new(mesh.clone()))),
+                callee: Callee::Dispatcher(jit(identity, &session, CompilationOptions::new(mesh.clone()))),
                 input: upload(&vector_type, Some(&mesh), Some(&split), &values),
                 caller_mesh: mesh.clone(),
             },
@@ -6463,7 +6530,7 @@ mod tests {
         // A function whose declared input type is replicated over auto mesh axes, and a placement that splits a value
         // along them, which the type of the value does not record.
         let replicated_callee: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x, replicated_type.clone(), &session, Options::new(mesh.clone())).unwrap();
+            compile(|x| x, replicated_type.clone(), &session, CompilationOptions::new(mesh.clone())).unwrap();
         let split_placement = Placement::new(mesh.clone(), split.clone()).unwrap();
         let split_input = upload(&vector_type, Some(&mesh), Some(&split), &values);
 
@@ -6575,9 +6642,12 @@ mod tests {
             let expected = observe(&executed, false);
 
             // The staged caller takes the captures of the callee as leading inputs, which its call receives first.
-            let staged: StagedFunction<ArrayType, ArrayType> =
-                stage(|x| callee.call(x).unwrap(), row.input_type.clone(), Options::new(row.caller_mesh.clone()))
-                    .unwrap();
+            let staged: StagedFunction<ArrayType, ArrayType> = stage(
+                |x| callee.call(x).unwrap(),
+                row.input_type.clone(),
+                CompilationOptions::new(row.caller_mesh.clone()),
+            )
+            .unwrap();
             let program = staged.source_program().to_program_with_lifted_captures().unwrap();
             let mut inputs = staged.source_program().captures().to_vec();
             inputs.push(Value::Array(row.input.clone()));
@@ -6614,7 +6684,7 @@ mod tests {
                     |x| callee.call(x).unwrap(),
                     row.input_type.clone(),
                     &session,
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: CompiledFunction<ArrayType, ArrayType>| {
                     caller.executable().execute(&session, row.input.clone())
@@ -6625,7 +6695,7 @@ mod tests {
                     |_, _, x: CompileTracer| Ok(Neg::neg(&callee.call(x)?)?),
                     Vec::new(),
                     row.input_type.clone(),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: StagedFunction<ArrayType, ArrayType>| session.compile_staged_function(caller))
                 .and_then(|caller| caller.executable().execute(&session, row.input.clone()))
@@ -6653,7 +6723,7 @@ mod tests {
                     |(x, length): (CompileTracer, CompileTracer)| (callee.call(x).unwrap(), length),
                     (row.input_type.clone(), dynamic_type.clone()),
                     &session,
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)>| {
                     caller.executable().execute(&session, (row.input.clone(), dynamic_input))
@@ -6692,7 +6762,7 @@ mod tests {
                     },
                     Vec::new(),
                     row.input_type.clone(),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: StagedFunction<ArrayType, ArrayType>| session.compile_staged_function(caller))
                 .and_then(|caller| caller.executable().execute(&session, row.input.clone()))
@@ -6709,7 +6779,7 @@ mod tests {
                     },
                     Vec::new(),
                     (row.input_type.clone(), predicate_type.clone()),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: StagedFunction<(ArrayType, ArrayType), ArrayType>| {
                     session.compile_staged_function(caller)
@@ -6734,7 +6804,7 @@ mod tests {
                     },
                     Vec::new(),
                     (row.input_type.clone(), predicate_type.clone()),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|caller: StagedFunction<(ArrayType, ArrayType), ArrayType>| {
                     session.compile_staged_function(caller)
@@ -6816,7 +6886,7 @@ mod tests {
                     },
                     Vec::new(),
                     row.input_type.clone(),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
                 .and_then(|total: StagedFunction<ArrayType, ArrayType>| session.compile_staged_function(total))
                 .and_then(|total| total.gradient(&session))
@@ -7132,7 +7202,7 @@ mod tests {
             unreachable!("the last row calls a dispatcher");
         };
         let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| dispatcher.call((), x), &session, Options::new(mesh.clone()));
+            jit(|(), x: CompileTracer| dispatcher.call((), x), &session, CompilationOptions::new(mesh.clone()));
         assert_eq!(
             observe(&caller.execute((), input.clone()).unwrap(), false),
             observe(&dispatcher.execute((), input.clone()).unwrap(), false),
@@ -7145,7 +7215,7 @@ mod tests {
             |x: CompileTracer| replicated_callee.call(x.place(&split_placement, None).unwrap()).unwrap(),
             vector_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -7164,7 +7234,7 @@ mod tests {
             |pair| pair,
             (pair_type.clone(), pair_type.clone()),
             &session,
-            Options::new(second_canonical_mesh.clone()),
+            CompilationOptions::new(second_canonical_mesh.clone()),
         )
         .unwrap();
         let other_session = Session::builder().client(other_cpu_client(3)).build().unwrap();
@@ -7203,7 +7273,7 @@ mod tests {
             let staged: StagedFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = stage(
                 |pair| pair_callee.call(pair).unwrap(),
                 (pair_type.clone(), pair_type.clone()),
-                Options::new(second_canonical_mesh.clone()),
+                CompilationOptions::new(second_canonical_mesh.clone()),
             )
             .unwrap();
             let program = staged.source_program().to_program_with_lifted_captures().unwrap();
@@ -7273,31 +7343,31 @@ mod tests {
         let rejected_rows = [
             rejected_row(
                 "input unreduced over an auto axis",
-                compiled(&vector_type, Options::new(mesh.clone())),
+                compiled(&vector_type, CompilationOptions::new(mesh.clone())),
                 pending_sum(&mesh),
                 &mesh,
             ),
             rejected_row(
                 "dispatcher input unreduced over an auto axis",
-                Callee::Dispatcher(jit(identity, &session, Options::new(mesh.clone()))),
+                Callee::Dispatcher(jit(identity, &session, CompilationOptions::new(mesh.clone()))),
                 pending_sum(&mesh),
                 &mesh,
             ),
             rejected_row(
                 "input unreduced over an auto axis of one device",
-                compiled(&vector_type, Options::new(single_auto_mesh.clone())),
+                compiled(&vector_type, CompilationOptions::new(single_auto_mesh.clone())),
                 pending_sum(&single_auto_mesh),
                 &single_auto_mesh,
             ),
             rejected_row(
                 "dispatcher input unreduced over an auto axis of one device",
-                Callee::Dispatcher(jit(identity, &session, Options::new(single_auto_mesh.clone()))),
+                Callee::Dispatcher(jit(identity, &session, CompilationOptions::new(single_auto_mesh.clone()))),
                 pending_sum(&single_auto_mesh),
                 &single_auto_mesh,
             ),
             rejected_row(
                 "input unreduced over an explicit axis that the callee does not declare",
-                compiled(&vector_type, Options::new(explicit_mesh.clone())),
+                compiled(&vector_type, CompilationOptions::new(explicit_mesh.clone())),
                 pending_sum(&explicit_mesh),
                 &explicit_mesh,
             ),
@@ -7306,7 +7376,8 @@ mod tests {
                 Callee::Dispatcher(jit(
                     identity,
                     &session,
-                    Options::new(explicit_mesh.clone()).with_input_shardings(vec![explicit_replicated.clone()]),
+                    CompilationOptions::new(explicit_mesh.clone())
+                        .with_input_shardings(vec![explicit_replicated.clone()]),
                 )),
                 pending_sum(&explicit_mesh),
                 &explicit_mesh,
@@ -7336,7 +7407,7 @@ mod tests {
                     },
                     Vec::new(),
                     row.input_type.clone(),
-                    Options::new(row.caller_mesh.clone()),
+                    CompilationOptions::new(row.caller_mesh.clone()),
                 )
             };
             // The staged caller, with the captures of the callee as leading inputs, and its inputs.
@@ -7382,7 +7453,7 @@ mod tests {
             let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
                 |(), x: CompileTracer| Ok::<_, Error>(callee.call(x)?),
                 &session,
-                Options::new(row.caller_mesh.clone()),
+                CompilationOptions::new(row.caller_mesh.clone()),
             );
             let observations: [Result<Observation, String>; 10] = [
                 callee
@@ -7504,7 +7575,7 @@ mod tests {
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let split_type = vector_type.clone().with_sharding(split.clone()).unwrap();
         let inner: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() + x, local_type, &session, Options::new(single_device_mesh)).unwrap();
+            compile(|x| x.clone() + x, local_type, &session, CompilationOptions::new(single_device_mesh)).unwrap();
         let input = Array::from_host_buffer(
             &session,
             split_type.clone(),
@@ -7528,7 +7599,7 @@ mod tests {
                 },
                 Vec::new(),
                 split_type.clone(),
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .and_then(|caller: StagedFunction<ArrayType, ArrayType>| session.compile_staged_function(caller))
             .and_then(|caller| caller.executable().execute(&session, input.clone()))
@@ -7560,7 +7631,7 @@ mod tests {
             },
             split_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (_, tangent) =
@@ -7578,7 +7649,7 @@ mod tests {
         );
 
         let plain: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() + x, vector_type.clone(), &session, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.clone() + x, vector_type.clone(), &session, CompilationOptions::new(mesh.clone())).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         for sharding in
             [replicated.clone().with_unreduced_axes(["x"]).unwrap(), replicated.with_reduced_axes(["x"]).unwrap()]
@@ -7601,7 +7672,7 @@ mod tests {
                 |_, _, x: CompileTracer| Ok(plain.call(x)?),
                 Vec::new(),
                 input_type,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .and_then(|caller: StagedFunction<ArrayType, ArrayType>| session.compile_staged_function(caller))
             .and_then(|caller| caller.executable().execute(&session, input.clone()))
@@ -7699,7 +7770,7 @@ mod tests {
             |(a, b)| a * b,
             (local_type.clone(), local_type.clone()),
             &session,
-            Options::new(single_device_mesh.clone()),
+            CompilationOptions::new(single_device_mesh.clone()),
         )
         .unwrap();
         let mapped = |called: bool| -> CompiledFunction<(ArrayType, ArrayType), ArrayType> {
@@ -7717,7 +7788,7 @@ mod tests {
                 },
                 (a_type.clone(), b_type.clone()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap()
         };
@@ -7746,7 +7817,7 @@ mod tests {
                 |(a, b)| function.call((a, b)).unwrap().reduce_sum(&[0], None).unwrap(),
                 (a_type.clone(), b_type.clone()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let gradient = total.gradient(&session).unwrap();
@@ -7792,7 +7863,7 @@ mod tests {
             |(a, b, c)| a * b * c,
             (local_type.clone(), local_type.clone(), local_type.clone()),
             &session,
-            Options::new(single_device_mesh),
+            CompilationOptions::new(single_device_mesh),
         )
         .unwrap();
         let mapped = |called: bool| -> CompiledFunction<(ArrayType, ArrayType, ArrayType), ArrayType> {
@@ -7810,7 +7881,7 @@ mod tests {
                 },
                 (a_type.clone(), b_type.clone(), c_type.clone()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap()
         };
@@ -7834,7 +7905,7 @@ mod tests {
                 |inputs| function.call(inputs).unwrap().reduce_sum(&[0], None).unwrap(),
                 (a_type.clone(), b_type.clone(), c_type.clone()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let gradient = total.gradient(&session).unwrap();
@@ -7887,7 +7958,7 @@ mod tests {
                 |x| x.clone() + x,
                 vector_type.clone(),
                 &session,
-                Options::new(mesh.clone()).with_output_shardings(vec![replicated]),
+                CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated]),
             )
             .unwrap();
             session
@@ -7930,14 +8001,15 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(length)]));
         let static_type = ArrayType::new_static(DataType::F32, [3]);
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() + x, dynamic_type, &session, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.clone() + x, dynamic_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
         let input =
             Array::from_host_buffer(&session, static_type.clone(), None, None, values_to_bytes(&[1f32, 2., 3.]))
                 .unwrap();
         let read = |array: &Array| array.copy_to_host().unwrap().elements::<f32>().unwrap();
         assert_eq!(read(&function.call(input.clone()).unwrap()), vec![2., 4., 6.]);
         let caller: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), static_type.clone(), &session, Options::new(mesh)).unwrap();
+            compile(|x| function.call(x).unwrap(), static_type.clone(), &session, CompilationOptions::new(mesh))
+                .unwrap();
         assert_eq!(caller.output_types(), &[static_type]);
         assert_eq!(read(&caller.executable().execute(&session, input.clone()).unwrap()), vec![2., 4., 6.]);
         let (primal, tangent) = session
@@ -7969,7 +8041,8 @@ mod tests {
             Array::from_host_buffer(&session, vector_type.clone(), mesh.clone(), None, values_to_bytes(&[1.0f32; 4]))
                 .unwrap();
         let function: CompiledFunction<ArrayType, ()> =
-            compile(|_: CompileTracer| (), vector_type.clone(), &session, Options::new(mesh.clone())).unwrap();
+            compile(|_: CompileTracer| (), vector_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         assert_eq!(function.call(input.clone()), Ok(()));
         let caller: CompiledFunction<ArrayType, ArrayType> = compile(
             |x: CompileTracer| {
@@ -7978,7 +8051,7 @@ mod tests {
             },
             vector_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         let output = caller.executable().execute(&session, input).unwrap();
@@ -7994,9 +8067,13 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = replicated_vector_type(&mesh, 3);
-        let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() + x, vector_type.clone(), &session, Options::new(mesh.clone()).with_donate(true))
-                .unwrap();
+        let function: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| x.clone() + x,
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()).with_donate(true),
+        )
+        .unwrap();
         let input = Array::from_host_buffer(
             &session,
             vector_type.clone(),
@@ -8010,7 +8087,7 @@ mod tests {
         assert_eq!(read(&called), vec![2., 4., 6.]);
         assert_eq!(read(&input), vec![1., 2., 3.]);
         let caller: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), vector_type, &session, Options::new(mesh)).unwrap();
+            compile(|x| function.call(x).unwrap(), vector_type, &session, CompilationOptions::new(mesh)).unwrap();
         assert_eq!(read(&caller.executable().execute(&session, input.clone()).unwrap()), vec![2., 4., 6.]);
         assert_eq!(read(&input), vec![1., 2., 3.]);
         assert_eq!(read(&function.executable().execute(&session, input).unwrap()), vec![2., 4., 6.]);
@@ -8043,11 +8120,12 @@ mod tests {
             move |x| x.place(&target, None).unwrap(),
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
         )
         .unwrap();
         let wrapped: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| placing.call(x).unwrap(), vector_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| placing.call(x).unwrap(), vector_type.clone(), &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         for output in [
             placing.executable().execute(&engine, vector.clone()).unwrap(),
             wrapped.executable().execute(&engine, vector.clone()).unwrap(),
@@ -8084,11 +8162,12 @@ mod tests {
             |x| x,
             matrix_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![unconstrained.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![unconstrained.clone()]),
         )
         .unwrap();
         let wrapped: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| identity.call(x).unwrap(), matrix_type, &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| identity.call(x).unwrap(), matrix_type, &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         for output in [
             identity.executable().execute(&engine, matrix.clone()).unwrap(),
             wrapped.executable().execute(&engine, matrix.clone()).unwrap(),
@@ -8119,11 +8198,11 @@ mod tests {
             |x| x,
             zero_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]),
         )
         .unwrap();
         let wrapped: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| identity.call(x).unwrap(), zero_type, &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| identity.call(x).unwrap(), zero_type, &engine, CompilationOptions::new(mesh.clone())).unwrap();
         for output in [
             identity.executable().execute(&engine, zero.clone()).unwrap(),
             wrapped.executable().execute(&engine, zero.clone()).unwrap(),
@@ -8152,11 +8231,16 @@ mod tests {
             |x: CompileTracer| x.place(&placement, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
             vector_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let caller: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| function.call(x).unwrap(), vector_type.clone(), &session, Options::new(mesh.clone())).unwrap();
+        let caller: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x| function.call(x).unwrap(),
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let input = Array::from_host_buffer(
             &session,
             vector_type,
@@ -8244,14 +8328,14 @@ mod tests {
             |x| x,
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
         )
         .unwrap();
         let doubled: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| identity.call(x.clone()).unwrap() + identity.call(x).unwrap(),
             vector_type,
             &engine,
-            Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
         )
         .unwrap();
         assert_eq!(
@@ -8316,14 +8400,14 @@ mod tests {
             |x| x,
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
         )
         .unwrap();
         let doubled: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| identity.call(x.clone()).unwrap() + identity.call(x).unwrap(),
             vector_type,
             &engine,
-            Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]),
         )
         .unwrap();
         assert_eq!(
@@ -8388,7 +8472,7 @@ mod tests {
             vec![array(&vector_type, &[2.0, -1.0, 0.5])],
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -8453,7 +8537,8 @@ mod tests {
             DeviceMesh::new(LogicalMesh::single_device(), vec![devices[0]]).unwrap(),
         ] {
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, Options::new(mesh)).unwrap();
+                compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, CompilationOptions::new(mesh))
+                    .unwrap();
             let body = |x: Body| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value());
             for everything in [false, true] {
                 let nothing = rematerialize(body);
@@ -8509,7 +8594,7 @@ mod tests {
             vec![array(&[2.0, -1.0, 0.5])],
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let rematerialized =
@@ -8538,7 +8623,7 @@ mod tests {
             },
             (vector_type.clone(), vector_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (output, rematerialized_gradient, composed_gradient) =
@@ -8578,7 +8663,7 @@ mod tests {
             vec![array(&[2.0, -1.0, 0.5])],
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -8626,7 +8711,7 @@ mod tests {
             },
             (vector_type.clone(), vector_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (gradient, tangent) =
@@ -8659,7 +8744,7 @@ mod tests {
             vec![array(&vector_type, &[2.0, -1.0, 0.5])],
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -8687,7 +8772,7 @@ mod tests {
             },
             matrix_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let output = outer.executable().execute(&engine, array(&matrix_type, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).unwrap();
@@ -8717,7 +8802,7 @@ mod tests {
             vec![array(&[2.0, -1.0, 0.5])],
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -8788,7 +8873,7 @@ mod tests {
             },
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (jacobian, hessian) = outer.executable().execute(&engine, array(&[1.0, 2.0, 3.0])).unwrap();
@@ -8807,7 +8892,7 @@ mod tests {
             |x| x.clone() * x,
             scalar_type,
             &engine,
-            Options::new(mesh).with_ragged_dot_lowering_strategy(strategy),
+            CompilationOptions::new(mesh).with_ragged_dot_lowering_strategy(strategy),
         )
         .unwrap();
 
@@ -8817,9 +8902,9 @@ mod tests {
         let batched = function
             .batch(&engine, BatchAxis::new(0), BatchAxis::new(0), BatchAxisSpecification::default().with_extent(2))
             .unwrap();
-        assert_eq!(gradient.function.staged().options().ragged_dot_lowering_strategy(), strategy);
-        assert_eq!(jvp.function.staged().options().ragged_dot_lowering_strategy(), strategy);
-        assert_eq!(batched.function.staged().options().ragged_dot_lowering_strategy(), strategy);
+        assert_eq!(gradient.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
+        assert_eq!(jvp.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
+        assert_eq!(batched.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
     }
 
     #[test]
@@ -8832,9 +8917,13 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-            compile(|(_, live)| live, (dynamic_type, scalar_type.clone()), &engine, Options::new(mesh.clone()))
-                .unwrap();
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(_, live)| live,
+            (dynamic_type, scalar_type.clone()),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             compiled.gradient(&engine).unwrap();
         let concrete_type = ArrayType::new(DataType::F32, Shape::new(vec![3.into()]))
@@ -8874,7 +8963,7 @@ mod tests {
             },
             (dynamic_type, scalar_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
@@ -8994,7 +9083,7 @@ mod tests {
             },
             (stacked_type, scalar_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
@@ -9068,14 +9157,18 @@ mod tests {
             .unwrap();
         let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
         let input_types = (dynamic_type, scalar_type.clone());
-        let inner: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
-            compile(|(x, s)| (x.clone() * x, s.clone() * s), input_types.clone(), &engine, Options::new(mesh.clone()))
-                .unwrap();
+        let inner: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            |(x, s)| (x.clone() * x, s.clone() * s),
+            input_types.clone(),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let outer: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
             move |inputs| inner.call(inputs).unwrap().1,
             input_types.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
@@ -9151,9 +9244,13 @@ mod tests {
         assert_eq!(read_first_shard::<f32>(client, &s_gradient_tangent), vec![2.0]);
 
         // Under reverse over reverse mode, the gradient of `∂outer/∂s = 2s` is `(0, 2)`.
-        let s_derivative: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-            compile(move |inputs| gradient.call(inputs).unwrap().1, input_types, &engine, Options::new(mesh.clone()))
-                .unwrap();
+        let s_derivative: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            move |inputs| gradient.call(inputs).unwrap().1,
+            input_types,
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let reverse_over_reverse = s_derivative.gradient(&engine).unwrap();
         let (x_second, s_second) = reverse_over_reverse.executable().execute(&engine, (x, s)).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &x_second), vec![0.0; 3]);
@@ -9168,7 +9265,7 @@ mod tests {
         let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![split.clone()])
             .with_output_shardings(vec![replicated.clone()]);
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
@@ -9178,7 +9275,7 @@ mod tests {
             options,
         )
         .unwrap();
-        let overrides = |options: &Options| {
+        let overrides = |options: &CompilationOptions| {
             (options.input_shardings().map(<[_]>::to_vec), options.output_shardings().map(<[_]>::to_vec))
         };
 
@@ -9237,7 +9334,7 @@ mod tests {
             vec![bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let gradient: CompiledFunction<ArrayType, ArrayType> = inner.gradient(&engine).unwrap();
@@ -9263,7 +9360,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() * x, input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.clone() * x, input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         let first: CompiledFunction<ArrayType, ArrayType> = compiled.gradient(&engine).unwrap();
         let statistics = engine.compilation_cache().statistics();
@@ -9305,7 +9402,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, Options::new(mesh)).unwrap();
+            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh)).unwrap();
         let expected = DifferentiationError::NonScalarGradientOutput {
             output_type: "f32[2][sharding={mesh<['x'=1:auto]>, [{}]}]".to_string(),
         };
@@ -9342,14 +9439,15 @@ mod tests {
             |x| (x.clone() * x).reduce(&[0], ReductionKind::Sum).unwrap(),
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![sharded.clone()])
                 .with_output_shardings(vec![Sharding::replicated(mesh.logical_mesh().clone(), 0)]),
         )
         .unwrap();
         let gradient = function.gradient(&engine).unwrap();
         let wrapped: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| gradient.call(x).unwrap(), vector_type, &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| gradient.call(x).unwrap(), vector_type, &engine, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         for output in [
             gradient.executable().execute(&engine, input.clone()).unwrap(),
             wrapped.executable().execute(&engine, input).unwrap(),
@@ -9380,7 +9478,8 @@ mod tests {
             |x| x.clone() * x,
             input_type,
             &engine,
-            Options::new(mesh).with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
+            CompilationOptions::new(mesh)
+                .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
         )
         .unwrap();
         let gradient = function.gradient(&engine).unwrap();
@@ -9394,7 +9493,7 @@ mod tests {
                 .lowered()
                 .lowered_program()
                 .invocation()
-                .compilation_options()
+                .pjrt_compilation_options()
                 .environment_option_overrides
                 .get("xla_cpu_enable_fast_math"),
             Some(&OptionOverride { value: Some(OptionValue::BoolField(false)) }),
@@ -9413,7 +9512,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
 
         let inner: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
         let jvp_compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             inner.jvp(&engine).unwrap();
         assert_eq!(
@@ -9510,7 +9609,7 @@ mod tests {
             vec![bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let jvp_compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
@@ -9559,14 +9658,14 @@ mod tests {
             },
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
             move |x| callee.call(x).unwrap().sin().unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -9605,7 +9704,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.clone() * x, input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.clone() * x, input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         let first: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compiled.jvp(&engine).unwrap();
         let statistics = engine.compilation_cache().statistics();
@@ -9641,10 +9740,10 @@ mod tests {
         let primal_type = ArrayType::new(DataType::Boolean, Shape::new(Vec::new())).with_sharding(sharding).unwrap();
         let tangent_type = primal_type.tangent().unwrap();
         let primal: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value, primal_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|value| value, primal_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
         let jvp: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = primal.jvp(&engine).unwrap();
         let zero_identity: CompiledFunction<ArrayType, ArrayType> =
-            compile(|value| value, tangent_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|value| value, tangent_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         let primal_input = Array::from_host_buffer(&engine, primal_type.clone(), mesh.clone(), None, [1u8]).unwrap();
         let tangent_input = Array::from_host_buffer(&engine, tangent_type.clone(), mesh, None, []).unwrap();
@@ -9692,7 +9791,7 @@ mod tests {
             move |x| x.place(&target, None).unwrap(),
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
         )
         .unwrap();
         let jvp: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = function.jvp(&engine).unwrap();
@@ -9700,7 +9799,7 @@ mod tests {
             |inputs| jvp.call(inputs).unwrap(),
             (vector_type.clone(), vector_type),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         for (primal_output, tangent_output) in [
@@ -9741,7 +9840,7 @@ mod tests {
             vec![array(vector_type.clone(), &[10.0, 20.0])],
             (vector_type.clone(), vector_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -9824,7 +9923,7 @@ mod tests {
         // `jit(vmap(jit(sin), spmd_axis_name='x'))`. A replicated input or output override of the function places each
         // batch item as its replicated type does and says nothing about the batch dimension, so it changes nothing.
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         let item_types = [vector_type.clone(), ArrayType::new_static(DataType::F32, [3])];
         for (item_type, options) in item_types.iter().flat_map(|item_type| {
             [
@@ -9866,7 +9965,7 @@ mod tests {
                 |x| x.place(&Memory::Device, None).unwrap(),
                 ArrayType::new_static(DataType::F32, [3]),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let batched = function
@@ -9927,7 +10026,7 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         for options in [
             options.clone(),
             options.clone().with_output_shardings(vec![replicated.clone()]),
@@ -9948,7 +10047,7 @@ mod tests {
             |x| x.place(&Memory::Device, None).unwrap(),
             item_type.clone(),
             &session,
-            Options::new(mesh.clone()).with_input_shardings(vec![split.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![split.clone()]),
         )
         .unwrap();
         assert_eq!(
@@ -9977,7 +10076,7 @@ mod tests {
             },
             Vec::new(),
             batch_type.clone().with_sharding(batch_split).unwrap(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         assert_eq!(
             caller.map(|_: StagedFunction<ArrayType, ArrayType>| ()).map_err(|error| error.to_string()),
@@ -9990,7 +10089,7 @@ mod tests {
             |x| x.place(&Memory::Device, None).unwrap(),
             item_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(batched(&function, ShardingDimension::sharded(["x"])), Ok(batch_type));
@@ -10023,7 +10122,7 @@ mod tests {
             move |x| x.place(&target, None).unwrap(),
             ArrayType::new_static(DataType::I32, [2]),
             &engine,
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone())
                 .with_output_shardings(vec![Sharding::replicated(mesh.logical_mesh().clone(), 1)]),
         )
         .unwrap();
@@ -10051,7 +10150,7 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), scalar_type, &engine, Options::new(mesh)).unwrap();
+            compile(|x| x.sin().unwrap(), scalar_type, &engine, CompilationOptions::new(mesh)).unwrap();
         assert!(matches!(
             function.batch(&engine, BatchAxis::new(0), BatchAxis::new(0), BatchAxisSpecification::named("i")),
             Err(Error::Core(core_error)) if matches!(
@@ -10070,7 +10169,7 @@ mod tests {
 
         let input_type = replicated_vector_type(&mesh, 4);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
 
         let values = [0.0f32, 0.5, 1.0, 1.5];
         let source = Array::from_host_buffer(
@@ -10115,7 +10214,7 @@ mod tests {
             },
             input_types.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let bytes = [
             values_to_bytes(&[0f64, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]),
@@ -10172,7 +10271,7 @@ mod tests {
                 ArrayType::new_static(DataType::I64, [3]),
                 ArrayType::new_static(DataType::F64, [3]),
             ],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
         let program = staged.source_program().program().clone();
@@ -10205,7 +10304,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let bytes = [
                 values_to_bytes(values),
@@ -10249,7 +10348,7 @@ mod tests {
             vec![value],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(captured_arrays(&compiled), (0, 1));
@@ -10283,7 +10382,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let executable = compiled.executable();
@@ -10326,7 +10425,7 @@ mod tests {
             },
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let executable = compiled.executable();
@@ -10488,7 +10587,7 @@ mod tests {
                 },
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             // A larger root exercises repeated updates through the same compiled loop and nested call.
@@ -10602,7 +10701,7 @@ mod tests {
             },
             (vector_type.clone(), vector_type.clone(), vector_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let ones = [1f32; 8];
@@ -10662,7 +10761,7 @@ mod tests {
             },
             vector_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let x =
@@ -10685,21 +10784,21 @@ mod tests {
             |input| input.domain().differentiate_at(input).jacobian_forward(|value| Mul::mul(&value, &value)).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let reverse: CompiledFunction<ArrayType, Jacobian<ArrayType, ArrayType, ArrayType, ArrayType>> = compile(
             |input| input.domain().differentiate_at(input).jacobian_reverse(|value| Mul::mul(&value, &value)).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let second: CompiledFunction<ArrayType, Hessian<ArrayType, ArrayType, ArrayType, ArrayType>> = compile(
             |input| input.domain().differentiate_at(input).hessian(|value| Mul::mul(&value, &value)).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -10708,7 +10807,7 @@ mod tests {
             |input| input.domain().differentiate_at(input).jacobian_forward(|value| Mul::mul(&value, &value)).unwrap(),
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         assert_eq!(
@@ -10831,7 +10930,7 @@ mod tests {
             },
             (scalar_type.clone(), vector_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -10887,7 +10986,7 @@ mod tests {
             },
             (vector_type.clone(), label_type.clone(), vector_type.clone(), vector_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let student_values = [2.0f32 - 1e-7, 1.0f32 + 1e-7, 0.0];
@@ -10957,7 +11056,7 @@ mod tests {
             },
             (logits_type.clone(), label_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let values = [9.0f32, -9.0, 1.0, -9.0];
@@ -11022,7 +11121,7 @@ mod tests {
             },
             (logits_type, labels_type),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         for (rows, columns) in [(2, 3), (1, 4), (4, 1)] {
@@ -11089,7 +11188,7 @@ mod tests {
             vec![bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let jvp_compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
@@ -11115,7 +11214,7 @@ mod tests {
             },
             (input_type.clone(), input_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -11147,9 +11246,13 @@ mod tests {
         let shape = Shape::new(vec![Dimension::Static(3)]);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let input_type = ArrayType::new(DataType::F32, shape.clone()).with_sharding(sharding.clone()).unwrap();
-        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-            compile(|(a, b)| a + b, (input_type.clone(), input_type.clone()), &engine, Options::new(mesh.clone()))
-                .unwrap();
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(a, b)| a + b,
+            (input_type.clone(), input_type.clone()),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
 
         let a_values = [10.0f32, 20.0, 30.0];
         let b_values = [1.0f32, 2.0, 3.0];
@@ -11186,7 +11289,8 @@ mod tests {
         // Equivalent lowerings share one executable, so the second invocation is a cache hit.
         for _ in 0..2 {
             let _: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+                compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone()))
+                    .unwrap();
         }
         assert_eq!(engine.cached_program_count(), 1, "an equivalent repeated lowering should hit the cache");
     }
@@ -11201,9 +11305,9 @@ mod tests {
         assert_eq!(engine.cached_program_count(), 0);
         // Cache identity is the complete lowering plus options and target, not the Rust source location.
         let _: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, Options::new(mesh.clone())).unwrap();
+            compile(|x| x.sin().unwrap(), input_type.clone(), &engine, CompilationOptions::new(mesh.clone())).unwrap();
         let _: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x| x.sin().unwrap(), input_type, &engine, Options::new(mesh)).unwrap();
+            compile(|x| x.sin().unwrap(), input_type, &engine, CompilationOptions::new(mesh)).unwrap();
         assert_eq!(engine.cached_program_count(), 1);
     }
 
@@ -11227,7 +11331,8 @@ mod tests {
         for batch_size in [32usize, 64usize] {
             let input = HyperparamInput { array: array_type.clone(), batch_size };
             let _: CompiledFunction<HyperparamInput<ArrayType>, ArrayType> =
-                compile(|input| input.array.sin().unwrap(), input, &engine, Options::new(mesh.clone())).unwrap();
+                compile(|input| input.array.sin().unwrap(), input, &engine, CompilationOptions::new(mesh.clone()))
+                    .unwrap();
         }
         assert_eq!(engine.cached_program_count(), 1);
     }
@@ -11246,7 +11351,7 @@ mod tests {
             |(x, _)| x.clone() + x,
             (input_type.clone(), input_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -11305,7 +11410,7 @@ mod tests {
                 },
                 (initial_type.clone(), stacked_type.clone()),
                 &session,
-                Options::new(mesh.clone()).with_keep_unused(keep_unused),
+                CompilationOptions::new(mesh.clone()).with_keep_unused(keep_unused),
             )
             .unwrap();
             let lowered = compiled.function.lowered().lowered_program();
@@ -11336,7 +11441,7 @@ mod tests {
             |(x, _)| x.clone() + x,
             (input_type.clone(), input_type.clone()),
             &session,
-            Options::new(mesh.clone()).with_keep_unused(true),
+            CompilationOptions::new(mesh.clone()).with_keep_unused(true),
         )
         .unwrap();
 
@@ -11368,7 +11473,7 @@ mod tests {
             |(x, _)| x.clone() + x,
             (input_type.clone(), input_type.clone()),
             &session,
-            Options::new(mesh.clone()).with_donate((false, true)),
+            CompilationOptions::new(mesh.clone()).with_donate((false, true)),
         )
         .unwrap();
 
@@ -11396,8 +11501,13 @@ mod tests {
             .unwrap();
 
         // An unread input of a dynamic shape keeps its input, whose padded buffer carries its runtime extent.
-        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
-            compile(|(x, _)| x.clone() + x, (static_type, dynamic_type), &session, Options::new(mesh.clone())).unwrap();
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(x, _)| x.clone() + x,
+            (static_type, dynamic_type),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let mapping = compiled.function.lowered().lowered_program().invocation().boundary_mapping().clone();
         assert_eq!(mapping.unread_inputs(), &[] as &[bool]);
         assert_eq!(mapping.input_mapping(), &[Some(0), Some(1)]);
@@ -11473,7 +11583,7 @@ mod tests {
             },
             (vector_type.clone(), scalar_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let (output, compiled_gradient) = compiled
@@ -11525,7 +11635,7 @@ mod tests {
             },
             (vector_type.clone(), matrix_type.clone()),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let x = [0.5f32, -1.0];
@@ -11585,7 +11695,7 @@ mod tests {
             vec![bias],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
 
@@ -11625,7 +11735,7 @@ mod tests {
         let fixed = plain.clone().with_layout(column_major.clone());
         let inputs = vec![fixed.clone(), plain.clone(), plain.clone()];
         let outputs = vec![plain.clone(), plain.clone(), fixed.clone()];
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_automatic_input_layouts(vec![false, true, false])
             .with_automatic_output_layouts(vec![true, false, false]);
         let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
@@ -11646,7 +11756,8 @@ mod tests {
 
         // A call in another program uses the enclosing executable's output boundary.
         let caller: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> =
-            compile(|x| compiled.call(x).unwrap(), inputs.clone(), &session, Options::new(mesh.clone())).unwrap();
+            compile(|x| compiled.call(x).unwrap(), inputs.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
         assert_eq!(caller.output_types(), outputs.as_slice());
 
         // Supply the automatic input in the opposite order to the executable so every invocation must relayout it.
@@ -11706,7 +11817,7 @@ mod tests {
                 |x| x.clone() + x,
                 declared.clone(),
                 &session,
-                Options::new(mesh.clone()).with_automatic_output_layouts(vec![true]),
+                CompilationOptions::new(mesh.clone()).with_automatic_output_layouts(vec![true]),
             )
             .unwrap();
             (declared, function)
@@ -11753,7 +11864,7 @@ mod tests {
             vec![capture],
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let input = Array::from_host_buffer(&engine, input_type, mesh, None, values_to_bytes::<f32>(&[1.0])).unwrap();
@@ -11791,7 +11902,7 @@ mod tests {
             vec![captured],
             input_type,
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let output = function.executable().execute(&engine, input).unwrap();
@@ -11806,7 +11917,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 3);
-        let options = Options::new(mesh.clone()).with_donate(true);
+        let options = CompilationOptions::new(mesh.clone()).with_donate(true);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|x| x.sin().unwrap(), input_type.clone(), &engine, options).unwrap();
 
@@ -11845,7 +11956,7 @@ mod tests {
             |(x, y, _)| (x.clone() + x, y.reduce(&[0], ReductionKind::Sum).unwrap()),
             (vector_type.clone(), other_type, vector_type),
             &engine,
-            Options::new(mesh).with_donate((true, true, true)),
+            CompilationOptions::new(mesh).with_donate((true, true, true)),
         )
         .unwrap();
         assert_eq!(compiled.unusable_donations(), &[false, true, true]);
@@ -11858,8 +11969,8 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [4]);
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         for options in [
-            Options::new(mesh.clone()),
-            Options::new(mesh.clone())
+            CompilationOptions::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![replicated.clone()])
                 .with_output_shardings(vec![replicated]),
         ] {
@@ -11886,7 +11997,7 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
         // A tree of three donation flags does not match the one flat input of the function.
-        let options = Options::new(mesh.clone()).with_donate((true, false, false));
+        let options = CompilationOptions::new(mesh.clone()).with_donate((true, false, false));
         let result: Result<CompiledFunction<ArrayType, ArrayType>, Error> =
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(
@@ -11909,7 +12020,7 @@ mod tests {
         let abstract_input_type =
             ArrayType::new(DataType::F32, shape.clone()).with_sharding(abstract_sharding).unwrap();
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|x| x.sin().unwrap(), abstract_input_type, &engine, options).unwrap();
 
@@ -11953,7 +12064,7 @@ mod tests {
         let input_type = replicated_vector_type(&mesh, 2);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         // Two shardings for one flat input must fail.
-        let options = Options::new(mesh).with_input_shardings(vec![sharding.clone(), sharding]);
+        let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone(), sharding]);
         let result: Result<CompiledFunction<ArrayType, ArrayType>, Error> =
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(
@@ -11978,7 +12089,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, shape).with_sharding(replicated.clone()).unwrap();
         // Override the output sharding to shard along `x` across both devices, so the partitioner emits a fully
         // sharded output and the sharding metadata of the `Array` matches.
-        let options = Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|x| x.sin().unwrap(), input_type.clone(), &engine, options).unwrap();
 
@@ -12025,7 +12136,7 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let options = Options::new(mesh).with_output_shardings(vec![sharding.clone(), sharding]);
+        let options = CompilationOptions::new(mesh).with_output_shardings(vec![sharding.clone(), sharding]);
         let result: Result<CompiledFunction<ArrayType, ArrayType>, Error> =
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(
@@ -12049,7 +12160,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let input_type = ArrayType::new(DataType::F32, Shape::new(Vec::new()));
 
-        let options = Options::new(mesh).with_input_shardings(vec![sharding.clone()]);
+        let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone()]);
         let staged: StagedFunction<ArrayType, ArrayType> = stage(|x| x.sin().unwrap(), input_type, options).unwrap();
         let Type::Array(staged_input_type) = &staged.source_program().program().input_types()[0] else {
             panic!("public staged input should remain an array");

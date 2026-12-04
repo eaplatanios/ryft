@@ -112,7 +112,7 @@ mod tests {
     };
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{CompiledFunction, Options, Session};
+    use crate::{CompilationOptions, CompiledFunction, Session};
 
     use super::*;
 
@@ -208,7 +208,7 @@ mod tests {
             Vec::new(),
             input.r#type().into_owned(),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
 
         // A fused F32 consumer observes the rounded BF16 values, including the subnormal result and negative zero.

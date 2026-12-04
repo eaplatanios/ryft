@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::kernels::KernelEmbeddingError;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, stage_kernel};
-use crate::{Array, CompilationAnalysis, CompiledProgram, Error, Options, Session, Type};
+use crate::{Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type};
 
 // TODO(eaplatanios): Review this module.
 
@@ -164,7 +164,7 @@ impl KernelAotBundle {
     pub fn compile(
         definition: &KernelDefinition,
         session: &Session,
-        options: Options,
+        options: CompilationOptions,
         maximum_programs: usize,
     ) -> Result<Self, KernelAotError> {
         VerifiedKernel::new(definition, maximum_programs).map_err(|error| Self::invalid(error.to_string()))?;
@@ -175,7 +175,10 @@ impl KernelAotBundle {
         if source.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(Self::invalid("source exceeds the bundle size limit"));
         }
-        let binding = options.kernel_compiler().ok_or_else(|| Self::invalid("a compiler binding is required"))?;
+        let binding = session
+            .compilation_options()
+            .effective_kernel_compiler(options.session_compilation_options())
+            .ok_or_else(|| Self::invalid("a compiler binding is required"))?;
         let configuration = binding.configuration().to_vec();
         let facts = KernelExecutionFacts::from_target(session.target()?, options.mesh())?;
         let execution = facts.configuration_key()?;
@@ -520,7 +523,7 @@ pub(crate) mod tests {
             },
             captures,
             vec![Type::Array(r#type)],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let compiled = staged.lower(session).unwrap().compile(session).unwrap();
@@ -569,7 +572,7 @@ pub(crate) mod tests {
         let mesh = single_device_mesh(client);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         assert!(matches!(
-            KernelAotBundle::compile(&definition(), &session, Options::new(mesh), 1),
+            KernelAotBundle::compile(&definition(), &session, CompilationOptions::new(mesh), 1),
             Err(KernelAotError::Invalid { message }) if message == "a compiler binding is required",
         ));
     }
@@ -582,7 +585,7 @@ pub(crate) mod tests {
         let mesh = single_device_mesh(client);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         assert!(matches!(
-            KernelAotBundle::compile(&definition, &session, Options::new(mesh), 1),
+            KernelAotBundle::compile(&definition, &session, CompilationOptions::new(mesh), 1),
             Err(KernelAotError::Invalid { message })
                 if message == "aot compilation requires at least one ordinary kernel input",
         ));

@@ -37,8 +37,8 @@ use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 #[cfg(feature = "cuda-13")]
 use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, load_cuda_13_plugin};
 use ryft_xla::{
-    Array, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, FromPjrt, Operation, Options, Session, Type,
-    Value, compile, jit,
+    Array, CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, FromPjrt, Operation,
+    Session, Type, Value, compile, jit,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -106,7 +106,7 @@ impl Default for Arguments {
 fn usage() -> &'static str {
     "Usage: compilation_benchmark [OPTIONS]\n\
      \n\
-     Options:\n\
+     CompilationOptions:\n\
        --scenario NAME    Scenario to run (`lifecycle`, `transforms`, or `attention`; default: `lifecycle`)\n\
        --iterations N     Timed warm iterations (default: 50)\n\
        --size N           Number of f32 elements of the `lifecycle` workload (default: 1048576)\n\
@@ -278,7 +278,7 @@ fn stage_workload(
             (input.clone() * input.clone() + input).sin().unwrap().into_value()
         },
         Type::Array(r#type),
-        Options::new(mesh.clone()),
+        CompilationOptions::new(mesh.clone()),
     )?)
 }
 
@@ -622,7 +622,7 @@ fn attention(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
             vec![attention.call(inputs).unwrap()]
         },
         vec![Type::from(r#type.clone()); 3],
-        Options::new(mesh.clone()),
+        CompilationOptions::new(mesh.clone()),
     )?;
     let staging_nanoseconds = duration_nanoseconds(start);
     let start = Instant::now();

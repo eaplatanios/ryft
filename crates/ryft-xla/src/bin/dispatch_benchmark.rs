@@ -20,7 +20,7 @@ use ryft_core::{
     Dimension as CoreDimension, DimensionValue, LogicalMesh, MeshAxis, MeshAxisType, MulOperation, Placeholder,
     ProgramBuilder, ReferenceNew, ReferenceRead, Shape, Sharding,
 };
-use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
+use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions, Precision};
 use ryft_pjrt::{ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput, Program, load_cpu_plugin};
 use ryft_xla::{
     Array, CompileTracer, CompiledFunctionDispatcher, Constant, Dimension, FromPjrt, Operation, Session, Type, Value,
@@ -61,7 +61,7 @@ impl Arguments {
 fn usage() -> &'static str {
     "Usage: dispatch_benchmark [OPTIONS]\n\
      \n\
-     Options:\n\
+     CompilationOptions:\n\
        --iterations N     Timed calls per round (default: 10000)\n\
        --rounds N         Timed rounds per case (default: 5)\n\
        --case NAME        Only run the named case (`eager_add`, `eager_condition`, `xla_dimension_add`,\n\
@@ -208,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Raw PJRT execution floor, which is a precompiled add executed directly through `ryft-pjrt`.
-    let options = CompilationOptions {
+    let options = PjrtCompilationOptions {
         executable_build_options: Some(ExecutableCompilationOptions {
             device_ordinal: -1,
             replica_count: 1,

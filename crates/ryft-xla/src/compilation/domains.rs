@@ -1,7 +1,7 @@
 //! Compilation lifecycle of the XLA [`Session`], which implements [`CompilationDomain`] and [`CompilationCacheDomain`].
 //!
 //! `Session::lower_staged_program` validates the boundary of a staged program against the sharding overrides of its
-//! [`Options`]. `Session::lower_program_invocation` then selects kernels and discharges references, and
+//! [`CompilationOptions`]. `Session::lower_program_invocation` then selects kernels and discharges references, and
 //! `Session::lower_reference_free_program` resolves the input and output boundaries of the executable and emits the
 //! StableHLO module with its invocation contract as a [`LoweredProgram`], one phase per function. That program has no
 //! target identity, because remote eager dispatch lowers for devices of other processes, so the functions that compile
@@ -20,12 +20,11 @@ use ryft_core::{
     Sharding, ShardingError, StagedProgram, Type as CoreType, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
-use ryft_pjrt::protos::OptionOverride;
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
-use crate::compilation::options::{Options, jit_compilation_options, resolve_shardy_debug_options, supports_shardy};
+use crate::compilation::options::{CompilationOptions, resolve_shardy_debug_options, supports_shardy};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
     receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
@@ -50,7 +49,7 @@ impl CompilationDomain for Session {
     type DispatchKey = DispatchKey;
     type LoweredProgram = LoweredProgram;
     type CompiledProgram = CompiledProgram;
-    type Options = Options;
+    type Options = CompilationOptions;
     type Error = Error;
 
     fn dispatch_signature(
@@ -65,7 +64,7 @@ impl CompilationDomain for Session {
     }
 
     // Every compiled function places its captures where its call runs. Lowering takes the mesh from `options`.
-    fn capture_placement(_options: &Options) -> CapturePlacement {
+    fn capture_placement(_options: &CompilationOptions) -> CapturePlacement {
         CapturePlacement::FollowCall
     }
 
@@ -96,7 +95,7 @@ impl CompilationDomain for Session {
     fn call_operation(
         call: CallOperation<Type>,
         callee: &FlatProgram<Session>,
-        options: &Options,
+        options: &CompilationOptions,
         dispatched: bool,
     ) -> CallOperation<Type> {
         // The lifted capture prefix of the callee precedes its inputs and has no overrides.
@@ -253,7 +252,7 @@ impl Session {
         &self,
         program: &FlatProgram<Session>,
         capture_count: usize,
-        options: &Options,
+        options: &CompilationOptions,
     ) -> Result<LoweredProgram, Error> {
         self.lower_program_invocation(program, capture_count, options, None, false)?
             .with_target_identity(self.target()?)
@@ -264,7 +263,7 @@ impl Session {
     pub(crate) fn prepare_eager_program(
         &self,
         program: &FlatProgram<Session>,
-        options: &Options,
+        options: &CompilationOptions,
         session_constants: &[SessionConstant],
     ) -> Result<(EagerDispatch, Vec<usize>), ProgramError> {
         let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
@@ -325,7 +324,7 @@ impl Session {
         &self,
         program: &FlatProgram<Session>,
         capture_count: usize,
-        options: &Options,
+        options: &CompilationOptions,
         target_platforms: Option<&[String]>,
         function_mesh: bool,
     ) -> Result<LoweredProgram, Error> {
@@ -346,7 +345,9 @@ impl Session {
         let program = &program.pruned_for_lowering(target_platform, self.lowering_rules())?;
         // Kernel selection validates the actual attached body and discharges only its owned local state before the
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
-        let selected = crate::kernels::select_kernels(program, options.kernel_compiler(), || {
+        let kernel_compiler =
+            self.compilation_options().effective_kernel_compiler(options.session_compilation_options());
+        let selected = crate::kernels::select_kernels(program, kernel_compiler, || {
             let target = self
                 .target()
                 .map_err(|error| crate::kernels::KernelEmbeddingError::Invalid { message: error.to_string() })?;
@@ -410,7 +411,7 @@ impl Session {
         capture_count: usize,
         output_count: usize,
         reference_states: &[ExternalReferenceBinding],
-        options: &Options,
+        options: &CompilationOptions,
         target_platforms: Option<&[String]>,
         function_mesh: bool,
     ) -> Result<LoweredProgram, Error> {
@@ -492,24 +493,19 @@ impl Session {
                     .to_string(),
             }));
         }
-        let mut compilation_options = jit_compilation_options(
-            options.compilation_options().unwrap_or_else(|| self.compilation_options()),
+        let mut compilation_options = self.compilation_options().resolve_pjrt_compilation_options(
+            options.session_compilation_options(),
             options.mesh().devices(),
             use_shardy_partitioner,
             options.feedback_directed_profile(),
-        );
-        // The compiler option overrides of `options` win over the overrides of the same names in the options that the
-        // compilation starts from, which `jit_compilation_options` leaves unchanged. They are added before the Shardy
-        // debug options are resolved, because that resolution reads them.
-        compilation_options.environment_option_overrides.extend(
-            options
-                .compiler_options()
-                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value.clone()) })),
         );
         resolve_shardy_debug_options(self.client(), &mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
+        let ragged_dot_lowering_strategy = self
+            .compilation_options()
+            .effective_ragged_dot_lowering_strategy(options.session_compilation_options());
         let lowering_options = ProgramLoweringOptions::new()
             .without_pruning()
             .with_capture_types(inputs.types[..lowered_capture_count].to_vec())
@@ -522,7 +518,7 @@ impl Session {
             .with_shardy_support(supports_shardy)
             .with_lowering_rules(self.lowering_rules().clone())
             .with_reference_bindings(reference_states.to_vec(), donation_flags.clone(), unread_inputs)
-            .with_ragged_dot_lowering_strategy(options.ragged_dot_lowering_strategy());
+            .with_ragged_dot_lowering_strategy(ragged_dot_lowering_strategy);
         let lowering_options = if use_shardy_partitioner {
             lowering_options
                 .with_exact_input_shardings(input_annotations.into_iter().map(Some).collect())
@@ -671,7 +667,7 @@ impl Session {
     fn validate_reference_state_options(
         &self,
         reference_states: &[ExternalReferenceBinding],
-        options: &Options,
+        options: &CompilationOptions,
     ) -> Result<(), Error> {
         if reference_states.is_empty() {
             return Ok(());
@@ -768,7 +764,7 @@ impl Session {
         output_count: usize,
         reference_states: &[ExternalReferenceBinding],
         unread_inputs: &[bool],
-        options: &Options,
+        options: &CompilationOptions,
         target_platform: Option<&str>,
     ) -> Result<InputBoundary, Error> {
         let target = self.target()?;
@@ -931,7 +927,7 @@ impl Session {
         output_count: usize,
         inputs: &InputBoundary,
         reference_states: &[ExternalReferenceBinding],
-        options: &Options,
+        options: &CompilationOptions,
         function_mesh: bool,
         use_shardy_partitioner: bool,
         target_platform: Option<&str>,
@@ -1072,7 +1068,7 @@ impl Session {
         self.ensure_runtime_requirements(invocation.runtime_requirements())?;
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
-        let executable = self.client().compile(&pjrt_program, invocation.compilation_options())?;
+        let executable = self.client().compile(&pjrt_program, invocation.pjrt_compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
         let logical_output_shardings = resolve_logical_output_shardings(&executable, program)?;
         CompiledProgram::new(program, executable, logical_output_shardings, compilation_duration)
@@ -1353,12 +1349,13 @@ mod tests {
         WhileOperation, differentiate_at, scan,
     };
     use ryft_pjrt::BufferType;
-    use ryft_pjrt::protos::{CompilationOptions, OptionValue, Precision};
+    use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OptionOverride, OptionValue, Precision};
 
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
 
     use crate::compilation::functions::{StatefulCompileTracer, stage};
+    use crate::compilation::options::{SessionCompilationOptions, jit_compilation_options};
     use crate::compilation::placements::with_input_shardings;
     use crate::compilation::tests::external_reference_read_program;
     use crate::lowering::rules::tests::test_lowering_rules;
@@ -1370,8 +1367,8 @@ mod tests {
         cpu_client, execution_client, other_cpu_client, session_with_remote_devices, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, CompileTracer, CompiledFunctionDispatcher, Constant, Error, FromPjrt, LoweringError, Operation, Options,
-        PlacementOptions, RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile, jit,
+        Array, CompilationOptions, CompileTracer, CompiledFunctionDispatcher, Constant, Error, FromPjrt, LoweringError,
+        Operation, PlacementOptions, RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile, jit,
     };
 
     #[cfg(feature = "mps")]
@@ -1390,7 +1387,7 @@ mod tests {
         let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let capture = session.place(3f32, PlacementOptions::default()).unwrap();
-        let committed = |options: Options| {
+        let committed = |options: CompilationOptions| {
             let function: StatefulCompiledFunction<(), Type> = StatefulCompiledFunction::compile(
                 |_, mut captures, ()| Ok(captures.remove(0)),
                 vec![Value::Array(capture.clone())],
@@ -1407,9 +1404,9 @@ mod tests {
         };
         assert_eq!(
             [
-                committed(Options::new(mesh.clone())),
-                committed(Options::new(mesh.clone()).with_input_shardings(vec![])),
-                committed(Options::new(mesh.clone()).with_output_shardings(vec![replicated])),
+                committed(CompilationOptions::new(mesh.clone())),
+                committed(CompilationOptions::new(mesh.clone()).with_input_shardings(vec![])),
+                committed(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated])),
             ],
             [false, false, true],
         );
@@ -1424,7 +1421,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
             .unwrap()
             .into_inner();
@@ -1464,10 +1461,13 @@ mod tests {
         // Equivalent lowerings share the entry populated by the first compilation, independent of source location.
         let program_count_before = engine.cached_program_count();
         for _ in 0..3 {
-            let staged =
-                stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), Options::new(mesh.clone()))
-                    .unwrap()
-                    .into_inner();
+            let staged = stage::<_, ArrayType, ArrayType>(
+                |x| x.sin().unwrap(),
+                input_type.clone(),
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap()
+            .into_inner();
             let _: CompiledFunction<Session, Type, Type> = staged.lower(&engine).unwrap().compile(&engine).unwrap();
         }
         assert_eq!(
@@ -1499,7 +1499,7 @@ mod tests {
             StagedFunction::<Session, Type, Type>::stage(forward,
                 Vec::new(),
                 reference_type.clone(),
-                Options::new(mesh.clone()).with_input_shardings(vec![scalar_sharding.clone()]),
+                CompilationOptions::new(mesh.clone()).with_input_shardings(vec![scalar_sharding.clone()]),
             )
             .and_then(|staged| staged.lower(&session))
             .map(|_| ()),
@@ -1520,7 +1520,7 @@ mod tests {
             StagedFunction::<Session, Type, Type>::stage(allocate,
                 Vec::new(),
                 Type::Array(ArrayType::scalar(DataType::F32)),
-                Options::new(mesh.clone()).with_output_shardings(vec![scalar_sharding]),
+                CompilationOptions::new(mesh.clone()).with_output_shardings(vec![scalar_sharding]),
             )
             .and_then(|staged| staged.lower(&session))
             .map(|_| ()),
@@ -1536,7 +1536,7 @@ mod tests {
             StagedFunction::<Session, Type, Type>::stage(forward,
                 Vec::new(),
                 reference_type,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .and_then(|staged| staged.lower(&session))
             .map(|_| ()),
@@ -1567,7 +1567,7 @@ mod tests {
             allocate_reference,
             Vec::new(),
             Type::Array(array_type),
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         let error = staged.lower(&session).err().unwrap();
@@ -1585,7 +1585,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let scalar_type = Type::Array(ArrayType::scalar(DataType::F32));
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![Sharding::new(mesh.logical_mesh().clone(), Vec::new()).unwrap()]);
 
         fn forward(
@@ -1633,7 +1633,7 @@ mod tests {
         };
         let options = |mesh: &DeviceMesh| {
             let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-            Options::new(mesh.clone()).with_output_shardings(vec![sharded])
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded])
         };
 
         fn forward(
@@ -1706,7 +1706,8 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh)).unwrap();
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh)).unwrap();
         let staged = staged.staged_program();
 
         // A module for several platforms takes the platform index as its last input, even when every platform shares
@@ -1750,21 +1751,26 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let compilation_options =
-            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+            SessionCompilationOptions::new().with_pjrt_compilation_options(PjrtCompilationOptions {
+                matrix_unit_operand_precision: Precision::Highest as i32,
+                ..Default::default()
+            });
         let session = Session::builder().client(client).compilation_options(compilation_options).build().unwrap();
         let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
 
         // Lowering starts from the template of the session and overlays the settings that it derives for the program.
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let options = lowered.invocation().compilation_options();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let options = lowered.invocation().pjrt_compilation_options();
         assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
         assert_eq!(options.executable_build_options.as_ref().unwrap().partition_count, 1);
 
         // Compilation options that the options of one compilation supply replace the template for that compilation.
-        let options = Options::new(mesh)
-            .with_compilation_options(CompilationOptions { compile_portable_executable: true, ..Default::default() });
+        let options = CompilationOptions::new(mesh).with_pjrt_compilation_options(PjrtCompilationOptions {
+            compile_portable_executable: true,
+            ..Default::default()
+        });
         let lowered = session.lower_program(&program, 0, &options).unwrap();
-        let options = lowered.invocation().compilation_options();
+        let options = lowered.invocation().pjrt_compilation_options();
         assert!(options.compile_portable_executable);
         assert_eq!(options.matrix_unit_operand_precision, Precision::Default as i32);
         assert_eq!(options.executable_build_options.as_ref().unwrap().partition_count, 1);
@@ -1775,29 +1781,33 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let option = |value| OptionOverride { value: Some(value) };
-        let mut compilation_options =
-            CompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
-        compilation_options
+        let mut pjrt_options =
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        pjrt_options
             .environment_option_overrides
             .insert("xla_cpu_enable_fast_math".to_string(), option(OptionValue::BoolField(true)));
-        compilation_options
+        pjrt_options
             .environment_option_overrides
             .insert("xla_cpu_fast_math_honor_nans".to_string(), option(OptionValue::BoolField(false)));
+        let compilation_options = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(pjrt_options)
+            .with_compiler_option("xla_cpu_fast_math_honor_division", OptionValue::BoolField(true));
         let session = Session::builder().client(client).compilation_options(compilation_options).build().unwrap();
         let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
 
         // Compiler option overrides are added to the template of the session, and they win over the overrides of the
         // same names that the template holds.
-        let options = Options::new(mesh)
+        let options = CompilationOptions::new(mesh)
             .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
             .with_compiler_option("xla_cpu_fast_math_honor_infs", OptionValue::BoolField(true));
         let lowered = session.lower_program(&program, 0, &options).unwrap();
-        let options = lowered.invocation().compilation_options();
+        let options = lowered.invocation().pjrt_compilation_options();
         assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
         assert_eq!(
             options.environment_option_overrides,
             HashMap::from([
                 ("xla_cpu_enable_fast_math".to_string(), option(OptionValue::BoolField(false))),
+                ("xla_cpu_fast_math_honor_division".to_string(), option(OptionValue::BoolField(true))),
                 ("xla_cpu_fast_math_honor_infs".to_string(), option(OptionValue::BoolField(true))),
                 ("xla_cpu_fast_math_honor_nans".to_string(), option(OptionValue::BoolField(false))),
             ]),
@@ -1825,7 +1835,7 @@ mod tests {
         let operation = CumulativeOperation::new(0, CumulativeKind::Sum);
         let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
 
@@ -1882,7 +1892,7 @@ mod tests {
         // An output override with an unconstrained dimension is closed at the function boundary like the target of the
         // `place` that produces the output, because the runtime placement of the output reads that dimension as
         // replicated. Without either, the compiler would keep the split of the input along `r` on that dimension.
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![input_sharding.clone()])
             .with_output_shardings(vec![open_sharding.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
@@ -1960,7 +1970,7 @@ mod tests {
         // The output type inherits the unconstrained dimension of the `place` target, but that `place` does not produce
         // the output. Its annotation closes that dimension like the target of a `place` that produces an output, so
         // that the compiler returns the buffers that the runtime placement of the output describes.
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         assert_eq!(
             lowered.stable_hlo(),
@@ -2030,8 +2040,8 @@ mod tests {
         // smaller buffers than the array supplies.
         let values = (0..16).collect::<Vec<i32>>();
         for options in [
-            Options::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
-            Options::new(mesh.clone()).with_input_placements(vec![Some(input_sharding.clone())].into()),
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![input_sharding.clone()]),
+            CompilationOptions::new(mesh.clone()).with_input_placements(vec![Some(input_sharding.clone())].into()),
         ] {
             let lowered = session.lower_program(&program, 0, &options).unwrap();
             assert_eq!(
@@ -2085,7 +2095,7 @@ mod tests {
         let unconstrained =
             Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::unconstrained()]).unwrap();
         let target = Placement::new(mesh.clone(), unconstrained.clone()).unwrap();
-        let options = || Options::new(mesh.clone());
+        let options = || CompilationOptions::new(mesh.clone());
 
         // Both an output that forwards an input and one produced by an explicit placement retain the requested
         // metadata. The anonymous type omits its sharding, and every executable buffer holds the full extent.
@@ -2133,7 +2143,7 @@ mod tests {
 
         // A `place` without a target returns its input where it is. An output of the zero data type has no buffer whose
         // placement the compiler could report, so it takes the placement that the input enters with.
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let input = Array::from_host_buffer(&session, input_type, mesh, Some(sharded.clone()), []).unwrap();
@@ -2189,7 +2199,8 @@ mod tests {
         // A `call` whose callee places its output or returns one of its inputs places its own output as the callee
         // does. An output of the zero data type has no buffer whose placement the compiler could report, so it takes
         // its placement from the `place` in the callee or from the input that the call forwards.
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone(), sharded.clone()]);
+        let options =
+            CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone(), sharded.clone()]);
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let replicated_input =
@@ -2228,7 +2239,7 @@ mod tests {
         // A device target completes the pending reduction of its input along `x`, which has one device, so its output
         // is placed and annotated as its type states rather than as the input that it is computed from, and `exp`
         // applies to that output.
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(
             lowered.stable_hlo(),
             indoc! {r#"
@@ -2281,7 +2292,7 @@ mod tests {
 
         // A retained array of the zero data type has no buffer whose placement the compiler could report, so an output
         // that returns it, directly or from the callee of a `call`, takes the placement of the retained array.
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         // The executable receives the retained array as its hidden session constant input.
         let outputs = session.execute_program(&compiled, vec![array]).unwrap();
@@ -2304,7 +2315,7 @@ mod tests {
         // Retargeting the same program to a singleton mesh places both outputs as the bound hidden input.
         let singleton = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
         let replicated = Sharding::replicated(singleton.logical_mesh().clone(), 1);
-        let lowered = session.lower_program(&program, 0, &Options::new(singleton)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(singleton)).unwrap();
         let [binding] = lowered.session_constants() else { panic!("expected one hidden input") };
         assert_eq!(binding.source(), &source);
         assert_eq!(binding.input().sharding(), &replicated);
@@ -2325,7 +2336,7 @@ mod tests {
         let program: FlatProgram<Session> =
             builder.build(vec![first, second], Vec::new(), vec![Placeholder; 2]).unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(array.mesh().clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(array.mesh().clone())).unwrap();
         let [first, second] = lowered.session_constants() else { panic!("expected two hidden inputs") };
         assert_eq!(first.source(), &SessionConstant::from(uncommitted.clone()));
         assert_eq!(second.source(), &SessionConstant::from(committed.clone()));
@@ -2372,7 +2383,7 @@ mod tests {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let output = builder.add_constant(Constant::Session(retained));
             let program: FlatProgram<Session> = builder.build(vec![output], Vec::new(), vec![Placeholder]).unwrap();
-            let lowered = session.lower_program(&program, 0, &Options::new(target_mesh.clone())).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(target_mesh.clone())).unwrap();
             (lowered, source_buffer)
         };
 
@@ -2402,7 +2413,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh.clone())),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidArgument { message })
@@ -2433,7 +2444,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh.clone())),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -2459,7 +2470,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh.clone())),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -2487,7 +2498,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh.clone())),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -2520,7 +2531,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh.clone())),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -2565,7 +2576,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            session.lower_program(&program, 0, &Options::new(mesh)),
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh)),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -2607,7 +2618,7 @@ mod tests {
             program.regions()[0].atoms()[sum.index()].r#type().as_ref(),
             &Type::Dimension(DimensionType::from(Dimension::Static(8))),
         );
-        session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
     }
 
     #[test]
@@ -2615,7 +2626,7 @@ mod tests {
         let client = cpu_client(2);
         let mesh = domain_mesh(client, "x", 2);
         let session = Session::builder().client(client).build().unwrap();
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         let vector_type = replicated_vector_type(&mesh, 2);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(4)).unwrap());
 
@@ -2734,7 +2745,7 @@ mod tests {
                 .unwrap()
         };
         let lower = |program: &FlatProgram<Session>| {
-            let lowered = session.lower_program(program, 0, &Options::new(mesh.clone()));
+            let lowered = session.lower_program(program, 0, &CompilationOptions::new(mesh.clone()));
             lowered.map(|_| ()).map_err(|error| error.to_string())
         };
         let unbounded =
@@ -2801,7 +2812,7 @@ mod tests {
                 .unwrap()
         };
         let lower = |program: &FlatProgram<Session>| {
-            let (options, output_count) = (Options::new(mesh.clone()), program.output_count());
+            let (options, output_count) = (CompilationOptions::new(mesh.clone()), program.output_count());
             let lowered = session.lower_reference_free_program(program, 0, output_count, &[], &options, None, false);
             lowered.map(|_| ()).map_err(|error| error.to_string())
         };
@@ -2870,7 +2881,8 @@ mod tests {
         };
 
         let dynamic_program = build_program(&vector_type, 1);
-        let dynamic_lowering = session.lower_program(&dynamic_program, 0, &Options::new(mesh.clone())).unwrap();
+        let dynamic_lowering =
+            session.lower_program(&dynamic_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(
             dynamic_lowering.stable_hlo(),
             indoc! {r#"
@@ -2909,9 +2921,11 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let renamed_program = build_program(&renamed_type, 1);
-        let renamed_lowering = session.lower_program(&renamed_program, 0, &Options::new(mesh.clone())).unwrap();
+        let renamed_lowering =
+            session.lower_program(&renamed_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let different_program = build_program(&vector_type, 2);
-        let different_lowering = session.lower_program(&different_program, 0, &Options::new(mesh.clone())).unwrap();
+        let different_lowering =
+            session.lower_program(&different_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let dynamic_key = session.compilation_key(&dynamic_lowering).unwrap();
         assert_eq!(dynamic_key, session.compilation_key(&renamed_lowering).unwrap());
         assert_ne!(dynamic_key, session.compilation_key(&different_lowering).unwrap());
@@ -2921,7 +2935,8 @@ mod tests {
         // to its exact scalar constant and still exercises dimension SSA arithmetic and both mixed shape operations.
         let static_vector_type = replicated_vector_type(&mesh, 3);
         let static_program = build_program(&static_vector_type, 1);
-        let static_lowering = session.lower_program(&static_program, 0, &Options::new(mesh.clone())).unwrap();
+        let static_lowering =
+            session.lower_program(&static_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&static_lowering).unwrap();
         let vector = Array::from_host_buffer(
             &session,
@@ -2989,7 +3004,7 @@ mod tests {
             )
             .unwrap();
 
-        let Err(error) = session.lower_program(&program, 0, &Options::new(mesh)) else {
+        let Err(error) = session.lower_program(&program, 0, &CompilationOptions::new(mesh)) else {
             panic!("bounded-dynamic program containing a shard_map unexpectedly lowered");
         };
         assert!(matches!(&error,
@@ -3015,7 +3030,7 @@ mod tests {
         let input = builder.add_input(input_type.into());
         let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
         let lower = |output_sharding: &Sharding| {
-            let options = Options::new(mesh.clone())
+            let options = CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![replicated.clone()])
                 .with_output_shardings(vec![output_sharding.clone()]);
             session.lower_program(&program, 0, &options)
@@ -3080,8 +3095,9 @@ mod tests {
         // A call of a function compiled for other devices cannot run inside a program compiled for these devices, as
         // JAX rejects a nested `jit` whose shardings name other devices, whereas a call of a function compiled for the
         // same devices can.
+        let options = CompilationOptions::new(first_mesh.clone());
         assert!(matches!(
-            session.lower_program(&program(&second_mesh, &single_replicated, &vector_type), 0, &Options::new(first_mesh.clone())),
+            session.lower_program(&program(&second_mesh, &single_replicated, &vector_type), 0, &options),
             Err(Error::Compilation(CompilationError::CalleeMeshMismatch { callee, program_mesh }))
                 if callee == second_mesh && program_mesh == first_mesh,
         ));
@@ -3099,7 +3115,7 @@ mod tests {
                 .lower_program(
                     &program(&first_mesh, &single_replicated, &vector_type),
                     0,
-                    &Options::new(first_mesh.clone())
+                    &CompilationOptions::new(first_mesh.clone())
                 )
                 .is_ok()
         );
@@ -3107,7 +3123,7 @@ mod tests {
         // The replicas of a bounded dynamic program cannot enforce a call override that splits a value, as they cannot
         // enforce such a `place`, while a replicated override is what every replica computes anyway.
         assert!(matches!(
-            session.lower_program(&program(&mesh, &sharded, &dynamic_type), 0, &Options::new(mesh.clone())),
+            session.lower_program(&program(&mesh, &sharded, &dynamic_type), 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == CALL_OPERATION_NAME
                     && reason == "bounded-dynamic multi-device programs currently require fully replicated boundary \
@@ -3115,12 +3131,12 @@ mod tests {
         ));
         assert!(
             session
-                .lower_program(&program(&mesh, &replicated, &dynamic_type), 0, &Options::new(mesh.clone()))
+                .lower_program(&program(&mesh, &replicated, &dynamic_type), 0, &CompilationOptions::new(mesh.clone()))
                 .is_ok()
         );
         assert!(
             session
-                .lower_program(&program(&mesh, &sharded, &vector_type), 0, &Options::new(mesh.clone()))
+                .lower_program(&program(&mesh, &sharded, &vector_type), 0, &CompilationOptions::new(mesh.clone()))
                 .is_ok()
         );
     }
@@ -3132,7 +3148,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 2);
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let compile = |extent: usize, options: Options| {
+        let compile = |extent: usize, options: CompilationOptions| {
             let target = Placement::new(mesh.clone(), replicated.clone()).unwrap();
             crate::compile::<_, ArrayType, ArrayType>(
                 move |input| input.place(&target, None).unwrap(),
@@ -3151,7 +3167,7 @@ mod tests {
         };
 
         // Both an override and a resident array's placement can split the public input unevenly.
-        let input_options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let input_options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let input_error = compile(5, input_options).err().unwrap();
         assert_eq!(input_error, uneven(ProgramBoundaryPosition::Input(0)));
         assert_eq!(
@@ -3159,11 +3175,12 @@ mod tests {
             "the sharding of input 0 splits dimension 0 of extent 5 into 2 shards, but the boundary of an \
              executable requires shards of equal extent, while XLA pads the last shards of an uneven split",
         );
-        let placement_options = Options::new(mesh.clone()).with_input_placements(vec![Some(sharded.clone())].into());
+        let placement_options =
+            CompilationOptions::new(mesh.clone()).with_input_placements(vec![Some(sharded.clone())].into());
         assert_eq!(compile(5, placement_options).err(), Some(uneven(ProgramBoundaryPosition::Input(0))));
 
         // An output that the executable returns split unevenly would not match its runtime placement either.
-        let output_options = Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
+        let output_options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
         assert_eq!(compile(5, output_options).err(), Some(uneven(ProgramBoundaryPosition::Output(0))));
 
         // One capture and one retained array precede the public input in the executable. Each error identifies the
@@ -3191,14 +3208,14 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(outputs.to_vec(), vec![Placeholder; 2], vec![Placeholder; 3])
                 .unwrap();
-            let options = Options::new(mesh.clone())
+            let options = CompilationOptions::new(mesh.clone())
                 .with_capture_placements(vec![Some(capture.clone())].into())
                 .with_input_placements(vec![Some(public.clone())].into());
             assert_eq!(session.lower_program(&program, 1, &options).err(), Some(uneven(position)));
         }
 
         // Even splits compile, and the executable returns the exact shards of its runtime placement.
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let input = Array::from_host_buffer(
             &session,
             ArrayType::new_static(DataType::F32, [4]),
@@ -3226,7 +3243,7 @@ mod tests {
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let shapes = |array: &Array| array.shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>();
-        let identity = |extent: usize, options: Options| {
+        let identity = |extent: usize, options: CompilationOptions| {
             crate::compile::<_, ArrayType, ArrayType>(
                 |input| input,
                 ArrayType::new_static(DataType::Zero, [extent]),
@@ -3245,14 +3262,14 @@ mod tests {
             let expected_shapes = if extent == 5 { ["[3]", "[2]"] } else { ["[2]", "[2]"] };
             assert_eq!(shapes(&zero), expected_shapes);
             let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-                jit(|(), x| Ok::<_, Error>(x), &session, Options::new(mesh.clone()));
+                jit(|(), x| Ok::<_, Error>(x), &session, CompilationOptions::new(mesh.clone()));
             for output in [
-                identity(extent, Options::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]))
+                identity(extent, CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]))
                     .unwrap()
                     .executable()
                     .execute(&session, zero.clone())
                     .unwrap(),
-                identity(extent, Options::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]))
+                identity(extent, CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]))
                     .unwrap()
                     .executable()
                     .execute(&session, zero.clone())
@@ -3317,7 +3334,7 @@ mod tests {
             .unwrap()[0];
         let program: FlatProgram<Session> =
             builder.build(vec![output], vec![Placeholder, Placeholder], vec![Placeholder]).unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
             .execute_program(
@@ -3427,7 +3444,7 @@ mod tests {
                 |x: CompileTracer| session.place(x, options()).unwrap(),
                 r#type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(forward.source_program().program().to_string(), forward_rendering);
@@ -3442,7 +3459,7 @@ mod tests {
                 },
                 (r#type.clone(), r#type.clone()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
@@ -3497,7 +3514,7 @@ mod tests {
                 },
                 input.r#type().into_owned(),
                 &session,
-                Options::new(input.mesh().clone()),
+                CompilationOptions::new(input.mesh().clone()),
             );
             let compiled = match (error.take(), compiled) {
                 (Some(error), _) | (None, Err(error)) => Err(error.to_string()),
@@ -3520,7 +3537,7 @@ mod tests {
                 },
                 (input.r#type().into_owned(), input.r#type().into_owned()),
                 &session,
-                Options::new(input.mesh().clone()),
+                CompilationOptions::new(input.mesh().clone()),
             )
             .err()
             .map(|error| error.to_string())
@@ -3602,7 +3619,7 @@ mod tests {
             let program: FlatProgram<Session> =
                 builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap();
             assert!(!program.has_placement_requests(None, LoweringRules::builtin(), true));
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
             assert_eq!(lowered.invocation().logical_committed_outputs(), [false]);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
@@ -3683,9 +3700,9 @@ mod tests {
                 .unwrap()[0];
             let program: FlatProgram<Session> =
                 builder.build(vec![output], vec![Placeholder, Placeholder], vec![Placeholder]).unwrap();
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
             let executable_options =
-                lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
+                lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref().unwrap();
             assert!(executable_options.use_shardy_partitioner);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
@@ -3726,8 +3743,9 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder, Placeholder], vec![Placeholder])
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let executable_options = lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let executable_options =
+            lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref().unwrap();
         assert_eq!(executable_options.replica_count, 4);
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
@@ -3765,10 +3783,17 @@ mod tests {
                     .with_exact_output_shardings(vec![Some(replicated.clone())]),
             )
             .unwrap();
-        let mut shardy_options = jit_compilation_options(session.compilation_options(), mesh.devices(), true, None);
+        let mut shardy_options = jit_compilation_options(
+            &session.compilation_options().effective_pjrt_compilation_options(),
+            mesh.devices(),
+            true,
+            None,
+        );
         resolve_shardy_debug_options(client, &mut shardy_options);
-        let shardy_lowered =
-            lowered.clone().with_stable_hlo(annotated.into_parts().0).with_compilation_options(shardy_options);
+        let shardy_lowered = lowered
+            .clone()
+            .with_stable_hlo(annotated.into_parts().0)
+            .with_pjrt_compilation_options(shardy_options);
         let Err(error) = session.compile_program(&shardy_lowered) else {
             panic!("Shardy unexpectedly accepted a module containing an internal dynamic tensor");
         };
@@ -3807,11 +3832,11 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert!(
             lowered
                 .invocation()
-                .compilation_options()
+                .pjrt_compilation_options()
                 .executable_build_options
                 .as_ref()
                 .is_some_and(|options| options.replica_count == 2 && !options.use_shardy_partitioner),
@@ -3853,8 +3878,9 @@ mod tests {
             .unwrap()[0];
         let output = builder.add_instruction(NegOperation::new(), Vec::new(), vec![constrained], None).unwrap()[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
-        let executable_options = lowered.invocation().compilation_options().executable_build_options.as_ref().unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let executable_options =
+            lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref().unwrap();
         assert_eq!(executable_options.replica_count, 1);
         assert_eq!(executable_options.partition_count, 1);
         assert!(!executable_options.use_spmd_partitioning);
@@ -3890,7 +3916,7 @@ mod tests {
             session.lower_program(
                 &external_reference_read_program(zero_type),
                 0,
-                &Options::new(mesh.clone()),
+                &CompilationOptions::new(mesh.clone()),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "external reference state at logical input 0 cannot use a zero-space type because it has \
@@ -3905,7 +3931,7 @@ mod tests {
             session.lower_program(
                 &external_reference_read_program(host_type),
                 0,
-                &Options::new(mesh.clone()),
+                &CompilationOptions::new(mesh.clone()),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "external reference state at logical input 0 must use device memory",
@@ -3919,7 +3945,7 @@ mod tests {
             session.lower_program(
                 &external_reference_read_program(unbounded_type),
                 0,
-                &Options::new(mesh.clone()),
+                &CompilationOptions::new(mesh.clone()),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "external reference state at logical input 0 has an unbounded dynamic dimension",
@@ -3933,8 +3959,9 @@ mod tests {
         let sharded_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(bounded)]))
             .with_sharding(Sharding::new(explicit_logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap())
             .unwrap();
+        let options = CompilationOptions::new(explicit_mesh);
         assert!(matches!(
-            session.lower_program(&external_reference_read_program(sharded_type), 0, &Options::new(explicit_mesh)),
+            session.lower_program(&external_reference_read_program(sharded_type), 0, &options),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "bounded-dynamic external state input 0 must use replicated sharding",
         ));
@@ -3948,7 +3975,7 @@ mod tests {
             session.lower_program(
                 &external_reference_read_program(foreign_sharding_type),
                 0,
-                &Options::new(mesh.clone()),
+                &CompilationOptions::new(mesh.clone()),
             ),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
@@ -3971,7 +3998,7 @@ mod tests {
         let (device_id, process_index) = (local_device.id(), local_device.process_index());
         assert_eq!(
             session
-                .lower_program(&external_reference_read_program(scalar_type), 0, &Options::new(foreign_mesh))
+                .lower_program(&external_reference_read_program(scalar_type), 0, &CompilationOptions::new(foreign_mesh))
                 .unwrap_err()
                 .to_string(),
             format!("device {device_id} reports process index {process_index}, but expected {}", process_index + 1),
@@ -3987,7 +4014,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             session
-                .lower_program(&external_reference_read_program(scalar_type), 0, &Options::new(non_addressable_mesh))
+                .lower_program(
+                    &external_reference_read_program(scalar_type),
+                    0,
+                    &CompilationOptions::new(non_addressable_mesh)
+                )
                 .unwrap_err()
                 .to_string(),
             format!("device {} is not addressable by the PJRT client in process {process_index}", device_id + 1_000),
@@ -4024,7 +4055,7 @@ mod tests {
             )
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
@@ -4123,7 +4154,7 @@ mod tests {
                 .unwrap()
         };
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let initial = Array::from_host_buffer(
             &session,
@@ -4185,7 +4216,7 @@ mod tests {
 
         // Discharge reads only the selected buffer entries, adds the seed, and writes that slice back. The lowered
         // graph contains no zero gradient of full size or dense addition before the indexed update.
-        let lowered = session.lower_program(&pullback, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&pullback, 0, &CompilationOptions::new(mesh)).unwrap();
         let operations = lowered
             .stable_hlo()
             .lines()
@@ -4249,7 +4280,7 @@ mod tests {
             )
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, ",
             "%arg1: tensor<2xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, ",
@@ -4339,7 +4370,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
             .execute_program(
@@ -4391,7 +4422,7 @@ mod tests {
             )
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<3xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}, ",
             "%arg1: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
@@ -4473,7 +4504,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
 
-        let lowered = session.lower_program(&program, 1, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
             .execute_program(&compiled, vec![f32_scalar(&session, &mesh, 7.0), boolean_scalar(&session, &mesh, true)])
@@ -4494,7 +4525,7 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            session.lower_program(&program, 2, &Options::new(mesh)),
+            session.lower_program(&program, 2, &CompilationOptions::new(mesh)),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidArgument { message })
@@ -4535,7 +4566,7 @@ mod tests {
             )
             .unwrap()
         };
-        let options = Options::new(mesh.clone())
+        let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![unreduced.clone()])
             .with_output_shardings(vec![replicated.clone()]);
         let function: crate::CompiledFunction<ArrayType, ArrayType> =
@@ -4583,13 +4614,13 @@ mod tests {
 
         // The hidden input uses the retained runtime sharding without creating another logical array.
         let statistics = session.array_statistics();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         assert_eq!(lowered.invocation().executable_input_shardings(), &[sharding]);
         assert_eq!(session.array_statistics(), statistics);
 
         let foreign_client = other_cpu_client(2);
         let foreign_session = Session::builder().client(foreign_client).build().unwrap();
-        let options = Options::new(domain_mesh(foreign_client, "x", 2));
+        let options = CompilationOptions::new(domain_mesh(foreign_client, "x", 2));
         let expected = CoreError::Program(TypeError::invalid(format!(
             "session constant `{retained}` retains an array of a different PJRT client than the client of this session",
         ))
@@ -4656,7 +4687,7 @@ mod tests {
             )
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.invocation().output_types(), &[scalar_type.clone(), scalar_type]);
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<i1> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
@@ -4757,7 +4788,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
@@ -4815,7 +4846,7 @@ mod tests {
             )
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
@@ -4886,7 +4917,7 @@ mod tests {
             program.entry_region_ref().atoms()[runtime_length.index()].as_constant(),
             Some(&Constant::Dimension(length)),
         );
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
@@ -4935,7 +4966,7 @@ mod tests {
             program.entry_region_ref().instructions()[1].operation(),
             Operation::Call(operation) if operation.capture_count() == 0,
         ));
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.add").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
@@ -4958,7 +4989,7 @@ mod tests {
         let program: FlatProgram<Session> = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh)).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
         assert_eq!(lowered.invocation().output_count(), 1);
         assert_eq!(lowered.invocation().reference_states().len(), 1);
         assert_eq!(
@@ -5008,7 +5039,7 @@ mod tests {
             ),
         );
         let scoped = build_program(&input_type, coordinate_basis);
-        let options = Options::new(mesh.clone());
+        let options = CompilationOptions::new(mesh.clone());
         let lowered = session.lower_program(&scoped, 0, &options).unwrap();
 
         // The nested framework scopes survive lowering as a chain of nested name locations that is visible in the
@@ -5121,7 +5152,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let expected_signature = concat!(
             "  func.func @main(%arg0: tensor<i1> {sdy.sharding = #sdy.sharding<@mesh, []>}, ",
             "%arg1: tensor<3xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> ",
@@ -5195,7 +5226,7 @@ mod tests {
         // The output is left open over the auto axis `a`, and the compiler reports its placement without the explicit
         // axis `e` of size one that the output type records, because that axis does not change how the output is
         // stored. The two placements are physically the same along `e`, so the output keeps `e` from its type.
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone())).unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
         let compiled = session.compile_program(&lowered).unwrap();
         assert_eq!(
@@ -5261,7 +5292,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |x| x.sin().unwrap(),
             input_type.clone(),
-            Options::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donate(true),
         )
         .unwrap()
         .into_inner();
@@ -5278,7 +5309,7 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, Options::new(mesh))
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
 
@@ -5334,12 +5365,12 @@ mod tests {
         let input = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
         let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-        let lower = |options: Options| session.lower_program(&program, 0, &options).unwrap();
+        let lower = |options: CompilationOptions| session.lower_program(&program, 0, &options).unwrap();
 
         // Output types do not record placements along auto axes, so executables that place an output along `x` and
         // along `y`, which have the same size, return buffers of the same shapes and differ only in the placements
         // that their invocation contracts record for that output.
-        let options = Options::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
         let along_x_lowered = lower(options.clone().with_output_shardings(vec![along_x.clone()]));
         let along_y_lowered = lower(options.with_output_shardings(vec![along_y]));
         let along_x_compiled = Arc::new(session.compile_program(&along_x_lowered).unwrap());
@@ -5353,7 +5384,7 @@ mod tests {
 
         // The compiler chooses the placement of an open output, so its placement in the executable may differ from
         // the one that the lowering declares.
-        let open_lowered = lower(Options::new(mesh).with_input_shardings(vec![along_x.clone()]));
+        let open_lowered = lower(CompilationOptions::new(mesh).with_input_shardings(vec![along_x.clone()]));
         assert_eq!(open_lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
         assert_eq!(open_lowered.invocation().logical_output_shardings(), &[replicated]);
         let open_compiled = Arc::new(session.compile_program(&open_lowered).unwrap());
@@ -5382,7 +5413,7 @@ mod tests {
                 vec![capture.clone()],
                 array_type.clone(),
                 &session,
-                Options::new(target_mesh.clone()),
+                CompilationOptions::new(target_mesh.clone()),
             );
             assert!(matches!(
                 attempted,
@@ -5415,7 +5446,7 @@ mod tests {
             vec![Value::Array(capture.clone())],
             input_type.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         );
         let message = format!(
             "session constant `{}` retains an array of a different PJRT client than the client of this session",
@@ -5427,7 +5458,7 @@ mod tests {
             vec![Value::Array(capture)],
             input_type,
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         assert!(unused.executable().captures().is_empty());
@@ -5519,7 +5550,7 @@ mod tests {
                 },
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .map_err(|error| error.to_string())?;
             let bytes = values_to_bytes(&vec![0f32; extent * length]);
@@ -5541,8 +5572,12 @@ mod tests {
         // The interpretation rule of the call that a caller stages.
         let interpreted = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            let caller: crate::StagedFunction<ArrayType, ArrayType> =
-                stage(|x| function.call(x).unwrap(), input.r#type().into_owned(), Options::new(mesh.clone())).unwrap();
+            let caller: crate::StagedFunction<ArrayType, ArrayType> = stage(
+                |x| function.call(x).unwrap(),
+                input.r#type().into_owned(),
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
             let program = caller.source_program().to_program_with_lifted_captures().unwrap();
             let mut inputs = caller.source_program().captures().to_vec();
             inputs.push(Value::Array(input));
@@ -5581,7 +5616,7 @@ mod tests {
                 |x: crate::CompileTracer| function.call(x).unwrap(),
                 input.r#type().into_owned(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .map_err(|error| error.to_string())?;
             caller.executable().execute(&session, input).map(read).map_err(|error| error.to_string())
@@ -5678,7 +5713,7 @@ mod tests {
                 |stack: crate::CompileTracer| scan_adding(stack, inner),
                 input_type(inner_length),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .map_err(|error| error.to_string())?;
             let types = (input_type(outer_length), input_type(inner_length));
@@ -5688,7 +5723,7 @@ mod tests {
                 },
                 types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .map_err(|error| error.to_string())?;
             let input = |length: usize| {
@@ -5709,7 +5744,8 @@ mod tests {
             });
             let interpreted = compiled().and_then(|(function, types, (first, second))| {
                 let caller: crate::StagedFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
-                    stage(|inputs| function.call(inputs).unwrap(), types, Options::new(mesh.clone())).unwrap();
+                    stage(|inputs| function.call(inputs).unwrap(), types, CompilationOptions::new(mesh.clone()))
+                        .unwrap();
                 let program = caller.source_program().to_program_with_lifted_captures().unwrap();
                 let mut inputs = caller.source_program().captures().to_vec();
                 inputs.extend([Value::Array(first), Value::Array(second)]);
@@ -5740,7 +5776,7 @@ mod tests {
                     |inputs: (crate::CompileTracer, crate::CompileTracer)| function.call(inputs).unwrap(),
                     types,
                     &session,
-                    Options::new(mesh.clone()),
+                    CompilationOptions::new(mesh.clone()),
                 )
                 .map_err(|error| error.to_string())?;
                 caller.executable().execute(&session, inputs).map(read_pair).map_err(|error| error.to_string())
@@ -5777,8 +5813,9 @@ mod tests {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
             DeviceMesh::new(logical_mesh, vec![device]).unwrap()
         };
-        let error =
-            |device: Device| session.lower_program(&program, 0, &Options::new(mesh(device))).unwrap_err().to_string();
+        let error = |device: Device| {
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh(device))).unwrap_err().to_string()
+        };
         let unknown = Device::new(999, process_index + 1);
         assert_eq!(
             [
@@ -5798,7 +5835,7 @@ mod tests {
         );
         let declared = session_with_remote_devices(client, [unknown]);
         assert_eq!(
-            declared.lower_program(&program, 0, &Options::new(mesh(unknown))).err(),
+            declared.lower_program(&program, 0, &CompilationOptions::new(mesh(unknown))).err(),
             Some(Error::Compilation(CompilationError::UnknownTargetDevice { device: unknown })),
         );
     }

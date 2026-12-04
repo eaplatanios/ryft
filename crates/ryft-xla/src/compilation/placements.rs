@@ -19,7 +19,7 @@ use ryft_pjrt::LoadedExecutable;
 use ryft_pjrt::protos::OpShardingType;
 
 use crate::arrays::host::validate_mesh_devices;
-use crate::compilation::options::Options;
+use crate::compilation::options::CompilationOptions;
 use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::execution::validate_capture_reduction;
@@ -31,8 +31,8 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Applies [`Options::input_shardings`] to `input_types`, preserving their parameter structure. Returns the input
-/// types unchanged when no overrides are configured.
+/// Applies [`CompilationOptions::input_shardings`] to `input_types`, preserving their parameter structure. Returns the
+/// input types unchanged when no overrides are configured.
 ///
 /// Call this before [`ryft_core::StagedFunction::stage`] when using the generic core staging API with XLA sharding
 /// overrides. Tracing must see the effective input shardings, and lowering rejects staged input types that disagree
@@ -51,19 +51,22 @@ use crate::{
 ///     ArrayType, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
 /// };
 /// use ryft_xla::compilation::with_input_shardings;
-/// use ryft_xla::{Options, Type};
+/// use ryft_xla::{CompilationOptions, Type};
 ///
 /// let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
 /// let mesh = DeviceMesh::new(logical_mesh, vec![Device::new(0, 0), Device::new(1, 0)])?;
 /// let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
-/// let options = Options::new(mesh).with_input_shardings(vec![sharding.clone()]);
+/// let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone()]);
 /// let input_type = ArrayType::new_static(DataType::F32, [4]);
 /// let input_types = (Type::Array(input_type.clone()),);
 /// let input_types = with_input_shardings(input_types, &options)?;
 /// assert_eq!(input_types, (Type::Array(input_type.with_sharding(sharding)?),));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn with_input_shardings<In: Parameterized<Type>>(input_types: In, options: &Options) -> Result<In, Error> {
+pub fn with_input_shardings<In: Parameterized<Type>>(
+    input_types: In,
+    options: &CompilationOptions,
+) -> Result<In, Error> {
     if options.input_shardings().is_none() {
         return Ok(input_types);
     }
@@ -73,16 +76,16 @@ pub fn with_input_shardings<In: Parameterized<Type>>(input_types: In, options: &
     Ok(In::from_parameters(input_structure, input_types).map_err(ProgramError::from)?)
 }
 
-/// Applies the input sharding overrides of `options` (i.e., [`Options::input_shardings`]) through the `input_type`
-/// projection of each input. The overrides must be applied before tracing, because tracers carry their input types
-/// and sharding-aware operations read them. Retained dispatch applies them through
+/// Applies the input sharding overrides of `options` (i.e., [`CompilationOptions::input_shardings`]) through the
+/// `input_type` projection of each input. The overrides must be applied before tracing, because tracers carry their
+/// input types and sharding-aware operations read them. Retained dispatch applies them through
 /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature), the staging entry
 /// points of this crate apply them through [`with_input_shardings`], and lowering rejects staged functions whose input
 /// types do not carry them. External reference inputs are rejected when overrides are present, because holder state
 /// derives its effective sharding from the compiled reference ABI.
 pub(super) fn apply_input_shardings<T>(
     inputs: &mut [T],
-    options: &Options,
+    options: &CompilationOptions,
     input_type: impl Fn(&mut T) -> &mut Type,
 ) -> Result<(), Error> {
     let Some(input_shardings) = options.input_shardings() else {
@@ -313,13 +316,13 @@ pub(super) fn receivable_input_sharding(sharding: Sharding) -> Result<Sharding, 
 }
 
 /// Validates that the staged `output_types` carry the output sharding overrides of `options` (i.e.,
-/// [`Options::output_shardings`]). The staging entry points of this crate stage the overrides after tracing (i.e., a
-/// `reshard` over explicit mesh axes and a `constrain_sharding` over auto mesh axes), so that calls of a staged
-/// function return the output types that its executions return. Types never record placement over auto mesh axes, as
-/// [`ArrayType::with_sharding`] documents, so only the placement over the other mesh axes is compared, and lowering
-/// then places the outputs over auto mesh axes as the overrides request. Outputs that are not arrays are left for the
-/// later array-only conversions to reject.
-pub(super) fn validate_output_shardings(output_types: &[Type], options: &Options) -> Result<(), Error> {
+/// [`CompilationOptions::output_shardings`]). The staging entry points of this crate stage the overrides after tracing
+/// (i.e., a `reshard` over explicit mesh axes and a `constrain_sharding` over auto mesh axes), so that calls of a
+/// staged function return the output types that its executions return. Types never record placement over auto mesh
+/// axes, as [`ArrayType::with_sharding`] documents, so only the placement over the other mesh axes is compared, and
+/// lowering then places the outputs over auto mesh axes as the overrides request. Outputs that are not arrays are left
+/// for the later array-only conversions to reject.
+pub(super) fn validate_output_shardings(output_types: &[Type], options: &CompilationOptions) -> Result<(), Error> {
     let Some(output_shardings) = options.output_shardings() else {
         return Ok(());
     };
@@ -484,7 +487,7 @@ pub(crate) fn commits_public_outputs(mesh: &DeviceMesh, function_mesh: bool, req
 /// or not, as JAX ignores where the arrays that a `jit` function closes over live (refer to `CallOperation`).
 pub(super) fn requests_placement(
     program: &FlatProgram<Session>,
-    options: &Options,
+    options: &CompilationOptions,
     target_platform: Option<&str>,
     rules: &LoweringRules,
     includes_memory_requests: bool,
@@ -765,7 +768,7 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, other_cpu_client, session_with_remote_devices, values_to_bytes};
     use crate::{
-        Array, ArrayError, CompileTracer, Constant, Error, FromPjrt, Operation, Options, PlacementOptions,
+        Array, ArrayError, CompilationOptions, CompileTracer, Constant, Error, FromPjrt, Operation, PlacementOptions,
         RetainedArray, Session, StatefulCompiledFunction, Type, Value, compile,
     };
 
@@ -828,7 +831,7 @@ mod tests {
                 |input: CompileTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .err()
             .unwrap()
@@ -908,7 +911,7 @@ mod tests {
                 |input: CompileTracer| session.place(input, options.clone()).unwrap(),
                 input_type.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             assert_eq!(compiled.source_program().program().to_string(), rendering);
@@ -1029,7 +1032,7 @@ mod tests {
                     .map_err(|error| error.to_string()),
                 Ok(())
             );
-            let lowered = session.lower_program(program, 0, &Options::new(second.clone())).unwrap();
+            let lowered = session.lower_program(program, 0, &CompilationOptions::new(second.clone())).unwrap();
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = CompilationDomain::execute(&session, &compiled, vec![Value::Array(tangent.clone())]).unwrap();
             let [Value::Array(output)] = outputs.as_slice() else {
@@ -1062,7 +1065,7 @@ mod tests {
             vec![Value::Array(capture)],
             Type::Array(r#type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let [Value::Array(placed)] = function.executable().captures() else {
@@ -1074,7 +1077,7 @@ mod tests {
             |input| input,
             r#type.clone(),
             &session,
-            Options::new(first.clone()),
+            CompilationOptions::new(first.clone()),
         )
         .unwrap();
         let facts = |array: &Array| {
@@ -1114,7 +1117,7 @@ mod tests {
             vec![Value::Array(capture.clone())],
             Type::Array(r#type.clone()),
             &session,
-            Options::new(first.clone()),
+            CompilationOptions::new(first.clone()),
         )
         .unwrap();
         let [Value::Array(found)] = function.executable().captures() else {
@@ -1235,7 +1238,7 @@ mod tests {
                 vec![Value::Array(capture.clone())],
                 Type::Array(ArrayType::scalar(DataType::F32)),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let [Value::Array(placed)] = function.executable().captures() else {
@@ -1397,7 +1400,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let program: FlatProgram<Session> =
                 builder.build(outputs, Vec::new(), vec![Placeholder; captures.len()]).unwrap();
-            let lowered = session.lower_program(&program, 0, &Options::new(target)).unwrap();
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(target)).unwrap();
             assert_eq!(lowered.session_constants().len(), captures.len());
             let (program, captures) = CompilationDomain::compile(&session, &lowered).unwrap();
             let inputs = captures

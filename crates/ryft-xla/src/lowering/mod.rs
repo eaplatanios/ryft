@@ -107,13 +107,14 @@ pub enum LoweringError {
     ModuleVerificationFailed { diagnostic: String },
 }
 
-/// XLA representation used when lowering ragged dots. Set it for a compilation with
-/// [`Options::with_ragged_dot_lowering_strategy`](crate::Options::with_ragged_dot_lowering_strategy)
-/// or for a direct lowering with [`ProgramLoweringOptions::with_ragged_dot_lowering_strategy`].
+/// XLA representation used when lowering ragged dots. Set it for a session with
+/// [`crate::SessionCompilationOptions::with_ragged_dot_lowering_strategy`], for one compilation with
+/// [`crate::CompilationOptions::with_ragged_dot_lowering_strategy`], or for a direct lowering with
+/// [`ProgramLoweringOptions::with_ragged_dot_lowering_strategy`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RaggedDotLoweringStrategy {
-    /// Expand ragged dots into masking plus ordinary dense generalized dots. This is the default used by
-    /// [`Options::new`](crate::Options::new).
+    /// Expand ragged dots into masking plus ordinary dense generalized dots. This is the default when neither the
+    /// session nor [`CompilationOptions`](crate::CompilationOptions) sets another strategy.
     #[default]
     Decomposition,
 
@@ -143,8 +144,8 @@ pub(crate) mod tests {
         values_to_bytes,
     };
     use crate::{
-        ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, Error, FromPjrt, Operation, Options,
-        PrintCapture, ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
+        ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant, Error, FromPjrt,
+        Operation, PrintCapture, ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
     };
 
     use super::*;
@@ -586,7 +587,7 @@ pub(crate) mod tests {
             |_, _, inputs| Ok(application.apply(&inputs)?),
             Vec::new(),
             types.clone(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .map_err(|error| error.to_string())?;
         let lowered = staged.clone().into_inner().lower(&session).map_err(|error| error.to_string())?;
@@ -615,11 +616,11 @@ pub(crate) mod tests {
             },
             types.clone(),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .map_err(|error| error.to_string())?;
         let called: CompiledFunction<Vec<ArrayType>, ArrayType> =
-            compile(|inputs| top_level.call(inputs).unwrap(), types, &session, Options::new(mesh.clone()))
+            compile(|inputs| top_level.call(inputs).unwrap(), types, &session, CompilationOptions::new(mesh.clone()))
                 .map_err(|error| error.to_string())?;
         let arrays = inputs
             .iter()

@@ -459,7 +459,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, DataType, StagedFunction};
 
-    use crate::compilation::options::Options;
+    use crate::compilation::options::CompilationOptions;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::execution_client;
     use crate::{Error, Session, Type};
@@ -544,7 +544,7 @@ mod tests {
             |_, _, input| Ok(input),
             Vec::new(),
             ArrayType::scalar(DataType::F32).into(),
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();

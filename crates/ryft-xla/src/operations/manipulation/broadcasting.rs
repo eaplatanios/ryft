@@ -398,9 +398,9 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompileTracer, CompiledFunction, Constant, ExecutionArguments, FromPjrt,
-        Options, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Value, compile,
-        trace_with_context,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant,
+        ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Value,
+        compile, trace_with_context,
     };
 
     use super::*;
@@ -1243,7 +1243,7 @@ mod tests {
                 },
                 (x.r#type().into_owned(), u.r#type().into_owned()),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             );
             let compiled = match error.take() {
                 Some(message) => Err(message),
@@ -1404,7 +1404,7 @@ mod tests {
             |value| value.convert_element_type(DataType::C64).unwrap().broadcast(output_type.clone(), &[1]).unwrap(),
             input_type.clone(),
             &engine,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         assert_eq!(
             compiled.source_program().program().to_string(),
@@ -1861,7 +1861,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let bytes = [
                 values_to_bytes(&values),

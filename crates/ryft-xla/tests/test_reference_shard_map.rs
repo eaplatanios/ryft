@@ -8,7 +8,9 @@ use ryft_core::{
     ShardMapOperation, Sharding, ShardingDimension, TypedProgram, Value as CoreValue, batch,
 };
 use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
-use ryft_xla::{Array, Constant, FromPjrt, Operation, Options, Reference, Session, Type, Value, compile_statefully};
+use ryft_xla::{
+    Array, CompilationOptions, Constant, FromPjrt, Operation, Reference, Session, Type, Value, compile_statefully,
+};
 
 /// Returns the `f32` contents of the shard of `array` on each device of its mesh, in mesh order.
 fn device_shards(array: &Array) -> Vec<Vec<f32>> {
@@ -124,7 +126,7 @@ fn test_batched_shard_map_mutates_mapped_reference_items_on_cpu() {
         },
         (Type::Reference(ReferenceType::new(batched_type.clone())), Type::Array(batched_type.clone())),
         &session,
-        Options::new(mesh.clone()),
+        CompilationOptions::new(mesh.clone()),
     )
     .unwrap();
 

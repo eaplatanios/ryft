@@ -34,8 +34,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayShard, ArrayTracer, CompiledFunction, Constant, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, compile, trace_with_context,
+        Array, ArrayConstant, ArrayShard, ArrayTracer, CompilationOptions, CompiledFunction, Constant,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, compile, trace_with_context,
     };
 
     use super::*;
@@ -134,7 +134,7 @@ mod tests {
                 |input| input.transfer_to_memory(memory).unwrap().transfer_to_memory(Memory::Device).unwrap(),
                 input_type.clone(),
                 &engine,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let output = round_trip.executable().execute(&engine, source)?;
             assert_eq!(output.r#type().as_ref(), &input_type);
@@ -174,7 +174,7 @@ mod tests {
                 |input| input.transfer_to_memory(memory).unwrap(),
                 input_type.clone(),
                 &engine,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let host = to_host.executable().execute(&engine, source.clone())?;
             assert_eq!(host.r#type().as_ref(), &host_type);
@@ -186,7 +186,7 @@ mod tests {
 
             // Host placement survives an identity executable boundary, even without a transfer instruction.
             let identity: CompiledFunction<ArrayType, ArrayType> =
-                compile(|input| input, host_type.clone(), &engine, Options::new(mesh.clone()))?;
+                compile(|input| input, host_type.clone(), &engine, CompilationOptions::new(mesh.clone()))?;
             let host = identity.executable().execute(&engine, host)?;
             assert_eq!(host.r#type().as_ref(), &host_type);
 
@@ -201,7 +201,7 @@ mod tests {
                 |input| input.transfer_to_memory(Memory::Device).unwrap(),
                 host_type,
                 &engine,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?;
             let output = to_device.executable().execute(&engine, host)?;
             assert_eq!(output.r#type().as_ref(), &input_type);

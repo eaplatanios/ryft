@@ -685,7 +685,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Options, ProgramLoweringExtension, ProgramLoweringOptions, Session,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
+        Session,
     };
 
     use super::*;
@@ -712,7 +713,7 @@ mod tests {
             Vec::new(),
             (left.r#type().into_owned(), right.r#type().into_owned()),
             session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         Ok(compiled.executable().execute(session, (left, right))?.copy_to_host()?.elements::<i64>()?)
     }
@@ -1265,7 +1266,7 @@ mod tests {
             Vec::new(),
             input.r#type().into_owned(),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
 
         // Each square root rounds to BF16 before the F32 consumer sees it.
@@ -1308,7 +1309,7 @@ mod tests {
             Vec::new(),
             input.r#type().into_owned(),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?;
         let roots = compiled.executable().execute(&session, input)?.copy_to_host()?.elements::<f32>()?;
         assert_eq!(roots.len(), 3);

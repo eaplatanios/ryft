@@ -780,8 +780,8 @@ mod tests {
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, CompiledFunction, FromPjrt, Operation, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, Value, compile, compile_statefully, ensure_print_handler_is_registered,
+        Array, CompilationOptions, CompiledFunction, FromPjrt, Operation, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, Value, compile, compile_statefully, ensure_print_handler_is_registered,
     };
 
     use super::*;
@@ -828,7 +828,7 @@ mod tests {
             output_type.static_shape().unwrap().as_slice(),
             &values_to_bytes(seed_values),
         );
-        let lowered = session.lower_program(&transposed, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&transposed, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let cotangents = session.execute_program(&compiled, vec![seed])?;
         let [cotangent] = cotangents.as_slice() else { panic!("expected one cotangent") };
@@ -2220,7 +2220,7 @@ mod tests {
             },
             (scalar_type.into(), empty_type.into(), DimensionType::from(length).into()),
             &session,
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         ) else {
             panic!("expected the discharge that precedes lowering to reject the scan");
         };
@@ -4586,7 +4586,7 @@ mod tests {
             },
             (scalar_type.clone(), inputs_type.clone()),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let scalar = "f64[][sharding={mesh<['x'=1:auto]>, []}]";
         let stack = "f64[3][sharding={mesh<['x'=1:auto]>, [{}]}]";

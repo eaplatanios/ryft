@@ -1844,7 +1844,7 @@ pub(crate) mod tests {
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
     use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding};
-    use crate::{Array, ArrayConstant, FromPjrt, Options, Platform, Session, Value};
+    use crate::{Array, ArrayConstant, CompilationOptions, FromPjrt, Platform, Session, Value};
 
     use super::*;
 
@@ -2086,7 +2086,7 @@ pub(crate) mod tests {
             |_, _, inputs| replay(program, inputs),
             vec![],
             program.input_types().into_owned(),
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
@@ -3684,7 +3684,7 @@ pub(crate) mod tests {
                 .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
                 .unwrap();
             session
-                .lower_program(&program, 0, &Options::new(mesh.clone()))
+                .lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))
                 .unwrap()
                 .invocation()
                 .kernel_execution_facts()

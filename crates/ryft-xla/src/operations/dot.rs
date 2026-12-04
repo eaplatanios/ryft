@@ -667,8 +667,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, test_compilation_options, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, Operation, Options, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, TracedProgram, Type, trace,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, Operation, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, SessionCompilationOptions, TracedProgram, Type, trace,
     };
 
     use super::*;
@@ -1536,9 +1536,9 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 3], vec![Placeholder])?;
-        let decomposition_options = Options::new(mesh.clone());
+        let decomposition_options = CompilationOptions::new(mesh.clone());
         let instruction_options =
-            Options::new(mesh).with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+            CompilationOptions::new(mesh).with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
         let decomposition = session.lower_program(&program, 0, &decomposition_options)?;
         let instruction = session.lower_program(&program, 0, &instruction_options)?;
 
@@ -1565,6 +1565,25 @@ mod tests {
         assert_eq!(options_by_representation.len(), 2);
         assert_eq!(options_by_representation.get(&decomposition_options), Some(&"decomposition"));
         assert_eq!(options_by_representation.get(&instruction_options), Some(&"instruction"));
+
+        // A session-level strategy applies to compilations that omit one, and a per-compilation override can revert it.
+        let instruction_session = Session::builder()
+            .client(client)
+            .compilation_options(
+                SessionCompilationOptions::new()
+                    .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction),
+            )
+            .build()?;
+        let inherited = instruction_session.lower_program(&program, 0, &decomposition_options)?;
+        assert_eq!(inherited.stable_hlo(), instruction.stable_hlo());
+        let reverted = instruction_session.lower_program(
+            &program,
+            0,
+            &decomposition_options
+                .clone()
+                .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
+        )?;
+        assert_eq!(reverted.stable_hlo(), decomposition.stable_hlo());
         Ok(())
     }
 

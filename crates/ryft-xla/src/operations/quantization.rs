@@ -504,7 +504,7 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompiledFunction, Constant, FromPjrt, LoweringError, Operation, Options,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringError, Operation,
         ProgramLoweringExtension, ProgramLoweringOptions, compile,
     };
 
@@ -1187,7 +1187,7 @@ mod tests {
                 placed(DataType::U64, &[2])?,
             ),
             &session,
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?;
         let values = |rows: usize, columns: usize, phase: f64| {
             (0..rows * columns).map(|index| (index as f64 * 0.37 + phase).sin() as f32).collect::<Vec<_>>()

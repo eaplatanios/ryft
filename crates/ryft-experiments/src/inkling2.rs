@@ -38,7 +38,7 @@ use ryft_macros::Parameterized as ParameterizedDerive;
 use ryft_models::experts::{BlockScaledExpertProjector, BlockScaledProjections, FloatingExpertProjector};
 use ryft_models::inkling2::{Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Inputs};
 use ryft_optimizers::{AdamW, AdamWState, Optimizer, OptimizerError, UpdateArguments, apply_updates};
-use ryft_xla::{Array, CompileTracer, Error as XlaError, Options, Session, jit};
+use ryft_xla::{Array, CompilationOptions, CompileTracer, Error as XlaError, Session, jit};
 use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
@@ -327,7 +327,7 @@ impl<'o> Inkling2Trainer<'o> {
                 Ok((loss, decoder, optimizer_state))
             },
             session,
-            Options::new(mesh.clone()).with_donate(donation),
+            CompilationOptions::new(mesh.clone()).with_donate(donation),
         );
         Ok(Self {
             session,

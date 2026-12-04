@@ -23,7 +23,7 @@ use ryft_core::{
     ShardMapOptions, Sharding, ShardingDimension, StopGradient, TypeError, Typed, TypedProgram, Value, ValueProjection,
     ZeroLike, block_scaled_dot, differentiate_at, dot_product_attention, shard_map,
 };
-use ryft_pjrt::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
+use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions, Precision};
 use ryft_pjrt::{BufferType, Client, ClientOptions, CpuClientOptions, Program, load_cpu_plugin};
 use ryft_xla::{Array, ArrayTracer, ExecutionArguments, FromPjrt, LoweringError, Session, TracedProgram, Type, trace};
 
@@ -196,8 +196,8 @@ fn collective_mesh() -> LogicalMesh {
 }
 
 /// Returns XLA SPMD compilation options for the requested participant count.
-fn collective_compilation_options(partition_count: usize) -> CompilationOptions {
-    CompilationOptions {
+fn collective_compilation_options(partition_count: usize) -> PjrtCompilationOptions {
+    PjrtCompilationOptions {
         argument_layouts: Vec::new(),
         parameter_is_tupled_arguments: false,
         executable_build_options: Some(ExecutableCompilationOptions {

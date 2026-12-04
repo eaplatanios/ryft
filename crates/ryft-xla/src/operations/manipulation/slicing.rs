@@ -626,8 +626,8 @@ mod tests {
     };
     use crate::types::DataTypeExtension;
     use crate::{
-        Array, ArrayConstant, ArrayTracer, Constant, Options, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, Value, stage,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, ProgramLoweringExtension,
+        ProgramLoweringOptions, Session, Value, stage,
     };
 
     use super::*;
@@ -1248,7 +1248,7 @@ mod tests {
                 ArrayType::scalar(DataType::I32),
                 ArrayType::new_static(DataType::F64, [3, 4]),
             ],
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?
         .into_inner();
         let program = staged.source_program().program().clone();
@@ -1303,7 +1303,7 @@ mod tests {
                 ArrayType::scalar(DataType::I32),
                 ArrayType::new_static(DataType::F64, [4, 4]),
             ],
-            Options::new(mesh),
+            CompilationOptions::new(mesh),
         )?
         .into_inner();
         let program = staged.source_program().program().clone();
@@ -1365,7 +1365,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
 
-        let lowering = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowering = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert_eq!(
             lowering.stable_hlo(),
             indoc! {r#"
@@ -1418,7 +1418,7 @@ mod tests {
             )?[0];
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-            let lowering = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowering = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowering)?;
             let bytes = [0x01u8, 0x12, 0x23, 0x34, 0x05, 0x3f];
             let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, bytes)?;
@@ -1676,7 +1676,7 @@ mod tests {
             vec![Placeholder],
         )?;
 
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         assert_eq!(lowered.stable_hlo().matches("@ryft.assert").count(), 3, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered)?;
         let scalar = |r#type: ArrayType, bytes: &[u8]| -> Result<Array, Error> {
@@ -1750,7 +1750,7 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder; 2],
         )?;
-        let lowered = session.lower_program(&combined, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&combined, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let input = Array::from_host_buffer(
             &session,
@@ -1823,7 +1823,7 @@ mod tests {
             vec![Placeholder; 3],
             vec![Placeholder; 2],
         )?;
-        let lowered = session.lower_program(&combined, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&combined, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let values = [
             0f32,
@@ -1954,7 +1954,7 @@ mod tests {
                 ArrayType::scalar(DataType::I32),
                 ArrayType::scalar(DataType::I32),
             ],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
         let program = staged.source_program().program().clone();
@@ -2015,7 +2015,7 @@ mod tests {
                 },
                 input_types.clone(),
                 &session,
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )
             .unwrap_or_else(|error| panic!("n={size} compilation: {error}"));
             let bytes = [

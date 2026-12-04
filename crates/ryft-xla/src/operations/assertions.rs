@@ -1731,7 +1731,7 @@ mod tests {
         test_compilation_options,
     };
     use crate::{
-        Array, CompiledProgram, Constant, Operation, Options, PrintCapture, ProgramLoweringExtension,
+        Array, CompilationOptions, CompiledProgram, Constant, Operation, PrintCapture, ProgramLoweringExtension,
         ProgramLoweringOptions, RuntimeError, Session, StagedFunction,
     };
 
@@ -1904,7 +1904,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let predicates = boolean_vector(&session, &mesh, &[true, false, false]);
         let observations = f32_vector(&session, &mesh, &[1.0, -0.0, f32::NAN]);
@@ -1964,10 +1964,11 @@ mod tests {
                 },
                 Vec::new(),
                 vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?
             .into_inner();
-            let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
+            let lowered =
+                session.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             let result = execute_assertion_program(&session, &compiled, vec![predicates, observations.clone()]);
             let expected = AssertionError::FailedElements {
@@ -2012,10 +2013,11 @@ mod tests {
                 },
                 Vec::new(),
                 vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?
             .into_inner();
-            let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
+            let lowered =
+                session.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             let result = execute_assertion_program(&session, &compiled, vec![predicates, observations]);
             let expected = AssertionError::FailedElements {
@@ -2070,7 +2072,7 @@ mod tests {
                 vec![Placeholder; observations.len() + 1],
                 vec![],
             )?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             for passed in [true, false] {
                 let mut inputs = vec![Array::from_host_buffer(
@@ -2129,11 +2131,11 @@ mod tests {
             },
             Vec::new(),
             vec![predicates.r#type().into_owned(), observations.r#type().into_owned()],
-            Options::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()),
         )?
         .into_inner();
         let program = staged.source_program().program();
-        let lowered = session.lower_program(program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let result = execute_assertion_program(&session, &compiled, vec![predicates, observations]);
         let expected = AssertionError::Failed {
@@ -2169,10 +2171,11 @@ mod tests {
                 },
                 Vec::new(),
                 vec![predicate.r#type().into_owned(), observation.r#type().into_owned()],
-                Options::new(mesh.clone()),
+                CompilationOptions::new(mesh.clone()),
             )?
             .into_inner();
-            let lowered = session.lower_program(staged.source_program().program(), 0, &Options::new(mesh.clone()))?;
+            let lowered =
+                session.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             let result = execute_assertion_program(&session, &compiled, vec![predicate, observation]);
             let expected = CoreArray::scalar(false)?
@@ -2424,7 +2427,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let boundary = lowered.invocation().boundary_mapping();
         assert_eq!(boundary.ordered_io_input_index(), Some(2));
         assert_eq!(boundary.ordered_io_output_index(), Some(1));
@@ -2505,7 +2508,7 @@ mod tests {
             vec![Placeholder, Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let input = |value: i64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
@@ -2593,7 +2596,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
         let input = |value: i64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
@@ -2655,7 +2658,7 @@ mod tests {
                 vec![Placeholder; 2],
                 vec![],
             )?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             for (size, limit) in [(0i64, 0i64), (1, 1), (3, 3)] {
                 let inputs = [size, limit]
@@ -2729,7 +2732,7 @@ mod tests {
                 vec![Placeholder],
                 vec![],
             )?;
-            let lowered = session.lower_program(&program, 0, &Options::new(mesh.clone()))?;
+            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
             let empty = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 0i64.to_ne_bytes())?;
             assert!(execute_assertion_program(&session, &compiled, vec![empty])?.is_empty());
