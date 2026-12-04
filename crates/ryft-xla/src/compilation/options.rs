@@ -490,14 +490,10 @@ impl SessionCompilationOptions {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
 /// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
 /// donation flags for each input, policies of retained dispatch, and per-compilation [`SessionCompilationOptions`]
-/// overrides.
-///
-/// The embedded [`SessionCompilationOptions`] supplement or replace the session defaults exposed through
+/// overrides. The embedded [`SessionCompilationOptions`] supplement or replace the session defaults exposed through
 /// [`Session::compilation_options`](crate::Session::compilation_options). Settings that affect compilation participate
 /// in its cache identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,9 +502,8 @@ pub struct CompilationOptions {
     mesh: DeviceMesh,
 
     /// Optional override for the shardings of the inputs. An override may place an input over auto mesh axes, which
-    /// the staged input type does not record (refer to
-    /// [`ArrayType::with_sharding`](ryft_core::ArrayType::with_sharding)). The type carries the override without its
-    /// auto mesh axes, and the executable input is placed as the override requests.
+    /// the staged input type does not record. The type carries the override without its auto mesh axes, and the
+    /// executable input is placed as the override requests.
     input_shardings: Option<Vec<Sharding>>,
 
     /// Optional override for the shardings of the outputs. Like [`Self::input_shardings`], an override may place an
@@ -522,11 +517,9 @@ pub struct CompilationOptions {
     automatic_output_layouts: Vec<bool>,
 
     /// Runtime placements of the flat public inputs of one executable specialization, which retained dispatch derives
-    /// from the concrete input arrays (refer to
-    /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature)).
-    /// They place the executable input of each input without an override over the auto mesh axes that input types
-    /// never record, like JAX compiles for the shardings of committed input arrays. Entries of inputs that are not
-    /// arrays are [`None`].
+    /// from the concrete input arrays. They place the executable input of each input without an override over the auto
+    /// mesh axes that input types never record, like JAX compiles for the shardings of committed input arrays. Entries
+    /// of inputs that are not arrays are [`None`].
     input_placements: Option<Arc<[Option<Sharding>]>>,
 
     /// Runtime placements of the captured arrays of a staged program, which lowering derives from its capture table,
@@ -541,25 +534,28 @@ pub struct CompilationOptions {
     /// program's flat public input arity exactly, which lowering validates.
     donation_flags: Option<Vec<bool>>,
 
-    /// Whether the executable takes every public input, including those that the program never reads (refer to
-    /// [`Self::with_keep_unused`]).
+    /// Whether the executable takes every public input, including those that the program never reads.
+    /// Refer to [`Self::with_keep_unused`] for more information.
     keep_unused: bool,
 
     /// Optional opaque feedback-directed optimization profile forwarded to XLA.
     feedback_directed_profile: Option<FeedbackDirectedProfile>,
 
-    /// Optional policy on the host for bucketing the input extents of retained JIT signatures.
+    /// Optional policy on the host for bucketing the input extents of retained Just-In-Time (JIT)
+    /// compilation signatures.
     input_extent_bucketing: Option<InputExtentBucketing>,
 
     /// Program-independent compiler and lowering overrides layered over the defaults of the session.
     session_options: SessionCompilationOptions,
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl CompilationOptions {
     /// Constructs options for `mesh` with no sharding overrides or donation and with no per-compilation overrides of
     /// the session's [`SessionCompilationOptions`]. Where a function compiled with these options runs, and whether it
     /// commits its results, is stated in
-    /// [Where Compiled Functions Run](crate::compilation::functions#where-compiled-functions-run).
+    /// ["Where Compiled Functions Run"](crate::compilation::functions#where-compiled-functions-run).
     #[inline]
     pub fn new(mesh: DeviceMesh) -> Self {
         Self {
@@ -577,14 +573,6 @@ impl CompilationOptions {
             input_extent_bucketing: None,
             session_options: SessionCompilationOptions::new(),
         }
-    }
-
-    /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
-    /// session.
-    #[inline]
-    pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
-        self.session_options = session_options;
-        self
     }
 
     /// Sets the sharding overrides of the inputs, which replace the shardings of the flat input types before tracing.
@@ -757,6 +745,14 @@ impl CompilationOptions {
     #[inline]
     pub(crate) fn with_capture_placements(mut self, capture_placements: Arc<[Option<Sharding>]>) -> Self {
         self.capture_placements = Some(capture_placements);
+        self
+    }
+
+    /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
+    /// session.
+    #[inline]
+    pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
+        self.session_options = session_options;
         self
     }
 
