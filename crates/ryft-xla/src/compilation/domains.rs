@@ -28,7 +28,7 @@ use crate::compilation::programs::{
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
 use crate::execution::validate_capture_reduction;
-use crate::kernels::select_kernels;
+use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, select_kernels};
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
     RegionLoweringExtension, RegionReadAnalysis, entry_output_shardings, entry_outputs_with_compiler_chosen_placement,
@@ -1631,7 +1631,7 @@ impl Session {
                 .any(|region| {
                     region.instructions().iter().any(|instruction| match instruction.operation() {
                         Operation::CustomCall(operation) | Operation::Array(ArrayOperation::CustomCall(operation)) => {
-                            operation.attributes().iter().any(|(name, _)| name == "ryft.kernel.schema")
+                            operation.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
                         }
                         _ => false,
                     })
@@ -1657,7 +1657,7 @@ impl CompilationDomain for Session {
         inputs: DispatchInputs<'_, Self::Value>,
         options: &Self::Options,
     ) -> Result<(Self::DispatchKey, Arc<[Type]>, Option<Self::Options>), Self::Error> {
-        // TODO(eaplatanios): Ideally, we should inline this.
+        // TODO(eaplatanios): Ideally, we should inline this; why not?
         dispatch_signature(inputs, options)
     }
 
@@ -1750,8 +1750,6 @@ impl CompilationDomain for Session {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl CompilationCacheDomain for Session {
     type CacheKey = CompilationKey;
 
@@ -1772,8 +1770,7 @@ impl CompilationCacheDomain for Session {
     ) -> Result<Arc<Self::CompiledProgram>, Self::Error> {
         // Fresh compilations copy this metadata verbatim, so this rejects only reused programs whose invocation
         // contract does not match the requesting lowering (e.g., a corrupted or colliding persistent or exchanged
-        // artifact). The stateful transaction trusts this metadata, so a mismatch must be caught before the first
-        // call.
+        // artifact). The stateful transaction trusts this metadata, so a mismatch must be caught before the first call.
         match program.invocation().incompatible_field(compiled.invocation()) {
             Some(field) => Err(Error::Compilation(CompilationError::IncompatibleExecutable {
                 reason: format!("cached executable has incompatible {field}"),
@@ -1787,12 +1784,12 @@ impl CompilationCacheDomain for Session {
         Some(key.persistent_bytes().to_vec())
     }
 
-    // Returns the lowest index of a process that owns a device of the mesh of `program`, which is the exchange leader
-    // of its compilation, because exactly the processes that own those devices compile it. Every one of them computes
-    // the same index from the mesh, which they all share, and a program whose mesh includes a device of process zero
-    // is led by process zero.
     #[inline]
     fn artifact_exchange_leader(&self, program: &Self::LoweredProgram) -> usize {
+        // Returns the lowest index of a process that owns a device of the mesh of `program`, which is the exchange
+        // leader of its compilation, because exactly the processes that own those devices compile it. Every one of them
+        // computes the same index from the mesh, which they all share, and a program whose mesh includes a device of
+        // process zero is led by process zero.
         program.invocation().mesh().devices().iter().map(Device::process_index).min().unwrap_or(0)
     }
 
@@ -1807,9 +1804,12 @@ impl CompilationCacheDomain for Session {
         program: &Self::LoweredProgram,
         bytes: &[u8],
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
+        // TODO(eaplatanios): Ideally, we should inline this; why not?
         self.restore_compiled_program(program, bytes)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Logical input boundary of a program, which holds its captures, the arrays of its session constants, and its public
 /// inputs, in that order.
