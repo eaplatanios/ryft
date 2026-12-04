@@ -4691,8 +4691,8 @@ mod tests {
         CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionToScalarOperation,
         DimensionType, DimensionValue, DimensionVariable, DomainTracingContext, Dot, DotDimensionNumbers, EffectClass,
         FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max, MaxOperation, Memory, MeshAxis,
-        MeshAxisType, MulOperation, NamedComposite, OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder,
-        Placement, PlacementRequest, Print, PrintOperation, ProgramBuilder, Provenance, ProvenanceScope,
+        MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation,
+        Placeholder, Placement, PlacementRequest, Print, PrintOperation, ProgramBuilder, Provenance, ProvenanceScope,
         ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource, ReferenceType,
         ReferenceWriteOperation, ReshapeOperation, Reshard, SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation,
         Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout,
@@ -4710,7 +4710,7 @@ mod tests {
         add_call, dynamic_dimension, neg_branch, shard_map_module, test_manual_mesh, test_matrix_type, test_sharding,
         test_vector_type, unproject_plain_program,
     };
-    use crate::sessions::tests::{domain_mesh, f32_scalar, two_device_mesh};
+    use crate::sessions::tests::{domain_mesh, f32_scalar, read_first_shard, replicated_scalar_type, two_device_mesh};
     use crate::tests::{
         PrintCaptureExecution, cpu_client, peer_devices, replicated_array, session_with_remote_devices,
         test_compilation_options, values_from_bytes, values_to_bytes,
@@ -6693,6 +6693,88 @@ mod tests {
                 #loc3 = loc("b")
                 #loc4 = loc("outer"(#loc1))
                 #loc5 = loc(fused[#loc2, #loc3])
+            "#},
+        );
+    }
+
+    #[test]
+    fn test_session_lower_program_preserves_provenance_locations() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let input_type = replicated_scalar_type(&mesh, DataType::F64);
+
+        // Builds `-(x * x)` with the multiplication carrying the provided provenance.
+        fn build_program(input_type: &ArrayType, provenance: Provenance) -> FlatProgram<Session> {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(input_type.clone().into());
+            let product = builder
+                .add_instruction(MulOperation::new(), Vec::new(), vec![input, input], Some(provenance))
+                .unwrap()[0];
+            let negated = builder.add_instruction(NegOperation::new(), Vec::new(), vec![product], None).unwrap()[0];
+            builder.build(vec![negated], vec![Placeholder], vec![Placeholder]).unwrap()
+        }
+
+        let coordinate_basis = Provenance::scope(
+            ProvenanceScope::new("ryft"),
+            Provenance::scope(
+                ProvenanceScope::new("differentiation"),
+                Provenance::scope(ProvenanceScope::new("coordinate_basis"), Provenance::unknown()),
+            ),
+        );
+        let scoped = build_program(&input_type, coordinate_basis);
+        let options = CompilationOptions::new(mesh.clone());
+        let lowered = session.lower_program(&scoped, 0, &options).unwrap();
+
+        // The nested framework scopes survive lowering as a chain of nested name locations that is visible in the
+        // serialized module and therefore in dumped MLIR and HLO metadata, while the negation with unknown provenance
+        // and the module scaffolding keep the base location.
+        assert_eq!(
+            lowered.stable_hlo(),
+            indoc! {r#"
+                #loc = loc(unknown)
+                module {
+                  sdy.mesh @mesh = <["x"=1]> loc(#loc)
+                  func.func @main(%arg0: tensor<f64> {sdy.sharding = #sdy.sharding<@mesh, []>} loc(unknown)) -> (tensor<f64> {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<f64> loc(#loc3)
+                    %1 = stablehlo.negate %0 : tensor<f64> loc(#loc)
+                    return %1 : tensor<f64> loc(#loc)
+                  } loc(#loc)
+                } loc(#loc)
+                #loc1 = loc("coordinate_basis")
+                #loc2 = loc("differentiation"(#loc1))
+                #loc3 = loc("ryft"(#loc2))
+            "#},
+        );
+
+        // Provenance does not affect numeric results.
+        let compiled = session.compile_program(&lowered).unwrap();
+        let value =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 3.0f64.to_ne_bytes().as_slice())
+                .unwrap();
+        let outputs = session.execute_program(&compiled, vec![value]).unwrap();
+        assert_eq!(read_first_shard::<f64>(client, &outputs[0]), vec![-9.0]);
+
+        // Two semantically equal programs with different scope names serialize differently and therefore key
+        // differently, so neither can receive the other's labeled executable, while a program without provenance keeps
+        // the serialization without locations, and hence the cache key that it had before provenance existed.
+        let relabeled =
+            build_program(&input_type, Provenance::scope(ProvenanceScope::new("other_label"), Provenance::unknown()));
+        let relabeled = session.lower_program(&relabeled, 0, &options).unwrap();
+        assert_ne!(lowered.compilation_key().unwrap(), relabeled.compilation_key().unwrap());
+        let unlabeled = build_program(&input_type, Provenance::unknown());
+        let unlabeled = session.lower_program(&unlabeled, 0, &options).unwrap();
+        assert_eq!(
+            unlabeled.stable_hlo(),
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=1]>
+                  func.func @main(%arg0: tensor<f64> {sdy.sharding = #sdy.sharding<@mesh, []>}) -> (tensor<f64> {sdy.sharding = #sdy.sharding<@mesh, []>}) {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<f64>
+                    %1 = stablehlo.negate %0 : tensor<f64>
+                    return %1 : tensor<f64>
+                  }
+                }
             "#},
         );
     }

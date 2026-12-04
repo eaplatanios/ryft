@@ -2308,11 +2308,11 @@ mod tests {
         Add, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, CastOperation, CompilationCacheDomain,
         CompiledFunction, ConstrainSharding, Context, ConvertElementTypeOperation, DataType, Device, DeviceMesh,
         Dimension, DimensionBounds, DimensionFromScalarOperation, DimensionValue, DimensionVariable,
-        DynamicSliceOperation, EffectClass, Error as CoreError, FlatProgram, LogicalMesh, LoweredFunction, Memory,
-        MeshAxis, MeshAxisType, Place, Placeholder, Placement, Print, PrintOperation, ProgramBuilder, ReduceOperation,
-        ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceError, ReferenceRead,
-        ReferenceReadOperation, ReferenceType, Shape, ShardMapBoundary, Sharding, ShardingDimension, ShardingError,
-        Sin, StagedFunction, StaticShape, TiledLayout, Typed,
+        DynamicBroadcastOperation, DynamicSliceOperation, EffectClass, Error as CoreError, FlatProgram, LogicalMesh,
+        LoweredFunction, Memory, MeshAxis, MeshAxisType, Place, Placeholder, Placement, Print, PrintOperation,
+        ProgramBuilder, ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation,
+        ReferenceError, ReferenceRead, ReferenceReadOperation, ReferenceType, Shape, ShardMapBoundary, Sharding,
+        ShardingDimension, ShardingError, Sin, StagedFunction, StaticShape, TiledLayout, Typed,
     };
     use ryft_mlir::{Block, Context as MlirContext};
     use ryft_pjrt::protos::Shape as ShapeProto;
@@ -3855,6 +3855,58 @@ mod tests {
             assert_eq!(output.shape(), StaticShape::new(vec![4]));
             assert_eq!(read_first_shard::<f32>(client, output), vec![10.0, 20.0, 30.0, 40.0]);
         }
+    }
+
+    #[test]
+    fn test_session_execute_program_rejects_ordered_io_on_the_replica_path() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let value_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // The dynamic interior of this program selects the replica path, on which every device runs the whole
+        // program and so prints the value itself.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let size = builder.add_input(size_type.clone().into());
+        let value = builder.add_input(value_type.clone().into());
+        let value = builder
+            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![value], None)
+            .unwrap()[0];
+        let dimension = builder
+            .add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![size], None)
+            .unwrap()[0];
+        let broadcast = builder
+            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![value, dimension], None)
+            .unwrap()[0];
+        let output = builder
+            .add_instruction(ReduceOperation::new(vec![0], ReductionKind::Sum), Vec::new(), vec![broadcast], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        assert!(
+            lowered
+                .invocation()
+                .pjrt_compilation_options()
+                .executable_build_options
+                .as_ref()
+                .is_some_and(|options| options.replica_count == 2 && !options.use_shardy_partitioner),
+        );
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // Replicas cannot order a print across the devices, so only prints that are ordered per device may run.
+        let size =
+            Array::from_host_buffer(&session, size_type, mesh.clone(), None, 3i64.to_ne_bytes().as_slice()).unwrap();
+        let value =
+            Array::from_host_buffer(&session, value_type, mesh, None, values_to_bytes::<f32>(&[2.0]).as_slice())
+                .unwrap();
+        assert!(matches!(
+            session.execute_program(&compiled, vec![size, value]),
+            Err(Error::Execution(ExecutionError::MissingDeviceOrderedEffect)),
+        ));
     }
 
     #[test]

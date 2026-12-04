@@ -22,8 +22,9 @@ use ryft_mlir::dialects::shardy;
 use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
 use ryft_mlir::{
     ArrayAttributeRef, Attribute, AttributeRef, Block, Context as MlirContext, DialectHandle, DictionaryAttributeRef,
-    Function, HasCallableArgumentAndResultAttributes, Module, OpRef, Operation as MlirOperation, StringRef,
-    SymbolTable, WalkOrder, WalkResult,
+    Function, HasCallableArgumentAndResultAttributes, Module, OpRef, Operation as MlirOperation, Region, StringRef,
+    SymbolTable, TensorTypeRef, Type as MlirType, TypeRef, UnrankedTensorTypeRef, Value as MlirValue, WalkOrder,
+    WalkResult,
 };
 use ryft_pjrt::BufferType;
 use serde::{Deserialize, Serialize};
@@ -503,9 +504,10 @@ impl ExportedFunction {
         &self.module
     }
 
-    /// Returns the mesh axes that the shardings of the module name and whether the module holds a manual
-    /// computation, which decide whether a call of this function can appear inside a manual region. The module is
-    /// deserialized and inspected only the first time, because the result does not depend on the caller.
+    /// Returns the mesh axes that the shardings of the module name, whether the module holds a manual computation
+    /// (which together decide whether a call of this function can appear inside a manual region), and whether the
+    /// module contains any dynamic or unranked tensor types. The module is deserialized and inspected only the first
+    /// time, because the result does not depend on the caller.
     ///
     /// # Errors
     ///
@@ -871,9 +873,11 @@ impl ExportedFunction {
     }
 }
 
-/// Mesh axes that the shardings of the module of an exported function name, and whether that module holds a manual
-/// computation, which decide whether a call of the function can appear inside a manual region (refer to
-/// [`ExportedFunction::module_shardings`]).
+/// Mesh axes that the shardings of the module of an exported function name, whether that module holds a manual
+/// computation, and whether it contains any dynamic or unranked tensor types (refer to
+/// [`ExportedFunction::module_shardings`]). The named axes and manual computation flag decide whether a call of the
+/// function can appear inside a manual region, and the dynamic tensor flag reports whether any operation result or
+/// block argument in the module has a dynamic or unranked tensor type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExportedModuleShardings {
     /// Mesh axes that a sharding of the module names, in a dimension or as a replicated or an unreduced axis.
@@ -881,17 +885,21 @@ pub(crate) struct ExportedModuleShardings {
 
     /// Whether the module holds an `sdy.manual_computation`.
     has_manual_computation: bool,
+
+    /// Whether any operation result or block argument in the module has a dynamic or unranked tensor type.
+    has_dynamic_tensors: bool,
 }
 
 impl ExportedModuleShardings {
     /// Collects the mesh axes that the shardings in the attributes of the operations of `module` name (e.g., the
     /// `sdy.sharding` attributes of function arguments and results, sharding constraints, and the boundary shardings of
-    /// manual computations), and whether `module` holds a manual computation.
+    /// manual computations), whether `module` holds a manual computation, and whether any operation result or block
+    /// argument in `module` has a dynamic or unranked tensor type.
     ///
     /// # Errors
     ///
     /// Returns [`ExportError::MalformedArtifact`] for an axis name that is not valid UTF-8 and the errors of reading
-    /// the attributes of the module.
+    /// the attributes, results, regions, blocks, and block arguments of the module.
     pub(crate) fn from_module(module: &Module<'_, '_>) -> Result<Self, Error> {
         /// Adds the mesh axes that the shardings inside `attribute` name to `axes`, looking through arrays and
         /// dictionaries of attributes.
@@ -921,6 +929,12 @@ impl ExportedModuleShardings {
             Ok(())
         }
 
+        /// Returns `true` if `r#type` is a ranked tensor with at least one dynamic dimension or an unranked tensor.
+        fn is_dynamic_tensor(r#type: TypeRef<'_, '_>) -> bool {
+            r#type.cast::<TensorTypeRef>().is_some_and(|tensor| !tensor.has_static_shape())
+                || r#type.cast::<UnrankedTensorTypeRef>().is_some()
+        }
+
         let mut shardings = Self::default();
         let mut result = Ok(());
         module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
@@ -933,6 +947,23 @@ impl ExportedModuleShardings {
                 if result.is_err() {
                     return WalkResult::Interrupt;
                 }
+            }
+            result = (|| -> Result<(), Error> {
+                for operation_result in operation.results() {
+                    shardings.has_dynamic_tensors |= is_dynamic_tensor(operation_result?.r#type()?);
+                }
+                for region in operation.regions() {
+                    for block in region?.blocks()? {
+                        let block = block?;
+                        for argument in block.arguments() {
+                            shardings.has_dynamic_tensors |= is_dynamic_tensor(argument?.r#type()?);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if result.is_err() {
+                return WalkResult::Interrupt;
             }
             WalkResult::Advance
         });
@@ -950,6 +981,12 @@ impl ExportedModuleShardings {
     #[inline]
     pub(crate) fn has_manual_computation(&self) -> bool {
         self.has_manual_computation
+    }
+
+    /// Returns whether any operation result or block argument in the module has a dynamic or unranked tensor type.
+    #[inline]
+    pub(crate) fn has_dynamic_tensors(&self) -> bool {
+        self.has_dynamic_tensors
     }
 }
 
@@ -1427,9 +1464,10 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        CompilationTracer, ConstrainSharding, DataType, Device, Dimension, DimensionBounds, DimensionVariable, Max,
-        MeshAxis, MeshAxisType, Parameter, Print, Reduce, ReductionKind, ReferenceRead, ReferenceType, Shape,
-        ShardMapOptions, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, shard_map,
+        CompilationTracer, ConstrainSharding, DataType, Device, Dimension, DimensionBounds, DimensionFromScalar,
+        DimensionVariable, DynamicBroadcast, Max, MeshAxis, MeshAxisType, Parameter, Print, Reduce, ReductionKind,
+        ReferenceRead, ReferenceType, Shape, ShardMapOptions, ShardingDimension, Sin,
+        StagedFunction as CoreStagedFunction, shard_map,
     };
     use ryft_macros::Parameterized;
     use ryft_mlir::dialects::stable_hlo::CompatibilityRequirement;
@@ -1518,8 +1556,11 @@ mod tests {
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
-        let shardings =
-            ExportedModuleShardings { axes: BTreeSet::from(["x".to_string()]), has_manual_computation: false };
+        let shardings = ExportedModuleShardings {
+            axes: BTreeSet::from(["x".to_string()]),
+            has_manual_computation: false,
+            has_dynamic_tensors: false,
+        };
         assert_eq!(exported.module_shardings().unwrap(), &shardings);
         let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
         assert_eq!(exported.module_shardings().unwrap(), &shardings);
@@ -1557,6 +1598,32 @@ mod tests {
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
         assert!(exported.module_shardings().unwrap().has_manual_computation());
+    }
+
+    #[test]
+    fn test_exported_function_module_shardings_dynamic_tensors() {
+        // A static exported function has no dynamic tensor types in its module.
+        let (session, static_staged) = sine_function();
+        let static_exported = session.export_staged_function(&static_staged, &ExportOptions::new()).unwrap();
+        assert!(!static_exported.module_shardings().unwrap().has_dynamic_tensors());
+
+        // A static-boundary exported function that creates a bounded dynamic tensor internally reports dynamic
+        // tensors in its module, both before and after serialization.
+        let mesh = domain_mesh(session.client(), "x", 1);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let dynamic_staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
+            |(size, value)| {
+                let dimension = size.to_dimension(extent.clone()).unwrap();
+                value.dynamic_broadcast(&[dimension], &[]).unwrap().reduce_sum(&[0], None).unwrap()
+            },
+            (ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::F32)),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let dynamic_exported = session.export_staged_function(&dynamic_staged, &ExportOptions::new()).unwrap();
+        assert!(dynamic_exported.module_shardings().unwrap().has_dynamic_tensors());
+        let dynamic_exported = ExportedFunction::deserialize(&dynamic_exported.serialize().unwrap()).unwrap();
+        assert!(dynamic_exported.module_shardings().unwrap().has_dynamic_tensors());
     }
 
     #[test]

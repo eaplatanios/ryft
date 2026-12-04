@@ -746,19 +746,19 @@ fn with_declared_singleton_axes(reported: &Sharding, declared: &Sharding) -> Opt
 
 #[cfg(test)]
 mod tests {
-
+    use std::cell::RefCell;
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
-        ArrayType, CompilationDomain, CompositeKey, CompositeOperation, Context, CustomRuleDefinition,
+        AddOperation, ArrayType, CompilationDomain, CompositeKey, CompositeOperation, Context, CustomRuleDefinition,
         CustomRuleRegistration, DataType, Device, DeviceMesh, Differentiate, Error as CoreError, Layout, LogicalMesh,
         Memory, MeshAxis, MeshAxisType, NamedComposite, Place, Placeholder, Placement, ProgramBuilder, ProgramError,
-        ScanOperation, Sharding, ShardingDimension, StridedLayout, ValueProjection,
+        ScanOperation, Sharding, ShardingDimension, StridedLayout, ValueProjection, differentiate_at,
     };
-
     use ryft_pjrt::{BufferSpecification, BufferType, Error as PjrtError, ExecutionFence};
 
     #[cfg(feature = "mps")]
@@ -1041,6 +1041,185 @@ mod tests {
             let values = output.copy_to_host().unwrap().elements::<f32>().unwrap();
             assert_eq!((output.mesh().devices().to_vec(), values), (vec![devices[1]], vec![3.0, 4.0]));
         }
+    }
+
+    #[test]
+    fn test_session_compile_place_with_sources_on_the_program_mesh() {
+        // A device source on the sole device of the program mesh, and a resolved source over the program mesh, are
+        // accepted in the forward function and in its reverse mode derivative inside the same compiled function, whose
+        // transposed placement moves the cotangent onto those devices.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[1]]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [4]);
+        let upload = |values: &[f32]| {
+            Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values)).unwrap()
+        };
+        let cases = [
+            (
+                PlacementRequest::from(devices[1]),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [source=device(1), target=in_place(memory=Device)] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4] = place [target=device(1, memory=Device), may_alias=false] %1
+                    in (%2)"
+                },
+            ),
+            (
+                PlacementRequest::from(Placement::new(mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap()),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [
+                        source={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}},
+                        target=in_place(memory=Device),
+                    ] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4][sharding={mesh<['a'=1:auto]>, [{}]}] = place [
+                        target={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}, memory=Device},
+                        may_alias=false,
+                    ] %1
+                        %3:f32[4] = broadcast [output_type=f32[4], output_axes=[0]] %2
+                    in (%3)"
+                },
+            ),
+        ];
+        for (source, forward_rendering, reverse_rendering) in cases {
+            let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
+            let forward = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| session.place(x, options()).unwrap(),
+                r#type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(forward.source_program().program().to_string(), forward_rendering);
+            let output = forward.executable().execute(&session, upload(&[1., 2., 3., 4.])).unwrap();
+            assert_eq!(output.mesh(), &mesh);
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1., 2., 3., 4.]);
+
+            let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (r#type.clone(), r#type.clone()),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
+            let cotangent = reverse
+                .executable()
+                .execute(&session, (upload(&[1., 2., 3., 4.]), upload(&[5., 6., 7., 8.])))
+                .unwrap();
+            assert_eq!(cotangent.mesh(), &mesh);
+            assert_eq!(cotangent.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![5., 6., 7., 8.]);
+        }
+    }
+
+    #[test]
+    fn test_session_compile_place_with_sources_off_the_program_mesh() {
+        // A targetless `place` whose source names devices outside the mesh that a function is compiled for leaves the
+        // input where it is, so the compiled function returns what the eager placement returns (devices, commitment,
+        // and values), as JAX compiles `device_put(x, src=...)` inside `jit` for sources on any devices. Before, it
+        // was rejected because transposition would return the cotangent to the source. Its reverse mode program holds
+        // the transposed placement, whose target is that source, so it is still rejected as a target outside the
+        // program mesh, and a source that does not match the input type is rejected by the type rule on both paths.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let elsewhere = DeviceMesh::new(mesh.logical_mesh().clone(), devices[2..4].to_vec()).unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let bytes = values_to_bytes(&[1f32, 2., 3., 4.]);
+        let committed_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(replicated.clone()).unwrap();
+        let committed = Array::from_host_buffer(&session, committed_type, mesh.clone(), None, &bytes).unwrap();
+        let uncommitted =
+            Array::from_host_buffer(&session, ArrayType::new_static(DataType::F32, [4]), None, None, &bytes).unwrap();
+        let observe = |array: &Array| {
+            let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
+            (array.mesh().devices().to_vec(), array.is_committed(), values)
+        };
+
+        // Returns the eager output and the compiled output of a placement of `input` without a target and with
+        // `source`, compiled for the mesh of `input`.
+        let options = |source: &PlacementRequest| PlacementOptions::default().with_source(source.clone());
+        let place = |input: &Array, source: &PlacementRequest| {
+            let options = || options(source);
+            let eager = session.place(input.clone(), options()).map(|output| observe(&output));
+            let error = RefCell::new(None);
+            let compiled = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| {
+                    session.place(x.clone(), options()).unwrap_or_else(|failure| {
+                        error.replace(Some(failure));
+                        x
+                    })
+                },
+                input.r#type().into_owned(),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            );
+            let compiled = match (error.take(), compiled) {
+                (Some(error), _) | (None, Err(error)) => Err(error.to_string()),
+                (None, Ok(function)) => function
+                    .executable()
+                    .execute(&session, input.clone())
+                    .map(|output| observe(&output))
+                    .map_err(|error| error.to_string()),
+            };
+            (eager.map_err(|error| error.to_string()), compiled)
+        };
+
+        // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
+        let reverse = |input: &Array, source: &PlacementRequest| {
+            compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) =
+                        differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (input.r#type().into_owned(), input.r#type().into_owned()),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            )
+            .err()
+            .map(|error| error.to_string())
+        };
+
+        let source = PlacementRequest::from(Placement::new(elsewhere.clone(), replicated).unwrap());
+        let (eager, compiled) = place(&committed, &source);
+        assert_eq!(eager, Ok((devices[..2].to_vec(), true, vec![1., 2., 3., 4.])));
+        assert_eq!(compiled, eager);
+        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), program_mesh: mesh };
+        assert_eq!(reverse(&committed, &source), Some(Error::Compilation(rejection).to_string()));
+
+        let source = PlacementRequest::from(devices[3]);
+        let (eager, compiled) = place(&uncommitted, &source);
+        assert_eq!(eager, Ok((vec![devices[0]], false, vec![1., 2., 3., 4.])));
+        assert_eq!(compiled, eager);
+        // The untracked input leaves the transposed placement's source as a bare device request.
+        let rejection =
+            CompilationError::PlacementDeviceMismatch { device: devices[3], program_mesh: uncommitted.mesh().clone() };
+        assert_eq!(reverse(&uncommitted, &source), Some(Error::Compilation(rejection).to_string()));
+
+        let (eager, compiled) =
+            place(&committed, &PlacementRequest::from(Placement::new(elsewhere, split.clone()).unwrap()));
+        let mismatch = format!(
+            "`place` source sharding `{split}` does not match the input type `{}`",
+            committed.r#type().into_owned(),
+        );
+        assert_eq!((eager, compiled), (Err(mismatch.clone()), Err(mismatch)));
     }
 
     #[test]
@@ -1483,5 +1662,50 @@ mod tests {
             placed.r#type().layout().cloned()
         };
         assert_eq!([placed_layout(false), placed_layout(true)], [Some(layout.clone()), Some(layout)]);
+    }
+
+    #[test]
+    fn test_session_compile_program_keeps_singleton_axes_of_open_outputs() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("e", 1, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
+        let replicated = Sharding::replicated(logical_mesh.clone(), 1);
+        let target_sharding = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["e"])]).unwrap();
+        let input_type = ArrayType::new_static(DataType::I32, [4]).with_sharding(replicated.clone()).unwrap();
+        let target = Placement::new(mesh.clone(), target_sharding).unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.clone().into());
+        let placed =
+            builder.add_instruction(PlaceOperation::new(target, None), Vec::new(), vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![placed, placed], None).unwrap()[0];
+        let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // The output is left open over the auto axis `a`, and the compiler reports its placement without the explicit
+        // axis `e` of size one that the output type records, because that axis does not change how the output is
+        // stored. The two placements are physically the same along `e`, so the output keeps `e` from its type.
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        assert_eq!(lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
+        let compiled = session.compile_program(&lowered).unwrap();
+        assert_eq!(
+            compiled.invocation().logical_output_shardings()[0].to_string(),
+            "{mesh<['e'=1:explicit, 'a'=2:auto]>, [{'e'}]}",
+        );
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, Some(replicated), values_to_bytes(&[1i32, 2, 3, 4]))
+                .unwrap();
+        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        assert_eq!(outputs[0].sharding(), &compiled.invocation().logical_output_shardings()[0]);
+        assert_eq!(
+            outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
+            vec!["[4]", "[4]"],
+        );
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![2, 4, 6, 8]);
     }
 }
