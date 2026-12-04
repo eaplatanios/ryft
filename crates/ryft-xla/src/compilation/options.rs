@@ -621,6 +621,32 @@ impl CompilationOptions {
         self
     }
 
+    /// Records the runtime placements of the inputs over all mesh axes, including the auto mesh axes that their types
+    /// do not record, for the retained dispatch and eager paths that compile for the arrays that they receive.
+    #[inline]
+    pub(crate) fn with_input_placements(mut self, input_placements: Arc<[Option<Sharding>]>) -> Self {
+        self.input_placements = Some(input_placements);
+        self
+    }
+
+    /// Records the runtime placements of the captured arrays over all mesh axes, including the auto mesh axes that
+    /// their types do not record.
+    #[inline]
+    pub(crate) fn with_capture_placements(mut self, capture_placements: Arc<[Option<Sharding>]>) -> Self {
+        self.capture_placements = Some(capture_placements);
+        self
+    }
+
+    /// Records which flat public inputs the program never reads, one flag for each public input. Such an input with a
+    /// static shape has no executable input, like a capture that no emitted region reads (refer to
+    /// `used_captures`). The program of an eager call states its inputs that are captures which the callee
+    /// never reads, so that the call requires of them what an execution of the callee requires, which is nothing.
+    #[inline]
+    pub(crate) fn with_unread_inputs(mut self, unread_inputs: Arc<[bool]>) -> Self {
+        self.unread_inputs = Some(unread_inputs);
+        self
+    }
+
     /// Sets the donation flags of the inputs from a [`Parameterized`] tree of `bool`s whose leaf structure matches the
     /// function's flat input layout.
     ///
@@ -676,6 +702,14 @@ impl CompilationOptions {
         self
     }
 
+    /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
+    /// session.
+    #[inline]
+    pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
+        self.session_options = session_options;
+        self
+    }
+
     /// Supplies the PJRT [`PjrtCompilationOptions`] that this compilation starts from, in place of the PJRT template
     /// and PJRT compilation option overrides of its session (i.e.,
     /// [`Session::compilation_options`](crate::Session::compilation_options)). This plays the role of the
@@ -720,46 +754,6 @@ impl CompilationOptions {
     pub fn with_ragged_dot_lowering_strategy(mut self, strategy: RaggedDotLoweringStrategy) -> Self {
         self.session_options = self.session_options.with_ragged_dot_lowering_strategy(strategy);
         self
-    }
-
-    /// Records the runtime placements of the inputs over all mesh axes, including the auto mesh axes that their types
-    /// do not record, for the retained dispatch and eager paths that compile for the arrays that they receive.
-    #[inline]
-    pub(crate) fn with_input_placements(mut self, input_placements: Arc<[Option<Sharding>]>) -> Self {
-        self.input_placements = Some(input_placements);
-        self
-    }
-
-    /// Records which flat public inputs the program never reads, one flag for each public input. Such an input with a
-    /// static shape has no executable input, like a capture that no emitted region reads (refer to
-    /// `used_captures`). The program of an eager call states its inputs that are captures which the callee
-    /// never reads, so that the call requires of them what an execution of the callee requires, which is nothing.
-    #[inline]
-    pub(crate) fn with_unread_inputs(mut self, unread_inputs: Arc<[bool]>) -> Self {
-        self.unread_inputs = Some(unread_inputs);
-        self
-    }
-
-    /// Records the runtime placements of the captured arrays over all mesh axes, including the auto mesh axes that
-    /// their types do not record.
-    #[inline]
-    pub(crate) fn with_capture_placements(mut self, capture_placements: Arc<[Option<Sharding>]>) -> Self {
-        self.capture_placements = Some(capture_placements);
-        self
-    }
-
-    /// Replaces the [`SessionCompilationOptions`] overrides that this compilation layers over the defaults of its
-    /// session.
-    #[inline]
-    pub fn with_session_compilation_options(mut self, session_options: SessionCompilationOptions) -> Self {
-        self.session_options = session_options;
-        self
-    }
-
-    /// Returns the per-compilation [`SessionCompilationOptions`] overrides layered over the defaults of the session.
-    #[inline]
-    pub fn session_compilation_options(&self) -> &SessionCompilationOptions {
-        &self.session_options
     }
 
     /// Returns the concrete device mesh the compiled program runs against.
@@ -844,6 +838,12 @@ impl CompilationOptions {
     #[inline]
     pub fn input_extent_bucketing(&self) -> Option<InputExtentBucketing> {
         self.input_extent_bucketing
+    }
+
+    /// Returns the per-compilation [`SessionCompilationOptions`] overrides layered over the defaults of the session.
+    #[inline]
+    pub fn session_compilation_options(&self) -> &SessionCompilationOptions {
+        &self.session_options
     }
 
     /// Returns the optional PJRT compilation options that this compilation starts from in place of the defaults of its
@@ -1486,7 +1486,6 @@ mod tests {
     fn test_options_new() {
         let mesh = device_mesh_2x2();
         let options = CompilationOptions::new(mesh.clone());
-        assert_eq!(options.session_compilation_options(), &SessionCompilationOptions::new());
         assert_eq!(options.mesh(), &mesh);
         assert_eq!(options.input_shardings(), None);
         assert_eq!(options.output_shardings(), None);
@@ -1494,29 +1493,16 @@ mod tests {
         assert!(options.automatic_output_layouts().is_empty());
         assert_eq!(options.input_placements(), None);
         assert_eq!(options.capture_placements(), None);
+        assert_eq!(options.unread_inputs(), None);
         assert_eq!(options.donation_flags(), None);
         assert!(!options.keep_unused());
         assert_eq!(options.feedback_directed_profile(), None);
         assert_eq!(options.input_extent_bucketing(), None);
+        assert_eq!(options.session_compilation_options(), &SessionCompilationOptions::new());
         assert_eq!(options.pjrt_compilation_options(), None);
         assert_eq!(options.pjrt_compilation_option_overrides().count(), 0);
         assert_eq!(options.kernel_compiler_binding(), None);
         assert_eq!(options.ragged_dot_lowering_strategy(), None);
-    }
-
-    #[test]
-    fn test_options_with_session_compilation_options() {
-        let session_options = SessionCompilationOptions::new()
-            .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
-            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
-        let options =
-            CompilationOptions::new(device_mesh_2x2()).with_session_compilation_options(session_options.clone());
-        assert_eq!(options.session_compilation_options(), &session_options);
-        assert_eq!(
-            options.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
-            vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
-        );
-        assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]
@@ -1562,6 +1548,21 @@ mod tests {
         let options =
             CompilationOptions::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         assert_eq!(options.input_extent_bucketing(), Some(InputExtentBucketing::PowerOfTwo));
+    }
+
+    #[test]
+    fn test_options_with_session_compilation_options() {
+        let session_options = SessionCompilationOptions::new()
+            .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+        let options =
+            CompilationOptions::new(device_mesh_2x2()).with_session_compilation_options(session_options.clone());
+        assert_eq!(options.session_compilation_options(), &session_options);
+        assert_eq!(
+            options.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
+            vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
+        );
+        assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]

@@ -1,14 +1,3 @@
-//! Compilation lifecycle of the XLA [`Session`], which implements [`CompilationDomain`] and [`CompilationCacheDomain`].
-//!
-//! `Session::lower_staged_program` validates the boundary of a staged program against the sharding overrides of its
-//! [`CompilationOptions`]. `Session::lower_program_invocation` then selects kernels and discharges references, and
-//! `Session::lower_reference_free_program` resolves the input and output boundaries of the executable and emits the
-//! StableHLO module with its invocation contract as a [`LoweredProgram`], one phase per function. That program has no
-//! target identity, because remote eager dispatch lowers for devices of other processes, so the functions that compile
-//! it add the identity of the target of the session. `Session::compile_program` compiles that module through the PJRT
-//! client of the session and derives the reusable execution metadata. The rules by which the boundaries are placed are
-//! in [`placements`](crate::compilation::placements).
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,96 +34,7 @@ use crate::lowering::programs::{
 use crate::lowering::rules::LoweringRules;
 use crate::{ArrayTypeExtension, Constant, Error, ExecutionError, Operation, RetainedArray, Session, Type, Value};
 
-// TODO(eaplatanios): Review this module.
-
-impl CompilationDomain for Session {
-    type DispatchKey = DispatchKey;
-    type LoweredProgram = LoweredProgram;
-    type CompiledProgram = CompiledProgram;
-    type Options = CompilationOptions;
-    type Error = Error;
-
-    fn dispatch_signature(
-        inputs: DispatchInputs<'_, Self::Value>,
-        options: &Self::Options,
-    ) -> Result<(Self::DispatchKey, Arc<[Type]>, Option<Self::Options>), Self::Error> {
-        dispatch_signature(inputs, options)
-    }
-
-    fn dispatch_key_differences(key: &DispatchKey, retained: &DispatchKey) -> Vec<DispatchKeyDifference> {
-        key.differences(retained)
-    }
-
-    // Every compiled function places its captures where its call runs. Lowering takes the mesh from `options`.
-    fn capture_placement(_options: &CompilationOptions) -> CapturePlacement {
-        CapturePlacement::FollowCall
-    }
-
-    // A capture follows the call of the function that captures it, so the function receives every capture whose type
-    // records nothing beyond replication with a type that names no mesh (refer to `ArrayTypeExtension::captured_type`),
-    // as a session constant whose array lowering places only if the function uses it. Every runtime array that enters
-    // the trace of a compiled function takes this route, an explicit capture and an import alike. A capture whose type
-    // records more (e.g., a split over explicit mesh axes) stays an ordinary capture with its own type, and one that the
-    // function cannot receive on its mesh is rejected by lowering only if the function uses it.
-    fn capture_constant(capture: &Value) -> Result<Option<Constant>, ProgramError> {
-        let Value::Array(array) = capture else { return Ok(None) };
-        let Some(captured_type) = array.r#type().captured_type() else { return Ok(None) };
-        Ok(Some(Constant::Session(RetainedArray::new(array).with_declared_type(captured_type))))
-    }
-
-    // A `call` of a compiled function carries the boundary of that function (i.e., its sharding overrides and the
-    // device mesh that the function names, refer to `CallOperation::with_boundary`), because the callee cannot show
-    // it (e.g., a replicated output override over auto mesh axes stages nothing, and a callee that a caller on other
-    // devices inlines no longer shows where it was compiled to run). The function names its devices exactly when it
-    // requests a placement that names devices (refer to `requests_placement`), which a request that only moves a value
-    // to another memory does not. Otherwise public inputs or the enclosing caller
-    // select the devices, even for a function with committed captures. A dispatcher without input overrides also
-    // keeps each input's sharding over auto mesh axes, because it specializes on the placement of runtime inputs
-    // (refer to `dispatch_signature`). Every call also records the mesh of its function, named or not, which only an
-    // application of the call by a session reads, to run there (refer to `CallOperation::with_function_mesh`), and
-    // which a call nested in a compiled caller never reads. Core constructs the call operation once for each staged
-    // function.
-    fn call_operation(
-        call: CallOperation<Type>,
-        callee: &FlatProgram<Session>,
-        options: &CompilationOptions,
-        dispatched: bool,
-    ) -> CallOperation<Type> {
-        // The lifted capture prefix of the callee precedes its inputs and has no overrides.
-        let input_shardings = std::iter::repeat_n(None, call.capture_count())
-            .chain(options.input_shardings().into_iter().flatten().cloned().map(Some))
-            .collect();
-        let output_shardings = options.output_shardings().into_iter().flatten().cloned().map(Some).collect();
-        // No session is at hand here, so the callee is read for no target, and the pruning of the program that
-        // lowering emits for its target drops the mesh of a call whose callee names devices only inside a body that
-        // the target replaces (refer to `ProgramLoweringAnalysisExtension::pruned_for_lowering`).
-        let mesh = requests_placement(callee, options, None, LoweringRules::builtin(), false).then(|| options.mesh());
-        let call = call.with_boundary(mesh, input_shardings, output_shardings).with_function_mesh(options.mesh());
-        let call = if options.keep_unused() { call } else { call.with_pruned_unused_inputs() };
-        if dispatched && options.input_shardings().is_none() { call.with_kept_input_placements() } else { call }
-    }
-
-    fn lower(&self, staged: &StagedProgram<Self>) -> Result<LoweredProgram, Self::Error> {
-        self.lower_staged_program(staged, None)
-    }
-
-    // A cached executable contains no capture buffers. Materialize this lowering's hidden inputs on every
-    // compile request, including cache hits.
-    fn compile(&self, program: &LoweredProgram) -> Result<(Arc<CompiledProgram>, Vec<Value>), Self::Error> {
-        let session_arrays = program
-            .session_constants()
-            .iter()
-            .map(|binding| Ok(Value::Array(binding.input().to_array(self)?)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let compiled = self.compilation_cache().compile(self, program)?;
-
-        Ok((compiled, session_arrays))
-    }
-
-    fn execute(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
-        self.execute_stateless(program, inputs).map(|(outputs, _)| outputs)
-    }
-}
+// TODO(eaplatanios): Review from here onwards.
 
 impl Session {
     /// Lowers a staged program after validating that its boundary types carry the sharding overrides of its options and
@@ -1095,6 +995,95 @@ impl Session {
             .into());
         }
         Ok(())
+    }
+}
+
+impl CompilationDomain for Session {
+    type DispatchKey = DispatchKey;
+    type LoweredProgram = LoweredProgram;
+    type CompiledProgram = CompiledProgram;
+    type Options = CompilationOptions;
+    type Error = Error;
+
+    fn dispatch_signature(
+        inputs: DispatchInputs<'_, Self::Value>,
+        options: &Self::Options,
+    ) -> Result<(Self::DispatchKey, Arc<[Type]>, Option<Self::Options>), Self::Error> {
+        dispatch_signature(inputs, options)
+    }
+
+    fn dispatch_key_differences(key: &DispatchKey, retained: &DispatchKey) -> Vec<DispatchKeyDifference> {
+        key.differences(retained)
+    }
+
+    // Every compiled function places its captures where its call runs. Lowering takes the mesh from `options`.
+    fn capture_placement(_options: &CompilationOptions) -> CapturePlacement {
+        CapturePlacement::FollowCall
+    }
+
+    // A capture follows the call of the function that captures it, so the function receives every capture whose type
+    // records nothing beyond replication with a type that names no mesh (refer to `ArrayTypeExtension::captured_type`),
+    // as a session constant whose array lowering places only if the function uses it. Every runtime array that enters
+    // the trace of a compiled function takes this route, an explicit capture and an import alike. A capture whose type
+    // records more (e.g., a split over explicit mesh axes) stays an ordinary capture with its own type, and one that the
+    // function cannot receive on its mesh is rejected by lowering only if the function uses it.
+    fn capture_constant(capture: &Value) -> Result<Option<Constant>, ProgramError> {
+        let Value::Array(array) = capture else { return Ok(None) };
+        let Some(captured_type) = array.r#type().captured_type() else { return Ok(None) };
+        Ok(Some(Constant::Session(RetainedArray::new(array).with_declared_type(captured_type))))
+    }
+
+    // A `call` of a compiled function carries the boundary of that function (i.e., its sharding overrides and the
+    // device mesh that the function names, refer to `CallOperation::with_boundary`), because the callee cannot show
+    // it (e.g., a replicated output override over auto mesh axes stages nothing, and a callee that a caller on other
+    // devices inlines no longer shows where it was compiled to run). The function names its devices exactly when it
+    // requests a placement that names devices (refer to `requests_placement`), which a request that only moves a value
+    // to another memory does not. Otherwise public inputs or the enclosing caller
+    // select the devices, even for a function with committed captures. A dispatcher without input overrides also
+    // keeps each input's sharding over auto mesh axes, because it specializes on the placement of runtime inputs
+    // (refer to `dispatch_signature`). Every call also records the mesh of its function, named or not, which only an
+    // application of the call by a session reads, to run there (refer to `CallOperation::with_function_mesh`), and
+    // which a call nested in a compiled caller never reads. Core constructs the call operation once for each staged
+    // function.
+    fn call_operation(
+        call: CallOperation<Type>,
+        callee: &FlatProgram<Session>,
+        options: &CompilationOptions,
+        dispatched: bool,
+    ) -> CallOperation<Type> {
+        // The lifted capture prefix of the callee precedes its inputs and has no overrides.
+        let input_shardings = std::iter::repeat_n(None, call.capture_count())
+            .chain(options.input_shardings().into_iter().flatten().cloned().map(Some))
+            .collect();
+        let output_shardings = options.output_shardings().into_iter().flatten().cloned().map(Some).collect();
+        // No session is at hand here, so the callee is read for no target, and the pruning of the program that
+        // lowering emits for its target drops the mesh of a call whose callee names devices only inside a body that
+        // the target replaces (refer to `ProgramLoweringAnalysisExtension::pruned_for_lowering`).
+        let mesh = requests_placement(callee, options, None, LoweringRules::builtin(), false).then(|| options.mesh());
+        let call = call.with_boundary(mesh, input_shardings, output_shardings).with_function_mesh(options.mesh());
+        let call = if options.keep_unused() { call } else { call.with_pruned_unused_inputs() };
+        if dispatched && options.input_shardings().is_none() { call.with_kept_input_placements() } else { call }
+    }
+
+    fn lower(&self, staged: &StagedProgram<Self>) -> Result<LoweredProgram, Self::Error> {
+        self.lower_staged_program(staged, None)
+    }
+
+    // A cached executable contains no capture buffers. Materialize this lowering's hidden inputs on every
+    // compile request, including cache hits.
+    fn compile(&self, program: &LoweredProgram) -> Result<(Arc<CompiledProgram>, Vec<Value>), Self::Error> {
+        let session_arrays = program
+            .session_constants()
+            .iter()
+            .map(|binding| Ok(Value::Array(binding.input().to_array(self)?)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let compiled = self.compilation_cache().compile(self, program)?;
+
+        Ok((compiled, session_arrays))
+    }
+
+    fn execute(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
+        self.execute_stateless(program, inputs).map(|(outputs, _)| outputs)
     }
 }
 
