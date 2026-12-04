@@ -18,7 +18,7 @@ use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
-use crate::compilation::placements::{apply_signature_shardings, capture_sharding, commits_public_outputs};
+use crate::compilation::placements::{apply_shardings, capture_sharding, commits_public_outputs};
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
     RemoteEagerOutputs, SessionConstantBinding,
@@ -54,11 +54,7 @@ impl Session {
         let options = staged.options();
 
         let mut declared_input_types = input_types.to_vec();
-        apply_signature_shardings(
-            declared_input_types.iter_mut(),
-            options.input_shardings(),
-            ProgramBoundarySide::Input,
-        )?;
+        apply_shardings(declared_input_types.iter_mut(), options.input_shardings(), ProgramBoundarySide::Input)?;
         if declared_input_types != input_types {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "staged input types do not carry the shardings requested by `input_shardings`; \
@@ -220,11 +216,7 @@ impl Session {
         // Lowering gives the program outputs the types of the output sharding overrides without their auto mesh axes,
         // so the staged output types are checked against the lowered ones with those same overrides applied.
         let mut declared_output_types = output_types.to_vec();
-        apply_signature_shardings(
-            declared_output_types.iter_mut(),
-            options.output_shardings(),
-            ProgramBoundarySide::Output,
-        )?;
+        apply_shardings(declared_output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
         let actual_output_types = lowered_program.invocation().output_types();
         if declared_output_types.len() != actual_output_types.len() {
             return Err(ProgramError::InvalidOutputCount {
@@ -1478,7 +1470,7 @@ impl Session {
         let mesh = options.mesh().logical_mesh();
         let mut output_types = program.output_types()[..output_count].to_vec();
 
-        apply_signature_shardings(output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
+        apply_shardings(output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
 
         let mut types = output_types
             .iter()

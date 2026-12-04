@@ -12,7 +12,7 @@ use crate::compilation::options::{CompilationOptions, InputExtentBucketing, Pjrt
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
-use crate::compilation::placements::apply_signature_shardings;
+use crate::compilation::placements::apply_shardings;
 use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;
@@ -668,7 +668,7 @@ fn normalize_dispatch_signature<T>(
     options: &CompilationOptions,
     bucketing: Option<InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
-    apply_signature_shardings(
+    apply_shardings(
         inputs.iter_mut().map(|(r#type, _)| r#type),
         options.input_shardings(),
         ProgramBoundarySide::Input,

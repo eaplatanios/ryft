@@ -79,6 +79,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::types::dimensions::{DimensionComparison, DimensionRefinementFact};
@@ -129,7 +131,8 @@ pub const CONVERT_ELEMENT_TYPE_OPERATION_NAME: &str = "convert_element_type";
 /// primal and aligns the tangent with the output's tangent type, producing a structural zero when either side has no
 /// tangent space, and transposition converts the cotangent back to the input's cotangent type. A bitcast has a
 /// structural zero derivative and cannot be transposed.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct ConvertElementTypeOperation<T: ElementType> {
     /// Refer to the documentation of [`data_type`](Self::data_type) for more information.
     data_type: DataType,
@@ -138,6 +141,7 @@ pub struct ConvertElementTypeOperation<T: ElementType> {
     bitcast: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -693,7 +697,8 @@ pub const REDUCE_PRECISION_OPERATION_NAME: &str = "reduce_precision";
 /// the tangent and the cotangent are both reduced to the same precision as the primal, and symbolic zeros stay
 /// symbolic. Backends lower the operation to their precision-reduction constructs (e.g.,
 /// [`stablehlo.reduce_precision`](https://openxla.org/stablehlo/spec#reduce_precision) in the XLA backend).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct ReducePrecisionOperation<T: ElementType> {
     /// Refer to the documentation of [`exponent_bits`](Self::exponent_bits) for more information.
     exponent_bits: u32,
@@ -702,6 +707,7 @@ pub struct ReducePrecisionOperation<T: ElementType> {
     mantissa_bits: u32,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 

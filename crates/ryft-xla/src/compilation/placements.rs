@@ -7,31 +7,27 @@ use crate::arrays::host::validate_mesh_devices;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::{Error, RetainedArray, Session, Type};
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Applies optional input sharding overrides to `input_type`, preserving its parameter structure. Returns `input_type`
-/// unchanged when `input_shardings` is [`None`].
-///
-/// Call this before [`ryft_core::StagedFunction::stage`] when using the generic core staging API with XLA sharding
-/// overrides (passing [`CompilationOptions::input_shardings`](crate::CompilationOptions::input_shardings)). Tracing
-/// must see the effective input shardings, and lowering rejects staged input types that disagree with the overrides.
-/// The staging entry points in [`crate::compilation`] already apply this normalization.
+/// unchanged when `input_shardings` is [`None`]. Call this before [`stage`](ryft_core::StagedFunction::stage) when
+/// using the generic core staging API with XLA sharding overrides, passing
+/// [`CompilationOptions::input_shardings`](crate::CompilationOptions::input_shardings). Tracing must see the effective
+/// input shardings, and lowering rejects staged input types that disagree with the overrides. The staging entry points
+/// in [`crate::compilation`] already apply this normalization.
 ///
 /// # Errors
 ///
-/// Returns an error if the number of overrides differs from the number of flat inputs, an override cannot be applied
-/// to an input type, or overrides are requested for external reference inputs. The reference ABI determines the
-/// effective sharding of external state, so it does not accept input sharding overrides.
+/// Returns an error if the number of overrides differs from the number of flat inputs, an override cannot be applied to
+/// an input type, or overrides are requested for external reference inputs. The reference ABI determines the effective
+/// sharding of external state, so it does not accept input sharding overrides.
 ///
 /// # Examples
 ///
 /// ```
-/// use ryft_core::{
-///     ArrayType, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
-/// };
-/// use ryft_xla::compilation::with_input_shardings;
-/// use ryft_xla::{CompilationOptions, Type};
-///
+/// # use ryft_core::{
+/// #     ArrayType, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+/// # };
+/// # use ryft_xla::compilation::with_input_shardings;
+/// # use ryft_xla::{CompilationOptions, Type};
 /// let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit)?])?;
 /// let mesh = DeviceMesh::new(logical_mesh, vec![Device::new(0, 0), Device::new(1, 0)])?;
 /// let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])])?;
@@ -52,16 +48,16 @@ pub fn with_input_shardings<InputType: Parameterized<Type>>(
 
     let input_structure = input_type.parameter_structure();
     let mut input_types = input_type.into_parameters().collect::<Vec<_>>();
-    apply_signature_shardings(input_types.iter_mut(), input_shardings, ProgramBoundarySide::Input)?;
+
+    apply_shardings(input_types.iter_mut(), input_shardings, ProgramBoundarySide::Input)?;
+
     Ok(InputType::from_parameters(input_structure, input_types).map_err(ProgramError::from)?)
 }
 
 /// Applies optional per-leaf sharding overrides to a public array IR signature, giving each overridden type its
-/// override without auto mesh axes, which types never record (refer to [`ArrayType::with_sharding`]). The runtime
-/// placement that an override requests over auto mesh axes is applied by lowering instead.
-///
-/// Input overrides must be applied before tracing, because tracers carry their input types and sharding-aware
-/// operations read them. Retained dispatch applies them through
+/// override without auto mesh axes, which types never record. The runtime placement that an override requests over auto
+/// mesh axes is applied by lowering instead. Input overrides must be applied before tracing, because tracers carry
+/// their input types and sharding-aware operations read them. Retained dispatch applies them through
 /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature), the staging entry
 /// points of this crate apply them through [`with_input_shardings`], and lowering rejects staged functions whose input
 /// types do not carry them. Without overrides, the signature passes through unchecked here, and non-array boundary
@@ -71,10 +67,10 @@ pub fn with_input_shardings<InputType: Parameterized<Type>>(
 ///
 /// Returns [`CompilationError::UnsupportedReferenceAbi`] when input overrides are provided for a signature containing
 /// an external reference input, because holder state derives its effective sharding from the compiled reference ABI.
-/// Returns [`CompilationError::ShardingCountMismatch`] if the override count differs from the number of leaves, and a
-/// [`TypeError`] or [`ShardingError`](ryft_core::ShardingError) if an override cannot be applied to a leaf type.
-pub(super) fn apply_signature_shardings<'t>(
-    types: impl ExactSizeIterator<Item = &'t mut Type>,
+/// Returns [`CompilationError::ShardingCountMismatch`] if the override count differs from the number of leaves, and
+/// a [`TypeError`] or [`ShardingError`](ryft_core::ShardingError) if an override cannot be applied to a leaf type.
+pub(super) fn apply_shardings<'t, T: ExactSizeIterator<Item = &'t mut Type>>(
+    types: T,
     shardings: Option<&[Sharding]>,
     side: ProgramBoundarySide,
 ) -> Result<(), Error> {
@@ -111,6 +107,8 @@ pub(super) fn apply_signature_shardings<'t>(
 
     Ok(())
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Returns `constant`, an array that a function captures (i.e., a session constant of its program), placed where the
 /// executable of the function that is compiled for `mesh` receives it, or [`None`] when the executable cannot receive
@@ -382,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_signature_shardings() {
+    fn test_apply_shardings() {
         let logical_mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
@@ -393,22 +391,18 @@ mod tests {
 
         // Output overrides leave the signature untouched when `None` and strip auto axes when present.
         let mut types = vec![Type::Array(vector_type.clone())];
-        assert_eq!(apply_signature_shardings(types.iter_mut(), None, ProgramBoundarySide::Output), Ok(()));
+        assert_eq!(apply_shardings(types.iter_mut(), None, ProgramBoundarySide::Output), Ok(()));
         assert_eq!(types, vec![Type::Array(vector_type.clone())]);
 
         assert_eq!(
-            apply_signature_shardings(
-                types.iter_mut(),
-                Some(std::slice::from_ref(&sharded)),
-                ProgramBoundarySide::Output,
-            ),
+            apply_shardings(types.iter_mut(), Some(std::slice::from_ref(&sharded)), ProgramBoundarySide::Output,),
             Ok(()),
         );
         assert_eq!(types, vec![Type::Array(vector_type.clone().with_sharding(sharded.without_auto_axes()).unwrap())]);
 
         // Output count mismatches report `ProgramBoundarySide::Output`, and non-array leaves fail with `TypeError`.
         assert_eq!(
-            apply_signature_shardings(types.iter_mut(), Some(&[]), ProgramBoundarySide::Output),
+            apply_shardings(types.iter_mut(), Some(&[]), ProgramBoundarySide::Output),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
                 side: ProgramBoundarySide::Output,
                 expected: 1,
@@ -424,11 +418,7 @@ mod tests {
             ))));
             let mut leaves = [non_array];
             assert_eq!(
-                apply_signature_shardings(
-                    leaves.iter_mut(),
-                    Some(std::slice::from_ref(&sharded)),
-                    ProgramBoundarySide::Output,
-                ),
+                apply_shardings(leaves.iter_mut(), Some(std::slice::from_ref(&sharded)), ProgramBoundarySide::Output,),
                 Err(expected),
             );
         }
