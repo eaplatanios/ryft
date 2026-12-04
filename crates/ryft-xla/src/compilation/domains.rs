@@ -361,31 +361,6 @@ impl Session {
         CompiledProgram::new(program, executable, logical_output_shardings, compilation_duration)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Validates ownership and the complete invocation contract before replacing a compiled executable.
-    pub(crate) fn validate_replacement(
-        &self,
-        current: &CompiledProgram,
-        replacement: &CompiledProgram,
-    ) -> Result<(), Error> {
-        self.validate_program_owner(current)?;
-        self.validate_program_owner(replacement)?;
-        current.invocation().validate_replacement(replacement.invocation())?;
-        if current
-            .output_types()
-            .iter()
-            .zip(replacement.output_types())
-            .any(|(current, new)| current.layout() != new.layout())
-        {
-            return Err(CompilationError::IncompatibleExecutable {
-                reason: "replacement executable has incompatible output layouts".to_string(),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
     /// Prepares the executable or remote output metadata for an eager application, deriving both from the same
     /// lowering.
     pub(crate) fn prepare_eager_dispatch(
@@ -402,6 +377,7 @@ impl Session {
         for (slot, constant) in session_constants.iter().enumerate() {
             slots.entry(constant).or_insert(slot);
         }
+
         let constants = lowered
             .session_constants()
             .iter()
@@ -424,12 +400,13 @@ impl Session {
             let lowered = lowered.with_target_identity(target)?;
             self.compilation_cache().compile(self, &lowered).map(EagerDispatch::Local)
         }?;
+
         Ok((dispatch, constants))
     }
 
-    /// Resolves `target_platforms` into a non-empty deduplicated list of case-sensitive PJRT platform names,
-    /// preserving first-occurrence order to match [`ProgramLoweringOptions::with_target_platforms`]. Defaults to the
-    /// platform of this session when `target_platforms` is [`None`].
+    /// Resolves `target_platforms` into a non-empty deduplicated list of case-sensitive PJRT platform names, preserving
+    /// first-occurrence order to match [`ProgramLoweringOptions::with_target_platforms`]. Defaults to the platform of
+    /// this session when `target_platforms` is [`None`].
     fn resolve_target_platforms(&self, target_platforms: Option<&[String]>) -> Result<Vec<String>, Error> {
         match target_platforms {
             Some([]) => Err(Error::Compilation(CompilationError::InvalidOptions {
@@ -450,25 +427,24 @@ impl Session {
 
     /// Emits the module and the invocation contract of `program` as a [`LoweredProgram`] without a target identity,
     /// which native compilation and remote eager dispatch share, including for a declared remote singleton whose device
-    /// kind is unavailable to the local client. Callers that compile it add the identity of the target. A mesh
-    /// that assigns a device to another process than the one that owns it, or that assigns to this process a device
-    /// that it cannot address, is rejected first, as a direct placement and a placement of a capture reject it (refer
-    /// to [`validate_mesh_devices`]), before anything is lowered, compiled, or looked up in a compilation cache, so that
-    /// every process rejects it alike.
+    /// kind is unavailable to the local client. Callers that compile it add the identity of the target. A mesh that
+    /// assigns a device to another process than the one that owns it, or that assigns to this process a device that it
+    /// cannot address, is rejected first, as a direct placement and a placement of a capture reject it, before anything
+    /// is lowered, compiled, or looked up in a compilation cache, so that every process rejects it alike.
     ///
     /// # Parameters
     ///
     ///   - `program`: Capture-lifted program to lower.
     ///   - `capture_count`: Number of leading inputs of `program` that are its captures.
     ///   - `options`: Options of the compilation.
-    ///   - `target_platforms`: Case-sensitive PJRT names of the platforms that the module is lowered for (refer to
-    ///     [`ProgramLoweringOptions::with_target_platforms`]), or [`None`] for the platform of this session. The
-    ///     entry function of a module for several platforms takes a platform index as its last input, and the analyses
-    ///     that depend on the regions that lowering emits (e.g., which inputs the program reads, and whether it has
-    ///     only static array types) analyze the union of the regions emitted across those platforms.
+    ///   - `target_platforms`: Case-sensitive PJRT names of the platforms that the module is lowered for, or [`None`]
+    ///     for the platform of this session. The entry function of a module for several platforms takes a platform
+    ///     index as its last input, and the analyses that depend on the regions that lowering emits (e.g., which inputs
+    ///     the program reads, and whether it has only static array types) analyze the union of the regions emitted
+    ///     across those platforms.
     ///   - `function_mesh`: Whether the mesh of `options` is the mesh that the function of the program is compiled for
     ///     and runs on, rather than the devices of the inputs of an eager application, in which case a named mesh
-    ///     commits the public outputs (refer to [`commits_public_outputs`]).
+    ///     commits the public outputs.
     fn lower_program_invocation(
         &self,
         program: &FlatProgram<Session>,
@@ -478,14 +454,17 @@ impl Session {
         function_mesh: bool,
     ) -> Result<LoweredProgram, Error> {
         validate_mesh_devices(self, options.mesh())?;
+
         let target_platforms = self.resolve_target_platforms(target_platforms)?;
         let pruning_platform = match target_platforms.as_slice() {
             [platform] => Some(platform.as_str()),
             _ => None,
         };
-        // Every step below sees the program that lowering emits, without its dead instructions (refer to
-        // `ProgramLoweringAnalysisExtension::pruned_for_lowering`), as the analysis of its placement requests does.
+
+        // Every step below sees the program that lowering emits, without its dead instructions, as the analysis of its
+        // placement requests does.
         let program = program.pruned_for_lowering(pruning_platform, self.lowering_rules())?;
+
         self.lower_pruned_program_invocation(&program, capture_count, options, &target_platforms, function_mesh)
     }
 
@@ -508,15 +487,18 @@ impl Session {
             KernelExecutionFacts::from_target(target, options.mesh())
         })?;
         let program = selected.as_ref().unwrap_or(program);
+
         if capture_count > program.input_count() {
             return Err(ProgramError::InvalidArgument {
                 message: format!(
-                    "`capture_count` is {capture_count}, but the program has only {} flat input(s)",
+                    "`capture_count` is {}, but the program has only {} flat input(s)",
+                    capture_count,
                     program.input_count(),
                 ),
             }
             .into());
         }
+
         // Avoid cloning the dominant reference-free program path. Discharge returns such a program untouched with an
         // empty external state list, so the same metadata can cross the lowering boundary by borrow instead.
         if !program.contains_unresolved_references() {
@@ -530,13 +512,15 @@ impl Session {
                 function_mesh,
             );
         }
+
         // Discharge the exact lifted program so capture references of attached regions resolve against the same lexical
-        // capture prefixes used during staging. Programs that actually contain references are cloned because
-        // discharge consumes and rewrites them; the reference-free identity path above remains borrowed.
+        // capture prefixes used during staging. Programs that actually contain references are cloned because discharge
+        // consumes and rewrites them; the reference-free identity path above remains borrowed.
         let discharged = program.clone().discharge_references_in_capture_lifted_program(capture_count)?;
-        // The backend verifier remains independent from core discharge and runs before boundary projection,
-        // partitioner selection, or StableHLO construction. The reference scan runs first so a malformed artifact
-        // containing both a reference and ordered state receives the more precise reference diagnostic.
+
+        // The backend verifier remains independent from core discharge and runs before boundary projection, partitioner
+        // selection, or StableHLO construction. The reference scan runs first so a malformed artifact containing both a
+        // reference and ordered state receives the more precise reference diagnostic.
         if discharged.program().contains_unresolved_references() {
             return Err(ProgramError::UnsupportedOperation {
                 message: "discharged program still contains references, which XLA lowering cannot represent"
@@ -544,6 +528,7 @@ impl Session {
             }
             .into());
         }
+
         self.lower_reference_free_program(
             discharged.program(),
             discharged.capture_count(),
@@ -557,8 +542,8 @@ impl Session {
 
     /// Lowers a program that contains no references, which is either a program that never had any or the result of
     /// reference discharge, whose external `reference_states` are then inputs of the program and whose mutated states
-    /// are its outputs after the first `output_count` (refer to [`Self::lower_program_invocation`] for the other
-    /// parameters). Each phase is one of the functions that follow this one, in the order in which they run.
+    /// are its outputs after the first `output_count`. Each phase is one of the functions that follow this one, in the
+    /// order in which they run.
     #[allow(clippy::too_many_arguments)]
     fn lower_reference_free_program(
         &self,
@@ -576,8 +561,10 @@ impl Session {
             }
             .into());
         }
+
         self.validate_data_derived_dimensions(program, target_platforms)?;
         self.validate_reference_state_options(reference_states, options)?;
+
         let public_input_count = program.input_count() - capture_count;
         if let Some(donation_flags) = &options.donation_flags()
             && donation_flags.len() != public_input_count
@@ -587,12 +574,13 @@ impl Session {
                 actual_count: donation_flags.len(),
             }));
         }
+
         let mut donation_flags =
             options.donation_flags().map_or_else(|| vec![false; public_input_count], <[bool]>::to_vec);
-        // The executable does not take the public inputs that the program never reads on any target platform, as
-        // `jax.jit` drops unused arguments, unless the options keep them, and it never takes the inputs that the
-        // caller states to be unread. `unread_logical_inputs` keeps those of a dynamic shape and the external
-        // reference states anyway.
+
+        // The executable does not take the public inputs that the program never reads on any target platform,
+        // unless the options keep them, and it never takes the inputs that the caller states to be unread.
+        // `unread_logical_inputs` keeps those of a dynamic shape and the external reference states anyway.
         let mut read_inputs = vec![false; program.input_count()];
         for platform in target_platforms {
             let platform_reads = program
@@ -608,9 +596,11 @@ impl Session {
                     || (!options.keep_unused() && !read_inputs[capture_count + index])
             })
             .collect::<Vec<_>>();
+
         let supports_shardy = self.client().supports_shardy()?;
         let use_shardy_partitioner =
             self.uses_shardy_partitioner(program, options.mesh(), supports_shardy, target_platforms)?;
+
         let inputs = self.resolve_input_boundary(
             program,
             capture_count,
@@ -620,6 +610,7 @@ impl Session {
             options,
             target_platforms,
         )?;
+
         let outputs = self.resolve_output_boundary(
             program,
             output_count,
@@ -630,7 +621,9 @@ impl Session {
             use_shardy_partitioner,
             target_platforms,
         )?;
+
         let input_annotations = inputs.annotations();
+
         // The effective placements of the inputs and outputs (i.e., their annotations) are checked rather than their
         // types, which do not record placements along auto mesh axes (e.g., an output override that splits an output
         // along an auto axis), so that no replica returns a full buffer where the runtime placement describes a part.
@@ -644,12 +637,14 @@ impl Session {
                     .to_string(),
             }));
         }
+
         let session_options = self.compilation_options().merge(options.session_compilation_options());
         let mut compilation_options = session_options.pjrt_compilation_options_with_overrides().for_program(
             options.mesh().devices(),
             use_shardy_partitioner,
             options.feedback_directed_profile(),
         );
+
         self.client().resolve_shardy_debug_options(&mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
@@ -672,11 +667,13 @@ impl Session {
                 .with_exact_input_shardings(input_annotations.into_iter().map(Some).collect())
                 .with_exact_output_shardings(outputs.annotations.into_iter().map(Some).collect())
         } else {
-            // Shardy rejects bounded dynamic tensors. Fully replicated dynamic programs can run one replica per
-            // mesh device with an unannotated boundary.
+            // Shardy rejects bounded dynamic tensors. Fully replicated dynamic programs can run one replica per mesh
+            // device with an unannotated boundary.
             lowering_options.without_boundary_shardings()
         };
+
         let lowered_module = program.to_mlir("main", &lowering_options)?;
+
         // The module mesh assigns the devices of the target mesh to mesh coordinates, so a program over another
         // topology cannot be placed on it.
         if let Some(mesh) = lowered_module.mesh()
@@ -688,6 +685,7 @@ impl Session {
             }
             .into());
         }
+
         let boundary_mapping = lowered_module.boundary_mapping().clone();
         for (mapping, donation) in
             boundary_mapping.input_mapping()[lowered_capture_count..].iter().zip(donation_flags.iter_mut())
@@ -696,7 +694,9 @@ impl Session {
                 *donation = false;
             }
         }
+
         let executable_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
+
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
             options.mesh().clone(),
@@ -716,6 +716,7 @@ impl Session {
             self.kernel_execution_facts(program, options.mesh(), target_platforms)?,
         )
         .with_automatic_layouts(options.automatic_input_layouts().into(), options.automatic_output_layouts().into());
+
         Ok(LoweredProgram::new(lowered_module, invocation, inputs.session_constants.into()))
     }
 
@@ -740,29 +741,34 @@ impl Session {
                 }
             }
         }
+
         let mut data_derived_dimensions = HashSet::new();
         for region in &regions {
             for instruction in region.instructions() {
-                // The dimensions that an exported function defines in its outputs are computed by that function, so a
-                // call derives them from data, like `dimension_from_scalar`.
+                // The dimensions that an exported function defines in its outputs are computed by that function,
+                // so a call derives them from data, like `dimension_from_scalar`.
                 if let Operation::ExportedCall(operation) = instruction.operation() {
                     data_derived_dimensions.extend(operation.defined_type_identities().iter().cloned());
                 }
+
                 if let Some(operation) = instruction.operation().projected_payload::<DimensionFromScalarOperation>() {
                     // A static output defines no identity and is checked against its extent.
                     let Some(variable) = operation.output_type().variable() else {
                         continue;
                     };
+
                     if variable.bounds().upper().is_none() {
                         return Err(ProgramError::InvalidArgument {
                             message: format!(
-                                "data-derived dimension `{variable}` with bounds {} needs a finite upper bound for XLA \
-                                 compilation",
+                                "data-derived dimension `{}` with bounds {} needs a finite upper bound \
+                                 for XLA compilation",
+                                variable,
                                 variable.bounds(),
                             ),
                         }
                         .into());
                     }
+
                     data_derived_dimensions.insert(variable.clone());
                 }
             }
@@ -836,6 +842,7 @@ impl Session {
                                         &mut data_derived_dimensions,
                                     );
                                 }
+
                                 for (callee_output, caller_output) in
                                     callee.output_ids().iter().zip(instruction.outputs())
                                 {
@@ -864,6 +871,7 @@ impl Session {
                                             &mut data_derived_dimensions,
                                         );
                                     }
+
                                     for (branch_output, caller_output) in
                                         branch.output_ids().iter().zip(instruction.outputs())
                                     {
@@ -894,6 +902,7 @@ impl Session {
                                             &mut data_derived_dimensions,
                                         );
                                     }
+
                                     if region_index == 1 {
                                         for (body_output, caller_output) in
                                             attached.output_ids().iter().zip(instruction.outputs())
@@ -916,6 +925,7 @@ impl Session {
                                 && let Ok(body) = region.with_id(body_id)
                             {
                                 let carry_count = scan.carry_count();
+
                                 // Body inputs are `[iteration_index, carries..., sequence_slices...]`.
                                 for (index, (caller_input, body_input)) in
                                     instruction.inputs().iter().zip(body.input_ids().iter().skip(1)).enumerate()
@@ -929,6 +939,7 @@ impl Session {
                                         &mut data_derived_dimensions,
                                     );
                                 }
+
                                 for (index, (body_output, caller_output)) in
                                     body.output_ids().iter().zip(instruction.outputs()).enumerate()
                                 {
@@ -954,6 +965,7 @@ impl Session {
                     }) {
                         continue;
                     }
+
                     for output in instruction.outputs() {
                         // A static output defines no identity, like the static output of `dimension_from_scalar` above.
                         if let Type::Dimension(r#type) = region.atoms()[output.index()].r#type().as_ref()
@@ -964,6 +976,7 @@ impl Session {
                     }
                 }
             }
+
             if data_derived_dimensions.len() == count {
                 break;
             }
@@ -978,13 +991,17 @@ impl Session {
                             .identities()
                             .any(|(_, identity)| data_derived_dimensions.contains(identity))
                     });
+
                 if consumes_data_derived_extent {
                     instruction.operation().validate_data_derived_dimension_use()?;
                 }
             }
         }
+
         Ok(())
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Validates that the mesh and the dispatch of `options` admit the external `reference_states` of a program. The
     /// rules that depend on the types of the states are checked with the input boundary (refer to
@@ -1870,21 +1887,20 @@ mod tests {
         DimensionFromScalar, DimensionOperation, DimensionSizeOperation, DimensionToScalarOperation, DimensionType,
         DimensionValue, DynamicBroadcast, DynamicBroadcastOperation, DynamicReshapeOperation,
         EagerInterpretationDriver, Error as CoreError, Exp, ImportingContext, InterpretableOperation, IotaOperation,
-        Layout, LinearCallOperation, LogicalMesh, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite,
-        NegOperation, NestedTracingContext, OneOperation, Place, Placeholder, Placement, PrintOperation,
-        ProgramBuilder, RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate,
-        ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation,
-        ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite,
-        ReferenceWriteOperation, Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions,
-        ScatterDimensionNumbers, ScatterOperation, ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation,
-        ShardMapOptions, Sin, SliceOperation, StagedFunction as CoreStagedFunction, ThroughCapture, TiledLayout,
-        Tracer, TracingContext, TypeError, ValueProjection, WhileOperation, composite, differentiate_at, scan,
-        shard_map,
+        LinearCallOperation, LogicalMesh, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation,
+        NestedTracingContext, OneOperation, Place, Placeholder, Placement, PrintOperation, ProgramBuilder,
+        RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation,
+        ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead,
+        ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
+        Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions, ScatterDimensionNumbers, ScatterOperation,
+        ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation, ShardMapOptions, Sin, SliceOperation,
+        StagedFunction as CoreStagedFunction, ThroughCapture, Tracer, TracingContext, TypeError, ValueProjection,
+        WhileOperation, composite, differentiate_at, scan, shard_map,
     };
     use ryft_mlir::dialects::stable_hlo;
     use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
+    use ryft_pjrt::BufferType;
     use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OptionOverride, OptionValue, Precision};
-    use ryft_pjrt::{BufferSpecification, BufferType};
 
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
@@ -1906,7 +1922,7 @@ mod tests {
     };
     use crate::{
         Array, ArrayError, CompositeReplacement, ExportOptions, ExportedCallOperation, FromPjrt, LoweringRule,
-        LoweringRuleContext, PlacementOptions, ThroughSession, ToPjrt,
+        LoweringRuleContext, PlacementOptions, ThroughSession,
     };
 
     #[cfg(feature = "mps")]
@@ -6398,47 +6414,6 @@ mod tests {
             vec!["[4]", "[4]"],
         );
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![2, 4, 6, 8]);
-    }
-
-    #[test]
-    fn test_session_validate_replacement_rejects_incompatible_output_layouts() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let staged = CoreStagedFunction::<Session, Type, Type>::stage(
-            |_, _, input| Ok(input),
-            Vec::new(),
-            Type::Array(ArrayType::new_static(DataType::F32, [2, 3])),
-            CompilationOptions::new(mesh)
-                .with_automatic_input_layouts(vec![true])
-                .with_automatic_output_layouts(vec![true]),
-        )
-        .unwrap();
-        let lowered = staged.lower(&session).unwrap().lowered_program().clone();
-        let compile_with_layout = |order: [usize; 2]| {
-            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), Vec::new()));
-            let shape = BufferSpecification::with_layout(BufferType::F32, [2, 3], layout.to_pjrt().unwrap())
-                .proto()
-                .unwrap();
-            let mut options = lowered.invocation().pjrt_compilation_options().clone();
-            options.argument_layouts = vec![shape.clone()];
-            options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
-            (layout, session.compile_program(&lowered.clone().with_pjrt_compilation_options(options)).unwrap())
-        };
-        let (row_major, current) = compile_with_layout([1, 0]);
-        let (column_major, replacement) = compile_with_layout([0, 1]);
-        assert_eq!(current.output_types()[0].layout(), Some(&row_major));
-        assert_eq!(replacement.output_types()[0].layout(), Some(&column_major));
-
-        // A replacement with matching invocation contract and output layouts is accepted.
-        assert_eq!(session.validate_replacement(&current, &current), Ok(()));
-
-        // A replacement with the same invocation contract but a different resolved output layout is rejected.
-        assert!(matches!(
-            session.validate_replacement(&current, &replacement),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "replacement executable has incompatible output layouts",
-        ));
     }
 
     #[test]

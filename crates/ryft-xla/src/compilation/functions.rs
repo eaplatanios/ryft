@@ -980,7 +980,7 @@ impl Session {
         Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) })
     }
 
-    /// Replaces an executable program while preserving and validating its runtime signature.
+    /// Replaces an executable program while preserving and validating its ownership and complete invocation contract.
     pub(crate) fn replace_executable_program<In, Out>(
         &self,
         executable: &ExecutableFunction<In, Out>,
@@ -992,7 +992,21 @@ impl Session {
         Out: Parameterized<ArrayType>,
         Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
-        self.validate_replacement(executable.function.compiled_program(), &program)?;
+        let current = executable.function.compiled_program();
+        self.validate_program_owner(current)?;
+        self.validate_program_owner(&program)?;
+        current.invocation().validate_replacement(program.invocation())?;
+        if current
+            .output_types()
+            .iter()
+            .zip(program.output_types())
+            .any(|(current, new)| current.layout() != new.layout())
+        {
+            return Err(CompilationError::IncompatibleExecutable {
+                reason: "replacement executable has incompatible output layouts".to_string(),
+            }
+            .into());
+        }
         Ok(ExecutableFunction { function: executable.function.with_compiled_program(program) })
     }
 
@@ -2040,6 +2054,7 @@ mod tests {
     };
     use ryft_macros::Parameterized;
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
+    use ryft_pjrt::{BufferSpecification, BufferType};
 
     use crate::compilation::options::CompilationOptions;
     use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
@@ -2057,7 +2072,7 @@ mod tests {
     };
     use crate::{
         Array, ArrayShard, Constant, Error, ExecutionError, FromPjrt, Operation, RaggedDotLoweringStrategy, Reference,
-        Session, ThroughSession, Type, Value,
+        Session, ThroughSession, ToPjrt, Type, Value,
     };
 
     use super::*;
@@ -3549,18 +3564,64 @@ mod tests {
             Err(Error::Execution(ExecutionError::ClientMismatch)),
         ));
         assert!(matches!(
-            session.validate_replacement(
-                executable.function.compiled_program(),
-                other_executable.function.compiled_program(),
+            session.replace_executable_program(
+                &executable,
+                Arc::new(other_executable.function.compiled_program().clone())
             ),
             Err(Error::Execution(ExecutionError::ClientMismatch)),
         ));
         assert!(matches!(
-            other_session.validate_replacement(
-                executable.function.compiled_program(),
-                other_executable.function.compiled_program(),
+            other_session.replace_executable_program(
+                &executable,
+                Arc::new(other_executable.function.compiled_program().clone()),
             ),
             Err(Error::Execution(ExecutionError::ClientMismatch)),
+        ));
+    }
+
+    #[test]
+    fn test_session_replace_executable_program_rejects_incompatible_output_layouts() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = CompilationOptions::new(mesh)
+            .with_automatic_input_layouts(vec![true])
+            .with_automatic_output_layouts(vec![true]);
+        let staged =
+            stage::<_, ArrayType, ArrayType>(|input| input, ArrayType::new_static(DataType::F32, [2, 3]), options)
+                .unwrap();
+        let compiled = session.compile_staged_function(staged).unwrap();
+        let lowered = compiled.function.lowered().lowered_program().clone();
+        let compile_with_layout = |order: [usize; 2]| {
+            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), Vec::new()));
+            let shape = BufferSpecification::with_layout(BufferType::F32, [2, 3], layout.to_pjrt().unwrap())
+                .proto()
+                .unwrap();
+            let mut options = lowered.invocation().pjrt_compilation_options().clone();
+            options.argument_layouts = vec![shape.clone()];
+            options.executable_build_options.as_mut().unwrap().result_shape = Some(shape);
+            (
+                layout,
+                Arc::new(session.compile_program(&lowered.clone().with_pjrt_compilation_options(options)).unwrap()),
+            )
+        };
+        let (row_major, current_program) = compile_with_layout([1, 0]);
+        let (column_major, replacement_program) = compile_with_layout([0, 1]);
+        assert_eq!(current_program.output_types()[0].layout(), Some(&row_major));
+        assert_eq!(replacement_program.output_types()[0].layout(), Some(&column_major));
+
+        let executable: ExecutableFunction<ArrayType, ArrayType> = ExecutableFunction {
+            function: compiled.executable().function.with_compiled_program(Arc::clone(&current_program)),
+        };
+
+        // A replacement with matching invocation contract and output layouts is accepted.
+        assert!(session.replace_executable_program(&executable, current_program).is_ok());
+
+        // A replacement with the same invocation contract but a different resolved output layout is rejected.
+        assert!(matches!(
+            session.replace_executable_program(&executable, replacement_program),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "replacement executable has incompatible output layouts",
         ));
     }
 
