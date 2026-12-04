@@ -175,9 +175,9 @@ impl KernelAotBundle {
         if source.len() > Self::MAXIMUM_JSON_BYTES {
             return Err(Self::invalid("source exceeds the bundle size limit"));
         }
-        let binding = session
-            .compilation_options()
-            .effective_kernel_compiler_binding(options.session_compilation_options())
+        let binding = options
+            .kernel_compiler_binding()
+            .or_else(|| session.compilation_options().kernel_compiler_binding())
             .ok_or_else(|| Self::invalid("a compiler binding is required"))?;
         let configuration = binding.configuration().to_vec();
         let facts = KernelExecutionFacts::from_target(session.target()?, options.mesh())?;

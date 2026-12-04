@@ -1206,7 +1206,7 @@ impl Session {
         let runtime_requirements: Arc<[RuntimeRequirement]> = exported.runtime_requirements().into();
 
         let mut compilation_options = jit_compilation_options(
-            &self.compilation_options().effective_pjrt_compilation_options(),
+            &self.compilation_options().pjrt_compilation_options_with_overrides(),
             mesh.devices(),
             exported.shardy_partitioner(),
             None,

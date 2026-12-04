@@ -279,6 +279,24 @@ impl Canonical<BTreeMap<String, OptionOverride>> {
     /// delimited by their lengths.
     fn insert(&mut self, name: String, option: OptionOverride) {
         self.value.insert(name, option);
+        self.recompute_canonical_bytes();
+    }
+
+    /// Layers all overrides of `other` onto `self`, replacing any override with the same name.
+    fn extend(&mut self, other: &Self) {
+        if other.value.is_empty() {
+            return;
+        }
+
+        for (name, option) in &other.value {
+            self.value.insert(name.clone(), option.clone());
+        }
+
+        self.recompute_canonical_bytes();
+    }
+
+    /// Recomputes [`Self::canonical_bytes`] from [`Self::value`].
+    fn recompute_canonical_bytes(&mut self) {
         let mut canonical_bytes = Vec::new();
         for (name, option) in &self.value {
             let option = option.encode_to_vec();
@@ -417,10 +435,11 @@ impl SessionCompilationOptions {
             .filter_map(|(name, option)| option.value.as_ref().map(|value| (name.as_str(), value)))
     }
 
-    /// Returns the effective PJRT [`PjrtCompilationOptions`] template represented by `self`, formed by taking
-    /// [`Self::pjrt_compilation_options`] (or [`PjrtCompilationOptions::default`] if unset) and layering
-    /// [`Self::pjrt_compilation_option_overrides`] into its environment option overrides.
-    pub(crate) fn effective_pjrt_compilation_options(&self) -> PjrtCompilationOptions {
+    /// Returns the PJRT [`PjrtCompilationOptions`] represented by `self` with
+    /// [`Self::pjrt_compilation_option_overrides`] applied, formed by taking [`Self::pjrt_compilation_options`]
+    /// (or [`PjrtCompilationOptions::default`] if unset) and layering [`Self::pjrt_compilation_option_overrides`]
+    /// into its environment option overrides.
+    pub fn pjrt_compilation_options_with_overrides(&self) -> PjrtCompilationOptions {
         let mut options = self.pjrt_compilation_options().cloned().unwrap_or_default();
         options.environment_option_overrides.extend(
             self.pjrt_compilation_option_overrides()
@@ -441,49 +460,37 @@ impl SessionCompilationOptions {
         self.ragged_dot_lowering_strategy
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Resolves the PJRT [`PjrtCompilationOptions`] for one lowering by layering `overrides` and the per-program
-    /// settings derived for `devices`, `use_shardy_partitioner`, and `feedback_directed_profile` over `self`.
-    pub(crate) fn resolve_pjrt_compilation_options(
-        &self,
-        overrides: &Self,
-        devices: &[Device],
-        use_shardy_partitioner: bool,
-        feedback_directed_profile: Option<&FeedbackDirectedProfile>,
-    ) -> PjrtCompilationOptions {
-        let base = match overrides.pjrt_compilation_options() {
-            Some(compilation_options) => compilation_options.clone(),
-            None => self.effective_pjrt_compilation_options(),
+    /// Returns new [`SessionCompilationOptions`] formed by layering `overrides` over `self`. If `overrides` supplies
+    /// [`Self::pjrt_compilation_options`], it replaces both `self`'s PJRT compilation options template and `self`'s
+    /// PJRT compilation option overrides, and only `overrides`'s own overrides apply on top of it. Otherwise, `self`'s
+    /// PJRT compilation options template is kept and `overrides`'s PJRT compilation option overrides are layered onto
+    /// `self`'s, winning on name collisions. [`Self::kernel_compiler_binding`] and
+    /// [`Self::ragged_dot_lowering_strategy`] take the value from `overrides` when
+    /// present and fall back to `self` otherwise.
+    pub fn merge(&self, overrides: &Self) -> Self {
+        let (pjrt_compilation_options, pjrt_compilation_option_overrides) = match &overrides.pjrt_compilation_options {
+            Some(compilation_options) => {
+                (Some(compilation_options.clone()), overrides.pjrt_compilation_option_overrides.clone())
+            }
+            None => {
+                let mut compilation_option_overrides = self.pjrt_compilation_option_overrides.clone();
+                compilation_option_overrides.extend(&overrides.pjrt_compilation_option_overrides);
+                (self.pjrt_compilation_options.clone(), compilation_option_overrides)
+            }
         };
-        let mut compilation_options =
-            jit_compilation_options(&base, devices, use_shardy_partitioner, feedback_directed_profile);
-        // The PJRT compilation option overrides of `overrides` win over the overrides of the same names in the options
-        // that the compilation starts from, which `jit_compilation_options` leaves unchanged.
-        compilation_options.environment_option_overrides.extend(
-            overrides
-                .pjrt_compilation_option_overrides()
-                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value.clone()) })),
-        );
-        compilation_options
-    }
-
-    /// Returns the effective [`KernelCompilerBinding`] obtained by layering `overrides` over `self`.
-    #[inline]
-    pub(crate) fn effective_kernel_compiler_binding<'o>(
-        &'o self,
-        overrides: &'o Self,
-    ) -> Option<&'o KernelCompilerBinding> {
-        overrides.kernel_compiler_binding.as_ref().or(self.kernel_compiler_binding.as_ref())
-    }
-
-    /// Returns the effective [`RaggedDotLoweringStrategy`] obtained by layering `overrides` over `self`, defaulting to
-    /// [`RaggedDotLoweringStrategy::Decomposition`] when neither sets one.
-    #[inline]
-    pub(crate) fn effective_ragged_dot_lowering_strategy(&self, overrides: &Self) -> RaggedDotLoweringStrategy {
-        overrides.ragged_dot_lowering_strategy.or(self.ragged_dot_lowering_strategy).unwrap_or_default()
+        Self {
+            pjrt_compilation_options,
+            pjrt_compilation_option_overrides,
+            kernel_compiler_binding: overrides
+                .kernel_compiler_binding
+                .clone()
+                .or_else(|| self.kernel_compiler_binding.clone()),
+            ragged_dot_lowering_strategy: overrides.ragged_dot_lowering_strategy.or(self.ragged_dot_lowering_strategy),
+        }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
 /// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
@@ -1371,8 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_compilation_options_resolution() {
-        let devices = [Device::new(0, 0)];
+    fn test_session_compilation_options_merge() {
         let option = |value| OptionOverride { value: Some(value) };
         let mut session_pjrt =
             PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
@@ -1390,23 +1396,28 @@ mod tests {
 
         // Unset overrides inherit session settings, while explicit overrides win (including reverting to defaults).
         assert_eq!(
-            SessionCompilationOptions::new().effective_ragged_dot_lowering_strategy(&SessionCompilationOptions::new()),
-            RaggedDotLoweringStrategy::Decomposition,
+            SessionCompilationOptions::new()
+                .merge(&SessionCompilationOptions::new())
+                .ragged_dot_lowering_strategy(),
+            None,
         );
         assert_eq!(
-            session.effective_ragged_dot_lowering_strategy(&SessionCompilationOptions::new()),
-            RaggedDotLoweringStrategy::Instruction,
+            session.merge(&SessionCompilationOptions::new()).ragged_dot_lowering_strategy(),
+            Some(RaggedDotLoweringStrategy::Instruction),
         );
         assert_eq!(
-            session.effective_ragged_dot_lowering_strategy(
-                &SessionCompilationOptions::new()
-                    .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
-            ),
-            RaggedDotLoweringStrategy::Decomposition,
+            session
+                .merge(
+                    &SessionCompilationOptions::new()
+                        .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
+                )
+                .ragged_dot_lowering_strategy(),
+            Some(RaggedDotLoweringStrategy::Decomposition),
         );
 
-        // Effective session PJRT options layer session overrides onto session `pjrt_compilation_options`.
-        let effective = session.effective_pjrt_compilation_options();
+        // `pjrt_compilation_options_with_overrides` layers `pjrt_compilation_option_overrides` onto
+        // `pjrt_compilation_options`.
+        let effective = session.pjrt_compilation_options_with_overrides();
         assert_eq!(effective.matrix_unit_operand_precision, Precision::Highest as i32);
         assert_eq!(
             effective.environment_option_overrides.get("from_pjrt"),
@@ -1420,30 +1431,30 @@ mod tests {
 
         // Per-compilation option overrides layer on top of session options, while `pjrt_compilation_options` replaces
         // the session PJRT template and session overrides as a whole.
-        let layered = session.resolve_pjrt_compilation_options(
-            &SessionCompilationOptions::new().with_pjrt_compilation_option_override("shared", OptionValue::IntField(3)),
-            &devices,
-            true,
-            None,
-        );
+        let layered = session
+            .merge(
+                &SessionCompilationOptions::new()
+                    .with_pjrt_compilation_option_override("shared", OptionValue::IntField(3)),
+            )
+            .pjrt_compilation_options_with_overrides();
         assert_eq!(layered.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(layered.environment_option_overrides.get("from_pjrt"), Some(&option(OptionValue::BoolField(true))),);
         assert_eq!(layered.environment_option_overrides.get("shared"), Some(&option(OptionValue::IntField(3))));
         assert_eq!(
             layered.environment_option_overrides.get("from_session"),
             Some(&option(OptionValue::BoolField(true))),
         );
 
-        let replaced = session.resolve_pjrt_compilation_options(
-            &SessionCompilationOptions::new()
-                .with_pjrt_compilation_options(PjrtCompilationOptions {
-                    compile_portable_executable: true,
-                    ..Default::default()
-                })
-                .with_pjrt_compilation_option_override("override_only", OptionValue::BoolField(true)),
-            &devices,
-            true,
-            None,
-        );
+        let replaced = session
+            .merge(
+                &SessionCompilationOptions::new()
+                    .with_pjrt_compilation_options(PjrtCompilationOptions {
+                        compile_portable_executable: true,
+                        ..Default::default()
+                    })
+                    .with_pjrt_compilation_option_override("override_only", OptionValue::BoolField(true)),
+            )
+            .pjrt_compilation_options_with_overrides();
         assert!(replaced.compile_portable_executable);
         assert_eq!(replaced.matrix_unit_operand_precision, Precision::Default as i32);
         assert_eq!(replaced.environment_option_overrides.get("from_session"), None);
@@ -1451,6 +1462,19 @@ mod tests {
             replaced.environment_option_overrides.get("override_only"),
             Some(&option(OptionValue::BoolField(true))),
         );
+
+        // Merging preserves canonical equality and hashing for option overrides.
+        let merged_a = SessionCompilationOptions::new()
+            .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))
+            .merge(
+                &SessionCompilationOptions::new()
+                    .with_pjrt_compilation_option_override("second", OptionValue::IntField(2)),
+            );
+        let merged_b = SessionCompilationOptions::new()
+            .with_pjrt_compilation_option_override("second", OptionValue::IntField(2))
+            .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true));
+        assert_eq!(merged_a, merged_b);
+        assert_eq!(hash_of(&merged_a), hash_of(&merged_b));
 
         // Stripping PJRT compilation options keeps the rest of the session options for derived functions.
         let stripped = session.without_pjrt_compilation_options();

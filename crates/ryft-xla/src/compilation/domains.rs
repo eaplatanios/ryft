@@ -24,7 +24,9 @@ use ryft_pjrt::Program as PjrtProgram;
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
-use crate::compilation::options::{CompilationOptions, resolve_shardy_debug_options, supports_shardy};
+use crate::compilation::options::{
+    CompilationOptions, jit_compilation_options, resolve_shardy_debug_options, supports_shardy,
+};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
     receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
@@ -346,7 +348,7 @@ impl Session {
         // Kernel selection validates the actual attached body and discharges only its owned local state before the
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let kernel_compiler_binding =
-            self.compilation_options().effective_kernel_compiler_binding(options.session_compilation_options());
+            options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
         let selected = crate::kernels::select_kernels(program, kernel_compiler_binding, || {
             let target = self
                 .target()
@@ -493,8 +495,9 @@ impl Session {
                     .to_string(),
             }));
         }
-        let mut compilation_options = self.compilation_options().resolve_pjrt_compilation_options(
-            options.session_compilation_options(),
+        let session_options = self.compilation_options().merge(options.session_compilation_options());
+        let mut compilation_options = jit_compilation_options(
+            &session_options.pjrt_compilation_options_with_overrides(),
             options.mesh().devices(),
             use_shardy_partitioner,
             options.feedback_directed_profile(),
@@ -503,9 +506,6 @@ impl Session {
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
-        let ragged_dot_lowering_strategy = self
-            .compilation_options()
-            .effective_ragged_dot_lowering_strategy(options.session_compilation_options());
         let lowering_options = ProgramLoweringOptions::new()
             .without_pruning()
             .with_capture_types(inputs.types[..lowered_capture_count].to_vec())
@@ -518,7 +518,7 @@ impl Session {
             .with_shardy_support(supports_shardy)
             .with_lowering_rules(self.lowering_rules().clone())
             .with_reference_bindings(reference_states.to_vec(), donation_flags.clone(), unread_inputs)
-            .with_ragged_dot_lowering_strategy(ragged_dot_lowering_strategy);
+            .with_ragged_dot_lowering_strategy(session_options.ragged_dot_lowering_strategy().unwrap_or_default());
         let lowering_options = if use_shardy_partitioner {
             lowering_options
                 .with_exact_input_shardings(input_annotations.into_iter().map(Some).collect())
@@ -1355,7 +1355,7 @@ mod tests {
     use ryft_core::ConstrainShardingOperation;
 
     use crate::compilation::functions::{StatefulCompileTracer, stage};
-    use crate::compilation::options::{SessionCompilationOptions, jit_compilation_options};
+    use crate::compilation::options::SessionCompilationOptions;
     use crate::compilation::placements::with_input_shardings;
     use crate::compilation::tests::external_reference_read_program;
     use crate::lowering::rules::tests::test_lowering_rules;
@@ -3784,7 +3784,7 @@ mod tests {
             )
             .unwrap();
         let mut shardy_options = jit_compilation_options(
-            &session.compilation_options().effective_pjrt_compilation_options(),
+            &session.compilation_options().pjrt_compilation_options_with_overrides(),
             mesh.devices(),
             true,
             None,
