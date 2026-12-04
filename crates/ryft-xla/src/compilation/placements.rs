@@ -108,8 +108,6 @@ pub(super) fn apply_shardings<'t, T: ExactSizeIterator<Item = &'t mut Type>>(
     Ok(())
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Returns the sharding with which the executable of a function compiled for `mesh` receives an array that the function
 /// captures, an explicit capture or an array that its program imports (i.e., a session constant) alike, whose type is
 /// `array_type` and whose runtime array is placed as `sharding`. A capture never decides where the function runs, and
@@ -118,21 +116,19 @@ pub(super) fn apply_shardings<'t, T: ExactSizeIterator<Item = &'t mut Type>>(
 /// execution only moves it onto the devices of `mesh` and never copies a capture that is already placed there. A
 /// capture over a logical mesh of another topology is received replicated over `mesh` when its runtime array stores
 /// what its type records as replicated, which includes a capture that is split along auto mesh axes only, which types
-/// never record, and the dimensions that its type leaves unconstrained, which a runtime array stores replicated (refer
-/// to [`Sharding::with_unconstrained_dimensions_replicated`]). This is how JAX runs a `jit` function on the devices of
-/// its inputs whatever the devices of the arrays that it closes over. `description` names the capture in the error
-/// (e.g., `"capture #0"`).
+/// never record, and the dimensions that its type leaves unconstrained, which a runtime array stores replicated.
+/// `description` names the capture in the error (e.g., `"capture #0"`).
 ///
-/// Only the captures that survive the pruning of the staged program are resolved, so that a capture that the
-/// function does not use places nothing and fails nothing. A capture over a logical mesh of another topology that the
-/// function receives replicated is traced with the type that
+/// Only the captures that survive the pruning of the staged program are resolved, so that a capture that the function
+/// does not use places nothing and fails nothing. A capture over a logical mesh of another topology that the function
+/// receives replicated is traced with the type that
 /// [`ArrayTypeExtension::captured_type`](crate::ArrayTypeExtension::captured_type) gives it. For a session constant,
 /// lowering binds its hidden input to the placed array before resolving that input's sharding.
 ///
 /// # Errors
 ///
-/// Returns [`ProgramError::InvalidArgument`] for a capture over a logical mesh of another topology whose type records a
-/// placement other than replication (i.e., a split, a pending reduction, or manual variation over that mesh), which
+/// Returns [`ProgramError::InvalidArgument`] for a capture over a logical mesh of another topology whose type records
+/// a placement other than replication (i.e., a split, a pending reduction, or manual variation over that mesh), which
 /// the function computes with and which no placement over `mesh` can keep.
 pub(super) fn capture_sharding(
     description: &str,
@@ -160,23 +156,20 @@ pub(super) fn capture_sharding(
 }
 
 /// Returns whether every execution of a program on `mesh` commits its public outputs whatever the commitment of its
-/// inputs, where `requests_placement` says whether the program requests a placement explicitly anywhere, including
-/// one that only moves a value to another memory, and `function_mesh` says whether `mesh` is the mesh that the
-/// function of the program was compiled for and runs on, rather than the devices of the inputs of an eager application
-/// or of an eager operation. This is the case when the program requests a placement, as JAX commits every result of a
-/// `jit` function with any explicit sharding, when it runs on more than one device, as JAX commits every result of a
-/// computation on more than one device, and when it runs on the named mesh of its function (refer to
-/// [`LogicalMesh::is_named`]), as JAX commits every result of a `jit` function under `set_mesh`, on one device too. An
-/// output of a function on a named mesh of one device is therefore committed to that mesh, so combining it with a value
-/// committed to other devices is an error, as under `set_mesh`. On an anonymous mesh, outputs are committed only by
-/// the other rules or by a committed public input.
+/// inputs, where `requests_placement` says whether the program requests a placement explicitly anywhere, including one
+/// that only moves a value to another memory, and `function_mesh` says whether `mesh` is the mesh that the function of
+/// the program was compiled for and runs on, rather than the devices of the inputs of an eager application or of an
+/// eager operation. This is the case when the program requests a placement, and when it runs on the named mesh of its
+/// function. An output of a function on a named mesh of one device is therefore committed to that mesh, so combining it
+/// with a value committed to other devices is an error, as under `set_mesh`. On an anonymous mesh, outputs are
+/// committed only by the other rules or by a committed public input.
 ///
 /// This is the one owner of the rule. Compiled functions record it in
-/// [`logical_committed_outputs`](crate::compilation::programs::ProgramInvocationMetadata::logical_committed_outputs) so
-/// that `.executable().execute` commits by it. Eager call preparation reads it for the mesh on which the call runs.
-/// This gives `.call`, interpretation, and calls derived by eager JVP, eager VJP, and `vmap` the same output commitment
-/// as direct execution. A call nested in a compiled caller does not read it, because the executable of its caller
-/// decides.
+/// [`logical_committed_outputs`](crate::ProgramInvocationMetadata::logical_committed_outputs) so that
+/// `.executable().execute` commits by it. Eager call preparation reads it for the mesh on which the call runs. This
+/// gives `.call`, interpretation, and calls derived by eager Jacobian-Vector Product (JVP), eager Vector-Jacobian
+/// Product (VJP), and `vmap` the same output commitment as direct execution. A call nested in a compiled caller does
+/// not read it, because the executable of its caller decides.
 pub(crate) fn commits_public_outputs(mesh: &DeviceMesh, function_mesh: bool, requests_placement: bool) -> bool {
     requests_placement || mesh.devices().len() > 1 || function_mesh && mesh.logical_mesh().is_named()
 }
