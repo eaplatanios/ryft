@@ -1,29 +1,33 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 use ryft_core::{
-    ArrayOperation, ArrayType, CallOperation, CapturePlacement, CompilationCacheDomain, CompilationDomain, Device,
-    DeviceMesh, DimensionFromScalarOperation, DimensionVariable, DispatchInputs, DispatchKeyDifference,
-    ExternalReferenceBinding, FlatProgram, Operation as CoreOperation, OperationPayloadProjection, ProgramError,
-    SHARD_MAP_OPERATION_NAME, Sharding, ShardingError, StagedProgram, Type as CoreType, Typed, TypedProgram,
+    ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
+    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
+    DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, Operation as CoreOperation,
+    OperationPayloadProjection, PLACE_OPERATION_NAME, PlaceOperation, PlacementRequest, ProgramError,
+    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, Typed,
+    TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
+use ryft_pjrt::protos::OpShardingType;
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
 use crate::compilation::placements::{
-    admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
-    receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
-    validate_even_sharding, validate_output_shardings, validate_placements,
+    apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
+    receivable_input_sharding,
 };
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
     RemoteEagerOutputs, SessionConstantBinding,
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
+use crate::execution::validate_capture_reduction;
 use crate::kernels::select_kernels;
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
@@ -32,7 +36,8 @@ use crate::lowering::programs::{
 use crate::lowering::rules::LoweringRules;
 use crate::{
     ArrayTypeExtension, Constant, Error, ExecutionError, KernelEmbeddingError, KernelExecutionFacts, LoweringError,
-    Operation, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type, Value,
+    OpShardingExtension, Operation, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type,
+    Value,
 };
 
 impl Session {
@@ -86,7 +91,38 @@ impl Session {
             return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }));
         }
 
-        validate_output_shardings(output_types, options)?;
+        // Validate that the staged output types carry the requested output sharding overrides over explicit and manual
+        // mesh axes. Types never record placement over auto mesh axes, which lowering applies separately.
+        if let Some(output_shardings) = options.output_shardings() {
+            if output_shardings.len() != output_types.len() {
+                return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                    side: ProgramBoundarySide::Output,
+                    expected: output_types.len(),
+                    actual: output_shardings.len(),
+                }));
+            }
+
+            for (index, (r#type, sharding)) in output_types.iter().zip(output_shardings).enumerate() {
+                let Type::Array(array_type) = r#type else {
+                    continue;
+                };
+
+                if !array_type
+                    .clone()
+                    .with_sharding(sharding.without_auto_axes())
+                    .is_ok_and(|overridden| overridden == *array_type)
+                {
+                    return Err(Error::Compilation(CompilationError::InvalidOptions {
+                        reason: format!(
+                            "staged output {index} has type `{array_type}`, which does not carry the sharding \
+                             `{sharding}` requested by `output_shardings`; reshard the outputs to their overrides \
+                             before staging them",
+                        ),
+                    }));
+                }
+            }
+        }
+
         validate_mesh_devices(self, options.mesh())?;
 
         let target_platforms = self.resolve_target_platforms(target_platforms)?;
@@ -133,7 +169,9 @@ impl Session {
                         RetainedArray::new(array).validate_client(self.client())?;
                     }
 
-                    admit_capture(array.sharding(), index, capture_count)?;
+                    let expected = receivable_input_sharding(array.sharding().clone())?;
+
+                    validate_capture_reduction(array.sharding(), &expected, index, capture_count)?;
 
                     let sharding = capture_sharding(
                         &format!("capture #{index}"),
@@ -148,16 +186,14 @@ impl Session {
             })
             .collect::<Result<Vec<_>, Error>>()?;
 
-        // TODO(eaplatanios): I don't like this syntax where we declare and assign later. Can you refactor to avoid it?
-        let placed_options;
         let options = if capture_placements.iter().any(Option::is_some) {
-            placed_options = options.clone().with_capture_placements(capture_placements.into());
-            &placed_options
+            Cow::Owned(options.clone().with_capture_placements(capture_placements.into()))
         } else {
-            options
+            Cow::Borrowed(options)
         };
+
         let lowered_program = self
-            .lower_pruned_program_invocation(&pruned_program, capture_count, options, &target_platforms, true)?
+            .lower_pruned_program_invocation(&pruned_program, capture_count, options.as_ref(), &target_platforms, true)?
             .with_target_identity(self.target()?)?;
 
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
@@ -277,7 +313,79 @@ impl Session {
         let compilation_start = Instant::now();
         let executable = self.client().compile(&pjrt_program, invocation.pjrt_compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
-        let logical_output_shardings = resolve_logical_output_shardings(&executable, program)?;
+        // Resolve the runtime placement of every logical output. For outputs that lowering left open over auto mesh
+        // axes, read the compiler's chosen `OpSharding`, restore any size-one declared axes omitted from storage
+        // metadata ahead of any compiler-added auto axes, and verify agreement over all non-auto axes.
+        let logical_open_outputs = invocation.logical_open_outputs().unwrap();
+        let logical_output_shardings: Arc<[Sharding]> = if !logical_open_outputs.contains(&true) {
+            invocation.logical_output_shardings().into()
+        } else {
+            let incompatible = |reason: String| Error::Compilation(CompilationError::IncompatibleExecutable { reason });
+            let op_shardings = executable.executable()?.output_shardings()?.ok_or_else(|| {
+                incompatible("the PJRT plugin does not report the output shardings that the compiler chose".to_string())
+            })?;
+            let op_shardings = match op_shardings.as_slice() {
+                [sharding] if sharding.r#type == OpShardingType::Tuple as i32 => sharding.tuple_shardings.clone(),
+                _ => op_shardings,
+            };
+            let dimension_axes = |dimension: &ShardingDimension| match dimension {
+                ShardingDimension::Sharded(axes) => axes.clone(),
+                ShardingDimension::Replicated | ShardingDimension::Unconstrained => Vec::new(),
+            };
+            invocation
+                .logical_output_shardings()
+                .iter()
+                .zip(logical_open_outputs)
+                .enumerate()
+                .map(|(index, (declared, &open))| {
+                    let Some(executable_index) = invocation.boundary_mapping().output_mapping()[index].filter(|_| open)
+                    else {
+                        return Ok(declared.clone());
+                    };
+                    let op_sharding = op_shardings.get(executable_index).ok_or_else(|| {
+                        incompatible(format!("the executable reports no sharding for output {executable_index}"))
+                    })?;
+                    let mesh = declared.mesh();
+                    op_sharding
+                        .to_sharding(mesh, declared.rank())
+                        .and_then(|reported| {
+                            let dimensions = reported
+                                .dimensions()
+                                .iter()
+                                .zip(declared.dimensions())
+                                .map(|(reported, declared)| {
+                                    let (reported, mut declared) = (dimension_axes(reported), dimension_axes(declared));
+                                    let stored = declared
+                                        .iter()
+                                        .filter(|axis| {
+                                            mesh.axis_index(axis).is_some_and(|index| mesh.axes()[index].size() > 1)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    if reported.len() < stored.len()
+                                        || !reported.iter().zip(&stored).all(|(reported, stored)| reported == *stored)
+                                    {
+                                        return None;
+                                    }
+                                    declared.extend(reported[stored.len()..].iter().cloned());
+                                    Some(if declared.is_empty() {
+                                        ShardingDimension::Replicated
+                                    } else {
+                                        ShardingDimension::Sharded(declared)
+                                    })
+                                })
+                                .collect::<Option<Vec<_>>>()?;
+                            reported.with_dimensions(dimensions).ok()
+                        })
+                        .filter(|sharding| sharding.without_auto_axes() == declared.without_auto_axes())
+                        .ok_or_else(|| {
+                            incompatible(format!(
+                                "the compiler placed output {index} as {op_sharding:?}, which is not a placement over \
+                                 the mesh axes that agrees with its declared sharding `{declared}`",
+                            ))
+                        })
+                })
+                .collect::<Result<_, _>>()?
+        };
         CompiledProgram::new(program, executable, logical_output_shardings, compilation_duration)
     }
 
@@ -918,82 +1026,162 @@ impl Session {
                 ),
             }));
         }
-        // Check whether every array type in every region emitted across `target_platforms` has a static shape.
-        // First-class atoms of dimension type lower to ordinary scalars and are ignored. Dynamically shaped reference
-        // referents count as dynamic so partitioner selection stays sound even before reference rejection runs.
-        // Imported `exported_call` modules count too, including internal dynamic tensors behind static boundaries.
-        let mut only_static = true;
-        'static_check: for platform in target_platforms {
+        // Collect the unique regions emitted across `target_platforms` once so static-shape checking, placement
+        // validation, and `shard_map` detection all inspect the same emitted regions.
+        let mut seen = HashSet::new();
+        let mut regions = Vec::new();
+        for platform in target_platforms {
             for region in program.entry_region_ref().emitted_regions(
                 Some(platform.as_str()),
                 self.lowering_rules(),
                 CallTraversal::Enter,
             ) {
-                let static_atoms = region.atoms().iter().all(|atom| match atom.r#type().as_ref() {
-                    Type::Array(array_type) => array_type.static_shape().is_some(),
-                    Type::Dimension(_) => true,
-                    Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
-                });
-                if !static_atoms {
-                    only_static = false;
-                    break 'static_check;
-                }
-                for instruction in region.instructions() {
-                    if let Operation::ExportedCall(operation) = instruction.operation() {
-                        let function = operation.function();
-                        let static_boundary = function
-                            .input_types()
-                            .iter()
-                            .chain(function.output_types())
-                            .all(|r#type| r#type.static_shape().is_some());
-                        if !static_boundary || function.module_shardings()?.has_dynamic_tensors() {
-                            only_static = false;
-                            break 'static_check;
-                        }
-                    }
+                if seen.insert(region.id()) {
+                    regions.push(region);
                 }
             }
         }
+        // Check whether every array type in every emitted region has a static shape. First-class atoms of dimension
+        // type lower to ordinary scalars and are ignored. Dynamically shaped reference referents count as dynamic so
+        // partitioner selection stays sound even before reference rejection runs. Imported `exported_call` modules
+        // count too, including internal dynamic tensors behind static boundaries.
+        let only_static = regions.iter().try_fold(true, |only_static, region| -> Result<bool, Error> {
+            if !only_static {
+                return Ok(false);
+            }
+            let static_atoms = region.atoms().iter().all(|atom| match atom.r#type().as_ref() {
+                Type::Array(array_type) => array_type.static_shape().is_some(),
+                Type::Dimension(_) => true,
+                Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
+            });
+            if !static_atoms {
+                return Ok(false);
+            }
+            for instruction in region.instructions() {
+                if let Operation::ExportedCall(operation) = instruction.operation() {
+                    let function = operation.function();
+                    let static_boundary = function
+                        .input_types()
+                        .iter()
+                        .chain(function.output_types())
+                        .all(|r#type| r#type.static_shape().is_some());
+                    if !static_boundary || function.module_shardings()?.has_dynamic_tensors() {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })?;
         let use_shardy_partitioner = supports_shardy && only_static;
-        // Validate the emitted placement requests before placing any retained arrays on the compilation mesh.
-        for platform in target_platforms {
-            validate_placements(program, mesh, use_shardy_partitioner, Some(platform.as_str()), self.lowering_rules())?;
+        // Validate every emitted `place` target and `call` boundary against `mesh` before placing any retained arrays.
+        // Sources are not validated because the forward program moves nothing to them. Without Shardy on more than one
+        // device, replicas cannot enforce non-replicated splits.
+        for region in &regions {
+            for instruction in region.instructions() {
+                if let Some(call) = instruction.operation().projected_payload::<CallOperation<Type>>() {
+                    if let Some(call_mesh) = call.mesh()
+                        && (call_mesh.devices() != mesh.devices()
+                            || !call_mesh.logical_mesh().has_same_topology(mesh.logical_mesh()))
+                    {
+                        return Err(Error::Compilation(CompilationError::CalleeMeshMismatch {
+                            callee: call_mesh.clone(),
+                            program_mesh: mesh.clone(),
+                        }));
+                    }
+                    if !use_shardy_partitioner && mesh.devices().len() > 1 {
+                        let callee = region.with_id(instruction.regions()[0])?;
+                        let mut shardings = Vec::new();
+                        for (index, (input, declared)) in
+                            instruction.inputs().iter().zip(callee.input_types().iter()).enumerate()
+                        {
+                            if let Type::Array(actual) = region.atoms()[input.index()].r#type().as_ref()
+                                && let Some(sharding) = call.boundary_input_sharding(index, actual, declared)
+                            {
+                                shardings.push(sharding.without_auto_reduction_axes());
+                            }
+                        }
+                        shardings.extend(
+                            (0..instruction.outputs().len()).filter_map(|index| call.output_sharding(index).cloned()),
+                        );
+                        for sharding in &shardings {
+                            if !sharding.with_unconstrained_dimensions_replicated().is_replicated() {
+                                return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                                    operation: CALL_OPERATION_NAME.to_string(),
+                                    reason: "bounded-dynamic multi-device programs currently require fully replicated \
+                                             boundary shardings of called functions because Shardy rejects dynamic \
+                                             tensors"
+                                        .to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(place) = instruction.operation().projected_payload::<PlaceOperation>() else {
+                    continue;
+                };
+                match place.target() {
+                    Some(PlacementRequest::Device { device, .. }) if mesh.devices() != [*device] => {
+                        return Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
+                            device: *device,
+                            program_mesh: mesh.clone(),
+                        }));
+                    }
+                    Some(PlacementRequest::Resolved(placement)) => {
+                        let placement_mesh = placement.mesh();
+                        if placement_mesh.devices() != mesh.devices()
+                            || !placement_mesh.logical_mesh().has_same_topology(mesh.logical_mesh())
+                        {
+                            return Err(Error::Compilation(CompilationError::PlacementMeshMismatch {
+                                target: placement_mesh.clone(),
+                                program_mesh: mesh.clone(),
+                            }));
+                        }
+                        if !use_shardy_partitioner
+                            && mesh.devices().len() > 1
+                            && !placement.sharding().with_unconstrained_dimensions_replicated().is_replicated()
+                        {
+                            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                                operation: PLACE_OPERATION_NAME.to_string(),
+                                reason: "bounded-dynamic multi-device programs currently require fully replicated \
+                                         placement targets because Shardy rejects dynamic tensors"
+                                    .to_string(),
+                            }));
+                        }
+                    }
+                    Some(PlacementRequest::Device { .. } | PlacementRequest::InPlace { .. }) | None => {}
+                }
+            }
         }
         // A `shard_map` body only ever has static boundary types, so it can coexist with dynamic tensors staged
         // elsewhere in the same program. Its `sdy.manual_computation` lowering (or an imported exported module
         // containing one) is meaningless without Shardy on any device count, and bounded dynamic tensors force Shardy
         // off for the whole module.
         if !use_shardy_partitioner {
-            for platform in target_platforms {
-                for region in program.entry_region_ref().emitted_regions(
-                    Some(platform.as_str()),
-                    self.lowering_rules(),
-                    CallTraversal::Enter,
-                ) {
-                    for instruction in region.instructions() {
-                        let has_shard_map = match instruction.operation() {
-                            Operation::ShardMap(_) => true,
-                            Operation::ExportedCall(operation) => {
-                                operation.function().module_shardings()?.has_manual_computation()
-                            }
-                            _ => false,
-                        };
-                        if has_shard_map {
-                            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                                operation: SHARD_MAP_OPERATION_NAME.to_string(),
-                                reason: if supports_shardy {
-                                    "bounded-dynamic programs cannot contain `shard_map` regions because \
-                                     `sdy.manual_computation` requires the Shardy partitioner"
-                                        .to_string()
-                                } else {
-                                    format!(
-                                        "platform `{}` cannot run `shard_map` regions because \
-                                         `sdy.manual_computation` requires the Shardy partitioner",
-                                        target.platform_name(),
-                                    )
-                                },
-                            }));
+            for region in &regions {
+                for instruction in region.instructions() {
+                    let has_shard_map = match instruction.operation() {
+                        Operation::ShardMap(_) => true,
+                        Operation::ExportedCall(operation) => {
+                            operation.function().module_shardings()?.has_manual_computation()
                         }
+                        _ => false,
+                    };
+                    if has_shard_map {
+                        return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+                            operation: SHARD_MAP_OPERATION_NAME.to_string(),
+                            reason: if supports_shardy {
+                                "bounded-dynamic programs cannot contain `shard_map` regions because \
+                                 `sdy.manual_computation` requires the Shardy partitioner"
+                                    .to_string()
+                            } else {
+                                format!(
+                                    "platform `{}` cannot run `shard_map` regions because `sdy.manual_computation` \
+                                     requires the Shardy partitioner",
+                                    target.platform_name(),
+                                )
+                            },
+                        }));
                     }
                 }
             }
@@ -1140,7 +1328,8 @@ impl Session {
                     let binding = &session_constants[constant_index];
                     let input = binding.input();
                     input.validate_client(self.client())?;
-                    admit_capture(input.sharding(), index, lowered_capture_count)?;
+                    let expected = receivable_input_sharding(input.sharding().clone())?;
+                    validate_capture_reduction(input.sharding(), &expected, index, lowered_capture_count)?;
                     let description = format!("retained array #{constant_index}");
                     Some(capture_sharding(&description, &binding.source().r#type(), input.sharding(), mesh)?)
                 } else {
@@ -1276,7 +1465,7 @@ impl Session {
             validate_even_sharding(ProgramBoundaryPosition::Output(index), array_type, sharding)?;
         }
         // Reconstruct the outputs with the placements of their executable annotations, preserving authored
-        // unconstrained dimensions in runtime metadata (refer to `runtime_output_sharding`).
+        // unconstrained dimensions in runtime metadata (which are represented with replicated buffers).
         let mut shardings = annotations
             .iter()
             .zip(&types)
@@ -1293,7 +1482,22 @@ impl Session {
                         None => None,
                     }
                 });
-                runtime_output_sharding(annotation, array_type.sharding().or(requested))
+                let Some(declaration) = array_type.sharding().or(requested) else {
+                    return Ok(annotation.clone());
+                };
+                if !declaration.dimensions().contains(&ShardingDimension::Unconstrained) {
+                    return Ok(annotation.clone());
+                }
+                let dimensions = annotation
+                    .dimensions()
+                    .iter()
+                    .zip(declaration.dimensions())
+                    .map(|(dimension, declared)| match declared {
+                        ShardingDimension::Unconstrained => ShardingDimension::Unconstrained,
+                        _ => dimension.clone(),
+                    })
+                    .collect();
+                Ok(annotation.with_dimensions(dimensions)?)
             })
             .collect::<Result<Vec<_>, Error>>()?;
         // Public outputs without an override leave their placement over auto mesh axes to the compiler, like JAX
@@ -1319,16 +1523,22 @@ impl Session {
         let open = (0..types.len())
             .map(|index| use_shardy_partitioner && index < output_count && public_open_outputs[index])
             .collect::<Vec<_>>();
+        let has_sharding_override = options
+            .input_shardings()
+            .into_iter()
+            .flatten()
+            .chain(options.output_shardings().into_iter().flatten())
+            .next()
+            .is_some();
         let any_placement_request = |includes_memory_requests| {
-            target_platforms.iter().any(|platform| {
-                requests_placement(
-                    program,
-                    options,
-                    Some(platform.as_str()),
-                    self.lowering_rules(),
-                    includes_memory_requests,
-                )
-            })
+            has_sharding_override
+                || target_platforms.iter().any(|platform| {
+                    program.has_placement_requests(
+                        Some(platform.as_str()),
+                        self.lowering_rules(),
+                        includes_memory_requests,
+                    )
+                })
         };
         let commits_public_outputs = commits_public_outputs(options.mesh(), function_mesh, any_placement_request(true));
         let runs_on_multiple_devices = options.mesh().devices().len() > 1;
@@ -1411,7 +1621,8 @@ impl CompilationDomain for Session {
     // device mesh that the function names, refer to `CallOperation::with_boundary`), because the callee cannot show
     // it (e.g., a replicated output override over auto mesh axes stages nothing, and a callee that a caller on other
     // devices inlines no longer shows where it was compiled to run). The function names its devices exactly when it
-    // requests a placement that names devices (refer to `requests_placement`), which a request that only moves a value
+    // requests a placement that names devices (i.e., through an input or output sharding override or
+    // `ProgramLoweringAnalysisExtension::has_placement_requests`), which a request that only moves a value
     // to another memory does not. Otherwise public inputs or the enclosing caller select the devices, even for a
     // function with committed captures. A dispatcher without input overrides also keeps each input's sharding over
     // auto mesh axes, because it specializes on the placement of runtime inputs (refer to `dispatch_signature`). Every
@@ -1432,7 +1643,15 @@ impl CompilationDomain for Session {
         // No session is at hand here, so the callee is read for no target, and the pruning of the program that
         // lowering emits for its target drops the mesh of a call whose callee names devices only inside a body that
         // the target replaces (refer to `ProgramLoweringAnalysisExtension::pruned_for_lowering`).
-        let mesh = requests_placement(callee, options, None, LoweringRules::builtin(), false).then(|| options.mesh());
+        let has_sharding_override = options
+            .input_shardings()
+            .into_iter()
+            .flatten()
+            .chain(options.output_shardings().into_iter().flatten())
+            .next()
+            .is_some();
+        let mesh = (has_sharding_override || callee.has_placement_requests(None, LoweringRules::builtin(), false))
+            .then(|| options.mesh());
         let call = call.with_boundary(mesh, input_shardings, output_shardings).with_function_mesh(options.mesh());
         let call = if options.keep_unused() { call } else { call.with_pruned_unused_inputs() };
         if dispatched && options.input_shardings().is_none() { call.with_kept_input_placements() } else { call }
@@ -1577,31 +1796,72 @@ struct LogicalOutputBoundary {
     device_assignment: OutputDeviceAssignment,
 }
 
+/// Validates that `sharding` at the executable boundary `position` splits every static extent of `array_type` evenly.
+/// The SPMD partitioner splits a dimension into shards of one size and pads the last ones. An uneven split (e.g.,
+/// five elements over two devices) therefore makes the executable expect or return buffers other than the exact shards
+/// (i.e., `[3]` and `[2]`) that the runtime placement describes, which launching the executable or reconstructing its
+/// outputs would reject. The shard count is the product of the sizes of the mesh axes that shard the dimension.
+/// Statically shaped [`DataType::Zero`](ryft_core::DataType::Zero) values need no buffer, so their extents can split
+/// unevenly (e.g., a `Zero[5]` split into shards of lengths 3 and 2).
+///
+/// # Errors
+///
+/// Returns [`CompilationError::UnevenBoundarySharding`] for the first dimension whose static extent is not divisible
+/// by its shard count.
+fn validate_even_sharding(
+    position: ProgramBoundaryPosition,
+    array_type: &ArrayType,
+    sharding: &Sharding,
+) -> Result<(), Error> {
+    if array_type.data_type().is_zero() && array_type.static_shape().is_some() {
+        return Ok(());
+    }
+    for (dimension, (extent, sharding_dimension)) in
+        array_type.shape().dimensions().iter().zip(sharding.dimensions()).enumerate()
+    {
+        let (Dimension::Static(extent), ShardingDimension::Sharded(axes)) = (extent, sharding_dimension) else {
+            continue;
+        };
+        let shard_count = axes.iter().filter_map(|axis| sharding.mesh().axis_size(axis)).product::<usize>();
+        if extent % shard_count != 0 {
+            return Err(Error::Compilation(CompilationError::UnevenBoundarySharding {
+                position,
+                dimension,
+                extent: *extent,
+                shard_count,
+            }));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::time::Duration;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, Array as CoreArray, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex,
-        ArraySliceAxis, AttachedRegions, CALL_OPERATION_NAME, CaptureReference, CompilationArtifactExchange,
+        ArraySliceAxis, AttachedRegions, CaptureReference, CompilationArtifactExchange,
         CompilationArtifactExchangeError, CompilationArtifactExchangePolicy, CompilationCache, CompilationTracer,
         CompiledFunction as CoreCompiledFunction, CompositeKey, CompositeOperation, Condition, ConditionOperation,
         ConstantOperation, Context, CotangentDestinationKind, CumulativeKind, CumulativeOperation, CustomCallOperation,
-        CustomRuleDefinition, CustomRuleRegistration, DataType, Dimension, DimensionAddOperation, DimensionBounds,
+        CustomRuleDefinition, CustomRuleRegistration, DataType, Differentiate, DimensionAddOperation, DimensionBounds,
         DimensionFromScalar, DimensionOperation, DimensionSizeOperation, DimensionToScalarOperation, DimensionType,
         DimensionValue, DynamicBroadcast, DynamicBroadcastOperation, DynamicReshapeOperation,
         EagerInterpretationDriver, Error as CoreError, Exp, ImportingContext, InterpretableOperation, IotaOperation,
         Layout, LinearCallOperation, LogicalMesh, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite,
-        NegOperation, NestedTracingContext, OneOperation, Place, PlaceOperation, Placeholder, Placement,
-        PlacementRequest, PrintOperation, ProgramBuilder, RandomAlgorithm, Reduce, ReduceOperation, ReductionKind,
-        ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew,
-        ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType,
-        ReferenceWrite, ReferenceWriteOperation, Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions,
+        NegOperation, NestedTracingContext, OneOperation, Place, Placeholder, Placement, PrintOperation,
+        ProgramBuilder, RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate,
+        ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation,
+        ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite,
+        ReferenceWriteOperation, Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions,
         ScatterDimensionNumbers, ScatterOperation, ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation,
-        ShardMapOptions, ShardingDimension, Sin, SliceOperation, StagedFunction as CoreStagedFunction, ThroughCapture,
-        TiledLayout, Tracer, TracingContext, TypeError, ValueProjection, WhileOperation, composite, scan, shard_map,
+        ShardMapOptions, Sin, SliceOperation, StagedFunction as CoreStagedFunction, ThroughCapture, TiledLayout,
+        Tracer, TracingContext, TypeError, ValueProjection, WhileOperation, composite, differentiate_at, scan,
+        shard_map,
     };
     use ryft_mlir::dialects::stable_hlo;
     use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
@@ -6186,6 +6446,51 @@ mod tests {
     }
 
     #[test]
+    fn test_session_compile_program_keeps_singleton_axes_of_open_outputs() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("e", 1, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
+        let replicated = Sharding::replicated(logical_mesh.clone(), 1);
+        let target_sharding = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["e"])]).unwrap();
+        let input_type = ArrayType::new_static(DataType::I32, [4]).with_sharding(replicated.clone()).unwrap();
+        let target = Placement::new(mesh.clone(), target_sharding).unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.clone().into());
+        let placed =
+            builder.add_instruction(PlaceOperation::new(target, None), Vec::new(), vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![placed, placed], None).unwrap()[0];
+        let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // The output is left open over the auto axis `a`, and the compiler reports its placement without the explicit
+        // axis `e` of size one that the output type records, because that axis does not change how the output is
+        // stored. The two placements are physically the same along `e`, so the output keeps `e` from its type.
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        assert_eq!(lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
+        let compiled = session.compile_program(&lowered).unwrap();
+        assert_eq!(
+            compiled.invocation().logical_output_shardings()[0].to_string(),
+            "{mesh<['e'=1:explicit, 'a'=2:auto]>, [{'e'}]}",
+        );
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, Some(replicated), values_to_bytes(&[1i32, 2, 3, 4]))
+                .unwrap();
+        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        assert_eq!(outputs[0].sharding(), &compiled.invocation().logical_output_shardings()[0]);
+        assert_eq!(
+            outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
+            vec!["[4]", "[4]"],
+        );
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![2, 4, 6, 8]);
+    }
+
+    #[test]
     fn test_session_validate_replacement_rejects_incompatible_output_layouts() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
@@ -6517,5 +6822,446 @@ mod tests {
             session.uses_shardy_partitioner(&program, &mesh, true, &["cuda".to_string(), "cpu".to_string()]),
             Ok(false),
         );
+    }
+
+    #[test]
+    fn test_session_uses_shardy_partitioner_validates_placements_in_lowered_regions() {
+        // A named composite call whose body places its input on a device outside the mesh of the program is rejected
+        // where lowering emits that body, and accepted on a target whose backend implementation replaces the whole
+        // call (`ryft.tests.xla_named_square` version 1 on CUDA), which never lowers the body.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).with_lowering_rules(test_lowering_rules()).build().unwrap();
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let elsewhere = Device::new(1, 0);
+        let body = {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(vector_type.clone().into());
+            let target = PlacementRequest::from(elsewhere);
+            let output =
+                builder.add_instruction(PlaceOperation::new(target, None), Vec::new(), vec![input], None).unwrap()[0];
+            Arc::new(builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap())
+        };
+        let key = CompositeKey::new("ryft.tests.xla_named_square".to_string(), 1);
+        let named = NamedComposite::new(key, |types: &[Type]| Ok(types.to_vec()), |inputs| Ok(vec![inputs[0].clone()]));
+        let rules = CustomRuleRegistration::new(CustomRuleDefinition::new("placing").with_named_composite(named));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(vector_type.into());
+        let operation = Operation::Composite(CompositeOperation::new(rules.reference()));
+        let regions = vec![builder.intern_callee(&body, None).unwrap()];
+        let output = builder.add_instruction(operation, regions, vec![input], None).unwrap()[0];
+        let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder]);
+        let program = program.unwrap();
+        let validate = |platforms: &[&str]| {
+            let platforms = platforms.iter().map(|platform| (*platform).to_string()).collect::<Vec<_>>();
+            session.uses_shardy_partitioner(&program, &mesh, true, &platforms)
+        };
+        let rejected = Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
+            device: elsewhere,
+            program_mesh: mesh.clone(),
+        }));
+        assert_eq!(validate(&["cuda"]), Ok(true));
+        assert_eq!(validate(&["cpu"]), rejected);
+        assert_eq!(validate(&["cuda", "cpu"]), rejected);
+    }
+
+    #[test]
+    fn test_session_uses_shardy_partitioner_rejects_device_targets_outside_the_program_mesh() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let input_type = ArrayType::new_static(DataType::F32, [2]);
+        let place_error = |device: Device, mesh: &DeviceMesh| {
+            compile::<_, ArrayType, ArrayType>(
+                |input: CompileTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
+                input_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .err()
+            .unwrap()
+        };
+
+        // A device that is not the device of the mesh of the function is rejected.
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap(),
+            vec![devices[0]],
+        )
+        .unwrap();
+        let error = place_error(devices[1], &mesh);
+        assert!(matches!(
+            &error,
+            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, program_mesh })
+                if device == &devices[1] && program_mesh == &mesh,
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot `place` a value on the device {} inside a program compiled for the devices [{}] of mesh \
+                 `{}`",
+                devices[1].id(),
+                devices[0].id(),
+                mesh.logical_mesh(),
+            ),
+        );
+
+        // So is a device of a mesh with more than one device, because the value is not placed on that device alone.
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let error = place_error(devices[0], &mesh);
+        assert!(matches!(
+            &error,
+            Error::Compilation(CompilationError::PlacementDeviceMismatch { device, program_mesh })
+                if device == &devices[0] && program_mesh == &mesh,
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "cannot `place` a value on the device {} inside a program compiled for the devices [{}, {}] of \
+                 mesh `{}`",
+                devices[0].id(),
+                devices[0].id(),
+                devices[1].id(),
+                mesh.logical_mesh(),
+            ),
+        );
+
+        // Only targets are validated, so the same device as the source of a value without a tracked sharding compiles
+        // on a mesh of two devices, with or without a target, and the function returns its input on that mesh.
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let input =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1f32, 2.]))
+                .unwrap();
+        let cases = [
+            (
+                Some(PlacementRequest::from(Memory::Device)),
+                indoc! {"
+                    lambda %0:f32[2] .
+                    let %1:f32[2] = place [source=device(0), target=in_place(memory=Device)] %0
+                    in (%1)"
+                },
+            ),
+            (
+                None,
+                indoc! {"
+                    lambda %0:f32[2] .
+                    let %1:f32[2] = place [source=device(0)] %0
+                    in (%1)"
+                },
+            ),
+        ];
+        for (target, rendering) in cases {
+            let source = Some(PlacementRequest::from(devices[0]));
+            let options = PlacementOptions::<PlacementRequest>::new(target, source, None, None);
+            let compiled = compile::<_, ArrayType, ArrayType>(
+                |input: CompileTracer| session.place(input, options.clone()).unwrap(),
+                input_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(compiled.source_program().program().to_string(), rendering);
+            let output = compiled.executable().execute(&session, input.clone()).unwrap();
+            assert_eq!(output.mesh(), &mesh);
+            assert!(output.is_committed());
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1., 2.]);
+        }
+    }
+
+    #[test]
+    fn test_session_uses_shardy_partitioner_skips_the_bodies_of_scans_without_iterations() {
+        // A scan whose body places each slice on a device outside the mesh of the program is rejected when its length
+        // admits an iteration, and accepted on every target when its length is zero, because lowering then emits
+        // nothing of its body (refer to `omits_regions`).
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let elsewhere = Device::new(1, 0);
+        let program = |length: usize| {
+            let mut body = ProgramBuilder::<Constant, Operation>::new();
+            body.add_input(ArrayType::scalar(DataType::I64).into());
+            let slice = body.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+            let target = PlacementRequest::from(elsewhere);
+            let placed =
+                body.add_instruction(PlaceOperation::new(target, None), Vec::new(), vec![slice], None).unwrap()[0];
+            let body: FlatProgram<Session> = body.build(vec![placed], vec![Placeholder; 2], vec![Placeholder]).unwrap();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let body = builder.import_program(body);
+            let stack = builder.add_input(ArrayType::new_static(DataType::F32, [length, 4]).into());
+            let scan = ScanOperation::<Type>::new(0, length);
+            let output = builder.add_instruction(scan, vec![body], vec![stack], None).unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+        let platforms = ["cpu".to_string()];
+        let validate = |length| session.uses_shardy_partitioner(&program(length), &mesh, true, &platforms);
+        let rejected = Err(Error::Compilation(CompilationError::PlacementDeviceMismatch {
+            device: elsewhere,
+            program_mesh: mesh.clone(),
+        }));
+        assert_eq!(validate(0), Ok(true));
+        assert_eq!(validate(1), rejected);
+    }
+
+    #[test]
+    fn test_session_uses_shardy_partitioner_admits_sources_off_the_program_mesh() {
+        // A source states where the caller expects the input to live, and the forward program moves nothing to it, so
+        // a source on devices outside the mesh of the program, of an ordinary value or of one that varies along a
+        // manual axis, and a split source of a bounded dynamic program are admitted. Before, all three were rejected
+        // because transposition would return the cotangent to them.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let manual = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let explicit = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let program = |sharding: Sharding, source_devices: Vec<Device>, dynamic: bool| {
+            let shape = if dynamic {
+                let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(4)).unwrap());
+                Shape::new(vec![Dimension::Dynamic(extent)])
+            } else {
+                Shape::new(vec![Dimension::Static(4)])
+            };
+            let input_type = ArrayType::new(DataType::F32, shape).with_sharding(sharding.clone()).unwrap();
+            let source_mesh = DeviceMesh::new(sharding.mesh().clone(), source_devices).unwrap();
+            let source = Placement::new(source_mesh, sharding).unwrap();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(input_type.into());
+            let operation = PlaceOperation::new(None, source);
+            let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
+            builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+                .unwrap()
+        };
+        let (first, second) = (vec![Device::new(0, 0), Device::new(1, 0)], vec![Device::new(2, 0), Device::new(3, 0)]);
+        let replicated = Sharding::replicated(manual.clone(), 1);
+        let varying = replicated.clone().with_varying_manual_axes(["x"]).unwrap();
+        let split = Sharding::new(explicit.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let platforms = ["cpu".to_string()];
+        for (sharding, source_devices, logical_mesh, dynamic) in [
+            (replicated, second.clone(), manual.clone(), false),
+            (varying, second, manual, false),
+            (split, first.clone(), explicit.clone(), true),
+        ] {
+            let mesh = DeviceMesh::new(logical_mesh, first.clone()).unwrap();
+            let program = program(sharding, source_devices, dynamic);
+            assert_eq!(session.uses_shardy_partitioner(&program, &mesh, true, &platforms), Ok(!dynamic));
+        }
+    }
+
+    #[test]
+    fn test_session_uses_shardy_partitioner_ignores_inferred_sources() {
+        // Linearizing a placement of an array on the first device infers that device as the source to which
+        // transposition returns the cotangent, which constrains nothing forward, so the pushforward compiles and runs
+        // on the second device, where its tangent lives, with and without a target there. Before, both were rejected
+        // there. A source that the caller gives constrains the forward program no more (refer to
+        // `test_session_uses_shardy_partitioner_admits_sources_off_the_program_mesh`).
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
+        let second = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[1]]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [2]);
+        let upload = |values: &[f32]| {
+            Array::from_host_buffer(&session, r#type.clone(), None, None, values_to_bytes(values)).unwrap()
+        };
+        let primal = upload(&[1.0, 2.0]);
+        let tangent = upload(&[3.0, 4.0]).place(&devices[1], None).unwrap();
+        let platforms = ["cpu".to_string()];
+        for target in [None, Some(PlacementRequest::from(devices[1]))] {
+            let (_, pushforward) = session
+                .differentiate_at(Value::Array(primal.clone()))
+                .linearize(|input| {
+                    let input = ValueProjection::<ArrayType>::into_projected(input)?;
+                    Ok(input.place(&target, None)?.into_value())
+                })
+                .unwrap();
+            let program = pushforward.program();
+            assert_eq!(session.uses_shardy_partitioner(program, &second, true, &platforms), Ok(true));
+            let lowered = session.lower_program(program, 0, &CompilationOptions::new(second.clone())).unwrap();
+            let compiled = session.compile_program(&lowered).unwrap();
+            let outputs = session.execute(&compiled, vec![Value::Array(tangent.clone())]).unwrap();
+            let [Value::Array(output)] = outputs.as_slice() else {
+                panic!("expected one array output");
+            };
+            let values = output.copy_to_host().unwrap().elements::<f32>().unwrap();
+            assert_eq!((output.mesh().devices().to_vec(), values), (vec![devices[1]], vec![3.0, 4.0]));
+        }
+    }
+
+    #[test]
+    fn test_session_compile_place_with_sources_on_the_program_mesh() {
+        // A device source on the sole device of the program mesh, and a resolved source over the program mesh, are
+        // accepted in the forward function and in its reverse mode derivative inside the same compiled function, whose
+        // transposed placement moves the cotangent onto those devices.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[1]]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [4]);
+        let upload = |values: &[f32]| {
+            Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values)).unwrap()
+        };
+        let cases = [
+            (
+                PlacementRequest::from(devices[1]),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [source=device(1), target=in_place(memory=Device)] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4] = place [target=device(1, memory=Device), may_alias=false] %1
+                    in (%2)"
+                },
+            ),
+            (
+                PlacementRequest::from(Placement::new(mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap()),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [
+                        source={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}},
+                        target=in_place(memory=Device),
+                    ] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4][sharding={mesh<['a'=1:auto]>, [{}]}] = place [
+                        target={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}, memory=Device},
+                        may_alias=false,
+                    ] %1
+                        %3:f32[4] = broadcast [output_type=f32[4], output_axes=[0]] %2
+                    in (%3)"
+                },
+            ),
+        ];
+        for (source, forward_rendering, reverse_rendering) in cases {
+            let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
+            let forward = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| session.place(x, options()).unwrap(),
+                r#type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(forward.source_program().program().to_string(), forward_rendering);
+            let output = forward.executable().execute(&session, upload(&[1., 2., 3., 4.])).unwrap();
+            assert_eq!(output.mesh(), &mesh);
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1., 2., 3., 4.]);
+
+            let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (r#type.clone(), r#type.clone()),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
+            let cotangent = reverse
+                .executable()
+                .execute(&session, (upload(&[1., 2., 3., 4.]), upload(&[5., 6., 7., 8.])))
+                .unwrap();
+            assert_eq!(cotangent.mesh(), &mesh);
+            assert_eq!(cotangent.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![5., 6., 7., 8.]);
+        }
+    }
+
+    #[test]
+    fn test_session_compile_place_with_sources_off_the_program_mesh() {
+        // A targetless `place` whose source names devices outside the mesh that a function is compiled for leaves the
+        // input where it is, so the compiled function returns what the eager placement returns (devices, commitment,
+        // and values), as JAX compiles `device_put(x, src=...)` inside `jit` for sources on any devices. Before, it
+        // was rejected because transposition would return the cotangent to the source. Its reverse mode program holds
+        // the transposed placement, whose target is that source, so it is still rejected as a target outside the
+        // program mesh, and a source that does not match the input type is rejected by the type rule on both paths.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let elsewhere = DeviceMesh::new(mesh.logical_mesh().clone(), devices[2..4].to_vec()).unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let bytes = values_to_bytes(&[1f32, 2., 3., 4.]);
+        let committed_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(replicated.clone()).unwrap();
+        let committed = Array::from_host_buffer(&session, committed_type, mesh.clone(), None, &bytes).unwrap();
+        let uncommitted =
+            Array::from_host_buffer(&session, ArrayType::new_static(DataType::F32, [4]), None, None, &bytes).unwrap();
+        let observe = |array: &Array| {
+            let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
+            (array.mesh().devices().to_vec(), array.is_committed(), values)
+        };
+
+        // Returns the eager output and the compiled output of a placement of `input` without a target and with
+        // `source`, compiled for the mesh of `input`.
+        let options = |source: &PlacementRequest| PlacementOptions::default().with_source(source.clone());
+        let place = |input: &Array, source: &PlacementRequest| {
+            let options = || options(source);
+            let eager = session.place(input.clone(), options()).map(|output| observe(&output));
+            let error = RefCell::new(None);
+            let compiled = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| {
+                    session.place(x.clone(), options()).unwrap_or_else(|failure| {
+                        error.replace(Some(failure));
+                        x
+                    })
+                },
+                input.r#type().into_owned(),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            );
+            let compiled = match (error.take(), compiled) {
+                (Some(error), _) | (None, Err(error)) => Err(error.to_string()),
+                (None, Ok(function)) => function
+                    .executable()
+                    .execute(&session, input.clone())
+                    .map(|output| observe(&output))
+                    .map_err(|error| error.to_string()),
+            };
+            (eager.map_err(|error| error.to_string()), compiled)
+        };
+
+        // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
+        let reverse = |input: &Array, source: &PlacementRequest| {
+            compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) =
+                        differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (input.r#type().into_owned(), input.r#type().into_owned()),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            )
+            .err()
+        };
+
+        let source = PlacementRequest::from(Placement::new(elsewhere.clone(), replicated).unwrap());
+        let (eager, compiled) = place(&committed, &source);
+        assert_eq!(eager, Ok((devices[..2].to_vec(), true, vec![1., 2., 3., 4.])));
+        assert_eq!(compiled, eager);
+        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), program_mesh: mesh };
+        assert_eq!(reverse(&committed, &source), Some(Error::Compilation(rejection)));
+
+        let source = PlacementRequest::from(devices[3]);
+        let (eager, compiled) = place(&uncommitted, &source);
+        assert_eq!(eager, Ok((vec![devices[0]], false, vec![1., 2., 3., 4.])));
+        assert_eq!(compiled, eager);
+        // The untracked input leaves the transposed placement's source as a bare device request.
+        let rejection =
+            CompilationError::PlacementDeviceMismatch { device: devices[3], program_mesh: uncommitted.mesh().clone() };
+        assert_eq!(reverse(&uncommitted, &source), Some(Error::Compilation(rejection)));
+
+        let (eager, compiled) =
+            place(&committed, &PlacementRequest::from(Placement::new(elsewhere, split.clone()).unwrap()));
+        let mismatch = format!(
+            "`place` source sharding `{split}` does not match the input type `{}`",
+            committed.r#type().into_owned(),
+        );
+        assert_eq!((eager, compiled), (Err(mismatch.clone()), Err(mismatch)));
     }
 }
