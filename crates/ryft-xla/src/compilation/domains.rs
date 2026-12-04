@@ -1901,9 +1901,6 @@ fn validate_even_sharding(
     Ok(())
 }
 
-// TODO(eaplatanios): Make a pass over the `tests` module below making sure that its code complies with all of our
-//  conventions around test naming, placement, coverage, non-redundancy, code style, structure, documentation, etc.
-
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -1911,6 +1908,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         AddOperation, Array as CoreArray, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex,
         ArraySliceAxis, AttachedRegions, CaptureReference, CompilationArtifactExchange,
@@ -1940,8 +1938,8 @@ mod tests {
     use ryft_core::ConstrainShardingOperation;
 
     use crate::compilation::functions::{
-        CompileTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompileTracer,
-        StatefulCompiledFunction, compile, jit, stage,
+        CompileTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction, compile,
+        jit, stage,
     };
     use crate::compilation::options::SessionCompilationOptions;
     use crate::compilation::placements::with_input_shardings;
@@ -1965,7 +1963,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_session_lower_staged_program_rejects_reference_boundary_shardings() {
+    fn test_session_lower_staged_program_rejects_reference_boundary_shardings_and_outputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -1995,8 +1993,9 @@ mod tests {
                 if reason == "external reference inputs do not support explicit input shardings",
         ));
 
-        // A reference output with `output_shardings` stages successfully and is rejected when lowered, by the contract
-        // of the ABI for reference outputs rather than by the output override, which never runs on a reference type.
+        // A reference output stages successfully and is rejected when lowered, with or without `output_shardings`,
+        // by the contract of the ABI for reference outputs rather than by the output override, which never runs on
+        // a reference type.
         fn allocate(
             _: Vec<Constant>,
             _: Vec<CompilationTracer<Session>>,
@@ -2004,20 +2003,26 @@ mod tests {
         ) -> Result<CompilationTracer<Session>, Error> {
             Ok(input.reference_new()?)
         }
-        assert!(matches!(
-            CoreStagedFunction::<Session, Type, Type>::stage(
-                allocate,
-                Vec::new(),
-                Type::Array(ArrayType::scalar(DataType::F32)),
-                CompilationOptions::new(mesh.clone()).with_output_shardings(vec![scalar_sharding]),
-            )
-            .and_then(|staged| staged.lower(&session))
-            .map(|_| ()),
-            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "output 0 is a reference allocated inside the program and cannot be returned through \
-                              the stateful XLA ABI, which has no protocol to turn a backend array into a host \
-                              reference",
-        ));
+
+        for options in [
+            CompilationOptions::new(mesh.clone()),
+            CompilationOptions::new(mesh.clone()).with_output_shardings(vec![scalar_sharding]),
+        ] {
+            assert!(matches!(
+                CoreStagedFunction::<Session, Type, Type>::stage(
+                    allocate,
+                    Vec::new(),
+                    Type::Array(ArrayType::scalar(DataType::F32)),
+                    options,
+                )
+                .and_then(|staged| staged.lower(&session))
+                .map(|_| ()),
+                Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
+                    if reason == "output 0 is a reference allocated inside the program and cannot be returned through \
+                                  the stateful XLA ABI, which has no protocol to turn a backend array into a host \
+                                  reference",
+            ));
+        }
 
         // Forwarding an external reference through an output is rejected by the same contract when lowered, because
         // the ABI has no protocol for handing an entering reference back through an output either.
@@ -2026,46 +2031,13 @@ mod tests {
                 forward,
                 Vec::new(),
                 reference_type,
-                CompilationOptions::new(mesh.clone()),
+                CompilationOptions::new(mesh),
             )
             .and_then(|staged| staged.lower(&session))
             .map(|_| ()),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "output 0 forwards the external reference bound at input 0, and the stateful XLA ABI \
                               does not return forwarded references; read the reference after the call instead",
-        ));
-    }
-
-    #[test]
-    fn test_session_lower_staged_program_rejects_reference_outputs() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let array_type = replicated_scalar_type(&mesh, DataType::F32);
-
-        fn allocate_reference(
-            _: Vec<Constant>,
-            _: Vec<StatefulCompileTracer>,
-            input: StatefulCompileTracer,
-        ) -> Result<StatefulCompileTracer, Error> {
-            input.reference_new().map_err(Into::into)
-        }
-
-        // The stateful XLA ABI only restricts the outputs of a lowered program, so a function that returns a reference
-        // stages successfully and is rejected when it is lowered on its own.
-        let staged = CoreStagedFunction::<Session, Type, Type>::stage(
-            allocate_reference,
-            Vec::new(),
-            Type::Array(array_type),
-            CompilationOptions::new(mesh),
-        )
-        .unwrap();
-        let error = staged.lower(&session).err().unwrap();
-        assert!(matches!(
-            error,
-            Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason })
-                if reason == "output 0 is a reference allocated inside the program and cannot be returned through the \
-                              stateful XLA ABI, which has no protocol to turn a backend array into a host reference",
         ));
     }
 
@@ -2108,16 +2080,7 @@ mod tests {
     fn test_session_lower_staged_program_requires_output_shardings() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
-        let mesh = |axis_type| {
-            let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
-            let devices = client
-                .addressable_devices()
-                .unwrap()
-                .into_iter()
-                .map(|device| Device::from_pjrt(device).unwrap())
-                .collect::<Vec<_>>();
-            DeviceMesh::new(logical_mesh, devices).unwrap()
-        };
+        let mesh = |axis_type| two_device_mesh(client, axis_type);
         let input_type = |mesh: &DeviceMesh| {
             let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
             Type::Array(ArrayType::new_static(DataType::F32, [4]).with_sharding(replicated).unwrap())
@@ -2569,15 +2532,14 @@ mod tests {
     #[test]
     fn test_session_lower_staged_program_skips_captures_that_only_omitted_regions_read() {
         // A split capture that only the body of a scan imports is checked when the scan admits an iteration, and not
-        // when its length is zero, because lowering then emits nothing of that body and the executable has no
-        // input for the capture (refer to `used_captures`). This holds for a populated capture of another
-        // client, whose admission rejects it, and for a capture of this client without buffers, which only an
-        // execution rejects. At length zero both compile and run through the executable. It holds alike for a capture
-        // of another client of the zero data type, which has no buffer either, and for a capture of this client that
-        // is split unevenly, which the executable could not receive. Every entry point agrees: an execution, a call,
-        // the interpretation rule of a call, an execution of a persisted copy, and an execution of a caller that is
-        // compiled around a call, which passes the capture on to the callee and so reads it only where the callee
-        // reads it.
+        // when its length is zero, because lowering then emits nothing of that body and the executable has no input for
+        // the capture (refer to `used_captures`). This holds for a populated capture of another client, whose admission
+        // rejects it, and for a capture of this client without buffers, which only an execution rejects. At length zero
+        // both compile and run through the executable. It holds alike for a capture of another client of the zero data
+        // type, which has no buffer either, and for a capture of this client that is split unevenly, which the
+        // executable could not receive. Every entry point agrees: an execution, a call, the interpretation rule of a
+        // call, an execution of a persisted copy, and an execution of a caller that is compiled around a call, which
+        // passes the capture on to the callee and so reads it only where the callee reads it.
         let session = Session::builder().client(cpu_client(2)).build().unwrap();
         let foreign_session = Session::builder().client(other_cpu_client(2)).build().unwrap();
         let mesh = two_device_mesh(session.client(), MeshAxisType::Explicit);
@@ -2653,11 +2615,10 @@ mod tests {
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
             let bytes = values_to_bytes(&vec![0f32; extent * length]);
             let input = Array::from_host_buffer(&session, input_type, mesh.clone(), None, bytes).unwrap();
-            Ok::<_, String>((function, input))
+            Ok::<_, Error>((function, input))
         };
         let read = |output: Array| {
             let values = values_from_bytes::<f32>(&output.copy_to_host_bytes().unwrap());
@@ -2665,12 +2626,13 @@ mod tests {
         };
         let executed = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            function.executable().execute(&session, input).map(read).map_err(|error| error.to_string())
+            function.executable().execute(&session, input).map(read)
         };
         let called = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            function.call(input).map(read).map_err(|error| error.to_string())
+            function.call(input).map(read).map_err(Error::from)
         };
+
         // The interpretation rule of the call that a caller stages.
         let interpreted = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
@@ -2694,13 +2656,14 @@ mod tests {
             operation
                 .interpret(&session, &EagerInterpretationDriver::new(&regions), &inputs)
                 .map(|mut outputs| read(ValueProjection::<ArrayType>::into_projected(outputs.remove(0)).unwrap()))
-                .map_err(|error| error.to_string())
+                .map_err(Error::from)
         };
+
         // An execution of a copy of the executable that is persisted and loaded again on its own.
         let persisted = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            let lowered = function.staged().into_inner().lower(&session).map_err(|error| error.to_string())?;
-            let compiled = lowered.compile(&session).map_err(|error| error.to_string())?;
+            let lowered = function.staged().into_inner().lower(&session)?;
+            let compiled = lowered.compile(&session)?;
             let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
             let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
             let mut inputs = function.source_program().captures().to_vec();
@@ -2708,8 +2671,8 @@ mod tests {
             session
                 .execute(&restored, inputs)
                 .map(|mut outputs| read(ValueProjection::<ArrayType>::into_projected(outputs.remove(0)).unwrap()))
-                .map_err(|error| error.to_string())
         };
+
         // An execution of a caller that is compiled around a call of the function, whose program passes the captures
         // of the function on to the call.
         let caller = |capture: &Array, length: usize| {
@@ -2719,53 +2682,64 @@ mod tests {
                 input.r#type().into_owned(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
-            )
-            .map_err(|error| error.to_string())?;
-            caller.executable().execute(&session, input).map(read).map_err(|error| error.to_string())
+            )?;
+            caller.executable().execute(&session, input).map(read)
         };
-        let foreign_message = format!(
-            "session constant `{}` retains an array of a different PJRT client than the client of this session",
-            RetainedArray::new(&foreign),
-        );
-        assert_eq!(executed(&foreign, 1), Err(foreign_message));
-        assert_eq!(executed(&empty, 1), Err("input array #0 has no addressable shard for device 0".to_string()));
+        let foreign_error = |capture: &Array| {
+            Error::from(ProgramError::from(TypeError::invalid(format!(
+                "session constant `{}` retains an array of a different PJRT client than the client of this session",
+                RetainedArray::new(capture),
+            ))))
+        };
+        let missing_shard =
+            Error::Execution(ExecutionError::MissingArrayShardForDevice { array_index: 0, device_id: 0 });
+        assert_eq!(executed(&foreign, 1), Err(foreign_error(&foreign)));
+        assert_eq!(executed(&empty, 1), Err(missing_shard.clone()));
         let nothing = Ok((Shape::new(vec![Dimension::Static(0), Dimension::Static(4)]), Vec::new()));
+
         // A call requires of a capture what an execution requires of it (refer to `PreparedEagerCall::unread_inputs`),
         // so the two agree for every capture and length.
         let results = [executed(&foreign, 0), called(&foreign, 0), executed(&empty, 0), called(&empty, 0)];
         assert_eq!(results, [nothing.clone(), nothing.clone(), nothing.clone(), nothing.clone()]);
         assert_eq!([interpreted(&foreign, 0), interpreted(&empty, 0)], [nothing.clone(), nothing.clone()]);
         assert_eq!(called(&foreign, 1), executed(&foreign, 1));
-        assert_eq!(called(&empty, 1), executed(&empty, 1));
+        assert_eq!(
+            called(&empty, 1),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "input array #0 has no addressable shard for device 0".to_string(),
+            })),
+        );
         let results = [executed(&reversed, 0), called(&reversed, 0), interpreted(&reversed, 0)];
         assert_eq!(results, [nothing.clone(), nothing.clone(), nothing.clone()]);
         let read = Ok((Shape::new(vec![Dimension::Static(1), Dimension::Static(4)]), vec![1.0, 2.0, 3.0, 4.0]));
         assert_eq!([executed(&reversed, 1), called(&reversed, 1)], [read.clone(), read.clone()]);
+
         // A capture of another client of the zero data type and a capture of this client that is split unevenly are
         // rejected like the captures above when the function reads them, and require nothing when it does not. The
         // boundary mapping records unread captures explicitly, because a capture of the zero data type also has no
         // buffer (refer to `MlirProgramBoundaryMapping::is_unread_input`). A capture is placed only once it is known
         // to be read.
-        let zero_message = format!(
-            "session constant `{}` retains an array of a different PJRT client than the client of this session",
-            RetainedArray::new(&zero),
-        );
-        let uneven_message = "the sharding of capture 0 splits dimension 0 of extent 3 into 2 shards, but the boundary \
-                              of an executable requires shards of equal extent, while XLA pads the last shards of an \
-                              uneven split";
-        for (capture, message) in [(&zero, zero_message), (&uneven, uneven_message.to_string())] {
-            assert_eq!([executed(capture, 1), called(capture, 1)], [Err(message.clone()), Err(message)]);
+        let uneven_error = Error::Compilation(CompilationError::UnevenBoundarySharding {
+            position: ProgramBoundaryPosition::Capture(0),
+            dimension: 0,
+            extent: 3,
+            shard_count: 2,
+        });
+        for (capture, expected) in [(&zero, foreign_error(&zero)), (&uneven, uneven_error)] {
+            assert_eq!([executed(capture, 1), called(capture, 1)], [Err(expected.clone()), Err(expected)]);
         }
         let nothing_of_three = Ok((Shape::new(vec![Dimension::Static(0), Dimension::Static(3)]), Vec::new()));
         for (capture, nothing) in [(&zero, &nothing), (&uneven, &nothing_of_three)] {
             let results = [executed(capture, 0), called(capture, 0), interpreted(capture, 0)];
             assert_eq!(results, [nothing.clone(), nothing.clone(), nothing.clone()]);
         }
+
         // A persisted copy keeps the record of the captures that its executable never reads.
         let unread = [(&foreign, &nothing), (&empty, &nothing), (&zero, &nothing), (&uneven, &nothing_of_three)];
         for (capture, nothing) in unread {
             assert_eq!(persisted(capture, 0), *nothing);
         }
+
         // A caller that passes a capture on to a call whose callee never reads it reads it neither, so its executable
         // has no executable input for it and places nothing, and it agrees with the function at every length.
         for (capture, nothing) in unread.into_iter().chain([(&reversed, &nothing)]) {
@@ -2816,8 +2790,7 @@ mod tests {
                 input_type(inner_length),
                 &session,
                 CompilationOptions::new(mesh.clone()),
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
             let types = (input_type(outer_length), input_type(inner_length));
             let function = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
                 |(first, second): (CompileTracer, CompileTracer)| {
@@ -2826,24 +2799,22 @@ mod tests {
                 types.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
             let input = |length: usize| {
                 let bytes = values_to_bytes(&vec![0f32; 4 * length]);
                 Array::from_host_buffer(&session, input_type(length), mesh.clone(), None, bytes).unwrap()
             };
-            Ok::<_, String>((function, types, (input(outer_length), input(inner_length))))
+            Ok::<_, Error>((function, types, (input(outer_length), input(inner_length))))
         };
-        // An execution, a call, the interpretation rule of a call, an execution of a persisted copy, and an execution of
-        // a caller.
+
+        // An execution, a call, the interpretation rule of a call, an execution of a persisted copy, and an execution
+        // of a caller.
         let nested_results = |outer: &Array, outer_length: usize, inner: &Array, inner_length: usize| {
             let compiled = || nested(outer, outer_length, inner, inner_length);
-            let executed = compiled().and_then(|(function, _, inputs)| {
-                function.executable().execute(&session, inputs).map(read_pair).map_err(|error| error.to_string())
-            });
-            let called = compiled().and_then(|(function, _, inputs)| {
-                function.call(inputs).map(read_pair).map_err(|error| error.to_string())
-            });
+            let executed = compiled()
+                .and_then(|(function, _, inputs)| function.executable().execute(&session, inputs).map(read_pair));
+            let called =
+                compiled().and_then(|(function, _, inputs)| function.call(inputs).map(read_pair).map_err(Error::from));
             let interpreted = compiled().and_then(|(function, types, (first, second))| {
                 let caller: StagedFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
                     stage(|inputs| function.call(inputs).unwrap(), types, CompilationOptions::new(mesh.clone()))
@@ -2862,16 +2833,16 @@ mod tests {
                 operation
                     .interpret(&session, &EagerInterpretationDriver::new(&regions), &inputs)
                     .map(read_values)
-                    .map_err(|error| error.to_string())
+                    .map_err(Error::from)
             });
             let persisted = compiled().and_then(|(function, _, (first, second))| {
-                let lowered = function.staged().into_inner().lower(&session).map_err(|error| error.to_string())?;
-                let compiled = lowered.compile(&session).map_err(|error| error.to_string())?;
+                let lowered = function.staged().into_inner().lower(&session)?;
+                let compiled = lowered.compile(&session)?;
                 let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
                 let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
                 let mut inputs = function.source_program().captures().to_vec();
                 inputs.extend([Value::Array(first), Value::Array(second)]);
-                session.execute(&restored, inputs).map(read_values).map_err(|error| error.to_string())
+                session.execute(&restored, inputs).map(read_values)
             });
             let caller = compiled().and_then(|(function, types, inputs)| {
                 let caller = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
@@ -2879,20 +2850,15 @@ mod tests {
                     types,
                     &session,
                     CompilationOptions::new(mesh.clone()),
-                )
-                .map_err(|error| error.to_string())?;
-                caller.executable().execute(&session, inputs).map(read_pair).map_err(|error| error.to_string())
+                )?;
+                caller.executable().execute(&session, inputs).map(read_pair)
             });
             [executed, called, interpreted, persisted, caller]
         };
         let nothing = (Shape::new(vec![Dimension::Static(0), Dimension::Static(4)]), Vec::new());
         let read = (Shape::new(vec![Dimension::Static(1), Dimension::Static(4)]), vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(nested_results(&foreign, 0, &reversed, 1), [(); 5].map(|()| Ok((nothing.clone(), read.clone()))));
-        let foreign_message = format!(
-            "session constant `{}` retains an array of a different PJRT client than the client of this session",
-            RetainedArray::new(&foreign),
-        );
-        assert_eq!(nested_results(&foreign, 1, &empty, 0), [(); 5].map(|()| Err(foreign_message.clone())));
+        assert_eq!(nested_results(&foreign, 1, &empty, 0), [(); 5].map(|()| Err(foreign_error(&foreign))));
     }
 
     #[test]
@@ -2921,7 +2887,7 @@ mod tests {
             |_, _, (predicate, x): (CompileTracer, CompileTracer)| {
                 type BranchTracer = Tracer<NestedTracingContext<TracingContext<Constant, Operation, Value>>>;
                 let capture = foreign_capture.clone();
-                let (live, _dead) = predicate.into_value().condition(
+                let (live, _) = predicate.into_value().condition(
                     {
                         let capture = capture.clone();
                         move |x: BranchTracer| {
@@ -2966,6 +2932,42 @@ mod tests {
         let false_output =
             compiled.executable().execute(&session, (boolean_scalar(&session, &mesh, false), input)).unwrap();
         assert_eq!(false_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 4.0, 9.0, 16.0]);
+    }
+
+    #[test]
+    fn test_session_lower_staged_program_commits_outputs_for_boundary_shardings() {
+        // A nullary function that returns an uncommitted capture on a mesh of one device leaves its output uncommitted
+        // when it states no placement at its boundary, also when its options hold an empty list of input overrides,
+        // which states nothing, and commits it when an output override states a placement.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let capture = session.place(3f32, PlacementOptions::default()).unwrap();
+        let committed = |options: CompilationOptions| {
+            let function: StatefulCompiledFunction<(), Type> = StatefulCompiledFunction::compile(
+                |_, mut captures, ()| Ok(captures.remove(0)),
+                vec![Value::Array(capture.clone())],
+                (),
+                &session,
+                options,
+            )
+            .unwrap();
+            let Value::Array(output) = function.execute_statefully_and_wait(&session, ()).unwrap() else {
+                unreachable!("the function returns an array")
+            };
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0]);
+            output.is_committed()
+        };
+        assert_eq!(
+            [
+                committed(CompilationOptions::new(mesh.clone())),
+                committed(CompilationOptions::new(mesh.clone()).with_input_shardings(vec![])),
+                committed(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated])),
+            ],
+            [false, false, true],
+        );
     }
 
     #[test]
@@ -3453,7 +3455,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_outputs_keep_requested_unconstrained_sharding_on_the_anonymous_mesh() {
+    fn test_session_lower_program_keeps_requested_unconstrained_sharding_on_the_anonymous_mesh() {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let r#type = ArrayType::new_static(DataType::I32, [4]);
@@ -3494,42 +3496,6 @@ mod tests {
                 assert_eq!(values_from_bytes::<i32>(&shard.copy_to_host_bytes().unwrap()), values);
             }
         }
-    }
-
-    #[test]
-    fn test_stateful_compiled_function_compile_commits_outputs_for_boundary_shardings() {
-        // A nullary function that returns an uncommitted capture on a mesh of one device leaves its output uncommitted
-        // when it states no placement at its boundary, also when its options hold an empty list of input overrides,
-        // which states nothing, and commits it when an output override states a placement.
-        let client = cpu_client(1);
-        let session = Session::builder().client(client).build().unwrap();
-        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let capture = session.place(3f32, PlacementOptions::default()).unwrap();
-        let committed = |options: CompilationOptions| {
-            let function: StatefulCompiledFunction<(), Type> = StatefulCompiledFunction::compile(
-                |_, mut captures, ()| Ok(captures.remove(0)),
-                vec![Value::Array(capture.clone())],
-                (),
-                &session,
-                options,
-            )
-            .unwrap();
-            let Value::Array(output) = function.execute_statefully_and_wait(&session, ()).unwrap() else {
-                unreachable!("the function returns an array")
-            };
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0]);
-            output.is_committed()
-        };
-        assert_eq!(
-            [
-                committed(CompilationOptions::new(mesh.clone())),
-                committed(CompilationOptions::new(mesh.clone()).with_input_shardings(vec![])),
-                committed(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated])),
-            ],
-            [false, false, true],
-        );
     }
 
     #[test]
@@ -3698,6 +3664,7 @@ mod tests {
         // that returns it, directly or from the callee of a `call`, takes the placement of the retained array.
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
+
         // The executable receives the retained array as its hidden session constant input.
         let outputs = session.execute_program(&compiled, vec![array]).unwrap();
         let output_type = zero_type.with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1)).unwrap();
@@ -3842,15 +3809,14 @@ mod tests {
             "cannot `call` a function compiled for the devices [1] of mesh `['x'=1:explicit]` inside a program \
              compiled for the devices [0] of mesh `['x'=1:explicit]`",
         );
-        assert!(
-            session
-                .lower_program(
-                    &program(&first_mesh, &single_replicated, &vector_type),
-                    0,
-                    &CompilationOptions::new(first_mesh.clone()),
-                )
-                .is_ok()
-        );
+        let lowered = session
+            .lower_program(
+                &program(&first_mesh, &single_replicated, &vector_type),
+                0,
+                &CompilationOptions::new(first_mesh.clone()),
+            )
+            .unwrap();
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[single_replicated]);
 
         // The replicas of a bounded dynamic program cannot enforce a call override that splits a value, as they cannot
         // enforce such a `place`, while a replicated override is what every replica computes anyway.
@@ -3861,16 +3827,14 @@ mod tests {
                     && reason == "bounded-dynamic multi-device programs currently require fully replicated boundary \
                                   shardings of called functions because Shardy rejects dynamic tensors",
         ));
-        assert!(
-            session
-                .lower_program(&program(&mesh, &replicated, &dynamic_type), 0, &CompilationOptions::new(mesh.clone()))
-                .is_ok()
-        );
-        assert!(
-            session
-                .lower_program(&program(&mesh, &sharded, &vector_type), 0, &CompilationOptions::new(mesh.clone()))
-                .is_ok()
-        );
+        let lowered = session
+            .lower_program(&program(&mesh, &replicated, &dynamic_type), 0, &CompilationOptions::new(mesh.clone()))
+            .unwrap();
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[replicated]);
+        let lowered = session
+            .lower_program(&program(&mesh, &sharded, &vector_type), 0, &CompilationOptions::new(mesh.clone()))
+            .unwrap();
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[sharded]);
     }
 
     #[test]
@@ -4948,14 +4912,7 @@ mod tests {
         let static_lowering =
             session.lower_program(&static_program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&static_lowering).unwrap();
-        let vector = Array::from_host_buffer(
-            &session,
-            static_vector_type,
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&[1.0, 2.0, 3.0]),
-        )
-        .unwrap();
+        let vector = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
         let scalar = f32_scalar(&session, &mesh, 7.0);
         let outputs = session.execute_program(&compiled, vec![vector, scalar]).unwrap();
         assert_eq!(outputs.len(), 1);
@@ -5182,14 +5139,7 @@ mod tests {
         let size =
             Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, 3i64.to_ne_bytes().as_slice())
                 .unwrap();
-        let value = Array::from_host_buffer(
-            &session,
-            value_type.clone(),
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&[2.0]).as_slice(),
-        )
-        .unwrap();
+        let value = f32_scalar(&session, &mesh, 2.0);
         let outputs = session.execute_program(&compiled, vec![size, value]).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![6.0]);
 
@@ -5202,8 +5152,8 @@ mod tests {
                 "main",
                 &ProgramLoweringOptions::new()
                     .without_pruning()
-                    .with_input_types(&vec![size_type, value_type.clone()])
-                    .with_output_types(&vec![value_type])
+                    .with_input_types(&[size_type, value_type.clone()])
+                    .with_output_types(&[value_type])
                     .without_boundary_shardings()
                     .with_exact_input_shardings(vec![Some(replicated.clone()), Some(replicated.clone())])
                     .with_exact_output_shardings(vec![Some(replicated.clone())]),
@@ -5472,57 +5422,6 @@ mod tests {
                     if expected == mesh.logical_mesh() && actual == &foreign_logical_mesh,
             ),
         ));
-
-        let local_device = &mesh.devices()[0];
-        let foreign_mesh = DeviceMesh::new(
-            mesh.logical_mesh().clone(),
-            vec![Device::new(local_device.id(), local_device.process_index() + 1)],
-        )
-        .unwrap();
-        let scalar_type = ArrayType::scalar(DataType::F32)
-            .with_sharding(Sharding::replicated(foreign_mesh.logical_mesh().clone(), 0))
-            .unwrap();
-        // A mesh that misattributes the devices of this process is rejected before the reference ABI is considered
-        // (refer to `test_session_lower_program_rejects_misattributed_mesh_devices`).
-        let (device_id, process_index) = (local_device.id(), local_device.process_index());
-        assert!(matches!(
-            session.lower_program(
-                &external_reference_read_program(scalar_type),
-                0,
-                &CompilationOptions::new(foreign_mesh),
-            ),
-            Err(Error::Array(error)) if matches!(
-                error.as_ref(),
-                ArrayError::DeviceProcessIndexMismatch {
-                    device_id: actual_device_id,
-                    expected,
-                    actual,
-                } if *actual_device_id == device_id && *expected == process_index + 1 && *actual == process_index,
-            ),
-        ));
-
-        let non_addressable_mesh = DeviceMesh::new(
-            mesh.logical_mesh().clone(),
-            vec![Device::new(local_device.id() + 1_000, local_device.process_index())],
-        )
-        .unwrap();
-        let scalar_type = ArrayType::scalar(DataType::F32)
-            .with_sharding(Sharding::replicated(non_addressable_mesh.logical_mesh().clone(), 0))
-            .unwrap();
-        assert!(matches!(
-            session.lower_program(
-                &external_reference_read_program(scalar_type),
-                0,
-                &CompilationOptions::new(non_addressable_mesh),
-            ),
-            Err(Error::Array(error)) if matches!(
-                error.as_ref(),
-                ArrayError::NonAddressableDevice {
-                    device_id: actual_device_id,
-                    process_index: actual_process_index,
-                } if *actual_device_id == device_id + 1_000 && *actual_process_index == process_index,
-            ),
-        ));
     }
 
     #[test]
@@ -5629,14 +5528,8 @@ mod tests {
         // computation over its state. Every device updates its own shard, the final state keeps the pinned host
         // placement of the allocation, and the mapped output stays in device memory.
         let client = cpu_client(2);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let devices = client
-            .addressable_devices()
-            .unwrap()
-            .into_iter()
-            .map(|device| Device::from_pjrt(device).unwrap())
-            .collect::<Vec<_>>();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
+        let mesh = two_device_mesh(client, MeshAxisType::Manual);
+        let logical_mesh = mesh.logical_mesh().clone();
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let device_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
@@ -5893,7 +5786,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_lower_program_indexed_reference_mutation() {
+    fn test_session_lower_program_discharges_indexed_reference_mutations() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6406,6 +6299,182 @@ mod tests {
     }
 
     #[test]
+    fn test_session_lower_program_places_with_sources_on_the_program_mesh() {
+        // A device source on the sole device of the program mesh, and a resolved source over the program mesh, are
+        // accepted in the forward function and in its reverse mode derivative inside the same compiled function, whose
+        // transposed placement moves the cotangent onto those devices.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = session.addressable_devices().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 1, MeshAxisType::Auto).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[1]]).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [4]);
+        let upload = |values: &[f32]| {
+            Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values)).unwrap()
+        };
+        let cases = [
+            (
+                PlacementRequest::from(devices[1]),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [source=device(1), target=in_place(memory=Device)] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4] = place [target=device(1, memory=Device), may_alias=false] %1
+                    in (%2)"
+                },
+            ),
+            (
+                PlacementRequest::from(Placement::new(mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap()),
+                indoc! {"
+                    lambda %0:f32[4] .
+                    let %1:f32[4] = place [
+                        source={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}},
+                        target=in_place(memory=Device),
+                    ] %0
+                    in (%1)"
+                },
+                indoc! {"
+                    lambda %0:f32[4], %1:f32[4] .
+                    let %2:f32[4][sharding={mesh<['a'=1:auto]>, [{}]}] = place [
+                        target={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}, memory=Device},
+                        may_alias=false,
+                    ] %1
+                        %3:f32[4] = broadcast [output_type=f32[4], output_axes=[0]] %2
+                    in (%3)"
+                },
+            ),
+        ];
+        for (source, forward_rendering, reverse_rendering) in cases {
+            let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
+            let forward = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| session.place(x, options()).unwrap(),
+                r#type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(forward.source_program().program().to_string(), forward_rendering);
+            let output = forward.executable().execute(&session, upload(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+            assert_eq!(output.mesh(), &mesh);
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+            let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (r#type.clone(), r#type.clone()),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
+            let cotangent = reverse
+                .executable()
+                .execute(&session, (upload(&[1.0, 2.0, 3.0, 4.0]), upload(&[5.0, 6.0, 7.0, 8.0])))
+                .unwrap();
+            assert_eq!(cotangent.mesh(), &mesh);
+            assert_eq!(cotangent.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![5.0, 6.0, 7.0, 8.0]);
+        }
+    }
+
+    #[test]
+    fn test_session_lower_program_places_with_sources_off_the_program_mesh() {
+        // A targetless `place` whose source names devices outside the mesh that a function is compiled for leaves the
+        // input where it is, so the compiled function returns what the eager placement returns (devices, commitment,
+        // and values), as JAX compiles `device_put(x, src=...)` inside `jit` for sources on any devices. Before, it
+        // was rejected because transposition would return the cotangent to the source. Its reverse mode program holds
+        // the transposed placement, whose target is that source, so it is still rejected as a target outside the
+        // program mesh, and a source that does not match the input type is rejected by the type rule on both paths.
+        let client = cpu_client(4);
+        let session = Session::builder().client(client).build().unwrap();
+        let devices = client.addressable_devices().unwrap();
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let elsewhere = DeviceMesh::new(mesh.logical_mesh().clone(), devices[2..4].to_vec()).unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let bytes = values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]);
+        let committed_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(replicated.clone()).unwrap();
+        let committed = Array::from_host_buffer(&session, committed_type, mesh.clone(), None, &bytes).unwrap();
+        let uncommitted =
+            Array::from_host_buffer(&session, ArrayType::new_static(DataType::F32, [4]), None, None, &bytes).unwrap();
+        let observe = |array: &Array| {
+            let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
+            (array.mesh().devices().to_vec(), array.is_committed(), values)
+        };
+
+        // Returns the eager output and the compiled output of a placement of `input` without a target and with
+        // `source`, compiled for the mesh of `input`.
+        let options = |source: &PlacementRequest| PlacementOptions::default().with_source(source.clone());
+        let place = |input: &Array, source: &PlacementRequest| {
+            let options = || options(source);
+            let eager = session.place(input.clone(), options()).map(|output| observe(&output));
+            let error = RefCell::new(None);
+            let compiled = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| {
+                    session.place(x.clone(), options()).unwrap_or_else(|failure| {
+                        error.replace(Some(failure));
+                        x
+                    })
+                },
+                input.r#type().into_owned(),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            );
+            let compiled = match (error.take(), compiled) {
+                (Some(error), _) | (None, Err(error)) => Err(error),
+                (None, Ok(function)) => {
+                    function.executable().execute(&session, input.clone()).map(|output| observe(&output))
+                }
+            };
+            (eager, compiled)
+        };
+
+        // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
+        let reverse = |input: &Array, source: &PlacementRequest| {
+            compile::<_, (ArrayType, ArrayType), ArrayType>(
+                |(x, seed): (CompileTracer, CompileTracer)| {
+                    let (_, pullback) =
+                        differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
+                    pullback.apply_materialized(seed).unwrap()
+                },
+                (input.r#type().into_owned(), input.r#type().into_owned()),
+                &session,
+                CompilationOptions::new(input.mesh().clone()),
+            )
+            .err()
+        };
+
+        let source = PlacementRequest::from(Placement::new(elsewhere.clone(), replicated).unwrap());
+        let (eager, compiled) = place(&committed, &source);
+        assert_eq!(eager, Ok((devices[..2].to_vec(), true, vec![1.0, 2.0, 3.0, 4.0])));
+        assert_eq!(compiled, eager);
+        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), program_mesh: mesh };
+        assert_eq!(reverse(&committed, &source), Some(Error::Compilation(rejection)));
+
+        let source = PlacementRequest::from(devices[3]);
+        let (eager, compiled) = place(&uncommitted, &source);
+        assert_eq!(eager, Ok((vec![devices[0]], false, vec![1.0, 2.0, 3.0, 4.0])));
+        assert_eq!(compiled, eager);
+        // The untracked input leaves the transposed placement's source as a bare device request.
+        let rejection =
+            CompilationError::PlacementDeviceMismatch { device: devices[3], program_mesh: uncommitted.mesh().clone() };
+        assert_eq!(reverse(&uncommitted, &source), Some(Error::Compilation(rejection)));
+
+        let (eager, compiled) =
+            place(&committed, &PlacementRequest::from(Placement::new(elsewhere, split.clone()).unwrap()));
+        let mismatch = Error::from(ProgramError::from(TypeError::invalid(format!(
+            "`place` source sharding `{split}` does not match the input type `{}`",
+            committed.r#type().into_owned(),
+        ))));
+        assert_eq!((eager, compiled), (Err(mismatch.clone()), Err(mismatch)));
+    }
+
+    #[test]
     fn test_session_compile_program_keeps_singleton_axes_of_open_outputs() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
@@ -6529,277 +6598,6 @@ mod tests {
         assert_eq!(reconstructed[0].r#type().as_ref(), &scalar_type);
         assert_eq!(reconstructed[0].mesh(), &remote_mesh);
         assert_eq!(reconstructed[0].addressable_shards().count(), 0);
-    }
-
-    #[test]
-    fn test_session_prepare_eager_dispatch_describes_remote_singleton_outputs() {
-        let client = cpu_client(1);
-        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let remote = Device::new(999, local.process_index() + 1);
-        let session = session_with_remote_devices(client, [remote]);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sharding = Sharding::replicated(logical_mesh.clone(), 0);
-        let mesh = DeviceMesh::new(logical_mesh, vec![remote]).unwrap();
-        let input = Array::from_addressable_buffers(
-            &session,
-            ArrayType::scalar(DataType::F32),
-            mesh.clone(),
-            Some(sharding.clone()),
-            Vec::new(),
-        )
-        .unwrap();
-
-        let output = input.sin().unwrap();
-        assert_eq!(output.r#type(), input.r#type());
-        assert_eq!(output.mesh(), &mesh);
-        assert_eq!(output.sharding(), &sharding);
-        assert_eq!(output.shards().len(), 1);
-        assert_eq!(output.addressable_shards().count(), 0);
-        assert_eq!(session.compilation_cache().statistics().compilations, 0);
-    }
-
-    #[test]
-    fn test_session_compilation_domain_pipeline() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
-        let options = CompilationOptions::new(mesh.clone());
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
-            .unwrap()
-            .into_inner();
-        let compiled: CoreCompiledFunction<Session, Type, Type> =
-            staged.lower(&session).unwrap().compile(&session).unwrap();
-
-        // Round-trip a small input through the `CompilationDomain` pipeline.
-        let values = [0.0f32, 0.5, 1.0, 1.5];
-        let source = Array::from_host_buffer(
-            &session,
-            input_type.clone(),
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&values).as_slice(),
-        )
-        .unwrap();
-        let array = compiled.executable().execute(&session, Value::Array(source)).unwrap();
-        let Value::Array(array) = array else {
-            panic!("array-only compiled function returned a first-class dimension");
-        };
-        array.block_until_ready().unwrap();
-
-        let device_id = client.addressable_devices().unwrap()[0].id().unwrap();
-        let shard_bytes = array
-            .device_shard(device_id)
-            .unwrap()
-            .buffer()
-            .unwrap()
-            .copy_to_host(None)
-            .unwrap()
-            .r#await()
-            .unwrap();
-        let observed = values_from_bytes::<f32>(shard_bytes.as_slice());
-        for (got, &input) in observed.iter().zip(values.iter()) {
-            assert!((got - input.sin()).abs() < 1e-5, "got {got}, expected ~{}", input.sin());
-        }
-
-        // Equivalent lowerings share the entry populated by the first compilation, independent of source location.
-        let program_count_before = session.cached_program_count();
-        for _ in 0..3 {
-            let staged = stage::<_, ArrayType, ArrayType>(
-                |x| x.sin().unwrap(),
-                input_type.clone(),
-                CompilationOptions::new(mesh.clone()),
-            )
-            .unwrap()
-            .into_inner();
-            let _: CoreCompiledFunction<Session, Type, Type> =
-                staged.lower(&session).unwrap().compile(&session).unwrap();
-        }
-        assert_eq!(
-            session.cached_program_count(),
-            program_count_before,
-            "equivalent repeat compilations should reuse the existing cache entry",
-        );
-    }
-
-    #[test]
-    fn test_session_reuse_cached_program_rejects_foreign_invocation_contracts() {
-        // Exchange on the follower side that answers every key with one fixed artifact. This is the reachable
-        // stand-in for a colliding or corrupted persistent entry, because the disk tier keys entries by the digest of
-        // the canonical key bytes and re-validates that digest inside the stored envelope, so a planted disk entry
-        // can only ever be rejected as corrupt, never resolved as a foreign executable.
-        struct CollidingArtifactExchange {
-            /// Serialized executable handed back for every requested key.
-            artifact: Vec<u8>,
-        }
-
-        impl CompilationArtifactExchange for CollidingArtifactExchange {
-            fn process_index(&self) -> usize {
-                1
-            }
-
-            fn process_count(&self) -> usize {
-                2
-            }
-
-            fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
-                let _ = (key, artifact);
-                Ok(())
-            }
-
-            fn receive(
-                &self,
-                key: &[u8],
-                timeout: Duration,
-            ) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
-                let _ = (key, timeout);
-                Ok(Some(self.artifact.clone()))
-            }
-        }
-
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
-
-        // The foreign executable keeps the requesting lowering's boundary types so that it loads and passes every
-        // output type check in the core crate, and differs only in the donation contract the runtime call path trusts.
-        let producer = Session::builder().client(client).build().unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
-            |x| x.sin().unwrap(),
-            input_type.clone(),
-            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
-        )
-        .unwrap()
-        .into_inner();
-        let foreign: CoreCompiledFunction<Session, Type, Type> =
-            staged.lower(&producer).unwrap().compile(&producer).unwrap();
-        let artifact = producer.serialize_program(foreign.compiled_program()).unwrap().unwrap();
-
-        let consumer = |policy| {
-            let exchange: Arc<dyn CompilationArtifactExchange> =
-                Arc::new(CollidingArtifactExchange { artifact: artifact.clone() });
-            Session::builder()
-                .client(client)
-                .compilation_cache(CompilationCache::new().with_artifact_exchange(exchange, policy))
-                .build()
-                .unwrap()
-        };
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
-            .unwrap()
-            .into_inner();
-
-        // The received executable loads cleanly and reports matching boundary types, so only the validation against
-        // the requesting lowering catches the foreign invocation contract. The executable is then an incompatible
-        // miss, so a follower that may fall back compiles its own executable.
-        let fallback_consumer =
-            consumer(CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(5) });
-        let lowered = staged.lower(&fallback_consumer).unwrap();
-        let compiled = lowered.compile(&fallback_consumer).unwrap();
-        assert!(
-            fallback_consumer
-                .reuse_cached_program(lowered.lowered_program(), Arc::new(compiled.compiled_program().clone()))
-                .is_ok()
-        );
-        let statistics = fallback_consumer.compilation_cache().statistics();
-        assert_eq!(statistics.exchange_hits, 0);
-        assert_eq!(statistics.exchange_fallbacks, 1);
-        assert_eq!(statistics.compilations, 1);
-
-        // A follower that requires sharing fails instead.
-        let required_consumer =
-            consumer(CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) });
-        assert!(matches!(
-            staged.lower(&required_consumer).unwrap().compile(&required_consumer),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::InvalidArgument { message })
-                    if *message == "compilation artifact exchange requirement was not satisfied: received compilation \
-                        artifact is incompatible: incompatible XLA executable: cached executable has \
-                        incompatible donation flags",
-            ),
-        ));
-        assert_eq!(required_consumer.compilation_cache().statistics().compilations, 0);
-    }
-
-    #[test]
-    fn test_session_reuse_cached_program_rejects_foreign_output_shardings() {
-        let client = cpu_client(4);
-        let session = Session::builder().client(client).build().unwrap();
-        let logical_mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
-        ])
-        .unwrap();
-        let devices = client.addressable_devices().unwrap();
-        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
-        let replicated = Sharding::replicated(logical_mesh.clone(), 1);
-        let along_x = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let along_y = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["y"])]).unwrap();
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
-        let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-        let lower = |options: CompilationOptions| session.lower_program(&program, 0, &options).unwrap();
-
-        // Output types do not record placements along auto axes, so executables that place an output along `x` and
-        // along `y`, which have the same size, return buffers of the same shapes and differ only in the placements
-        // that their invocation contracts record for that output.
-        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
-        let along_x_lowered = lower(options.clone().with_output_shardings(vec![along_x.clone()]));
-        let along_y_lowered = lower(options.with_output_shardings(vec![along_y]));
-        let along_x_compiled = Arc::new(session.compile_program(&along_x_lowered).unwrap());
-        let reused = session.reuse_cached_program(&along_x_lowered, Arc::clone(&along_x_compiled)).unwrap();
-        assert!(Arc::ptr_eq(&reused, &along_x_compiled));
-        assert!(matches!(
-            session.reuse_cached_program(&along_y_lowered, along_x_compiled),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "cached executable has incompatible output shardings",
-        ));
-
-        // The compiler chooses the placement of an open output, so its placement in the executable may differ from
-        // the one that the lowering declares.
-        let open_lowered = lower(CompilationOptions::new(mesh).with_input_shardings(vec![along_x.clone()]));
-        assert_eq!(open_lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
-        assert_eq!(open_lowered.invocation().logical_output_shardings(), &[replicated]);
-        let open_compiled = Arc::new(session.compile_program(&open_lowered).unwrap());
-        assert_eq!(open_compiled.invocation().logical_output_shardings(), &[along_x]);
-        let reused = session.reuse_cached_program(&open_lowered, Arc::clone(&open_compiled)).unwrap();
-        assert!(Arc::ptr_eq(&reused, &open_compiled));
-    }
-
-    #[test]
-    fn test_session_artifact_exchange_leader() {
-        let client = cpu_client(1);
-        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        assert_eq!(local.process_index(), 0);
-        let remote_process_two = Device::new(local.id() + 20, 2);
-        let remote_process_one = Device::new(local.id() + 10, 1);
-        let session = session_with_remote_devices(client, [remote_process_two, remote_process_one]);
-
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
-        let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
-
-        // A mesh spanning processes `[2, 1]` elects the lowest participating process index (`1`).
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
-        let remote_mesh = DeviceMesh::new(logical_mesh.clone(), vec![remote_process_two, remote_process_one]).unwrap();
-        let remote_lowered = session
-            .lower_program_invocation(&program, 0, &CompilationOptions::new(remote_mesh), None, false)
-            .unwrap();
-        assert_eq!(session.artifact_exchange_leader(&remote_lowered), 1);
-
-        // A mesh that includes a device on process `0` elects process `0`, regardless of device order.
-        let mixed_mesh = DeviceMesh::new(logical_mesh, vec![remote_process_two, local]).unwrap();
-        let mixed_lowered = session
-            .lower_program_invocation(&program, 0, &CompilationOptions::new(mixed_mesh), None, false)
-            .unwrap();
-        assert_eq!(session.artifact_exchange_leader(&mixed_lowered), 0);
     }
 
     #[test]
@@ -6956,7 +6754,7 @@ mod tests {
         // on a mesh of two devices, with or without a target, and the function returns its input on that mesh.
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let input =
-            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1f32, 2.]))
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&[1.0f32, 2.0]))
                 .unwrap();
         let cases = [
             (
@@ -6990,7 +6788,7 @@ mod tests {
             let output = compiled.executable().execute(&session, input.clone()).unwrap();
             assert_eq!(output.mesh(), &mesh);
             assert!(output.is_committed());
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1., 2.]);
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0]);
         }
     }
 
@@ -7115,180 +6913,236 @@ mod tests {
     }
 
     #[test]
-    fn test_session_compile_place_with_sources_on_the_program_mesh() {
-        // A device source on the sole device of the program mesh, and a resolved source over the program mesh, are
-        // accepted in the forward function and in its reverse mode derivative inside the same compiled function, whose
-        // transposed placement moves the cotangent onto those devices.
-        let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
-        let devices = session.addressable_devices().unwrap();
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("a", 1, MeshAxisType::Auto).unwrap()]).unwrap();
-        let mesh = DeviceMesh::new(logical_mesh.clone(), vec![devices[1]]).unwrap();
-        let r#type = ArrayType::new_static(DataType::F32, [4]);
-        let upload = |values: &[f32]| {
-            Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, values_to_bytes(values)).unwrap()
-        };
-        let cases = [
-            (
-                PlacementRequest::from(devices[1]),
-                indoc! {"
-                    lambda %0:f32[4] .
-                    let %1:f32[4] = place [source=device(1), target=in_place(memory=Device)] %0
-                    in (%1)"
-                },
-                indoc! {"
-                    lambda %0:f32[4], %1:f32[4] .
-                    let %2:f32[4] = place [target=device(1, memory=Device), may_alias=false] %1
-                    in (%2)"
-                },
-            ),
-            (
-                PlacementRequest::from(Placement::new(mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap()),
-                indoc! {"
-                    lambda %0:f32[4] .
-                    let %1:f32[4] = place [
-                        source={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}},
-                        target=in_place(memory=Device),
-                    ] %0
-                    in (%1)"
-                },
-                indoc! {"
-                    lambda %0:f32[4], %1:f32[4] .
-                    let %2:f32[4][sharding={mesh<['a'=1:auto]>, [{}]}] = place [
-                        target={mesh<['a'=1:auto]>, devices=[1], sharding={mesh<['a'=1:auto]>, [{}]}, memory=Device},
-                        may_alias=false,
-                    ] %1
-                        %3:f32[4] = broadcast [output_type=f32[4], output_axes=[0]] %2
-                    in (%3)"
-                },
-            ),
-        ];
-        for (source, forward_rendering, reverse_rendering) in cases {
-            let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
-            let forward = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| session.place(x, options()).unwrap(),
-                r#type.clone(),
-                &session,
-                CompilationOptions::new(mesh.clone()),
-            )
-            .unwrap();
-            assert_eq!(forward.source_program().program().to_string(), forward_rendering);
-            let output = forward.executable().execute(&session, upload(&[1., 2., 3., 4.])).unwrap();
-            assert_eq!(output.mesh(), &mesh);
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1., 2., 3., 4.]);
+    fn test_session_compilation_domain_lower_compile_execute() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
 
-            let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
-                |(x, seed): (CompileTracer, CompileTracer)| {
-                    let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
-                    pullback.apply_materialized(seed).unwrap()
-                },
-                (r#type.clone(), r#type.clone()),
-                &session,
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let options = CompilationOptions::new(mesh.clone());
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
+            .unwrap()
+            .into_inner();
+        let compiled: CoreCompiledFunction<Session, Type, Type> =
+            staged.lower(&session).unwrap().compile(&session).unwrap();
+
+        // Round-trip a small input through the `CompilationDomain` pipeline.
+        let values = [0.0f32, 0.5, 1.0, 1.5];
+        let source = Array::from_host_buffer(
+            &session,
+            input_type.clone(),
+            mesh.clone(),
+            None,
+            values_to_bytes::<f32>(&values).as_slice(),
+        )
+        .unwrap();
+        let array = compiled.executable().execute(&session, Value::Array(source)).unwrap();
+        let Value::Array(array) = array else {
+            panic!("array-only compiled function returned a first-class dimension");
+        };
+        array.block_until_ready().unwrap();
+
+        let observed = read_first_shard::<f32>(client, &array);
+        for (actual, &input) in observed.iter().zip(values.iter()) {
+            assert!((actual - input.sin()).abs() < 1e-5, "got {actual}, expected ~{}", input.sin());
+        }
+
+        // Equivalent lowerings share the entry populated by the first compilation, independent of source location.
+        let program_count_before = session.cached_program_count();
+        for _ in 0..3 {
+            let staged = stage::<_, ArrayType, ArrayType>(
+                |x| x.sin().unwrap(),
+                input_type.clone(),
                 CompilationOptions::new(mesh.clone()),
             )
-            .unwrap();
-            assert_eq!(reverse.source_program().program().to_string(), reverse_rendering);
-            let cotangent = reverse
-                .executable()
-                .execute(&session, (upload(&[1., 2., 3., 4.]), upload(&[5., 6., 7., 8.])))
-                .unwrap();
-            assert_eq!(cotangent.mesh(), &mesh);
-            assert_eq!(cotangent.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![5., 6., 7., 8.]);
+            .unwrap()
+            .into_inner();
+            let _: CoreCompiledFunction<Session, Type, Type> =
+                staged.lower(&session).unwrap().compile(&session).unwrap();
         }
+        assert_eq!(
+            session.cached_program_count(),
+            program_count_before,
+            "equivalent repeat compilations should reuse the existing cache entry",
+        );
     }
 
     #[test]
-    fn test_session_compile_place_with_sources_off_the_program_mesh() {
-        // A targetless `place` whose source names devices outside the mesh that a function is compiled for leaves the
-        // input where it is, so the compiled function returns what the eager placement returns (devices, commitment,
-        // and values), as JAX compiles `device_put(x, src=...)` inside `jit` for sources on any devices. Before, it
-        // was rejected because transposition would return the cotangent to the source. Its reverse mode program holds
-        // the transposed placement, whose target is that source, so it is still rejected as a target outside the
-        // program mesh, and a source that does not match the input type is rejected by the type rule on both paths.
+    fn test_session_reuse_cached_program_rejects_foreign_invocation_contracts() {
+        // Exchange on the follower side that answers every key with one fixed artifact. This is the reachable
+        // stand-in for a colliding or corrupted persistent entry, because the disk tier keys entries by the digest of
+        // the canonical key bytes and re-validates that digest inside the stored envelope, so a planted disk entry
+        // can only ever be rejected as corrupt, never resolved as a foreign executable.
+        struct CollidingArtifactExchange {
+            /// Serialized executable handed back for every requested key.
+            artifact: Vec<u8>,
+        }
+
+        impl CompilationArtifactExchange for CollidingArtifactExchange {
+            fn process_index(&self) -> usize {
+                1
+            }
+
+            fn process_count(&self) -> usize {
+                2
+            }
+
+            fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
+                let _ = (key, artifact);
+                Ok(())
+            }
+
+            fn receive(
+                &self,
+                key: &[u8],
+                timeout: Duration,
+            ) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
+                let _ = (key, timeout);
+                Ok(Some(self.artifact.clone()))
+            }
+        }
+
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+
+        // The foreign executable keeps the requesting lowering's boundary types so that it loads and passes every
+        // output type check in the core crate, and differs only in the donation contract the runtime call path trusts.
+        let producer = Session::builder().client(client).build().unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |x| x.sin().unwrap(),
+            input_type.clone(),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
+        )
+        .unwrap()
+        .into_inner();
+        let foreign: CoreCompiledFunction<Session, Type, Type> =
+            staged.lower(&producer).unwrap().compile(&producer).unwrap();
+        let artifact = producer.serialize_program(foreign.compiled_program()).unwrap().unwrap();
+
+        let consumer = |policy| {
+            let exchange: Arc<dyn CompilationArtifactExchange> =
+                Arc::new(CollidingArtifactExchange { artifact: artifact.clone() });
+            Session::builder()
+                .client(client)
+                .compilation_cache(CompilationCache::new().with_artifact_exchange(exchange, policy))
+                .build()
+                .unwrap()
+        };
+        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
+            .unwrap()
+            .into_inner();
+
+        // The received executable loads cleanly and reports matching boundary types, so only the validation against
+        // the requesting lowering catches the foreign invocation contract. The executable is then an incompatible
+        // miss, so a follower that may fall back compiles its own executable.
+        let fallback_consumer =
+            consumer(CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(5) });
+        let lowered = staged.lower(&fallback_consumer).unwrap();
+        let compiled = lowered.compile(&fallback_consumer).unwrap();
+        let compiled_program = Arc::new(compiled.compiled_program().clone());
+        let reused = fallback_consumer
+            .reuse_cached_program(lowered.lowered_program(), Arc::clone(&compiled_program))
+            .unwrap();
+        assert!(Arc::ptr_eq(&reused, &compiled_program));
+        let statistics = fallback_consumer.compilation_cache().statistics();
+        assert_eq!(statistics.exchange_hits, 0);
+        assert_eq!(statistics.exchange_fallbacks, 1);
+        assert_eq!(statistics.compilations, 1);
+
+        // A follower that requires sharing fails instead.
+        let required_consumer =
+            consumer(CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(5) });
+        assert!(matches!(
+            staged.lower(&required_consumer).unwrap().compile(&required_consumer),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::InvalidArgument { message })
+                    if *message == "compilation artifact exchange requirement was not satisfied: received compilation \
+                        artifact is incompatible: incompatible XLA executable: cached executable has \
+                        incompatible donation flags",
+            ),
+        ));
+        assert_eq!(required_consumer.compilation_cache().statistics().compilations, 0);
+    }
+
+    #[test]
+    fn test_session_reuse_cached_program_rejects_foreign_output_shardings() {
         let client = cpu_client(4);
         let session = Session::builder().client(client).build().unwrap();
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
         let devices = client.addressable_devices().unwrap();
-        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect::<Vec<_>>();
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let elsewhere = DeviceMesh::new(mesh.logical_mesh().clone(), devices[2..4].to_vec()).unwrap();
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let bytes = values_to_bytes(&[1f32, 2., 3., 4.]);
-        let committed_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(replicated.clone()).unwrap();
-        let committed = Array::from_host_buffer(&session, committed_type, mesh.clone(), None, &bytes).unwrap();
-        let uncommitted =
-            Array::from_host_buffer(&session, ArrayType::new_static(DataType::F32, [4]), None, None, &bytes).unwrap();
-        let observe = |array: &Array| {
-            let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
-            (array.mesh().devices().to_vec(), array.is_committed(), values)
-        };
+        let devices = devices.iter().map(|device| Device::from_pjrt(device).unwrap()).collect();
+        let mesh = DeviceMesh::new(logical_mesh.clone(), devices).unwrap();
+        let replicated = Sharding::replicated(logical_mesh.clone(), 1);
+        let along_x = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let along_y = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["y"])]).unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(ArrayType::new_static(DataType::F32, [4]).into());
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, input], None).unwrap()[0];
+        let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+        let lower = |options: CompilationOptions| session.lower_program(&program, 0, &options).unwrap();
 
-        // Returns the eager output and the compiled output of a placement of `input` without a target and with
-        // `source`, compiled for the mesh of `input`.
-        let options = |source: &PlacementRequest| PlacementOptions::default().with_source(source.clone());
-        let place = |input: &Array, source: &PlacementRequest| {
-            let options = || options(source);
-            let eager = session.place(input.clone(), options()).map(|output| observe(&output));
-            let error = RefCell::new(None);
-            let compiled = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| {
-                    session.place(x.clone(), options()).unwrap_or_else(|failure| {
-                        error.replace(Some(failure));
-                        x
-                    })
-                },
-                input.r#type().into_owned(),
-                &session,
-                CompilationOptions::new(input.mesh().clone()),
-            );
-            let compiled = match (error.take(), compiled) {
-                (Some(error), _) | (None, Err(error)) => Err(error.to_string()),
-                (None, Ok(function)) => function
-                    .executable()
-                    .execute(&session, input.clone())
-                    .map(|output| observe(&output))
-                    .map_err(|error| error.to_string()),
-            };
-            (eager.map_err(|error| error.to_string()), compiled)
-        };
+        // Output types do not record placements along auto axes, so executables that place an output along `x` and
+        // along `y`, which have the same size, return buffers of the same shapes and differ only in the placements
+        // that their invocation contracts record for that output.
+        let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]);
+        let along_x_lowered = lower(options.clone().with_output_shardings(vec![along_x.clone()]));
+        let along_y_lowered = lower(options.with_output_shardings(vec![along_y]));
+        let along_x_compiled = Arc::new(session.compile_program(&along_x_lowered).unwrap());
+        let reused = session.reuse_cached_program(&along_x_lowered, Arc::clone(&along_x_compiled)).unwrap();
+        assert!(Arc::ptr_eq(&reused, &along_x_compiled));
+        assert!(matches!(
+            session.reuse_cached_program(&along_y_lowered, along_x_compiled),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "cached executable has incompatible output shardings",
+        ));
 
-        // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
-        let reverse = |input: &Array, source: &PlacementRequest| {
-            compile::<_, (ArrayType, ArrayType), ArrayType>(
-                |(x, seed): (CompileTracer, CompileTracer)| {
-                    let (_, pullback) =
-                        differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
-                    pullback.apply_materialized(seed).unwrap()
-                },
-                (input.r#type().into_owned(), input.r#type().into_owned()),
-                &session,
-                CompilationOptions::new(input.mesh().clone()),
-            )
-            .err()
-        };
+        // The compiler chooses the placement of an open output, so its placement in the executable may differ from
+        // the one that the lowering declares.
+        let open_lowered = lower(CompilationOptions::new(mesh).with_input_shardings(vec![along_x.clone()]));
+        assert_eq!(open_lowered.invocation().logical_open_outputs(), Some([true].as_slice()));
+        assert_eq!(open_lowered.invocation().logical_output_shardings(), &[replicated]);
+        let open_compiled = Arc::new(session.compile_program(&open_lowered).unwrap());
+        assert_eq!(open_compiled.invocation().logical_output_shardings(), &[along_x]);
+        let reused = session.reuse_cached_program(&open_lowered, Arc::clone(&open_compiled)).unwrap();
+        assert!(Arc::ptr_eq(&reused, &open_compiled));
+    }
 
-        let source = PlacementRequest::from(Placement::new(elsewhere.clone(), replicated).unwrap());
-        let (eager, compiled) = place(&committed, &source);
-        assert_eq!(eager, Ok((devices[..2].to_vec(), true, vec![1., 2., 3., 4.])));
-        assert_eq!(compiled, eager);
-        let rejection = CompilationError::PlacementMeshMismatch { target: elsewhere.clone(), program_mesh: mesh };
-        assert_eq!(reverse(&committed, &source), Some(Error::Compilation(rejection)));
+    #[test]
+    fn test_session_artifact_exchange_leader() {
+        let client = cpu_client(1);
+        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        assert_eq!(local.process_index(), 0);
+        let remote_process_two = Device::new(local.id() + 20, 2);
+        let remote_process_one = Device::new(local.id() + 10, 1);
+        let session = session_with_remote_devices(client, [remote_process_two, remote_process_one]);
 
-        let source = PlacementRequest::from(devices[3]);
-        let (eager, compiled) = place(&uncommitted, &source);
-        assert_eq!(eager, Ok((vec![devices[0]], false, vec![1., 2., 3., 4.])));
-        assert_eq!(compiled, eager);
-        // The untracked input leaves the transposed placement's source as a bare device request.
-        let rejection =
-            CompilationError::PlacementDeviceMismatch { device: devices[3], program_mesh: uncommitted.mesh().clone() };
-        assert_eq!(reverse(&uncommitted, &source), Some(Error::Compilation(rejection)));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
 
-        let (eager, compiled) =
-            place(&committed, &PlacementRequest::from(Placement::new(elsewhere, split.clone()).unwrap()));
-        let mismatch = format!(
-            "`place` source sharding `{split}` does not match the input type `{}`",
-            committed.r#type().into_owned(),
-        );
-        assert_eq!((eager, compiled), (Err(mismatch.clone()), Err(mismatch)));
+        // A mesh spanning processes `[2, 1]` elects the lowest participating process index (`1`).
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let remote_mesh = DeviceMesh::new(logical_mesh.clone(), vec![remote_process_two, remote_process_one]).unwrap();
+        let remote_lowered = session
+            .lower_program_invocation(&program, 0, &CompilationOptions::new(remote_mesh), None, false)
+            .unwrap();
+        assert_eq!(session.artifact_exchange_leader(&remote_lowered), 1);
+
+        // A mesh that includes a device on process `0` elects process `0`, regardless of device order.
+        let mixed_mesh = DeviceMesh::new(logical_mesh, vec![remote_process_two, local]).unwrap();
+        let mixed_lowered = session
+            .lower_program_invocation(&program, 0, &CompilationOptions::new(mixed_mesh), None, false)
+            .unwrap();
+        assert_eq!(session.artifact_exchange_leader(&mixed_lowered), 0);
     }
 }
