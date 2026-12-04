@@ -8,9 +8,12 @@ use ryft_macros::Parameter;
 use crate::arrays::sharding::ShardingError;
 use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxisType, render_mesh_axis_name};
 use crate::parameters::Parameter;
+use crate::programs::deserialize_bounded_records;
+use crate::programs::serialization::deserialize_bounded_strings;
 
 /// Describes how a single dimension of an array/tensor is distributed across [`LogicalMesh`] axes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ShardingDimension {
     /// Dimension that is replicated across the devices in a mesh instead of being sharded/partitioned.
     Replicated,
@@ -18,7 +21,7 @@ pub enum ShardingDimension {
     /// Dimension that is sharded/partitioned by the mesh axes with the specified names. The dimension is sharded along
     /// the product of the specified axes, in major to minor order. For example, with a `4x2` mesh with `"data"` and
     /// `"model"` axes and `Sharded(["data", "model"])`, a dimension of size `24` is split into `4 * 2 = 8` partitions.
-    Sharded(Vec<String>),
+    Sharded(#[serde(deserialize_with = "deserialize_bounded_strings")] Vec<String>),
 
     /// Dimension that is unconstrained when it comes to sharding, meaning that the compiler is free to decide
     /// if and how to shard it.
@@ -123,7 +126,8 @@ impl Display for ShardingDimension {
 /// - [Explicit Sharding](https://docs.jax.dev/en/latest/notebooks/explicit-sharding.html)
 /// - [Manual Parallelism with `shard_map`](https://docs.jax.dev/en/latest/notebooks/shard_map.html#so-let-s-see-a-shard-map).
 /// - [Memories and Host Offloading](https://docs.jax.dev/en/latest/notebooks/host-offloading.html)
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedSharding")]
 pub struct Sharding {
     /// Refer to the documentation of [`Self::mesh`] for information on this field.
     mesh: LogicalMesh,
@@ -955,6 +959,46 @@ impl Display for Sharding {
         }
 
         write!(formatter, "}}")
+    }
+}
+
+/// Unvalidated deserialization helper for [`Sharding`] that enforces [`Sharding::new`] and reduction-axis invariants.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedSharding {
+    /// Logical device mesh.
+    mesh: LogicalMesh,
+
+    /// Placement of each array dimension, in dimension order.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    dimensions: Vec<ShardingDimension>,
+
+    /// Mesh axes along which values remain unreduced.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    unreduced_axes: Vec<String>,
+
+    /// Combination kind of the values along `unreduced_axes`.
+    unreduced_kind: UnreducedKind,
+
+    /// Mesh axes along which values are already reduced.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    reduced_axes: Vec<String>,
+
+    /// Manual mesh axes along which values vary across devices.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    varying_manual_axes: Vec<String>,
+}
+
+impl TryFrom<UncheckedSharding> for Sharding {
+    type Error = ShardingError;
+
+    #[inline]
+    fn try_from(sharding: UncheckedSharding) -> Result<Self, Self::Error> {
+        Self::new(sharding.mesh, sharding.dimensions)?
+            .with_unreduced_axes(sharding.unreduced_axes)?
+            .with_unreduced_kind(sharding.unreduced_kind)?
+            .with_reduced_axes(sharding.reduced_axes)?
+            .with_varying_manual_axes(sharding.varying_manual_axes)
     }
 }
 

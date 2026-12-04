@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -59,7 +61,7 @@ use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, EmptyRegionDriver, MaybeZero, Operation, OperationFormatter,
     OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
-    ValueDomainDispatch, ValueProjection,
+    ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -849,9 +851,11 @@ pub const UPDATE_SLICE_OPERATION_NAME: &str = "update_slice";
 
 /// [`Operation`] that overwrites a contiguous sub-array of its first input with its second input at static start
 /// indices. Refer to the documentation of [`UpdateSlice`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct UpdateSliceOperation {
     /// Refer to the documentation of [`start_indices`](Self::start_indices) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     start_indices: Vec<usize>,
 }
 
@@ -3342,7 +3346,8 @@ pub const DYNAMIC_UPDATE_SLICE_OPERATION_NAME: &str = "dynamic_update_slice";
 /// indices that are computed at run time, counting negative signed starts from the end of their axes under its
 /// [`allows_negative_indices`](Self::allows_negative_indices) policy and then clamping.
 /// Refer to the documentation of [`DynamicUpdateSlice`] for more information.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicUpdateSliceOperation {
     /// Refer to the documentation of [`allows_negative_indices`](Self::allows_negative_indices) for more information.
     allow_negative_indices: bool,

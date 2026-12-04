@@ -1,6 +1,8 @@
 use std::fmt::Display;
 use std::ops::Range;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::elements::{ArrayElement, validate_element_bytes};
@@ -705,7 +707,8 @@ impl ArrayAddressing {
 /// Selection of logical coordinates along one array axis. It selects `start + index * stride` for every `index` in
 /// `0..size`. A [`Range<usize>`] converts to a unit-stride selection of the same coordinates. An empty or reversed
 /// range converts to an empty selection beginning at the range's start.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArraySliceAxis {
     /// First selected logical coordinate.
     start: usize,

@@ -1,5 +1,7 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, MeshAxisType, Sharding,
     ShardingDimension,
@@ -41,7 +43,8 @@ pub const CONSTRAIN_SHARDING_OPERATION_NAME: &str = "constrain_sharding";
 /// tangent, and the operation is self-adjoint under transposition, so the same constraint applies to the cotangent as
 /// well. Backends lower [`lowered_sharding`](Self::lowered_sharding) rather than the constraint itself, so that the
 /// emitted constraint also carries the input's tracked placement.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ConstrainShardingOperation {
     /// Underlying [`Sharding`] constraint over [`MeshAxisType::Auto`] mesh axes.
     sharding: Sharding,

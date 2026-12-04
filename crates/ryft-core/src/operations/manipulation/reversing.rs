@@ -1,6 +1,8 @@
 use std::fmt::{Debug, Display};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -27,7 +29,8 @@ pub const REVERSE_OPERATION_NAME: &str = "reverse";
 
 /// [`Operation`] that reverses element order along the selected axes of its input array.
 /// Refer to the documentation of [`Reverse`] for more information.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ReverseOperation {
     /// Refer to the documentation of [`axes`](Self::axes) for more information.
     axes: Axes,

@@ -2,6 +2,8 @@ use std::fmt::{Debug, Display};
 use std::ops::Deref;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -20,7 +22,7 @@ use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
-    ValueDomainDispatch,
+    ValueDomainDispatch, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -33,8 +35,9 @@ use crate::tracing::{Tracer, TracingContext};
 /// against the input rank and checks that every input axis appears exactly once. The resulting non-negative positions
 /// are suitable for indexing and backend lowering. Equality and hashing compare the supplied notation, so `[-1, -2]`
 /// and `[1, 0]` are distinct values even though they describe the same matrix transpose.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct Permutation(Vec<Axis>);
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Permutation(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<Axis>);
 
 impl Permutation {
     /// Returns the permutation axes, where element `i` identifies the input axis routed to output axis `i`.
@@ -177,7 +180,8 @@ pub const TRANSPOSE_OPERATION_NAME: &str = "transpose";
 
 /// [`Operation`] that reorders the axes of its input array according to a static permutation.
 /// Refer to the documentation of [`Transpose`] for more information.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct TransposeOperation {
     /// Axis [`Permutation`] of this [`TransposeOperation`].
     permutation: Permutation,

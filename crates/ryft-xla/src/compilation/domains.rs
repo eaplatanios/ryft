@@ -18,10 +18,7 @@ use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
-use crate::compilation::placements::{
-    apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
-    receivable_input_sharding,
-};
+use crate::compilation::placements::{apply_signature_shardings, capture_sharding, commits_public_outputs};
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
     RemoteEagerOutputs, SessionConstantBinding,
@@ -57,7 +54,11 @@ impl Session {
         let options = staged.options();
 
         let mut declared_input_types = input_types.to_vec();
-        apply_input_shardings(&mut declared_input_types, options, |r#type| r#type)?;
+        apply_signature_shardings(
+            declared_input_types.iter_mut(),
+            options.input_shardings(),
+            ProgramBoundarySide::Input,
+        )?;
         if declared_input_types != input_types {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "staged input types do not carry the shardings requested by `input_shardings`; \
@@ -169,7 +170,7 @@ impl Session {
                         RetainedArray::new(array).validate_client(self.client())?;
                     }
 
-                    let expected = receivable_input_sharding(array.sharding().clone())?;
+                    let expected = array.sharding().without_auto_reduction_axes();
 
                     validate_capture_reduction(array.sharding(), &expected, index, capture_count)?;
 
@@ -1381,7 +1382,7 @@ impl Session {
                     let binding = &session_constants[constant_index];
                     let input = binding.input();
                     input.validate_client(self.client())?;
-                    let expected = receivable_input_sharding(input.sharding().clone())?;
+                    let expected = input.sharding().without_auto_reduction_axes();
                     validate_capture_reduction(input.sharding(), &expected, index, lowered_capture_count)?;
                     let description = format!("retained array #{constant_index}");
                     Some(capture_sharding(&description, &binding.source().r#type(), input.sharding(), mesh)?)
@@ -1394,7 +1395,7 @@ impl Session {
                 };
 
                 match placement {
-                    Some(placement) => receivable_input_sharding(placement),
+                    Some(placement) => Ok(placement.without_auto_reduction_axes()),
                     None => Ok(CallOperation::declared_input_sharding(array_type, mesh)),
                 }
             })
@@ -2070,7 +2071,7 @@ mod tests {
                               to the input types before staging (e.g., with `with_input_shardings`)",
         ));
 
-        let input_types = with_input_shardings(scalar_type, &options).unwrap();
+        let input_types = with_input_shardings(scalar_type, options.input_shardings()).unwrap();
         let staged =
             CoreStagedFunction::<Session, Type, Type>::stage(forward, Vec::new(), input_types, options).unwrap();
         staged.lower(&session).unwrap();
@@ -3816,7 +3817,7 @@ mod tests {
                 &CompilationOptions::new(first_mesh.clone()),
             )
             .unwrap();
-        assert_eq!(lowered.invocation().logical_output_shardings(), &[single_replicated]);
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[single_replicated.clone(), single_replicated]);
 
         // The replicas of a bounded dynamic program cannot enforce a call override that splits a value, as they cannot
         // enforce such a `place`, while a replicated override is what every replica computes anyway.
@@ -3830,11 +3831,11 @@ mod tests {
         let lowered = session
             .lower_program(&program(&mesh, &replicated, &dynamic_type), 0, &CompilationOptions::new(mesh.clone()))
             .unwrap();
-        assert_eq!(lowered.invocation().logical_output_shardings(), &[replicated]);
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[replicated.clone(), replicated.clone()]);
         let lowered = session
             .lower_program(&program(&mesh, &sharded, &vector_type), 0, &CompilationOptions::new(mesh.clone()))
             .unwrap();
-        assert_eq!(lowered.invocation().logical_output_shardings(), &[sharded]);
+        assert_eq!(lowered.invocation().logical_output_shardings(), &[sharded, replicated]);
     }
 
     #[test]
@@ -6467,11 +6468,14 @@ mod tests {
 
         let (eager, compiled) =
             place(&committed, &PlacementRequest::from(Placement::new(elsewhere, split.clone()).unwrap()));
-        let mismatch = Error::from(ProgramError::from(TypeError::invalid(format!(
+        let mismatch = TypeError::invalid(format!(
             "`place` source sharding `{split}` does not match the input type `{}`",
             committed.r#type().into_owned(),
-        ))));
-        assert_eq!((eager, compiled), (Err(mismatch.clone()), Err(mismatch)));
+        ));
+        assert_eq!(
+            (eager, compiled),
+            (Err(Error::from(mismatch.clone())), Err(Error::from(ProgramError::from(mismatch)))),
+        );
     }
 
     #[test]

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::types::dimensions::{DimensionComparison, DimensionRefinementFact};
@@ -40,6 +42,7 @@ use crate::partial::{
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, RegionInterface,
     Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
+    deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -688,9 +691,11 @@ pub const BROADCAST_LIKE_OPERATION_NAME: &str = "broadcast_like";
 /// stays an input, so the extents of its dynamic dimensions are read at execution time and the broadcast may replicate
 /// its first input along them, while the element values of the exemplar never affect the result. Refer to
 /// [`BroadcastLike`] for the value-level contract.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BroadcastLikeOperation {
     /// Vector that contains, for each axis of the broadcast input, the axis of the exemplar that it maps to.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     output_axes: Vec<usize>,
 }
 

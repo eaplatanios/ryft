@@ -1790,7 +1790,8 @@ pub const ARG_MAX_OPERATION_NAME: &str = "argmax";
 /// [`Operation`] that computes the index of the largest element of its input along one axis, dropping that axis from
 /// the output shape and producing indices of a configurable integer data type. Refer to the documentation of
 /// [`ArgMax`] for its semantics.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgMaxOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,
@@ -2008,7 +2009,8 @@ pub const ARG_MIN_OPERATION_NAME: &str = "argmin";
 /// [`Operation`] that computes the index of the smallest element of its input along one axis, dropping that axis
 /// from the output shape and producing indices of a configurable integer data type. Refer to the documentation of
 /// [`ArgMin`] for its semantics.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArgMinOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,

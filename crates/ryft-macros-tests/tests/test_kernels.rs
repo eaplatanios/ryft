@@ -4,21 +4,20 @@
 extern crate ryft_core as core_alias;
 extern crate ryft_kernels as kernels_alias;
 
-use indoc::indoc;
-use pretty_assertions::assert_eq;
-
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
     ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p, Log,
-    LogAddExp, LogicalMesh, Logistic, Max, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow, ProgramError,
+    LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow,
     ProjectedValue, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt,
-    Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError,
+    Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
 };
+use indoc::indoc;
 use kernels_alias::{
     BoundaryPolicy, Grid, GridDimension, GridExecution, KernelDefinition, KernelError, KernelOperation,
     KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare, compare_dimension, dot, for_loop,
     full, mapped_call, masked_load_or, ones, scratch, select, tile_load, tile_store, wait, window_mask, zeros,
 };
+use pretty_assertions::assert_eq;
 
 /// Adds two vectors. This is the only kernel that names its namespace with a leading `::`.
 #[kernels_alias::kernel(crate = "::kernels_alias", requires = left.shape()[0] == right.shape()[0])]
@@ -146,7 +145,8 @@ fn conditional_accumulate(
     output.store(accumulator);
 }
 
-/// Multiplies a vector by twice itself through a compound assignment whose right operand is a binary expression.
+/// Multiplies a vector by twice itself through a compound assignment whose right-hand side input is a binary
+/// expression.
 #[kernels_alias::kernel(crate = "kernels_alias")]
 fn compound_assignment(
     #[input(data_type = F32, rank = 1)] input: &Array,
@@ -157,8 +157,8 @@ fn compound_assignment(
     output.store(value);
 }
 
-/// Kernel whose paths resolve relative to its module: its namespace is a `use` alias and its element type is a type
-/// alias, neither of which is visible from the generated definition module unless that module imports its parent.
+/// Kernel whose paths resolve relative to its module, where its namespace is a `use` alias and its element type is a
+/// type alias, neither of which is visible from the generated definition module unless that module imports its parent.
 mod relative {
     use kernels_alias as kernels;
 
@@ -611,7 +611,155 @@ mod capabilities {
     reduction!(Boolean: reduce_any, reduce_all);
 }
 
-/// Returns the operands of a `rows` by `depth` by `columns` matrix multiplication and its expected result.
+const BF16_TILE: usize = 2;
+const COORDINATE_BLOCK: usize = 2;
+
+/// Loads a masked input through a parenthesized local alias and accumulates it into a masked `inout` parameter
+/// through both a parenthesized receiver and a local alias.
+#[kernels_alias::kernel(
+    crate = "kernels_alias",
+    grid(i = values.shape()[0].div_ceil(2)),
+    requires = input.shape()[0] == values.shape()[0],
+)]
+fn aliased_masked_accumulate(
+    #[input(data_type = F32, rank = 1, block = [2], index = [i], boundary = masked)] input: &Array,
+    #[inout(data_type = F32, rank = 1, block = [2], index = [i], boundary = masked)] values: &mut Array,
+) {
+    let input_alias = (input);
+    let loaded = (input_alias).load_or(0.0);
+    (values).accumulate(loaded);
+    let values_alias = values;
+    values_alias.accumulate(loaded);
+}
+
+/// Multiplies two `bf16` matrices in `f32` precision, adds `0.5`, and stores the rounded `bf16` tiles.
+#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
+fn bf16_tiled_matmul_bias(
+    #[input(data_type = BF16, rank = 2)] left: &Array,
+    #[input(data_type = BF16, rank = 2)] right: &Array,
+    #[output(
+        data_type = BF16,
+        shape = [left.shape()[0], right.shape()[1]],
+        tile = [BF16_TILE, BF16_TILE],
+        boundary = masked,
+    )]
+    output: &mut Array,
+) {
+    let [row, column] = output.tile_index();
+    let left_tiles = left.tiles([BF16_TILE, BF16_TILE]).pad(0.0);
+    let right_tiles = right.tiles([BF16_TILE, BF16_TILE]).pad(0.0);
+    let mut accumulator = zeros::<f32>([BF16_TILE, BF16_TILE]);
+    for depth in 0..left.shape()[1].div_ceil(BF16_TILE) {
+        let left_tile = left_tiles.load([row, depth]);
+        let right_tile = right_tiles.load([depth, column]);
+        accumulator += left_tile.dot_f32(right_tile);
+    }
+    let bias = full::<bf16>([BF16_TILE, BF16_TILE], 0.5) as f32;
+    output.store((accumulator + bias) as bf16);
+}
+
+/// Multiplies two `f16` matrices with masked edge blocks using `load_or(0.0)` and `dot_into::<f32>`.
+#[kernels_alias::kernel(
+    crate = "kernels_alias",
+    grid(
+        i = left.shape()[0].div_ceil(2),
+        j = right.shape()[1].div_ceil(2),
+        k = sequential(left.shape()[1].div_ceil(2)),
+    ),
+    requires = left.shape()[1] == right.shape()[0],
+)]
+fn f16_masked_matmul(
+    #[input(data_type = F16, rank = 2, block = [2, 2], index = [i, k], boundary = masked)] left: &Array,
+    #[input(data_type = F16, rank = 2, block = [2, 2], index = [k, j], boundary = masked)] right: &Array,
+    #[output(
+        data_type = F32,
+        shape = [left.shape()[0], right.shape()[1]],
+        block = [2, 2],
+        index = [i, j],
+        boundary = masked,
+    )]
+    output: &mut Array,
+) {
+    if k == 0 {
+        output.store(zeros::<f32>([2, 2]));
+    }
+    output.accumulate(left.load_or(0.0).dot_into::<f32>(right.load_or(0.0)));
+}
+
+/// Loads the current tile and the next tile along axis `0`, shifts the current tile by `row as i32`, and concatenates
+/// both into an output of shape `[input.shape()[0] * COORDINATE_BLOCK]`.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn shifted_coordinate_tiles(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(
+        data_type = I32,
+        shape = [input.shape()[0] * COORDINATE_BLOCK],
+        tile = [COORDINATE_BLOCK * 2],
+        boundary = masked,
+    )]
+    output: &mut Array,
+) {
+    let [row] = output.tile_index();
+    let tiles = input.tiles([COORDINATE_BLOCK]).pad(0);
+    let current = tiles.load([row]);
+    let next = tiles.load([row + 1]);
+    let offset = (row as i32).broadcast([COORDINATE_BLOCK], []);
+    output.store(concatenate([current + offset, next], 0));
+}
+
+/// Computes an attention block `softmax(queries · keysᵀ) · values` with optional causal masking through a
+/// value-producing `if` expression, reshapes the output block, and atomically accumulates masked row sums.
+#[kernels_alias::kernel(
+    crate = "kernels_alias",
+    grid(i = queries.shape()[0].div_ceil(2)),
+    requires = queries.shape()[1] == keys.shape()[1] && keys.shape()[0] == values.shape()[0],
+)]
+fn attention_softmax_block(
+    #[input(data_type = Boolean, rank = 0)] causal: &Array,
+    #[input(data_type = F32, rank = 2, block = [2, 2], index = [i, 0])] queries: &Array,
+    #[input(data_type = F32, rank = 2)] keys: &Array,
+    #[input(data_type = F32, rank = 2)] values: &Array,
+    #[inout(data_type = F32, rank = 1)] row_totals: &mut Array,
+    #[output(data_type = F32, shape = [queries.shape()[0], values.shape()[1]], block = [2, 2], index = [i, 0])]
+    output: &mut Array,
+) {
+    let q = queries.load();
+    let k_t = keys.load().transpose([1, 0]);
+    let raw_scores = q.dot(k_t);
+    let scores = if causal.load() {
+        let row_index = iota_nd::<i32>([2, 2], 0);
+        let column_index = iota_nd::<i32>([2, 2], 1);
+        select(column_index <= row_index, raw_scores, -1.0e9f32)
+    } else {
+        raw_scores
+    };
+    let max_scores = scores.reduce_max_keep_dims([1]);
+    let weights = (scores - max_scores).exp();
+    let normalizer = weights.sum_keep_dims([1]);
+    let probabilities = weights / normalizer;
+    let context = probabilities.dot(values.load()).reshape([4]).reshape([2, 2]);
+    output.store(context);
+    let row_sum = context.sum([1]);
+    let active = iota::<i32>(2) == 0;
+    row_totals.atomic_accumulate_where(row_sum, active);
+}
+
+/// Applies `reverse`, `clamp`, `saturating_sub`, `swap`, and bitwise/remainder compound assignments.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn manipulations_and_compound_assignments(
+    #[input(data_type = U32, rank = 1)] input: &Array,
+    #[inout(data_type = U32, rank = 1)] state: &mut Array,
+    #[output(data_type = U32, shape = [input.shape()[0].max(1).min(input.shape()[0])]) ] previous: &mut Array,
+) {
+    let mut values = input.load().reverse([0]).saturating_sub(full::<u32>([input.shape()[0]], 2)).clamp(1u32, 10u32);
+    values %= 7u32;
+    values |= 1u32;
+    values &= 7u32;
+    values ^= 2u32;
+    previous.store(state.swap(values));
+}
+
+/// Returns the inputs of a `rows` by `depth` by `columns` matrix multiplication and its expected result.
 fn matmul_case(rows: usize, depth: usize, columns: usize) -> (Array, Array, Array) {
     let left = (0..rows * depth).map(|index| (index % 7) as f32 - 3.0).collect::<Vec<_>>();
     let right = (0..depth * columns).map(|index| (index % 5) as f32 - 2.0).collect::<Vec<_>>();
@@ -643,9 +791,9 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
         indices: axes.map(MappingExpression::GridCoordinate).to_vec(),
     };
     let grid = Grid::new(vec![
-        GridDimension::new(m.div_ceil(2).into(), GridExecution::Parallel).with_name("i").unwrap(),
-        GridDimension::new(n.div_ceil(2).into(), GridExecution::Parallel).with_name("j").unwrap(),
-        GridDimension::new(k.div_ceil(2).into(), GridExecution::Sequential).with_name("k").unwrap(),
+        GridDimension::new(m.div_ceil(2), GridExecution::Parallel).with_name("i").unwrap(),
+        GridDimension::new(n.div_ceil(2), GridExecution::Parallel).with_name("j").unwrap(),
+        GridDimension::new(k.div_ceil(2), GridExecution::Sequential).with_name("k").unwrap(),
     ])
     .unwrap();
     let operation = mapped_call(
@@ -973,7 +1121,7 @@ fn test_kernel_conditions() {
 
 #[test]
 fn test_kernel_compound_assignment_grouping() {
-    // The right operand is evaluated as a whole, so each element `x` becomes `x * (x + x)` and not `x * x + x`.
+    // The right-hand side input is evaluated as a whole, so each element `x` becomes `x * (x + x)` and not `x * x + x`.
     let input = Array::vector(vec![1.0f32, 2.0]).unwrap();
     assert_eq!(compound_assignment(&input), Ok(Array::vector(vec![2.0f32, 8.0]).unwrap()));
 }
@@ -1063,7 +1211,7 @@ fn test_kernel_two_outputs() {
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(2usize.into(), GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly, window()),
             (ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly, window()),
@@ -1097,7 +1245,7 @@ fn test_kernel_inout() {
         count::definition(&ArrayType::new_static(DataType::I32, [3]), &ArrayType::scalar(DataType::I32)).unwrap();
     assert_eq!(generated.operation().aliases(), vec![(0, 0), (1, 1)]);
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(3usize.into(), GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [3]),
@@ -1146,7 +1294,7 @@ fn test_kernel_window_mask() {
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(2usize.into(), GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [3]),
@@ -1223,7 +1371,7 @@ fn test_kernel_prefetch() {
     let generated =
         gather::definition(&ArrayType::new_static(DataType::I32, [8]), &ArrayType::scalar(DataType::I32)).unwrap();
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(1usize.into(), GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridDimension::new(1usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [8]),
@@ -1254,7 +1402,7 @@ fn test_kernel_element_starts() {
 
     let generated = reverse_blocks::definition(&ArrayType::new_static(DataType::I32, [6])).unwrap();
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(3usize.into(), GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [6]),
@@ -1364,7 +1512,7 @@ fn test_kernel_logic_and_negation() {
 
 #[test]
 fn test_kernel_comparisons() {
-    // Each comparison operator stages a `compare` with its direction, and a literal operand broadcasts as a scalar.
+    // Each comparison operator stages a `compare` with its direction, and a literal input broadcasts as a scalar.
     let left = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
     let right = Array::vector(vec![2i32, 2, 1, 5]).unwrap();
     let flags = |elements: [bool; 4]| Array::vector(elements.to_vec()).unwrap();
@@ -1500,12 +1648,89 @@ fn test_kernel_capabilities() {
 }
 
 #[test]
-fn test_kernel_round_with_method() -> Result<(), ProgramError> {
-    let input = Array::vector(vec![-2.5f32, -1.5, 1.5, 2.5])?;
-    let (even, away) = capabilities::round_with_method(&input)?;
-    assert_eq!(even, Array::vector(vec![-2.0f32, -2.0, 2.0, 2.0])?);
-    assert_eq!(away, Array::vector(vec![-3.0f32, -2.0, 2.0, 3.0])?);
-    Ok(())
+fn test_kernel_round_with_method() {
+    let input = Array::vector(vec![-2.5f32, -1.5, 1.5, 2.5]).unwrap();
+    let (even, away) = capabilities::round_with_method(&input).unwrap();
+    assert_eq!(even, Array::vector(vec![-2.0f32, -2.0, 2.0, 2.0]).unwrap());
+    assert_eq!(away, Array::vector(vec![-3.0f32, -2.0, 2.0, 3.0]).unwrap());
+}
+
+#[test]
+fn test_kernel_aliased_and_parenthesized_masked_accesses() {
+    let input = Array::vector(vec![1.0f32, 2.0, 3.0]).unwrap();
+    let values = Array::vector(vec![10.0f32, 20.0, 30.0]).unwrap();
+    assert_eq!(aliased_masked_accumulate(&input, &values), Ok(Array::vector(vec![12.0f32, 24.0, 36.0]).unwrap()));
+
+    // Non-default input memory placement propagates onto constructed output parameter types.
+    let host_type = ArrayType::new_static(DataType::I32, [2]).with_memory(Memory::Host { pinned: true });
+    let host_input = Array::from_elements(host_type.clone(), &[3i32, 5]).unwrap();
+    assert_eq!(copy(&host_input), Ok(host_input));
+    let definition = copy::definition(&host_type).unwrap();
+    assert_eq!(definition.operation().parameters()[1].r#type().memory(), Memory::Host { pinned: true });
+}
+
+#[test]
+fn test_kernel_low_precision_tiled_and_masked_matmul() {
+    let left_bf16 = Array::from_elements(
+        ArrayType::new_static(DataType::BF16, [3, 3]),
+        &[1.0f32, 2.0, 1.0, 0.5, 1.0, 2.0, 2.0, 0.5, 1.0].map(bf16::from_f32),
+    )
+    .unwrap();
+    let right_bf16 = Array::from_elements(
+        ArrayType::new_static(DataType::BF16, [3, 2]),
+        &[1.0f32, 0.5, 2.0, 1.0, 0.5, 2.0].map(bf16::from_f32),
+    )
+    .unwrap();
+    let expected_bf16 = Array::from_elements(
+        ArrayType::new_static(DataType::BF16, [3, 2]),
+        &[6.0f32, 5.0, 4.0, 5.75, 4.0, 4.0].map(bf16::from_f32),
+    )
+    .unwrap();
+    assert_eq!(bf16_tiled_matmul_bias(&left_bf16, &right_bf16), Ok(expected_bf16));
+
+    let left_f16 = Array::from_elements(
+        ArrayType::new_static(DataType::F16, [3, 3]),
+        &[1.0f32, 2.0, 1.0, 0.5, 1.0, 2.0, 2.0, 0.5, 1.0].map(f16::from_f32),
+    )
+    .unwrap();
+    let right_f16 = Array::from_elements(
+        ArrayType::new_static(DataType::F16, [3, 2]),
+        &[1.0f32, 0.5, 2.0, 1.0, 0.5, 2.0].map(f16::from_f32),
+    )
+    .unwrap();
+    assert_eq!(
+        f16_masked_matmul(&left_f16, &right_f16),
+        Ok(Array::matrix(3, 2, vec![5.5f32, 4.5, 3.5, 5.25, 3.5, 3.5]).unwrap()),
+    );
+}
+
+#[test]
+fn test_kernel_coordinate_and_shape_arithmetic() {
+    let input = Array::vector(vec![10i32, 20, 30]).unwrap();
+    assert_eq!(shifted_coordinate_tiles(&input), Ok(Array::vector(vec![10i32, 20, 30, 0, 31, 1]).unwrap()));
+}
+
+#[test]
+fn test_kernel_attention_softmax_and_manipulations() {
+    let queries = Array::matrix(2, 2, vec![1.0f32, 0.0, 0.0, 1.0]).unwrap();
+    let keys = Array::matrix(2, 2, vec![1.0f32, 0.0, 1.0, 0.0]).unwrap();
+    let values = Array::matrix(2, 2, vec![2.0f32, 4.0, 6.0, 8.0]).unwrap();
+    let totals = Array::vector(vec![10.0f32, 20.0]).unwrap();
+    assert_eq!(
+        attention_softmax_block(&Array::scalar(false).unwrap(), &queries, &keys, &values, &totals),
+        Ok((Array::vector(vec![20.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![4.0f32, 6.0, 4.0, 6.0]).unwrap(),)),
+    );
+    assert_eq!(
+        attention_softmax_block(&Array::scalar(true).unwrap(), &queries, &keys, &values, &totals),
+        Ok((Array::vector(vec![16.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![2.0f32, 4.0, 4.0, 6.0]).unwrap(),)),
+    );
+
+    let input = Array::vector(vec![0u32, 5, 20]).unwrap();
+    let state = Array::vector(vec![90u32, 91, 92]).unwrap();
+    assert_eq!(
+        manipulations_and_compound_assignments(&input, &state),
+        Ok((Array::vector(vec![1u32, 1, 3]).unwrap(), Array::vector(vec![90u32, 91, 92]).unwrap())),
+    );
 }
 
 #[test]

@@ -47,7 +47,7 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, TypeError, Typed,
-    Value, ValueDomainDispatch, ValueProjection,
+    Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -144,27 +144,33 @@ impl Display for ScatterReductionKind {
 /// [`Self::inserted_window_dimensions`] mirrors `collapsed_slice_dimensions`, and
 /// [`Self::scatter_dimensions_to_operand_dimensions`] mirrors `start_index_map`. The index vector dimension
 /// is implicit and always the last axis of the indices input. The output has the same shape as the input.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterDimensionNumbers {
     /// Refer to the documentation of [`update_window_dimensions`](Self::update_window_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     update_window_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`inserted_window_dimensions`](Self::inserted_window_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     inserted_window_dimensions: Vec<usize>,
 
     /// Refer to the documentation of
     /// [`scatter_dimensions_to_operand_dimensions`](Self::scatter_dimensions_to_operand_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     scatter_dimensions_to_operand_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`input_batching_dimensions`](Self::input_batching_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     input_batching_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`scatter_indices_batching_dimensions`](Self::scatter_indices_batching_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     scatter_indices_batching_dimensions: Vec<usize>,
 }
 

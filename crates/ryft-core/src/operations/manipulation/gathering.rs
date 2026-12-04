@@ -3,6 +3,8 @@ use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -38,7 +40,7 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     LiteralIdentity, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface,
-    TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
+    TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::TracingContext;
 
@@ -126,19 +128,24 @@ impl<V: Value<Type = ArrayType> + LiteralIdentity> Hash for GatherMode<V> {
 /// [`offset_dimensions`](Self::offset_dimensions) carries one sliced window axis (in input-axis order, skipping the
 /// collapsed and batching axes). The remaining output axes carry the indices' batch axes in order. See [`Gather`]
 /// for diagrams and examples of axis mapping, window sizes, and paired batching.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatherDimensionNumbers {
     /// Refer to the documentation of [`offset_dimensions`](Self::offset_dimensions) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     offset_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`collapsed_slice_dimensions`](Self::collapsed_slice_dimensions)
     /// for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     collapsed_slice_dimensions: Vec<usize>,
 
     /// Refer to the documentation of [`start_index_map`](Self::start_index_map) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     start_index_map: Vec<usize>,
 
     /// Refer to the documentation of [`batching_dimensions`](Self::batching_dimensions) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     batching_dimensions: Vec<(usize, usize)>,
 }
 

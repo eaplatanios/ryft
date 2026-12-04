@@ -430,7 +430,7 @@ impl Display for Accuracy {
 /// Equality and hashing compare the floating-point tolerances bitwise, so `-0.0` and `+0.0` tolerances are distinct.
 /// This makes [`Tolerance`] (and the operations that carry it) a faithful key of the attribute that backends receive.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "UncheckedTolerance")]
 pub struct Tolerance {
     /// Absolute error tolerance.
     #[serde(with = "f64_bits")]
@@ -514,6 +514,31 @@ impl Hash for Tolerance {
         self.absolute.to_bits().hash(state);
         self.relative.to_bits().hash(state);
         self.units_of_least_precision.hash(state);
+    }
+}
+
+/// Unvalidated deserialization helper for [`Tolerance`] that enforces [`Tolerance::new`] invariants.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedTolerance {
+    /// Absolute error tolerance.
+    #[serde(with = "f64_bits")]
+    absolute: f64,
+
+    /// Relative error tolerance.
+    #[serde(with = "f64_bits")]
+    relative: f64,
+
+    /// Error tolerance measured in Units in the Last Place (ULPs) of the exact result.
+    units_of_least_precision: usize,
+}
+
+impl TryFrom<UncheckedTolerance> for Tolerance {
+    type Error = ProgramError;
+
+    #[inline]
+    fn try_from(tolerance: UncheckedTolerance) -> Result<Self, Self::Error> {
+        Self::new(tolerance.absolute, tolerance.relative, tolerance.units_of_least_precision)
     }
 }
 

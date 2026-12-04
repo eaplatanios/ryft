@@ -60,7 +60,7 @@ use crate::operations::manipulation::transposition::{Permutation, Transpose, Tra
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
-    ValueDomainDispatch,
+    ValueDomainDispatch, deserialize_bounded_records,
 };
 
 /// Specification of contracting and batching dimensions for a generalized dot product. The contracting dimensions index
@@ -76,20 +76,25 @@ use crate::programs::{
 ///
 /// The output shape is `[batching..., lhs_result..., rhs_result...]`, where each input's result dimensions are those
 /// that are neither contracting nor batching, preserved in their original order.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DotDimensionNumbers {
     /// Axes on the left-hand side that contract with `rhs_contracting_dimensions` on the right-hand side.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     lhs_contracting_dimensions: Vec<usize>,
 
     /// Axes on the right-hand side that contract with `lhs_contracting_dimensions` on the left-hand side.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     rhs_contracting_dimensions: Vec<usize>,
 
     /// Axes on the left-hand side that are aligned 1:1 with `rhs_batching_dimensions` on the right-hand side and that
     /// are preserved in the output.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     lhs_batching_dimensions: Vec<usize>,
 
     /// Axes on the right-hand side that are aligned 1:1 with `lhs_batching_dimensions` on the left-hand side and that
     /// are preserved in the output.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     rhs_batching_dimensions: Vec<usize>,
 }
 

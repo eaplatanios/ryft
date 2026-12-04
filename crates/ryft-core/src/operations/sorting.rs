@@ -173,7 +173,8 @@ pub const SORT_OPERATION_NAME: &str = "sort";
 /// The permutation is piecewise constant in the keys, so every input, including each key, differentiates as a
 /// passenger: tangents ride a sort of their primal keys, and the transpose of that permutation sorts the output
 /// cotangents by the permutation itself, which applies its inverse.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortOperation {
     /// Axis along which the inputs are sorted.
     axis: usize,

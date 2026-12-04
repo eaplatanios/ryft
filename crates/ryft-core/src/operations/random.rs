@@ -37,6 +37,8 @@ use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -80,7 +82,7 @@ use crate::partial::{
 };
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, Type,
-    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -1140,9 +1142,11 @@ pub const DROPOUT_OPERATION_NAME: &str = "dropout";
 /// and inputs, so that each batch item applies exactly the mask that its own state draws unbatched. This requires a
 /// statically known batch size, as for [`RngBitGeneratorOperation`]. Note also that the XLA backend lowers this
 /// operation only for statically shaped inputs, even though dynamic extents are allowed along the broadcast axes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DropoutOperation {
     /// Refer to the documentation of [`rate`](Self::rate) for more information.
+    #[serde(with = "f64_bits")]
     rate: f64,
 
     /// Refer to the documentation of [`broadcast_axes`](Self::broadcast_axes) for more information.

@@ -41,8 +41,8 @@ use ryft_core::{
     ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation,
     ReferenceWriteOperation, RegionInterface, ResidualDemandSplit, RngBitGeneratorOperation, SaturatingSubOperation,
     ScanOperation, SelectOperation, SerializableOperation, SerializationDecoder, SerializationEncoder,
-    SerializationError, SerializationMode, SerializedArrayIrOperation, SerializedArrayReferenceTransform,
-    TracingContext, TypeError, Typed, WhileOperation, ZeroLikeOperation, ZeroOperation,
+    SerializationError, SerializationMode, SerializedArrayIrOperation, TracingContext, TypeError, Typed,
+    WhileOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_macros::Operation;
 use serde::{Deserialize, Serialize};
@@ -51,7 +51,7 @@ use crate::calls::{KernelCallOperation, KernelDefinition, SerializedKernelCallOp
 use crate::indexing::{SerializedTileOperation, TileLoadOperation, TileStoreOperation};
 use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
-    ScratchOperation, SerializedScratchOperation, SerializedWindowMaskOperation, WaitOperation, WindowMaskOperation,
+    ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
 };
 use crate::validation::KernelReferenceOperation;
 
@@ -802,22 +802,21 @@ pub struct SerializedKernelOperation(SerializedKernelOperationPayload);
 
 impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
     type Wire = SerializedKernelOperation;
-    type TransformWire = SerializedArrayReferenceTransform;
 
     #[inline]
-    fn encode_transform(
+    fn validate_encoded_transform(
         transform: &ArrayReferenceTransform,
         encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedArrayReferenceTransform, SerializationError> {
-        transform.encode(encoder)
+    ) -> Result<(), SerializationError> {
+        transform.validate_encoded(encoder)
     }
 
     #[inline]
-    fn decode_transform(
-        wire: SerializedArrayReferenceTransform,
+    fn validate_decoded_transform(
+        transform: &ArrayReferenceTransform,
         decoder: &SerializationDecoder,
-    ) -> Result<ArrayReferenceTransform, SerializationError> {
-        ArrayReferenceTransform::decode(wire, decoder)
+    ) -> Result<(), SerializationError> {
+        transform.validate_decoded(decoder)
     }
 
     fn encode_operation(
@@ -848,10 +847,10 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             Self::MaskedStore(_) => SerializedKernelOperationPayload::MaskedStore,
             Self::MaskedSwap(_) => SerializedKernelOperationPayload::MaskedSwap,
             Self::MaskedAtomicAddUpdate(_) => SerializedKernelOperationPayload::MaskedAtomicAddUpdate,
-            Self::WindowMask(operation) => match operation.encode(encoder)? {
-                None => SerializedKernelOperationPayload::WindowMask,
-                Some(wire) => SerializedKernelOperationPayload::WindowMaskWithTransforms(wire),
-            },
+            Self::WindowMask(operation) => {
+                operation.validate_encoded(encoder)?;
+                SerializedKernelOperationPayload::WindowMask(operation.clone())
+            }
             Self::Extension(operation) => match encoder.mode() {
                 SerializationMode::Transport => {
                     return Err(SerializationError::unsupported(format!("kernel extension `{}`", operation.name())));
@@ -908,9 +907,9 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             SerializedKernelOperationPayload::MaskedAtomicAddUpdate => {
                 Self::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())
             }
-            SerializedKernelOperationPayload::WindowMask => Self::WindowMask(WindowMaskOperation::new()),
-            SerializedKernelOperationPayload::WindowMaskWithTransforms(wire) => {
-                Self::WindowMask(WindowMaskOperation::decode_with_transforms(wire, decoder)?)
+            SerializedKernelOperationPayload::WindowMask(operation) => {
+                operation.validate_decoded(decoder)?;
+                Self::WindowMask(operation)
             }
         })
     }
@@ -974,11 +973,8 @@ enum SerializedKernelOperationPayload {
     /// [`MaskedAtomicAddUpdateOperation`], whose access path is stored on the enclosing instruction.
     MaskedAtomicAddUpdate,
 
-    /// [`WindowMaskOperation`] without transforms.
-    WindowMask,
-
-    /// [`WindowMaskOperation`] with non-empty transforms.
-    WindowMaskWithTransforms(SerializedWindowMaskOperation),
+    /// [`WindowMaskOperation`].
+    WindowMask(WindowMaskOperation),
 
     /// Key-only [`KernelOperation::Extension`] record emitted exclusively in [`SerializationMode::Key`], holding its
     /// versioned [`KernelExtension::semantic_key`] payload.

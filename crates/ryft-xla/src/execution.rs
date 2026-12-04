@@ -2108,7 +2108,7 @@ pub(crate) fn validate_input_reduction(
 /// whose runtime array is placed as `sharding`, can enter the executable of that function as its input at `index`,
 /// whose first `capture_count` inputs are captures, by the rule of [`validate_input_reduction`]. The executable
 /// receives a capture as it receives a public input without an input sharding override, which drops a pending reduction
-/// over auto mesh axes (refer to `receivable_input_sharding` in `crate::compilation::placements`), so such a capture is
+/// over auto mesh axes (refer to [`Sharding::without_auto_reduction_axes`]), so such a capture is
 /// rejected with [`ExecutionError::UnreducedAutoAxisCapture`], whatever the mesh of the function. Compilation applies
 /// it before it places a capture on the mesh of the function, because that placement would otherwise complete the
 /// reduction silently, as an execution never does for a public input.

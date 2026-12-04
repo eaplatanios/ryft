@@ -1,21 +1,21 @@
 use ryft_core::{
-    ArrayType, CapturePlacement, DeviceMesh, LogicalMesh, Parameterized, ProgramError, Sharding, Type as CoreType,
+    ArrayType, DeviceMesh, LogicalMesh, MeshAxisType, Parameterized, ProgramError, Sharding, Type as CoreType,
     TypeError, Typed,
 };
 
 use crate::arrays::host::validate_mesh_devices;
-use crate::compilation::options::CompilationOptions;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
-use crate::{ArrayTypeExtension, Constant, Error, RetainedArray, Session, Type, Value};
+use crate::{Error, RetainedArray, Session, Type};
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
-/// Applies [`CompilationOptions::input_shardings`] to `input_types`, preserving their parameter structure. Returns the
-/// input types unchanged when no overrides are configured.
+/// Applies optional input sharding overrides to `input_type`, preserving its parameter structure. Returns `input_type`
+/// unchanged when `input_shardings` is [`None`].
 ///
 /// Call this before [`ryft_core::StagedFunction::stage`] when using the generic core staging API with XLA sharding
-/// overrides. Tracing must see the effective input shardings, and lowering rejects staged input types that disagree
-/// with the overrides. The staging entry points in [`crate::compilation`] already apply this normalization.
+/// overrides (passing [`CompilationOptions::input_shardings`](crate::CompilationOptions::input_shardings)). Tracing
+/// must see the effective input shardings, and lowering rejects staged input types that disagree with the overrides.
+/// The staging entry points in [`crate::compilation`] already apply this normalization.
 ///
 /// # Errors
 ///
@@ -38,83 +38,93 @@ use crate::{ArrayTypeExtension, Constant, Error, RetainedArray, Session, Type, V
 /// let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone()]);
 /// let input_type = ArrayType::new_static(DataType::F32, [4]);
 /// let input_types = (Type::Array(input_type.clone()),);
-/// let input_types = with_input_shardings(input_types, &options)?;
+/// let input_types = with_input_shardings(input_types, options.input_shardings())?;
 /// assert_eq!(input_types, (Type::Array(input_type.with_sharding(sharding)?),));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn with_input_shardings<In: Parameterized<Type>>(
-    input_types: In,
-    options: &CompilationOptions,
-) -> Result<In, Error> {
-    if options.input_shardings().is_none() {
-        return Ok(input_types);
+pub fn with_input_shardings<InputType: Parameterized<Type>>(
+    input_type: InputType,
+    input_shardings: Option<&[Sharding]>,
+) -> Result<InputType, Error> {
+    if input_shardings.is_none() {
+        return Ok(input_type);
     }
-    let input_structure = input_types.parameter_structure();
-    let mut input_types = input_types.into_parameters().collect::<Vec<_>>();
-    apply_input_shardings(&mut input_types, options, |r#type| r#type)?;
-    Ok(In::from_parameters(input_structure, input_types).map_err(ProgramError::from)?)
+
+    let input_structure = input_type.parameter_structure();
+    let mut input_types = input_type.into_parameters().collect::<Vec<_>>();
+    apply_signature_shardings(input_types.iter_mut(), input_shardings, ProgramBoundarySide::Input)?;
+    Ok(InputType::from_parameters(input_structure, input_types).map_err(ProgramError::from)?)
 }
 
-/// Applies the input sharding overrides of `options` (i.e., [`CompilationOptions::input_shardings`]) through the
-/// `input_type` projection of each input. The overrides must be applied before tracing, because tracers carry their
-/// input types and sharding-aware operations read them. Retained dispatch applies them through
+/// Applies optional per-leaf sharding overrides to a public array IR signature, giving each overridden type its
+/// override without auto mesh axes, which types never record (refer to [`ArrayType::with_sharding`]). The runtime
+/// placement that an override requests over auto mesh axes is applied by lowering instead.
+///
+/// Input overrides must be applied before tracing, because tracers carry their input types and sharding-aware
+/// operations read them. Retained dispatch applies them through
 /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature), the staging entry
 /// points of this crate apply them through [`with_input_shardings`], and lowering rejects staged functions whose input
-/// types do not carry them. External reference inputs are rejected when overrides are present, because holder state
-/// derives its effective sharding from the compiled reference ABI.
-pub(super) fn apply_input_shardings<T>(
-    inputs: &mut [T],
-    options: &CompilationOptions,
-    input_type: impl Fn(&mut T) -> &mut Type,
+/// types do not carry them. Without overrides, the signature passes through unchecked here, and non-array boundary
+/// leaves are rejected by later array-only conversions on the compile path.
+///
+/// # Errors
+///
+/// Returns [`CompilationError::UnsupportedReferenceAbi`] when input overrides are provided for a signature containing
+/// an external reference input, because holder state derives its effective sharding from the compiled reference ABI.
+/// Returns [`CompilationError::ShardingCountMismatch`] if the override count differs from the number of leaves, and a
+/// [`TypeError`] or [`ShardingError`](ryft_core::ShardingError) if an override cannot be applied to a leaf type.
+pub(super) fn apply_signature_shardings<'t>(
+    types: impl ExactSizeIterator<Item = &'t mut Type>,
+    shardings: Option<&[Sharding]>,
+    side: ProgramBoundarySide,
 ) -> Result<(), Error> {
-    let Some(input_shardings) = options.input_shardings() else {
+    let Some(shardings) = shardings else {
         return Ok(());
     };
 
-    if inputs.iter_mut().any(|input| input_type(input).is_reference()) {
+    let mut types = types.collect::<Vec<_>>();
+    if side == ProgramBoundarySide::Input && types.iter().any(|r#type| r#type.is_reference()) {
         return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
             reason: "external reference inputs do not support explicit input shardings".to_string(),
         }));
     }
 
-    apply_signature_shardings(inputs.iter_mut().map(input_type), Some(input_shardings), ProgramBoundarySide::Input)
-}
-
-/// Returns the constant that a trace whose capture placement is `capture_placement` (refer to
-/// [`CapturePlacementContext::capture_placement`](ryft_core::CapturePlacementContext::capture_placement)) stages for
-/// `value`, a runtime value that it imports. An array becomes a [`Constant::Session`] declared with the type the function
-/// receives it under [`CapturePlacement::FollowCall`] (refer to [`ArrayTypeExtension::captured_type`]), or with its own
-/// type under [`CapturePlacement::Preserve`] (e.g., in a plain trace or an eager region) or when its type records more
-/// than replication, in which case lowering checks it if the function uses it. Every other value becomes its ordinary
-/// constant.
-///
-/// # Errors
-///
-/// Returns the error of turning `value` into a constant.
-pub(crate) fn imported_constant(value: Value, capture_placement: CapturePlacement) -> Result<Constant, ProgramError> {
-    let constant = value.into_constant()?;
-    let (Constant::Session(retained), CapturePlacement::FollowCall) = (&constant, capture_placement) else {
-        return Ok(constant);
-    };
-    match retained.r#type().captured_type() {
-        Some(captured_type) => Ok(Constant::Session(retained.with_declared_type(captured_type))),
-        None => Ok(constant),
+    if shardings.len() != types.len() {
+        return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+            side,
+            expected: types.len(),
+            actual: shardings.len(),
+        }));
     }
+
+    for (r#type, sharding) in types.iter_mut().zip(shardings) {
+        **r#type = match &**r#type {
+            Type::Array(array_type) => array_type.clone().with_sharding(sharding.without_auto_axes())?.into(),
+            Type::Dimension(_) | Type::Reference(_) => {
+                return Err(ProgramError::from(TypeError::invalid(format!(
+                    "cannot apply an array sharding to type `{type}`",
+                )))
+                .into());
+            }
+        };
+    }
+
+    Ok(())
 }
 
 /// Returns `constant`, an array that a function captures (i.e., a session constant of its program), placed where the
 /// executable of the function that is compiled for `mesh` receives it, or [`None`] when the executable cannot receive
 /// it on `mesh` (e.g., a capture whose type records a split over a mesh of another topology, or one with a pending
 /// reduction over auto mesh axes, which lowering and admission reject). Lowering and eager dispatch use this placement
-/// rule. A capture with the same logical mesh topology as `mesh` keeps its runtime sharding on the
-/// devices of `mesh`, so that it adds no gather, and any other capture is placed as [`capture_sharding`] receives it
-/// (i.e., replicated over `mesh`). Each placement is computed once for each captured array and destination, which every
-/// retention of the array and every program that captures it share, and lives until the array and every retention of it
-/// are gone (refer to [`RetainedArray::placed`]), so no execution, eager call, or other program that captures the array
-/// moves the capture again. A placement that cannot communicate (refer to [`RetainedArray::placement_communicates`])
-/// starts from a copy on the same devices whose work has already completed when there is one (e.g., for meshes that
-/// differ only in their axis names), so that such destinations share its buffers, but only from a copy with the memory
-/// and the declared layout of the capture, so that the result is what a placement of the capture itself gives, whatever
+/// rule. A capture with the same logical mesh topology as `mesh` keeps its runtime sharding on the devices of `mesh`,
+/// so that it adds no gather, and any other capture is placed as [`capture_sharding`] receives it (i.e., replicated
+/// over `mesh`). Each placement is computed once for each captured array and destination, which every retention of the
+/// array and every program that captures it share, and lives until the array and every retention of it are gone (refer
+/// to [`RetainedArray::placed`]), so no execution, eager call, or other program that captures the array moves the
+/// capture again. A placement that cannot communicate (refer to [`RetainedArray::placement_communicates`]) starts from
+/// a copy on the same devices whose work has already completed when there is one (e.g., for meshes that differ only in
+/// their axis names), so that such destinations share its buffers, but only from a copy with the memory and the
+/// declared layout of the capture, so that the result is what a placement of the capture itself gives, whatever
 /// placements were made before (refer to [`RetainedArray::completed_placement_on`]). The placement moves the capture
 /// with device work, except that a capture whose devices this process chose on its own is read back whole and uploaded,
 /// and a shard whose storage the PJRT plugin cannot change on its device is copied through host memory on its own
@@ -152,18 +162,26 @@ pub(crate) fn placed_constant(
     // A request of another client submits nothing, so it is rejected before it can consume the one placement attempt
     // of this array (refer to `RetainedArray::placed`) that its own client still needs.
     constant.validate_client(session.client())?;
+
     let follows_mesh = constant
         .r#type()
         .sharding()
         .is_none_or(|sharding| sharding.mesh().has_same_topology(mesh.logical_mesh()));
+
     // A capture that the function cannot admit (refer to `validate_capture_reduction`) is left as it is, so that its
     // admission rejects it rather than a placement that completes its pending reduction.
-    let pending_auto_reduction = receivable_input_sharding(constant.sharding().clone())? != *constant.sharding();
+    let pending_auto_reduction = constant
+        .sharding()
+        .unreduced_axes()
+        .iter()
+        .any(|axis| constant.sharding().mesh().axis_type(axis) == Some(MeshAxisType::Auto));
     if !follows_mesh || pending_auto_reduction {
         return Ok(None);
     }
+
     // The requesting session must recognize the source before it can reuse or record a shared placement.
     validate_mesh_devices(session, constant.mesh())?;
+
     let (target, sharding) = if constant.sharding().mesh().has_same_topology(mesh.logical_mesh()) {
         // A capture on the devices of `mesh` is placed onto its own mesh and sharding only to fill its missing local
         // replicas.
@@ -179,9 +197,11 @@ pub(crate) fn placed_constant(
         };
         (mesh.clone(), sharding)
     };
+
     // A destination that assigns a device to another process than the one that owns it is rejected on every process
     // before it can consume a placement attempt, as a direct placement rejects it (refer to `place_within_client`).
     validate_mesh_devices(session, &target)?;
+
     // The placed copy lives on devices that the mesh of the function names for every process, so it is committed to
     // them and not locally assigned, as an array that a placement onto named devices gives is, whatever the commitment
     // and the local assignment of the captured array are. The source constant stays in the IR and keeps its own
@@ -201,8 +221,8 @@ pub(crate) fn placed_constant(
     let first_process = target.devices()[0].process_index();
     let one_process = target.devices().iter().all(|device| device.process_index() == first_process);
     let placed = constant.placed(&target, &sharding, |source| {
-        let replicated = |copy: &RetainedArray| copy.sharding().is_replicated() && sharding.is_replicated();
-        let reusable = |copy: &RetainedArray| one_process || replicated(copy);
+        let reusable =
+            |copy: &RetainedArray| one_process || (copy.sharding().is_replicated() && sharding.is_replicated());
         let copy = if source.placement_communicates(&target, &sharding) {
             None
         } else {
@@ -224,21 +244,22 @@ pub(crate) fn placed_constant(
 /// capture over a logical mesh of another topology is received replicated over `mesh` when its runtime array stores
 /// what its type records as replicated, which includes a capture that is split along auto mesh axes only, which types
 /// never record, and the dimensions that its type leaves unconstrained, which a runtime array stores replicated (refer
-/// to `with_unconstrained_dimensions_replicated`). This is how JAX runs a `jit` function on the devices of its
-/// inputs whatever the devices of the arrays that it closes over. `description` names the capture in the error
-/// (e.g., "capture #0").
+/// to [`Sharding::with_unconstrained_dimensions_replicated`]). This is how JAX runs a `jit` function on the devices of
+/// its inputs whatever the devices of the arrays that it closes over. `description` names the capture in the error
+/// (e.g., `"capture #0"`).
 ///
 /// Only the captures that survive the pruning of the staged program are resolved, so that a capture that the
 /// function does not use places nothing and fails nothing. A capture over a logical mesh of another topology that the
-/// function receives replicated is traced with the type that [`ArrayTypeExtension::captured_type`] gives it. For a
-/// session constant, lowering binds its hidden input to the placed array before resolving that input's sharding.
+/// function receives replicated is traced with the type that
+/// [`ArrayTypeExtension::captured_type`](crate::ArrayTypeExtension::captured_type) gives it. For a session constant,
+/// lowering binds its hidden input to the placed array before resolving that input's sharding.
 ///
 /// # Errors
 ///
 /// Returns [`ProgramError::InvalidArgument`] for a capture over a logical mesh of another topology whose type records a
 /// placement other than replication (i.e., a split, a pending reduction, or manual variation over that mesh), which
 /// the function computes with and which no placement over `mesh` can keep.
-pub(crate) fn capture_sharding(
+pub(super) fn capture_sharding(
     description: &str,
     array_type: &ArrayType,
     sharding: &Sharding,
@@ -247,85 +268,33 @@ pub(crate) fn capture_sharding(
     if sharding.mesh().has_same_topology(mesh) {
         return Ok(sharding.clone());
     }
-    let stored = array_type.sharding().map(Sharding::with_unconstrained_dimensions_replicated);
-    if !stored.as_ref().is_none_or(Sharding::is_replicated) {
+
+    if !array_type
+        .sharding()
+        .is_none_or(|sharding| sharding.with_unconstrained_dimensions_replicated().is_replicated())
+    {
         return Err(Error::from(ProgramError::InvalidArgument {
             message: format!(
-                "{description} has the type `{array_type}` over a mesh of another topology than the mesh `{}` that \
+                "{description} has the type `{array_type}` over a mesh of another topology than the mesh `{mesh}` that \
                  the function is compiled for, whose placement it cannot keep",
-                mesh,
             ),
         }));
     }
+
     Ok(Sharding::replicated(mesh.clone(), array_type.rank()))
-}
-
-/// Returns `sharding`, the placement supplied by a runtime array or capture, with its auto mesh axes removed from the
-/// unreduced axes. An input sharding override supplies its own placement. Types do not record a pending
-/// reduction over auto mesh axes (refer to [`ArrayType::with_sharding`]), so neither the input nor a value that the
-/// program computes from it can carry one, and Shardy rejects a program that drops it without a reshard (e.g., an
-/// eager `sin` of such an input, which eager dispatch places as its runtime array is). The executable therefore
-/// receives such an input reduced, and input preparation rejects an input whose runtime sharding still has the
-/// reduction pending (refer to `validate_input_reduction`), for compiled functions, `jit` dispatchers, and eager
-/// operations alike. An input sharding override states the placement with which its input arrives, which the
-/// boundary of the executable keeps, so that a program can complete the reduction (e.g., the reshard that
-/// [`Array::to_placement`](crate::Array::to_placement) compiles from an override with a pending reduction to one
-/// without it), and it is never passed here. A sharding without unreduced axes, which is the common case, is returned
-/// as it is.
-pub(super) fn receivable_input_sharding(sharding: Sharding) -> Result<Sharding, Error> {
-    if sharding.unreduced_axes().is_empty() {
-        return Ok(sharding);
-    }
-    Ok(sharding.without_auto_reduction_axes())
-}
-
-/// Applies an optional per-leaf sharding override to a public array IR signature, giving each overridden type the
-/// override without its auto mesh axes, which types never record, as [`ArrayType::with_sharding`] documents. The
-/// runtime placement that an override requests over auto mesh axes is applied by lowering instead. When overrides are
-/// provided, every overridden leaf must be an array, because first-class dimensions are internal SSA values and
-/// references must be discharged into explicit array state before either kind can cross the PJRT ABI. Note that without
-/// overrides the signature passes through unchecked here. Boundary leaves that are not arrays are then rejected by the
-/// later array-only conversions on the compile path.
-pub(super) fn apply_signature_shardings<'t>(
-    types: impl ExactSizeIterator<Item = &'t mut Type>,
-    shardings: Option<&[Sharding]>,
-    side: ProgramBoundarySide,
-) -> Result<(), Error> {
-    let Some(shardings) = shardings else {
-        return Ok(());
-    };
-    if shardings.len() != types.len() {
-        return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-            side,
-            expected: types.len(),
-            actual: shardings.len(),
-        }));
-    }
-    for (r#type, sharding) in types.zip(shardings) {
-        *r#type = match r#type {
-            Type::Array(array_type) => array_type.clone().with_sharding(sharding.without_auto_axes())?.into(),
-            Type::Dimension(_) | Type::Reference(_) => {
-                return Err(ProgramError::from(TypeError::invalid(format!(
-                    "cannot apply an array sharding to type `{type}`",
-                )))
-                .into());
-            }
-        };
-    }
-    Ok(())
 }
 
 /// Returns whether every execution of a program on `mesh` commits its public outputs whatever the commitment of its
 /// inputs, where `requests_placement` says whether the program requests a placement explicitly anywhere, including
-/// one that only moves a value to another memory, and `function_mesh` says whether
-/// `mesh` is the mesh that the function of the program was compiled for and runs on, rather than the devices of the
-/// inputs of an eager application or of an eager operation. This is the case when the program requests a placement,
-/// as JAX commits every result of a `jit` function with any explicit sharding, when it runs on more than one device, as
-/// JAX commits every result of a computation on more than one device, and when it runs on the named mesh of its
-/// function (refer to [`LogicalMesh::is_named`]), as JAX commits every result of a `jit` function under
-/// `set_mesh`, on one device too. An output of a function on a named mesh of one device is therefore committed to that
-/// mesh, so combining it with a value committed to other devices is an error, as under `set_mesh`. On an anonymous
-/// mesh, outputs are committed only by the other rules or by a committed public input.
+/// one that only moves a value to another memory, and `function_mesh` says whether `mesh` is the mesh that the
+/// function of the program was compiled for and runs on, rather than the devices of the inputs of an eager application
+/// or of an eager operation. This is the case when the program requests a placement, as JAX commits every result of a
+/// `jit` function with any explicit sharding, when it runs on more than one device, as JAX commits every result of a
+/// computation on more than one device, and when it runs on the named mesh of its function (refer to
+/// [`LogicalMesh::is_named`]), as JAX commits every result of a `jit` function under `set_mesh`, on one device too. An
+/// output of a function on a named mesh of one device is therefore committed to that mesh, so combining it with a value
+/// committed to other devices is an error, as under `set_mesh`. On an anonymous mesh, outputs are committed only by
+/// the other rules or by a committed public input.
 ///
 /// This is the one owner of the rule. Compiled functions record it in
 /// [`logical_committed_outputs`](crate::compilation::programs::ProgramInvocationMetadata::logical_committed_outputs) so
@@ -343,33 +312,135 @@ mod tests {
     use std::time::Duration;
 
     use pretty_assertions::assert_eq;
-
     use ryft_core::{
-        CompilationDomain, Context, DataType, Device, Error as CoreError, FlatProgram, Layout, MeshAxis, MeshAxisType,
-        Placeholder, Placement, ProgramBuilder, ShardingDimension, StridedLayout,
+        CompilationDomain, Context, DataType, Device, DimensionBounds, DimensionType, Error as CoreError, FlatProgram,
+        Layout, MeshAxis, Placeholder, Placement, ProgramBuilder, ReferenceType, ShardingDimension, StridedLayout,
     };
     use ryft_pjrt::{BufferSpecification, BufferType, Error as PjrtError, ExecutionFence};
 
-    #[cfg(feature = "mps")]
-    use ryft_core::ConstrainShardingOperation;
-
-    use crate::compilation::functions::StatefulCompiledFunction;
+    use crate::compilation::functions::{StatefulCompiledFunction, compile};
+    use crate::compilation::options::CompilationOptions;
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, other_cpu_client, session_with_remote_devices, values_to_bytes};
-    use crate::{Array, ArrayError, FromPjrt, Operation, PlacementOptions};
-
-    #[cfg(feature = "mps")]
-    use crate::tests::mps_client;
+    use crate::{
+        Array, ArrayError, ArrayTypeExtension, Constant, ExecutionError, FromPjrt, Operation, PlacementOptions, Value,
+    };
 
     use super::*;
+
+    #[test]
+    fn test_with_input_shardings() {
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let sharded = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x", "a"])]).unwrap();
+        let replicated = Sharding::replicated(logical_mesh, 1);
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let pair = (Type::Array(vector_type.clone()), Type::Array(vector_type.clone()));
+
+        // Passing `None` leaves the input structure untouched, including reference inputs.
+        assert_eq!(with_input_shardings(pair.clone(), None), Ok(pair.clone()));
+        let reference = Type::Reference(ReferenceType::new(vector_type.clone()));
+        assert_eq!(with_input_shardings(reference.clone(), None), Ok(reference.clone()));
+
+        // Applying overrides strips auto mesh axes from the declared types while preserving parameter structure.
+        let shardings = [sharded.clone(), replicated.clone()];
+        assert_eq!(
+            with_input_shardings(pair.clone(), Some(&shardings)),
+            Ok((
+                Type::Array(vector_type.clone().with_sharding(sharded.without_auto_axes()).unwrap()),
+                Type::Array(vector_type.clone().with_sharding(replicated.without_auto_axes()).unwrap()),
+            )),
+        );
+
+        // Reference inputs are rejected before count mismatches are checked.
+        assert_eq!(
+            with_input_shardings(reference, Some(&[])),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                reason: "external reference inputs do not support explicit input shardings".to_string(),
+            })),
+        );
+
+        // Mismatched override counts and non-array leaves are rejected.
+        assert_eq!(
+            with_input_shardings(pair, Some(std::slice::from_ref(&replicated))),
+            Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                side: ProgramBoundarySide::Input,
+                expected: 2,
+                actual: 1,
+            })),
+        );
+        let dimension = Type::Dimension(DimensionType::new("extent", DimensionBounds::new(1, Some(4)).unwrap()));
+        assert_eq!(
+            with_input_shardings(dimension.clone(), Some(std::slice::from_ref(&replicated))),
+            Err(Error::from(ProgramError::from(TypeError::invalid(format!(
+                "cannot apply an array sharding to type `{dimension}`",
+            ))))),
+        );
+    }
+
+    #[test]
+    fn test_apply_signature_shardings() {
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let sharded = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x", "a"])]).unwrap();
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+
+        // Output overrides leave the signature untouched when `None` and strip auto axes when present.
+        let mut types = vec![Type::Array(vector_type.clone())];
+        assert_eq!(apply_signature_shardings(types.iter_mut(), None, ProgramBoundarySide::Output), Ok(()));
+        assert_eq!(types, vec![Type::Array(vector_type.clone())]);
+
+        assert_eq!(
+            apply_signature_shardings(
+                types.iter_mut(),
+                Some(std::slice::from_ref(&sharded)),
+                ProgramBoundarySide::Output,
+            ),
+            Ok(()),
+        );
+        assert_eq!(types, vec![Type::Array(vector_type.clone().with_sharding(sharded.without_auto_axes()).unwrap())]);
+
+        // Output count mismatches report `ProgramBoundarySide::Output`, and non-array leaves fail with `TypeError`.
+        assert_eq!(
+            apply_signature_shardings(types.iter_mut(), Some(&[]), ProgramBoundarySide::Output),
+            Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                side: ProgramBoundarySide::Output,
+                expected: 1,
+                actual: 0,
+            })),
+        );
+        for non_array in [
+            Type::Dimension(DimensionType::new("extent", DimensionBounds::new(1, Some(4)).unwrap())),
+            Type::Reference(ReferenceType::new(vector_type)),
+        ] {
+            let expected = Error::from(ProgramError::from(TypeError::invalid(format!(
+                "cannot apply an array sharding to type `{non_array}`",
+            ))));
+            let mut leaves = [non_array];
+            assert_eq!(
+                apply_signature_shardings(
+                    leaves.iter_mut(),
+                    Some(std::slice::from_ref(&sharded)),
+                    ProgramBoundarySide::Output,
+                ),
+                Err(expected),
+            );
+        }
+    }
 
     #[test]
     fn test_placed_constant_places_captures_on_the_devices_that_the_function_names() {
         // An uncommitted capture that this process uploaded on its first device is placed on both devices of a
         // function compiled for them, and that placement, which the executable passes and exposes among its captures,
-        // has the facts of an array that is placed on those devices directly: it is committed to them, so that an
-        // executable on one of them rejects it, and every process knows its devices, so that a move to a device of
-        // another process plans a transfer (which the CPU plugin cannot make) instead of returning no shards.
+        // has the facts of an array that is placed on those devices directly. It is committed to them, so an
+        // executable on one of them rejects it, and every process knows its devices, so a move to a device of another
+        // process plans a transfer (which the CPU plugin cannot make) instead of returning no shards.
         let client = cpu_client(2);
         let session = session_with_remote_devices(client, [Device::new(99, 1)]);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
@@ -380,7 +451,7 @@ mod tests {
         let capture = upload(None);
         assert!(!capture.is_committed());
         assert!(capture.is_locally_assigned());
-        let function = crate::StatefulCompiledFunction::<Type, Type>::compile(
+        let function = StatefulCompiledFunction::<Type, Type>::compile(
             |_, captures, _| Ok(captures[0].clone()),
             vec![Value::Array(capture)],
             Type::Array(r#type.clone()),
@@ -393,7 +464,7 @@ mod tests {
         };
         let direct = upload(Some(mesh.clone()));
         let first = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
-        let identity = crate::compile::<_, ArrayType, ArrayType>(
+        let identity = compile::<_, ArrayType, ArrayType>(
             |input| input,
             r#type.clone(),
             &session,
@@ -402,17 +473,15 @@ mod tests {
         .unwrap();
         let facts = |array: &Array| {
             let values = array.copy_to_host().unwrap().elements::<f32>().unwrap();
-            let executed = identity.executable().execute(&session, array.clone()).map_err(|error| error.to_string());
+            let executed = identity.executable().execute(&session, array.clone()).map(|_| ());
             let moved =
                 array.to_placement(&session, Device::new(99, 1)).map(|array| array.addressable_shards().count());
-            (
-                array.mesh().devices().to_vec(),
-                array.is_committed(),
-                array.is_locally_assigned(),
-                values,
-                executed.map(|_| ()),
-                moved.map_err(|error| error.to_string()),
-            )
+            assert!(matches!(
+                moved,
+                Err(Error::Pjrt(PjrtError::Unimplemented { message, .. }))
+                    if message == "the cross-host transfers extension is not provided by the PJRT plugin",
+            ));
+            (array.mesh().devices().to_vec(), array.is_committed(), array.is_locally_assigned(), values, executed)
         };
         assert_eq!(facts(placed), facts(&direct));
         assert_eq!(
@@ -422,8 +491,11 @@ mod tests {
                 true,
                 false,
                 vec![3.0],
-                Err("public input #0 is committed to devices [0, 1], but the executable requires [0]".to_string()),
-                Err("the cross-host transfers extension is not provided by the PJRT plugin".to_string()),
+                Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
+                    index: 0,
+                    actual: vec![0, 1],
+                    expected: vec![0],
+                })),
             ),
         );
 
@@ -432,7 +504,7 @@ mod tests {
         // started on the devices of the function or elsewhere (e.g., the same capture without a target, on the first
         // device of the process that holds the function and on the device of another process).
         let capture = upload(None);
-        let function = crate::StatefulCompiledFunction::<Type, Type>::compile(
+        let function = StatefulCompiledFunction::<Type, Type>::compile(
             |_, captures, _| Ok(captures[0].clone()),
             vec![Value::Array(capture.clone())],
             Type::Array(r#type.clone()),
@@ -444,18 +516,8 @@ mod tests {
             panic!("expected one captured array");
         };
         assert!(Arc::ptr_eq(found.shards()[0].buffer().unwrap(), capture.shards()[0].buffer().unwrap()));
-        assert_eq!(facts(found), facts(&upload(Some(first.clone()))));
-        assert_eq!(
-            facts(found),
-            (
-                vec![mesh.devices()[0]],
-                true,
-                false,
-                vec![3.0],
-                Ok(()),
-                Err("the cross-host transfers extension is not provided by the PJRT plugin".to_string()),
-            ),
-        );
+        assert_eq!(facts(found), facts(&upload(Some(first))));
+        assert_eq!(facts(found), (vec![mesh.devices()[0]], true, false, vec![3.0], Ok(())));
     }
 
     #[test]
@@ -473,10 +535,13 @@ mod tests {
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[1]).unwrap();
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
-        let expected = CoreError::Program(TypeError::invalid(format!(
-            "session constant `{retained}` retains an array of a different PJRT client than the client of this session",
-        ))
-        .into());
+        let expected = CoreError::Program(
+            TypeError::invalid(format!(
+                "session constant `{retained}` retains an array of a different PJRT client than the client of this \
+                 session",
+            ))
+            .into(),
+        );
         assert!(matches!(
             placed_constant(&foreign_session, &retained, &mesh),
             Err(Error::Core(error)) if *error == expected,
@@ -503,20 +568,11 @@ mod tests {
             RetainedArray::new(&array)
         };
         let reject = |capture: &RetainedArray| {
-            assert!(matches!(
-                placed_constant(&narrow, capture, &target),
-                Err(Error::Array(error)) if matches!(
-                    *error,
-                    ArrayError::UnknownDevice { device_id, process_index }
-                        if device_id == remote.id() && process_index == remote.process_index(),
-                ),
-            ));
-            let message =
-                ArrayError::UnknownDevice { device_id: remote.id(), process_index: remote.process_index() }.to_string();
+            let expected = ArrayError::UnknownDevice { device_id: remote.id(), process_index: remote.process_index() };
+            assert_eq!(placed_constant(&narrow, capture, &target), Err(Error::from(expected.clone())));
             let lift = narrow.with_device_mesh(target.clone()).lift(Constant::Session(capture.clone()));
             for error in [capture.to_array(&narrow).unwrap_err(), lift.unwrap_err()] {
-                assert!(matches!(error, ProgramError::Custom(_)));
-                assert_eq!(error.to_string(), message);
+                assert_eq!(error.downcast_custom::<ArrayError>(), Some(&expected));
             }
         };
         let place = |capture: &RetainedArray| {
@@ -679,8 +735,10 @@ mod tests {
         let dependent = RetainedArray::new(&dependent).with_declared_type(scalar_type);
         assert_ne!(healthy, dependent);
         let is_failed = |result: Result<(), Error>| {
-            assert!(matches!(result, Err(Error::Pjrt(PjrtError::Aborted { message, .. }))
-                if message == "capture producer failed"));
+            assert!(matches!(
+                result,
+                Err(Error::Pjrt(PjrtError::Aborted { message, .. })) if message == "capture producer failed",
+            ));
         };
 
         // Lifts share the physical placement in either request order while each lift observes its own fence.
@@ -722,7 +780,7 @@ mod tests {
                 builder.build(outputs, Vec::new(), vec![Placeholder; captures.len()]).unwrap();
             let lowered = session.lower_program(&program, 0, &CompilationOptions::new(target)).unwrap();
             assert_eq!(lowered.session_constants().len(), captures.len());
-            let (program, captures) = CompilationDomain::compile(&session, &lowered).unwrap();
+            let (program, captures) = session.compile(&lowered).unwrap();
             let inputs = captures
                 .into_iter()
                 .map(|value| {
@@ -758,15 +816,24 @@ mod tests {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
             DeviceMesh::new(logical_mesh, vec![device]).unwrap()
         };
-        let error = |mesh: &DeviceMesh| placed_constant(&session, &retained, mesh).unwrap_err().to_string();
         let misattributed = mesh(Device::new(device_id, process_index + 1));
-        let message =
-            format!("device {device_id} reports process index {process_index}, but expected {}", process_index + 1);
-        assert_eq!([error(&misattributed), error(&misattributed)], [message.clone(), message]);
+        let expected_mismatch = Error::from(ArrayError::DeviceProcessIndexMismatch {
+            device_id,
+            expected: process_index + 1,
+            actual: process_index,
+        });
+        assert_eq!(
+            [
+                placed_constant(&session, &retained, &misattributed),
+                placed_constant(&session, &retained, &misattributed),
+            ],
+            [Err(expected_mismatch.clone()), Err(expected_mismatch)],
+        );
         let missing = mesh(Device::new(device_id + 999, process_index));
-        let message =
-            format!("device {} is not addressable by the PJRT client in process {process_index}", device_id + 999);
-        assert_eq!(error(&missing), message);
+        assert_eq!(
+            placed_constant(&session, &retained, &missing),
+            Err(Error::from(ArrayError::NonAddressableDevice { device_id: device_id + 999, process_index })),
+        );
     }
 
     #[test]
@@ -803,5 +870,81 @@ mod tests {
             placed.r#type().layout().cloned()
         };
         assert_eq!([placed_layout(false), placed_layout(true)], [Some(layout.clone()), Some(layout)]);
+    }
+
+    #[test]
+    fn test_capture_sharding() {
+        let two_device_auto = LogicalMesh::new(vec![MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let two_device_explicit =
+            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let four_device_explicit =
+            LogicalMesh::new(vec![MeshAxis::new("y", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+
+        // A capture over the same topology keeps its runtime sharding, including splits along auto axes.
+        let auto_split = Sharding::new(two_device_auto.clone(), vec![ShardingDimension::sharded(["a"])]).unwrap();
+        assert_eq!(capture_sharding("capture #0", &vector_type, &auto_split, &two_device_auto), Ok(auto_split.clone()),);
+
+        // A capture over another topology whose declared type records nothing beyond replication or unconstrained
+        // dimensions is received replicated over the target mesh.
+        let target_replicated = Sharding::replicated(four_device_explicit.clone(), 1);
+        assert_eq!(
+            capture_sharding("capture #0", &vector_type, &auto_split, &four_device_explicit),
+            Ok(target_replicated.clone()),
+        );
+        let unconstrained =
+            Sharding::new(two_device_explicit.clone(), vec![ShardingDimension::unconstrained()]).unwrap();
+        let unconstrained_type = vector_type.clone().with_sharding(unconstrained.clone()).unwrap();
+        assert_eq!(
+            capture_sharding("capture #0", &unconstrained_type, &unconstrained, &four_device_explicit),
+            Ok(target_replicated),
+        );
+
+        // A capture over another topology whose declared type splits an explicit axis is rejected.
+        let explicit_split =
+            Sharding::new(two_device_explicit.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let split_type = vector_type.with_sharding(explicit_split.clone()).unwrap();
+        assert_eq!(
+            capture_sharding("capture #0", &split_type, &explicit_split, &four_device_explicit),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: format!(
+                    "capture #0 has the type `{split_type}` over a mesh of another topology than the mesh \
+                     `{four_device_explicit}` that the function is compiled for, whose placement it cannot keep",
+                ),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_commits_public_outputs() {
+        let anonymous_single = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let named_single = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap(),
+            vec![Device::new(0, 0)],
+        )
+        .unwrap();
+        let multi_device = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
+            vec![Device::new(0, 0), Device::new(1, 0)],
+        )
+        .unwrap();
+
+        // An anonymous single-device mesh commits outputs only when the program requests a placement explicitly.
+        assert!(!commits_public_outputs(&anonymous_single, false, false));
+        assert!(!commits_public_outputs(&anonymous_single, true, false));
+        assert!(commits_public_outputs(&anonymous_single, false, true));
+        assert!(commits_public_outputs(&anonymous_single, true, true));
+
+        // A named single-device mesh commits outputs when it is the function's mesh or when a placement is requested.
+        assert!(!commits_public_outputs(&named_single, false, false));
+        assert!(commits_public_outputs(&named_single, true, false));
+        assert!(commits_public_outputs(&named_single, false, true));
+        assert!(commits_public_outputs(&named_single, true, true));
+
+        // A multi-device mesh always commits outputs.
+        assert!(commits_public_outputs(&multi_device, false, false));
+        assert!(commits_public_outputs(&multi_device, true, false));
+        assert!(commits_public_outputs(&multi_device, false, true));
+        assert!(commits_public_outputs(&multi_device, true, true));
     }
 }

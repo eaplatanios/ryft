@@ -127,7 +127,7 @@ use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
-use crate::compilation::placements::{imported_constant, placed_constant};
+use crate::compilation::placements::placed_constant;
 use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -3402,6 +3402,26 @@ enum DiskCacheSource {
 
     /// Disk cache that the [`DiskCache::ENV_VAR`] environment variable configures, if it is set.
     Environment,
+}
+
+/// Returns the constant that a trace whose capture placement is `capture_placement` stages for `value`, a runtime value
+/// that it imports. An array becomes a [`Constant::Session`] declared with the type the function receives it under
+/// [`CapturePlacement::FollowCall`], or with its own type under [`CapturePlacement::Preserve`] (e.g., in a plain trace
+/// or an eager region) or when its type records more than replication, in which case lowering checks it if the function
+/// uses it. Every other value becomes its ordinary constant.
+///
+/// # Errors
+///
+/// Returns the error of turning `value` into a constant.
+fn imported_constant(value: Value, capture_placement: CapturePlacement) -> Result<Constant, ProgramError> {
+    let constant = value.into_constant()?;
+    let (Constant::Session(retained), CapturePlacement::FollowCall) = (&constant, capture_placement) else {
+        return Ok(constant);
+    };
+    match retained.r#type().captured_type() {
+        Some(captured_type) => Ok(Constant::Session(retained.with_declared_type(captured_type))),
+        None => Ok(constant),
+    }
 }
 
 #[cfg(test)]

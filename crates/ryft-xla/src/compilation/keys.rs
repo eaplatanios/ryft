@@ -8,13 +8,13 @@ use ryft_core::{
 };
 use serde::Serialize;
 
-use crate::compilation::CompilationError;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
-use crate::compilation::placements::apply_input_shardings;
+use crate::compilation::placements::apply_signature_shardings;
 use crate::compilation::programs::LoweredProgram;
+use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Constant, Error, Operation, Type, Value};
 
@@ -668,7 +668,11 @@ fn normalize_dispatch_signature<T>(
     options: &CompilationOptions,
     bucketing: Option<InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
-    apply_input_shardings(&mut inputs, options, |(r#type, _)| r#type)?;
+    apply_signature_shardings(
+        inputs.iter_mut().map(|(r#type, _)| r#type),
+        options.input_shardings(),
+        ProgramBoundarySide::Input,
+    )?;
     // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the
     // executable chooses its own input layout and converts each call's buffers to match.
     for ((r#type, _), automatic) in inputs.iter_mut().zip(options.automatic_input_layouts()) {

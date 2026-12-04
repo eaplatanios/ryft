@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, Layout, MeshAxisType,
     Sharding, ShardingDimension,
@@ -50,7 +52,8 @@ pub const RESHARD_OPERATION_NAME: &str = "reshard";
 /// the explicit part of the dual of the input's sharding, so that the input cotangent is distributed like the input.
 /// The target cannot name auto axes, so placement along auto axes that the input's type records (e.g., that of a
 /// concrete input) is restored by a placement-only broadcast to the input's cotangent type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ReshardOperation {
     /// Target [`Sharding`] that the input is resharded to.
     sharding: Sharding,

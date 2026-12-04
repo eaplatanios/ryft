@@ -47,6 +47,7 @@ use std::fmt::Display;
 use std::ops::Deref;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -57,7 +58,7 @@ use crate::contexts::{Context, DomainProjection, EagerContext, ProjectedContext}
 use crate::differentiation::{DifferentiationContext, DifferentiationPolicy};
 use crate::parameters::Parameter;
 use crate::partial::PartialEvaluationContext;
-use crate::programs::{Operation, Type, Value};
+use crate::programs::{Operation, Type, Value, deserialize_bounded_records};
 use crate::tracing::{NestedTracingContext, TracingContext};
 
 /// Represents axis-related errors.
@@ -76,7 +77,8 @@ pub enum AxisError {
 /// Positional array axis. Negative values index from the final axis, so `-1` denotes the trailing axis. [`Axis`]
 /// converts from signed and unsigned integer types and defers normalization until the rank of the indexed array
 /// is known.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Axis(i128);
 
 impl Axis {
@@ -107,8 +109,9 @@ impl Display for Axis {
 
 /// Zero or more positional array [`Axis`] values. Scalar conversions produce a one-element axis list, while vectors,
 /// arrays, and borrowed slices preserve every provided axis.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
-pub struct Axes(Vec<Axis>);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Axes(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<Axis>);
 
 impl Axes {
     /// Returns the axes as a slice.

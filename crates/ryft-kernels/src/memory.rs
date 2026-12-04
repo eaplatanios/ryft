@@ -60,9 +60,8 @@ use ryft_core::{
     DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
     InterpretationDriver, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
     ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayReferenceTransform,
-    SerializedArrayType, ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, deserialize_bounded_records,
-    infer_reference_view_type,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayType, ShardingDimension, Type,
+    TypeError, TypeIdentityRenaming, Typed, deserialize_bounded_records, infer_reference_view_type,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -858,9 +857,11 @@ pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 /// [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) credits such a store as a
 /// definite write of the whole reference. Like [`ScratchOperation`], this operation is meaningful only in a qualified
 /// kernel invocation, because window validity depends on the grid point.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WindowMaskOperation {
     /// Ordered selections applied to the reference input before computing window validity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_bounded_records")]
     transforms: Vec<ArrayReferenceTransform>,
 }
 
@@ -869,26 +870,6 @@ impl WindowMaskOperation {
     #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
-    }
-
-    /// Reconstructs and validates a [`WindowMaskOperation`] carrying non-empty transforms from its
-    /// [`SerializedWindowMaskOperation`] wire representation using `decoder`.
-    pub(crate) fn decode_with_transforms(
-        wire: SerializedWindowMaskOperation,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, SerializationError> {
-        if wire.transforms.is_empty() {
-            return Err(SerializationError::invalid(
-                "`window_mask` record with transforms must have at least one transform",
-            ));
-        }
-        decoder.validate_records(wire.transforms.len())?;
-        let transforms = wire
-            .transforms
-            .into_iter()
-            .map(|transform| ArrayReferenceTransform::decode(transform, decoder))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::new().with_transforms(transforms))
     }
 
     /// Returns this operation with the provided transforms applied before computing window validity.
@@ -904,19 +885,22 @@ impl WindowMaskOperation {
         &self.transforms
     }
 
-    /// Encodes this [`WindowMaskOperation`] into [`None`] when it has no transforms, or into [`Some`] carrying its
-    /// [`SerializedWindowMaskOperation`] wire representation using `encoder`.
-    pub(crate) fn encode(
-        &self,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<Option<SerializedWindowMaskOperation>, SerializationError> {
-        if self.transforms.is_empty() {
-            return Ok(None);
-        }
+    /// Validates cumulative transport record counts for this [`WindowMaskOperation`] using `encoder`.
+    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
         encoder.validate_records(self.transforms.len())?;
-        let transforms =
-            self.transforms.iter().map(|transform| transform.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(SerializedWindowMaskOperation { transforms }))
+        for transform in &self.transforms {
+            transform.validate_encoded(encoder)?;
+        }
+        Ok(())
+    }
+
+    /// Validates cumulative transport record counts for this decoded [`WindowMaskOperation`] using `decoder`.
+    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
+        decoder.validate_records(self.transforms.len())?;
+        for transform in &self.transforms {
+            transform.validate_decoded(decoder)?;
+        }
+        Ok(())
     }
 }
 
@@ -1328,15 +1312,6 @@ pub(crate) struct SerializedScratchOperation {
 
     /// Minimum native allocation alignment in bytes.
     alignment: usize,
-}
-
-/// Wire representation of a [`WindowMaskOperation`] carrying non-empty reference transforms.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SerializedWindowMaskOperation {
-    /// Ordered transforms applied to the reference input before computing window validity.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    transforms: Vec<SerializedArrayReferenceTransform>,
 }
 
 /// Validates that the selected referent has a physical element data type, that the mask is a Boolean array with the
@@ -3141,26 +3116,18 @@ mod tests {
             }))),
         );
 
-        // `WindowMaskOperation` omits its transform wrapper when empty and rejects an empty transform list on decode.
-        assert_eq!(
-            WindowMaskOperation::new().encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
-            Ok(None),
-        );
+        // `WindowMaskOperation` serializes directly, omitting empty transform lists and enforcing record budgets.
+        let empty = WindowMaskOperation::new();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+        assert_eq!(serde_json::from_str::<WindowMaskOperation>("{}").unwrap(), empty);
         let viewed = WindowMaskOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
         ]);
-        let wire = viewed.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap().unwrap();
-        assert_eq!(
-            WindowMaskOperation::decode_with_transforms(wire, &SerializationDecoder::new(Vec::new())),
-            Ok(viewed)
-        );
-        assert_eq!(
-            WindowMaskOperation::decode_with_transforms(
-                SerializedWindowMaskOperation { transforms: Vec::new() },
-                &SerializationDecoder::new(Vec::new()),
-            ),
-            Err(SerializationError::invalid("`window_mask` record with transforms must have at least one transform")),
-        );
+        viewed.validate_encoded(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
+        let viewed_json = serde_json::to_string(&viewed).unwrap();
+        let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json).unwrap();
+        decoded_viewed.validate_decoded(&SerializationDecoder::new(Vec::new())).unwrap();
+        assert_eq!(decoded_viewed, viewed);
     }
 }

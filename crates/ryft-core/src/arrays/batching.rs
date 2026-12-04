@@ -25,7 +25,7 @@ use crate::arrays::broadcasting::Broadcastable;
 use crate::arrays::dimensions::DimensionValue;
 use crate::arrays::sharding::{Sharding, ShardingDimension, ShardingError};
 use crate::arrays::types::{ArrayIrType, ArrayType, Dimension, DimensionType, Shape};
-use crate::axes::Axis;
+use crate::axes::{Axis, MeshContext, NamedAxes};
 use crate::batching::{
     BatchAxis, BatchAxisSpecification, BatchableOperation, BatchableType, BatchedProgram, BatchingContext,
     BatchingDriver, BatchingEntrypointPolicy, BatchingError, BatchingLevel, BatchingLevelExtent, BatchingPolicy,
@@ -33,6 +33,7 @@ use crate::batching::{
     InterpretableBatchableOperation, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, RecursiveBatchingPolicy,
     ReplicatedBatchingPolicyProjection,
 };
+use crate::captures::CapturePlacementContext;
 use crate::contexts::{Context, ContextProjection, EagerContext, ProjectedContext, StagingContext, ValueResolution};
 use crate::interpretation::InterpretableOperation;
 use crate::macros::{check_builders, check_count};
@@ -47,7 +48,7 @@ use crate::programs::{
     ReferenceType, Region, RegionRef, RegionReplayMappings, ReplayRegionDriver, Transform, TransformArtifact, Type,
     TypeError, Typed, TypedProgram, Value, ValueDirectDispatch, ValueProjection,
 };
-use crate::tracing::{Tracer, TracingContext};
+use crate::tracing::{Tracer, TracingContext, TracingScope};
 
 /// Source of an output dimension of an elementwise batching broadcast operation. The shared elementwise batching
 /// algorithm computes every broadcast shape. For every batched output axis, it identifies the source of that dimension
@@ -1449,8 +1450,9 @@ impl<C: ContextProjection<DimensionType, Type = ArrayIrType>> ReplicatedBatching
     }
 }
 
-impl<C: ContextProjection<ArrayType, Type = ArrayIrType>> RecursiveBatchingPolicy<C> for ArrayIrBatchingPolicy
+impl<C> RecursiveBatchingPolicy<C> for ArrayIrBatchingPolicy
 where
+    C: ContextProjection<ArrayType, Type = ArrayIrType> + NamedAxes + MeshContext + CapturePlacementContext,
     C::Value: DimensionSize<Extent = C::Value> + DynamicBroadcast + ValueProjection<ArrayType>,
     <C::Value as ValueProjection<ArrayType>>::Projected: Transpose + Value<Type = ArrayType>,
     C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>
@@ -1471,6 +1473,7 @@ where
             context.axis_name().map(str::to_string),
             context.axis_sharding().clone(),
         )
+        .with_scope(TracingScope::from_context(context.parent()))
     }
 
     fn batch_program_at_level(
@@ -1500,7 +1503,7 @@ where
         };
         let extent_type = <&DimensionType>::try_from(extent_type)?.clone();
         let extent_dimension = extent_type.simplified_dimension();
-        let parent_context = TracingContext::<C::Constant, C::Operation>::new();
+        let parent_context = TracingContext::<C::Constant, C::Operation>::new().with_scope(level.scope().clone());
         let builder = parent_context.builder().clone();
 
         // The fresh structural trace cannot refer to the parent trace's mapped-extent Single Static Assignment (SSA)
@@ -1728,8 +1731,9 @@ where
     }
 }
 
-impl<C: ContextProjection<ArrayType, Type = ArrayIrType>> BatchingEntrypointPolicy<C> for ArrayIrBatchingPolicy
+impl<C> BatchingEntrypointPolicy<C> for ArrayIrBatchingPolicy
 where
+    C: ContextProjection<ArrayType, Type = ArrayIrType> + NamedAxes + MeshContext + CapturePlacementContext,
     C::Value: DimensionSize<Extent = C::Value>
         + Assert
         + DynamicBroadcast
@@ -1963,9 +1967,9 @@ where
     }
 }
 
-impl<C: ContextProjection<ArrayType, Type = ArrayIrType>, T: Type> ValueProjection<T>
-    for BatchingTracer<C, ArrayIrBatchingPolicy>
+impl<C, T: Type> ValueProjection<T> for BatchingTracer<C, ArrayIrBatchingPolicy>
 where
+    C: ContextProjection<ArrayType, Type = ArrayIrType> + NamedAxes + MeshContext + CapturePlacementContext,
     C::Value: DimensionSize<Extent = C::Value> + DynamicBroadcast + ValueProjection<ArrayType>,
     <C::Value as ValueProjection<ArrayType>>::Projected: Transpose + Value<Type = ArrayType>,
     C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>
@@ -2926,6 +2930,7 @@ mod tests {
         Batch, BatchAxisSpecification, BatchingPolicy, BatchingTracer, DiagonalBatchingPolicy,
         InterpretableBatchableOperation, RecursiveBatchingPolicy, batch,
     };
+    use crate::captures::CapturePlacement;
     use crate::contexts::{EagerContext, StagingContext};
     use crate::differentiation::{Differentiate, ForwardModeDifferentiate, LinearizationTracer};
     use crate::operations::{
@@ -4627,7 +4632,7 @@ mod tests {
 
     #[test]
     fn test_array_ir_batching_policy_batching_level() -> Result<(), ProgramError> {
-        // The level retains the first-class extent's type, never its value.
+        // The level retains the first-class extent's type and the parent context's tracing scope, never the live value.
         let items = DimensionVariable::new("items", DimensionBounds::new(1, Some(9))?);
         let parent = ArrayIrTraceContext::new();
         let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
@@ -4638,10 +4643,39 @@ mod tests {
         assert_eq!(
             <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batching_level(&context),
             BatchingLevel::new(
-                BatchingLevelExtent::Dynamic(DimensionType::from(items).into()),
+                BatchingLevelExtent::Dynamic(DimensionType::from(items.clone()).into()),
                 Some("items".to_string()),
                 ShardingDimension::Replicated,
             ),
+        );
+
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let manual_x = NamedAxis::Mesh { axis: 0, size: 2, mesh: mesh.clone(), checks_manual_variation: true };
+        let manual_y = NamedAxis::Mesh { axis: 1, size: 2, mesh: mesh.clone(), checks_manual_variation: true };
+        let scope = TracingScope::new(
+            vec![("y".to_string(), NamedAxis::Batched { size: Some(4) }), ("x".to_string(), manual_x.clone())],
+            Some(mesh),
+        )
+        .with_manual_axes(vec![("y".to_string(), manual_y), ("x".to_string(), manual_x)])
+        .with_capture_placement(CapturePlacement::FollowCall);
+        let scoped_parent = ArrayIrTraceContext::new().with_scope(scope.clone());
+        let scoped_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
+            scoped_parent.clone(),
+            scoped_parent.input(DimensionType::from(items.clone()).into()),
+        )
+        .with_axis_name("items".to_string());
+        assert_eq!(
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batching_level(&scoped_context),
+            BatchingLevel::new(
+                BatchingLevelExtent::Dynamic(DimensionType::from(items).into()),
+                Some("items".to_string()),
+                ShardingDimension::Replicated,
+            )
+            .with_scope(scope),
         );
         Ok(())
     }
@@ -4697,6 +4731,188 @@ mod tests {
             Err(BatchingError::UnsupportedOperation { message })
                 if message == "array IR batching requires a first-class batch extent",
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_ir_batching_policy_batch_program_at_level_preserves_scope() -> Result<(), ProgramError> {
+        // Structurally batching a region at a recorded level seeds the fresh trace with the level's enclosing scope,
+        // so operations inside the region resolve enclosing named axes and custom batching rules receive that scope on
+        // the recorded `BatchingLevel` just as under the live context.
+        use crate::operations::{CompositeOperation, CustomRuleDefinition, CustomRuleRegistration};
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let predicate_type =
+            ArrayType::scalar(DataType::Boolean).with_sharding(Sharding::replicated(mesh.clone(), 0)).unwrap();
+        let varying_type = ArrayType::scalar(DataType::F32)
+            .with_sharding(Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["x"]).unwrap())
+            .unwrap();
+
+        let mut true_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let true_input = true_builder.add_input(varying_type.clone().into());
+        let negated = true_builder.add_instruction(
+            ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new())),
+            Vec::new(),
+            vec![true_input],
+            None,
+        )?[0];
+        let true_branch = true_builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![negated],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+
+        let mut false_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let false_input = false_builder.add_input(varying_type.clone().into());
+        let false_branch = false_builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![false_input],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let predicate = builder.add_input(predicate_type.into());
+        let value = builder.add_input(varying_type.into());
+        let true_region = builder.import_region(true_branch.entry_region_ref());
+        let false_region = builder.import_region(false_branch.entry_region_ref());
+        let selected = builder.add_instruction(
+            ArrayIrOperation::Condition(ConditionOperation::new()),
+            vec![true_region, false_region],
+            vec![predicate, value],
+            None,
+        )?[0];
+        let program = builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![selected],
+            vec![Placeholder, Placeholder],
+            vec![Placeholder],
+        )?;
+
+        // When an enclosing batch axis shadows `"x"`, `Select` skips automatic manual-variation alignment on `"x"` and
+        // rejects the mismatched variation, whereas an unseeded level has no `"x"` binding and aligns over the mesh.
+        let items = DimensionVariable::new("items", DimensionBounds::new(1, Some(9))?);
+        let unseeded_level = BatchingLevel::new(
+            BatchingLevelExtent::Dynamic(DimensionType::from(items.clone()).into()),
+            None,
+            ShardingDimension::Replicated,
+        );
+        assert!(
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program_at_level(
+                &unseeded_level,
+                program.entry_region_ref(),
+                &[BatchAxis::new(0), BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .is_ok()
+        );
+
+        let shadowing_scope = TracingScope::new(vec![("x".to_string(), NamedAxis::Batched { size: Some(2) })], None);
+        let shadowing_parent = ArrayIrTraceContext::new().with_scope(shadowing_scope);
+        let shadowing_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
+            shadowing_parent.clone(),
+            shadowing_parent.input(DimensionType::from(items.clone()).into()),
+        );
+        let shadowing_level =
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batching_level(&shadowing_context);
+        let shadowed_at_level =
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program_at_level(
+                &shadowing_level,
+                program.entry_region_ref(),
+                &[BatchAxis::new(0), BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .err();
+        let shadowed_live = <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program(
+            &shadowing_context,
+            program.entry_region_ref(),
+            &[BatchAxis::new(0), BatchAxis::new(0)],
+            ProgramBatchingOutputAxesPolicy::Natural,
+        )
+        .err();
+        assert!(shadowed_at_level.is_some());
+        assert_eq!(shadowed_at_level, shadowed_live);
+
+        // When the scope binds `"x"` as a checked manual mesh axis and sets capture placement, both the trace and any
+        // nested custom batching rule specialization receive that scope on the recorded level.
+        let manual_axis = NamedAxis::Mesh { axis: 0, size: 2, mesh: mesh.clone(), checks_manual_variation: true };
+        let expected_scope = TracingScope::new(vec![("x".to_string(), manual_axis)], Some(mesh))
+            .with_capture_placement(CapturePlacement::FollowCall);
+        let parent = ArrayIrTraceContext::new().with_scope(expected_scope.clone());
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
+            parent.clone(),
+            parent.input(DimensionType::from(items).into()),
+        );
+        let level = <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batching_level(&context);
+        let batched = <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program_at_level(
+            &level,
+            program.entry_region_ref(),
+            &[BatchAxis::new(0), BatchAxis::new(0)],
+            ProgramBatchingOutputAxesPolicy::Natural,
+        )?;
+        let expected = <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program(
+            &context,
+            program.entry_region_ref(),
+            &[BatchAxis::new(0), BatchAxis::new(0)],
+            ProgramBatchingOutputAxesPolicy::Natural,
+        )?;
+        assert_eq!(batched.output_axes(), &[BatchAxis::new(0)]);
+        assert_eq!(batched.output_axes(), expected.output_axes());
+        assert_eq!(batched.into_parts().0.to_string(), expected.into_parts().0.to_string());
+
+        let rule_scope = expected_scope;
+        let definition = CustomRuleRegistration::new(
+            CustomRuleDefinition::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new("scoped")
+                .with_batching_support()
+                .with_batching_rule(move |inputs, input_axes, recorded_level, _| {
+                    if recorded_level.scope() != &rule_scope {
+                        return Err(ProgramError::InvalidArgument {
+                            message: "recorded batching level did not preserve enclosing scope".to_string(),
+                        });
+                    }
+                    Ok((vec![inputs[0].clone()], input_axes.to_vec()))
+                }),
+        );
+        let mut primal_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let primal_input = primal_builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let primal = primal_builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![primal_input],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        let mut composite_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let composite_input = composite_builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let primal_region = composite_builder.import_program(primal);
+        let composite_output = composite_builder.add_instruction(
+            ArrayIrOperation::Composite(CompositeOperation::new(definition.reference())),
+            vec![primal_region],
+            vec![composite_input],
+            None,
+        )?[0];
+        let composite_program = composite_builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+            vec![composite_output],
+            vec![Placeholder],
+            vec![Placeholder],
+        )?;
+        assert_eq!(
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program_at_level(
+                &unseeded_level,
+                composite_program.entry_region_ref(),
+                &[BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .err(),
+            Some(BatchingError::Program(ProgramError::InvalidArgument {
+                message: "recorded batching level did not preserve enclosing scope".to_string(),
+            })),
+        );
+        assert!(
+            <ArrayIrBatchingPolicy as RecursiveBatchingPolicy<ArrayIrTraceContext>>::batch_program_at_level(
+                &level,
+                composite_program.entry_region_ref(),
+                &[BatchAxis::new(0)],
+                ProgramBatchingOutputAxesPolicy::Natural,
+            )
+            .is_ok()
+        );
         Ok(())
     }
 
@@ -4852,7 +5068,7 @@ mod tests {
                 .with_sharding(Sharding::replicated(mesh.clone(), 1))
                 .unwrap();
             let replicated = ArrayIrBatch::replicated(ArrayIrValue::Array(
-                Array::from_elements::<f64>(replicated_type, &[1.0, 2.0, 3.0]).unwrap(),
+                Array::from_elements::<f64>(replicated_type, &[1.0, 2.0, 3.0])?,
             ));
             let sharded_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
                 ArrayIrEagerContext::new(),

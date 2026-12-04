@@ -176,7 +176,8 @@ impl Display for CumulativeKind {
 /// `reverse` belongs to the payload rather than being spelled by the caller as a pair of reversals precisely because it
 /// makes a cumulative sum closed under transposition: the adjoint of a forward prefix sum is a reverse prefix sum of
 /// the output cotangent and vice versa.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CumulativeOperation {
     /// Refer to the documentation of [`Self::axis`].
     axis: usize,

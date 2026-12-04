@@ -491,7 +491,7 @@ where
         Out::To<StatefulCompileTracer>:
             Parameterized<StatefulCompileTracer, To<Type> = Out, To<Constant> = Out::To<Constant>>,
     {
-        let input_types = with_input_shardings(input_types, &options)?;
+        let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
         let staged = CoreStagedFunction::<Session, In, Out>::stage(
             |capture_constants, capture_tracers, inputs| {
@@ -671,7 +671,7 @@ where
                 lift_values::<Out, StatefulCompileTracer>(function(capture_references, capture_tracers, inputs)?)?;
             place_outputs(outputs, output_shardings.as_deref())
         };
-        let input_types = with_input_shardings(input_types, &options)?;
+        let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let function = CoreStagedFunction::<Session, ProgramParameters<In>, ProgramParameters<Out>>::stage(
             function,
             captures,

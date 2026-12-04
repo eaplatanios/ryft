@@ -3,6 +3,8 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use ryft_macros::Parameter;
 
 use crate::batching::{BatchAxis, BatchingError};
@@ -393,6 +395,25 @@ impl<T: Type, U: Type> Hash for NoReferenceTransform<T, U> {
         match self {
             Self::Never(never, _) => match *never {},
         }
+    }
+}
+
+impl<T: Type, U: Type> Serialize for NoReferenceTransform<T, U> {
+    #[inline]
+    fn serialize<S: Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Never(never, _) => match *never {},
+        }
+    }
+}
+
+impl<'de, T: Type, U: Type> Deserialize<'de> for NoReferenceTransform<T, U> {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        enum Uninhabited {}
+
+        match Uninhabited::deserialize(deserializer)? {}
     }
 }
 

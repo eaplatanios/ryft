@@ -4,12 +4,13 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardingError;
 use crate::parameters::Parameter;
+use crate::programs::{deserialize_bounded_records, deserialize_bounded_string};
 
 /// [`MeshAxis`] type which controls sharding constraint propagation. Each axis in a [`LogicalMesh`] can be tagged with
 /// a [`MeshAxisType`] that tells the compiler (e.g., Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)) how to treat
@@ -46,7 +47,8 @@ impl Display for MeshAxisType {
 /// Named axis in a [`LogicalMesh`]. Each axis represents one dimension of the device grid with a human-readable name,
 /// a size (i.e., the number of devices along that dimension), and a [`MeshAxisType`] that controls sharding propagation
 /// behavior for that axis.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedMeshAxis")]
 pub struct MeshAxis {
     /// Name of this [`MeshAxis`].
     name: String,
@@ -55,6 +57,7 @@ pub struct MeshAxis {
     size: usize,
 
     /// Type of this [`MeshAxis`], controlling sharding propagation behavior.
+    #[serde(rename = "type")]
     r#type: MeshAxisType,
 }
 
@@ -95,6 +98,31 @@ impl Display for MeshAxis {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}={}:{}", render_mesh_axis_name(&self.name), self.size, self.r#type)
+    }
+}
+
+/// Unvalidated deserialization helper for [`MeshAxis`] that enforces [`MeshAxis::new`] invariants.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedMeshAxis {
+    /// Name of the mesh axis.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
+    name: String,
+
+    /// Number of devices along the mesh axis.
+    size: usize,
+
+    /// Sharding propagation [`MeshAxisType`] of the mesh axis.
+    #[serde(rename = "type")]
+    r#type: MeshAxisType,
+}
+
+impl TryFrom<UncheckedMeshAxis> for MeshAxis {
+    type Error = ShardingError;
+
+    #[inline]
+    fn try_from(axis: UncheckedMeshAxis) -> Result<Self, Self::Error> {
+        Self::new(axis.name, axis.size, axis.r#type)
     }
 }
 
@@ -322,6 +350,20 @@ impl Debug for LogicalMesh {
 impl Hash for LogicalMesh {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.0.axes.hash(state);
+    }
+}
+
+impl Serialize for LogicalMesh {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.axes().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LogicalMesh {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let axes = deserialize_bounded_records::<_, MeshAxis>(deserializer)?;
+        Self::new(axes).map_err(serde::de::Error::custom)
     }
 }
 
