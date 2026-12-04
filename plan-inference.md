@@ -305,6 +305,10 @@ shared implementation. Test reduced-shape full-sequence versus contiguous and pa
 contract, then validate the shared training/score path in the early rollout milestone. A serving-only provider need
 not have a backward kernel when training uses the same semantic operation's differentiable implementation.
 
+<!-- TODO(eaplatanios): Combine `ryft-inference-core`, `ryft-inference-xla`, and `ryft-inference` into a single
+      `ryft-inference` with an `xla` feature flag for the XLA-specific backend support (under an `xla` module in
+      the crate).-->
+
 ### `ryft-inference-core`
 
 - Backend-neutral request, sequence, sampling, output, model-version, adapter, and SLO types.

@@ -105,8 +105,6 @@ impl FeedbackDirectedProfile {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Policy on the host for grouping concrete input extents into bounded specializations of retained Just-In-Time (JIT)
 /// compilation dispatchers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -117,73 +115,206 @@ pub enum InputExtentBucketing {
     PowerOfTwo,
 }
 
-/// PJRT compilation options that one compilation starts from in place of the template of its session. The Protobuf
-/// message contains maps and floating-point values, and so it implements neither [`Eq`] nor [`Hash`], which [`Options`]
-/// needs for its dispatch and cache identity. These options are therefore compared and hashed through their canonical
-/// encoding, which is computed once.
+/// Value together with its canonical encoding, by which it is compared and hashed. The Protobuf messages that
+/// [`Options`] holds (i.e., PJRT [`CompilationOptions`] and [`OptionOverride`]s) contain maps and floating-point
+/// values, and so they implement neither [`Eq`] nor [`Hash`], which [`Options`] needs for its dispatch and cache
+/// identity. The equality that Prost derives for them also compares floating-point values numerically, which is not the
+/// identity of a compilation. Two values are therefore equal here exactly when their canonical encodings are the same
+/// bytes. The encoding is computed when the value is created or changed, and not when it is compared or hashed, because
+/// [`Options`] are compared and hashed on every dispatch of a retained function.
 #[derive(Clone, Debug)]
-struct CompilationOptionsOverride {
-    /// Options that the compilation starts from.
-    options: CompilationOptions,
+pub(crate) struct Canonical<T> {
+    /// Value that this canonical form identifies.
+    value: T,
 
-    /// Canonical encoding of [`Self::options`], which determines equality and hashing.
+    /// Canonical encoding of [`Self::value`], which determines equality and hashing.
     canonical_bytes: Arc<[u8]>,
 }
 
-impl CompilationOptionsOverride {
-    /// Creates an override that carries `options` together with their canonical encoding.
-    fn new(options: CompilationOptions) -> Self {
-        let canonical_bytes = canonical_compilation_options_bytes(&options).into();
-        Self { options, canonical_bytes }
+impl Canonical<CompilationOptions> {
+    /// Creates the canonical form of `options`, whose encoding is that of [`Self::encode`].
+    #[inline]
+    pub(crate) fn new(options: CompilationOptions) -> Self {
+        let canonical_bytes = Self::encode(&options).into();
+        Self { value: options, canonical_bytes }
+    }
+
+    /// Returns the canonical encoding of `options`, for callers that need the encoding alone and not a value to compare
+    /// or hash. The encoding is deterministic even though Prost represents Protobuf maps as randomly seeded `HashMap`s.
+    /// Map entries are removed from a copy before normal Protobuf encoding and appended as records that are delimited
+    /// by lengths, qualified by paths, and sorted by their encoded keys and values.
+    pub(crate) fn encode(options: &CompilationOptions) -> Vec<u8> {
+        /// Appends one sorted protobuf map record with an explicit path and length delimiters.
+        fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
+            entries.sort_unstable();
+            output.extend_from_slice(&(path.len() as u64).to_le_bytes());
+            output.extend_from_slice(path);
+            output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (key, value) in entries {
+                output.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                output.extend_from_slice(key.as_slice());
+                output.extend_from_slice(&(value.len() as u64).to_le_bytes());
+                output.extend_from_slice(value.as_slice());
+            }
+        }
+
+        /// Removes tuning knobs from a protobuf algorithm key and appends their sorted canonical record.
+        fn drain_algorithm_map(
+            output: &mut Vec<u8>,
+            path: &[u8],
+            algorithm: &mut ryft_pjrt::protos::AutoTuneAlgorithmKey,
+        ) {
+            append_record(
+                output,
+                path,
+                std::mem::take(&mut algorithm.tuning_knobs)
+                    .into_iter()
+                    .map(|(key, value)| (key.to_le_bytes().to_vec(), value.to_le_bytes().to_vec()))
+                    .collect(),
+            );
+        }
+
+        let mut options = options.clone();
+        let mut maps = Vec::new();
+
+        append_record(
+            &mut maps,
+            b"compilation.environment_option_overrides",
+            std::mem::take(&mut options.environment_option_overrides)
+                .into_iter()
+                .map(|(key, value)| (key.into_bytes(), value.encode_to_vec()))
+                .collect(),
+        );
+
+        if let Some(debug_options) =
+            options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
+        {
+            append_record(
+                &mut maps,
+                b"executable.debug.analytical_latency_estimator",
+                std::mem::take(&mut debug_options.xla_gpu_analytical_latency_estimator_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+
+            append_record(
+                &mut maps,
+                b"executable.debug.experimental_cost_model_gemm_tiling",
+                std::mem::take(&mut debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+
+            append_record(
+                &mut maps,
+                b"executable.debug.backend_extra_options",
+                std::mem::take(&mut debug_options.xla_backend_extra_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+        }
+
+        if let Some(target) = options.target_config.as_mut() {
+            if let Some(device) = target.gpu_device_information.as_mut() {
+                for (name, description) in [
+                    (b"target.device.scalar_rates".as_slice(), device.scalar_unit_description.as_mut()),
+                    (b"target.device.matrix_rates".as_slice(), device.matrix_unit_description.as_mut()),
+                ] {
+                    if let Some(description) = description {
+                        append_record(
+                            &mut maps,
+                            name,
+                            std::mem::take(&mut description.rate_information)
+                                .into_iter()
+                                .map(|(key, value)| (key.to_le_bytes().to_vec(), value.encode_to_vec()))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(autotune_results) = target.autotune_results.as_mut() {
+                for (index, entry) in autotune_results.results.iter_mut().enumerate() {
+                    let Some(result) = entry.result.as_mut() else {
+                        continue;
+                    };
+
+                    if let Some(AutoTuneResultKey::Algorithm(algorithm)) = result.key.as_mut() {
+                        drain_algorithm_map(
+                            &mut maps,
+                            format!("target.autotune.{index}.algorithm").as_bytes(),
+                            algorithm,
+                        );
+                    }
+
+                    if let Some(AutoTuneReferenceKey::ReferenceAlgorithm(algorithm)) =
+                        result.failure.as_mut().and_then(|failure| failure.key.as_mut())
+                    {
+                        drain_algorithm_map(
+                            &mut maps,
+                            format!("target.autotune.{index}.reference_algorithm").as_bytes(),
+                            algorithm,
+                        );
+                    }
+                }
+            }
+        }
+
+        let protobuf = options.encode_to_vec();
+        let mut bytes = b"RYFT_XLA_COMPILATION_OPTIONS_V1".to_vec();
+        bytes.extend_from_slice(&(protobuf.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(protobuf.as_slice());
+        bytes.extend_from_slice(maps.as_slice());
+        bytes
     }
 }
 
-impl PartialEq for CompilationOptionsOverride {
+impl Canonical<BTreeMap<String, OptionOverride>> {
+    /// Sets the compiler option override `name` to `option`, in place of any override that these overrides held for
+    /// that name. The encoding lists the overrides in name order, each as its name and its Protobuf encoding, both
+    /// delimited by their lengths.
+    fn insert(&mut self, name: String, option: OptionOverride) {
+        self.value.insert(name, option);
+        let mut canonical_bytes = Vec::new();
+        for (name, option) in &self.value {
+            let option = option.encode_to_vec();
+            canonical_bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            canonical_bytes.extend_from_slice(name.as_bytes());
+            canonical_bytes.extend_from_slice(&(option.len() as u64).to_le_bytes());
+            canonical_bytes.extend_from_slice(option.as_slice());
+        }
+        self.canonical_bytes = canonical_bytes.into();
+    }
+}
+
+impl Default for Canonical<BTreeMap<String, OptionOverride>> {
+    /// Returns the canonical form of no compiler option overrides, whose encoding is empty.
+    #[inline]
+    fn default() -> Self {
+        Self { value: BTreeMap::new(), canonical_bytes: Arc::from(Vec::new()) }
+    }
+}
+
+impl<T> PartialEq for Canonical<T> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.canonical_bytes == other.canonical_bytes
     }
 }
 
-impl Eq for CompilationOptionsOverride {}
+impl<T> Eq for Canonical<T> {}
 
-impl Hash for CompilationOptionsOverride {
+impl<T> Hash for Canonical<T> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.canonical_bytes.hash(state);
     }
 }
 
-/// Compiler option overrides that one compilation adds to the environment option overrides of its PJRT compilation
-/// options, keyed by option name. An [`OptionOverride`] can hold a floating-point value, and so it implements neither
-/// [`Eq`] nor [`Hash`], which [`Options`] needs for its dispatch and cache identity. The overrides are therefore
-/// compared and hashed through their Protobuf encoding.
-#[derive(Clone, Debug, Default)]
-struct CompilerOptionOverrides {
-    /// Overrides in name order.
-    overrides: BTreeMap<String, OptionOverride>,
-}
-
-impl PartialEq for CompilerOptionOverrides {
-    fn eq(&self, other: &Self) -> bool {
-        self.overrides.len() == other.overrides.len()
-            && self.overrides.iter().zip(&other.overrides).all(|((name, option), (other_name, other_option))| {
-                name == other_name && option.encode_to_vec() == other_option.encode_to_vec()
-            })
-    }
-}
-
-impl Eq for CompilerOptionOverrides {}
-
-impl Hash for CompilerOptionOverrides {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.overrides.len().hash(state);
-        for (name, option) in &self.overrides {
-            name.hash(state);
-            option.encode_to_vec().hash(state);
-        }
-    }
-}
+// TODO(eaplatanios): Review from here onwards.
 
 /// Backend options of one compilation for the [`CompilationDomain`](ryft_core::CompilationDomain) implementation on
 /// [`Session`](crate::Session). Carries the device mesh, optional sharding overrides for inputs and outputs, optional
@@ -251,11 +382,11 @@ pub struct Options {
     ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
 
     /// Optional PJRT compilation options that this compilation starts from in place of the template of its session.
-    compilation_options: Option<CompilationOptionsOverride>,
+    compilation_options: Option<Canonical<CompilationOptions>>,
 
     /// Compiler option overrides that this compilation adds to the environment option overrides of its PJRT
-    /// compilation options (refer to [`Self::with_compiler_option`]).
-    compiler_options: CompilerOptionOverrides,
+    /// compilation options (refer to [`Self::with_compiler_option`]), by option name.
+    compiler_options: Canonical<BTreeMap<String, OptionOverride>>,
 }
 
 impl Options {
@@ -280,7 +411,7 @@ impl Options {
             input_extent_bucketing: None,
             ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
             compilation_options: None,
-            compiler_options: CompilerOptionOverrides::default(),
+            compiler_options: Canonical::default(),
         }
     }
 
@@ -411,7 +542,7 @@ impl Options {
     /// their compilation options have the same canonical encoding.
     #[inline]
     pub fn with_compilation_options(mut self, compilation_options: CompilationOptions) -> Self {
-        self.compilation_options = Some(CompilationOptionsOverride::new(compilation_options));
+        self.compilation_options = Some(Canonical::new(compilation_options));
         self
     }
 
@@ -423,7 +554,7 @@ impl Options {
     /// earlier one. The overrides are part of every cache key of the compilation.
     #[inline]
     pub fn with_compiler_option(mut self, name: impl Into<String>, value: OptionValue) -> Self {
-        self.compiler_options.overrides.insert(name.into(), OptionOverride { value: Some(value) });
+        self.compiler_options.insert(name.into(), OptionOverride { value: Some(value) });
         self
     }
 
@@ -554,14 +685,14 @@ impl Options {
     /// session.
     #[inline]
     pub fn compilation_options(&self) -> Option<&CompilationOptions> {
-        self.compilation_options.as_ref().map(|compilation_options| &compilation_options.options)
+        self.compilation_options.as_ref().map(|compilation_options| &compilation_options.value)
     }
 
     /// Returns the compiler option overrides of [`Self::with_compiler_option`] in name order.
     #[inline]
     pub fn compiler_options(&self) -> impl Iterator<Item = (&str, &OptionValue)> {
         self.compiler_options
-            .overrides
+            .value
             .iter()
             .filter_map(|(name, option)| option.value.as_ref().map(|value| (name.as_str(), value)))
     }
@@ -835,123 +966,8 @@ pub(crate) fn jit_compilation_options(
     options
 }
 
-/// Encodes compilation options deterministically even though Prost represents protobuf maps as randomly seeded
-/// `HashMap`s. Map entries are removed from a clone before normal protobuf encoding and appended as records that are
-/// delimited by lengths, qualified by paths, and sorted by their encoded keys and values.
-pub(crate) fn canonical_compilation_options_bytes(options: &CompilationOptions) -> Vec<u8> {
-    /// Appends one sorted protobuf map record with an explicit path and length delimiters.
-    fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
-        entries.sort_unstable();
-        output.extend_from_slice(&(path.len() as u64).to_le_bytes());
-        output.extend_from_slice(path);
-        output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-        for (key, value) in entries {
-            output.extend_from_slice(&(key.len() as u64).to_le_bytes());
-            output.extend_from_slice(key.as_slice());
-            output.extend_from_slice(&(value.len() as u64).to_le_bytes());
-            output.extend_from_slice(value.as_slice());
-        }
-    }
-
-    /// Removes tuning knobs from a protobuf algorithm key and appends their sorted canonical record.
-    fn drain_algorithm_map(output: &mut Vec<u8>, path: &[u8], algorithm: &mut ryft_pjrt::protos::AutoTuneAlgorithmKey) {
-        append_record(
-            output,
-            path,
-            std::mem::take(&mut algorithm.tuning_knobs)
-                .into_iter()
-                .map(|(key, value)| (key.to_le_bytes().to_vec(), value.to_le_bytes().to_vec()))
-                .collect(),
-        );
-    }
-
-    let mut options = options.clone();
-    let mut maps = Vec::new();
-    append_record(
-        &mut maps,
-        b"compilation.environment_option_overrides",
-        std::mem::take(&mut options.environment_option_overrides)
-            .into_iter()
-            .map(|(key, value)| (key.into_bytes(), value.encode_to_vec()))
-            .collect(),
-    );
-    if let Some(debug_options) =
-        options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
-    {
-        append_record(
-            &mut maps,
-            b"executable.debug.analytical_latency_estimator",
-            std::mem::take(&mut debug_options.xla_gpu_analytical_latency_estimator_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-        append_record(
-            &mut maps,
-            b"executable.debug.experimental_cost_model_gemm_tiling",
-            std::mem::take(&mut debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-        append_record(
-            &mut maps,
-            b"executable.debug.backend_extra_options",
-            std::mem::take(&mut debug_options.xla_backend_extra_options)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                .collect(),
-        );
-    }
-    if let Some(target) = options.target_config.as_mut() {
-        if let Some(device) = target.gpu_device_information.as_mut() {
-            for (name, description) in [
-                (b"target.device.scalar_rates".as_slice(), device.scalar_unit_description.as_mut()),
-                (b"target.device.matrix_rates".as_slice(), device.matrix_unit_description.as_mut()),
-            ] {
-                if let Some(description) = description {
-                    append_record(
-                        &mut maps,
-                        name,
-                        std::mem::take(&mut description.rate_information)
-                            .into_iter()
-                            .map(|(key, value)| (key.to_le_bytes().to_vec(), value.encode_to_vec()))
-                            .collect(),
-                    );
-                }
-            }
-        }
-        if let Some(autotune_results) = target.autotune_results.as_mut() {
-            for (index, entry) in autotune_results.results.iter_mut().enumerate() {
-                let Some(result) = entry.result.as_mut() else {
-                    continue;
-                };
-                if let Some(AutoTuneResultKey::Algorithm(algorithm)) = result.key.as_mut() {
-                    drain_algorithm_map(&mut maps, format!("target.autotune.{index}.algorithm").as_bytes(), algorithm);
-                }
-                if let Some(AutoTuneReferenceKey::ReferenceAlgorithm(algorithm)) =
-                    result.failure.as_mut().and_then(|failure| failure.key.as_mut())
-                {
-                    drain_algorithm_map(
-                        &mut maps,
-                        format!("target.autotune.{index}.reference_algorithm").as_bytes(),
-                        algorithm,
-                    );
-                }
-            }
-        }
-    }
-
-    let protobuf = options.encode_to_vec();
-    let mut bytes = b"RYFT_XLA_COMPILATION_OPTIONS_V1".to_vec();
-    bytes.extend_from_slice(&(protobuf.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(protobuf.as_slice());
-    bytes.extend_from_slice(maps.as_slice());
-    bytes
-}
-
 /// Encodes compilation options for persistent compilation keys, which processes and runs that compile the same
-/// program share. The options are encoded as [`canonical_compilation_options_bytes`] encodes them, after clearing the
+/// program share. The options are encoded as [`Canonical::encode`] encodes them, after clearing the
 /// debug options and removing the environment option overrides that only write diagnostics, name local paths, or set
 /// the device count of the host platform, which the device mesh of the program already covers. None of them changes
 /// generated code, so an executable compiled under one setting of them serves every other one, as JAX clears the same
@@ -1007,7 +1023,7 @@ pub(crate) fn persistent_compilation_options_bytes(options: &CompilationOptions,
         }
         debug_options.xla_gpu_cuda_data_dir = None;
     }
-    canonical_compilation_options_bytes(&options)
+    Canonical::encode(&options)
 }
 
 #[cfg(test)]
@@ -1101,6 +1117,37 @@ mod tests {
             FeedbackDirectedProfile::from_file(directory.path().join("missing.pb")),
             Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound,
         ));
+    }
+
+    #[test]
+    fn test_canonical_new() {
+        let mut left = CompilationOptions::default();
+        left.environment_option_overrides.insert("z".into(), OptionOverride::default());
+        left.environment_option_overrides.insert("a".into(), OptionOverride::default());
+        left.executable_build_options = Some(ExecutableCompilationOptions {
+            debug_options: Some(DebugOptions {
+                xla_backend_extra_options: [("z".into(), "2".into()), ("a".into(), "1".into())].into_iter().collect(),
+                ..DebugOptions::default()
+            }),
+            ..ExecutableCompilationOptions::default()
+        });
+        let mut right = CompilationOptions::default();
+        right.environment_option_overrides.insert("a".into(), OptionOverride::default());
+        right.environment_option_overrides.insert("z".into(), OptionOverride::default());
+        right.executable_build_options = Some(ExecutableCompilationOptions {
+            debug_options: Some(DebugOptions {
+                xla_backend_extra_options: [("a".into(), "1".into()), ("z".into(), "2".into())].into_iter().collect(),
+                ..DebugOptions::default()
+            }),
+            ..ExecutableCompilationOptions::default()
+        });
+
+        assert_eq!(left, right);
+        // Options whose maps were filled in another order are equal and hash alike, and their encodings are the same.
+        assert_eq!(Canonical::new(left.clone()), Canonical::new(right.clone()));
+        assert_eq!(hash_of(&Canonical::new(left.clone())), hash_of(&Canonical::new(right.clone())));
+        assert_eq!(Canonical::encode(&left), Canonical::encode(&right));
+        assert_ne!(Canonical::new(left), Canonical::new(CompilationOptions::default()));
     }
 
     #[test]
@@ -1227,7 +1274,17 @@ mod tests {
         let with_double =
             |value: f64| Options::new(device_mesh_2x2()).with_compiler_option("x", OptionValue::DoubleField(value));
         assert_eq!(with_double(f64::NAN), with_double(f64::NAN));
+        assert_eq!(hash_of(&with_double(f64::NAN)), hash_of(&with_double(f64::NAN)));
         assert_ne!(with_double(0.0), with_double(-0.0));
+
+        // The encoding is recomputed on every change and lists the overrides in name order, so the order in which
+        // they were added and an override that was replaced leave no trace.
+        let ordered = Options::new(device_mesh_2x2())
+            .with_compiler_option("first", OptionValue::BoolField(true))
+            .with_compiler_option("second", OptionValue::StringField("3".to_string()));
+        assert_eq!(options, ordered);
+        assert_eq!(hash_of(&options), hash_of(&ordered));
+        assert_ne!(options, Options::new(device_mesh_2x2()));
     }
 
     #[test]
@@ -1323,33 +1380,6 @@ mod tests {
     }
 
     #[test]
-    fn test_canonical_compilation_options_bytes() {
-        let mut left = CompilationOptions::default();
-        left.environment_option_overrides.insert("z".into(), OptionOverride::default());
-        left.environment_option_overrides.insert("a".into(), OptionOverride::default());
-        left.executable_build_options = Some(ExecutableCompilationOptions {
-            debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("z".into(), "2".into()), ("a".into(), "1".into())].into_iter().collect(),
-                ..DebugOptions::default()
-            }),
-            ..ExecutableCompilationOptions::default()
-        });
-        let mut right = CompilationOptions::default();
-        right.environment_option_overrides.insert("a".into(), OptionOverride::default());
-        right.environment_option_overrides.insert("z".into(), OptionOverride::default());
-        right.executable_build_options = Some(ExecutableCompilationOptions {
-            debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("a".into(), "1".into()), ("z".into(), "2".into())].into_iter().collect(),
-                ..DebugOptions::default()
-            }),
-            ..ExecutableCompilationOptions::default()
-        });
-
-        assert_eq!(left, right);
-        assert_eq!(canonical_compilation_options_bytes(&left), canonical_compilation_options_bytes(&right));
-    }
-
-    #[test]
     fn test_persistent_compilation_options_bytes() {
         let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| CompilationOptions {
             environment_option_overrides: overrides
@@ -1379,15 +1409,12 @@ mod tests {
 
         // Options that only write diagnostics, name local paths, or set the host device count change the exact
         // encoding but not the persistent one, which otherwise equals the exact encoding.
-        assert_ne!(canonical_compilation_options_bytes(&baseline), canonical_compilation_options_bytes(&dumping));
+        assert_ne!(Canonical::encode(&baseline), Canonical::encode(&dumping));
         assert_eq!(
             persistent_compilation_options_bytes(&baseline, false),
             persistent_compilation_options_bytes(&dumping, false),
         );
-        assert_eq!(
-            persistent_compilation_options_bytes(&baseline, false),
-            canonical_compilation_options_bytes(&baseline),
-        );
+        assert_eq!(persistent_compilation_options_bytes(&baseline, false), Canonical::encode(&baseline));
 
         // Options that change generated code change the persistent encoding, as debug options and as overrides.
         let command_buffers =
@@ -1415,10 +1442,7 @@ mod tests {
 
         // Positional encodings identify the devices of an assignment by position, so that assignments to other
         // devices share them while the identifiers that the exact encoding keeps tell them apart.
-        assert_ne!(
-            canonical_compilation_options_bytes(&shardy(&first)),
-            canonical_compilation_options_bytes(&shardy(&second)),
-        );
+        assert_ne!(Canonical::encode(&shardy(&first)), Canonical::encode(&shardy(&second)));
         assert_ne!(
             persistent_compilation_options_bytes(&shardy(&first), false),
             persistent_compilation_options_bytes(&shardy(&second), false),

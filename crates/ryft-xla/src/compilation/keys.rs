@@ -17,9 +17,7 @@ use ryft_core::{
 use serde::Serialize;
 
 use crate::compilation::CompilationError;
-use crate::compilation::options::{
-    InputExtentBucketing, Options, canonical_compilation_options_bytes, persistent_compilation_options_bytes,
-};
+use crate::compilation::options::{Canonical, InputExtentBucketing, Options, persistent_compilation_options_bytes};
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
@@ -298,7 +296,7 @@ impl LoweredProgram {
             })?;
             Ok(bytes.into())
         };
-        let compilation_options = canonical_compilation_options_bytes(invocation.compilation_options());
+        let compilation_options = Canonical::encode(invocation.compilation_options());
         let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
         let positional_devices = identity.identifies_devices_by_position();
         let persistent_compilation_options =
