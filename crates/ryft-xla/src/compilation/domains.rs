@@ -1001,11 +1001,8 @@ impl Session {
         Ok(())
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Validates that the mesh and the dispatch of `options` admit the external `reference_states` of a program. The
-    /// rules that depend on the types of the states are checked with the input boundary (refer to
-    /// [`Self::resolve_input_boundary`]).
+    /// Validates that the mesh and the dispatch of `options` admit the external `reference_states` of a program.
+    /// The rules that depend on the types of the states are checked with the input boundary.
     fn validate_reference_state_options(
         &self,
         reference_states: &[ExternalReferenceBinding],
@@ -1014,6 +1011,7 @@ impl Session {
         if reference_states.is_empty() {
             return Ok(());
         }
+
         // Each process binds, executes, and commits only its addressable shards of a reference, so a mesh that spans
         // processes is admitted as long as this process participates in it, as `Target::is_participating_mesh` checks.
         if !self.target()?.is_participating_mesh(options.mesh()) {
@@ -1024,24 +1022,24 @@ impl Session {
                         .to_string(),
             }));
         }
+
         if options.input_extent_bucketing().is_some() {
             return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                 reason: "external reference inputs do not support input-extent bucketing".to_string(),
             }));
         }
+
         Ok(())
     }
 
-    /// Returns whether Shardy partitions the executable of `program` over the devices of `mesh`, after validating
-    /// that the placement requests of the program can be honored that way. The alternative is one fully replicated
-    /// replica of the executable per device.
-    ///
-    /// Shardy rejects bounded dynamic tensors anywhere in the module, not only at the computation boundary, so a
-    /// program whose boundary is static but whose interior derives a dynamic extent through a gateway operation still
-    /// has to take the replica path. This is why every lowered region is inspected instead of just the boundary types,
-    /// which it already subsumes. A target whose plugin cannot compile with Shardy (i.e., `supports_shardy` is false)
-    /// takes that path for every program, and only on a single device, where lowering can drop every sharding
-    /// constraint. The regions are those that lowering emits across `target_platforms`.
+    /// Returns whether Shardy partitions the executable of `program` over the devices of `mesh`, after validating that
+    /// the placement requests of the program can be honored that way. The alternative is one fully replicated replica
+    /// of the executable per device. Shardy rejects bounded dynamic tensors anywhere in the module, not only at the
+    /// computation boundary, so a program whose boundary is static but whose interior derives a dynamic extent through
+    /// a gateway operation still has to take the replica path. This is why every lowered region is inspected instead
+    /// of just the boundary types, which it already subsumes. A target whose plugin cannot compile with Shardy (i.e.,
+    /// `supports_shardy` is `false`) takes that path for every program, and only on a single device, where lowering
+    /// can drop every sharding constraint. The regions are those that lowering emits across `target_platforms`.
     fn uses_shardy_partitioner(
         &self,
         program: &FlatProgram<Session>,
@@ -1053,11 +1051,12 @@ impl Session {
         if !supports_shardy && mesh.devices().len() != 1 {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: format!(
-                    "Ryft requires a single-device mesh because the plugin for platform `{}` cannot compile with Shardy",
+                    "a single-device mesh is required because the plugin for platform `{}` cannot compile with Shardy",
                     target.platform_name(),
                 ),
             }));
         }
+
         // Collect the unique regions emitted across `target_platforms` once so static-shape checking, placement
         // validation, and `shard_map` detection all inspect the same emitted regions.
         let mut seen = HashSet::new();
@@ -1073,6 +1072,7 @@ impl Session {
                 }
             }
         }
+
         // Check whether every array type in every emitted region has a static shape. First-class atoms of dimension
         // type lower to ordinary scalars and are ignored. Dynamically shaped reference referents count as dynamic so
         // partitioner selection stays sound even before reference rejection runs. Imported `exported_call` modules
@@ -1081,14 +1081,17 @@ impl Session {
             if !only_static {
                 return Ok(false);
             }
+
             let static_atoms = region.atoms().iter().all(|atom| match atom.r#type().as_ref() {
                 Type::Array(array_type) => array_type.static_shape().is_some(),
                 Type::Dimension(_) => true,
                 Type::Reference(reference_type) => reference_type.referent().static_shape().is_some(),
             });
+
             if !static_atoms {
                 return Ok(false);
             }
+
             for instruction in region.instructions() {
                 if let Operation::ExportedCall(operation) = instruction.operation() {
                     let function = operation.function();
@@ -1102,9 +1105,12 @@ impl Session {
                     }
                 }
             }
+
             Ok(true)
         })?;
+
         let use_shardy_partitioner = supports_shardy && only_static;
+
         // Validate every emitted `place` target and `call` boundary against `mesh` before placing any retained arrays.
         // Sources are not validated because the forward program moves nothing to them. Without Shardy on more than one
         // device, replicas cannot enforce non-replicated splits.
@@ -1185,6 +1191,7 @@ impl Session {
                 }
             }
         }
+
         // A `shard_map` body only ever has static boundary types, so it can coexist with dynamic tensors staged
         // elsewhere in the same program. Its `sdy.manual_computation` lowering (or an imported exported module
         // containing one) is meaningless without Shardy on any device count, and bounded dynamic tensors force Shardy
@@ -1199,6 +1206,7 @@ impl Session {
                         }
                         _ => false,
                     };
+
                     if has_shard_map {
                         return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                             operation: SHARD_MAP_OPERATION_NAME.to_string(),
@@ -1218,24 +1226,22 @@ impl Session {
                 }
             }
         }
+
         Ok(use_shardy_partitioner)
     }
 
-    /// Resolves the types and the placements of the inputs of the executable of `program`, which are its captures,
-    /// the arrays of its session constants, and its public inputs, in that order, and admits its external
+    /// Resolves the types and the placements of the inputs of the executable of `program`, which are its
+    /// captures, the arrays of its session constants, and its public inputs, in that order, and admits its external
     /// `reference_states`, each of which enters the executable through one of these inputs. The types, input sharding
     /// overrides, and reference states are validated before any session constant is placed on the mesh, which can copy
-    /// its buffers.
-    ///
-    /// Executable inputs are placed as their runtime arrays are, or as an input override requests, including over
-    /// auto mesh axes that their types never record. A runtime placement drops a pending reduction over those axes,
-    /// which no value of the program can carry, whereas an input override, which states the placement with which the
-    /// input arrives, keeps it (refer to [`receivable_input_sharding`]). An input that the executable never reads has
-    /// no executable slot (refer to [`ProgramLoweringAnalysisExtension::unread_logical_inputs`]), so its placement is
-    /// neither resolved nor validated, whatever its runtime array is (e.g., split unevenly, or of another client), and
-    /// it is annotated replicated, which disappears from the signature with that input. `unread_inputs` flags the
-    /// public inputs that the executable does not take, and `target_platforms` selects the regions that lowering emits
-    /// (refer to [`Self::lower_reference_free_program`]).
+    /// its buffers. Executable inputs are placed as their runtime arrays are, or as an input override requests,
+    /// including over auto mesh axes that their types never record. A runtime placement drops a pending reduction over
+    /// those axes, which no value of the program can carry, whereas an input override, which states the placement with
+    /// which the input arrives, keeps it. An input that the executable never reads has no executable slot, so its
+    /// placement is neither resolved nor validated, whatever its runtime array is (e.g., split unevenly, or of another
+    /// client), and it is annotated replicated, which disappears from the signature with that input. `unread_inputs`
+    /// flags the public inputs that the executable does not take, and `target_platforms` selects the regions that
+    /// lowering emits.
     #[allow(clippy::too_many_arguments)]
     fn resolve_input_boundary(
         &self,
@@ -1249,6 +1255,7 @@ impl Session {
     ) -> Result<LogicalInputBoundary, Error> {
         let target = self.target()?;
         let mesh = options.mesh().logical_mesh();
+
         // Hidden input slots are assigned from the union of session constants emitted across `target_platforms`, in
         // platform order, matching `ProgramLoweringExtension::to_mlir` exactly. Each constant supplies its declared
         // type.
@@ -1258,6 +1265,7 @@ impl Session {
             ProgramSessionConstants::from_regions(regions, analysis)
         }))
         .into_inputs();
+
         let program_input_types = program.input_types();
         let (capture_types, public_input_types) = program_input_types.split_at(capture_count);
         let types = capture_types
@@ -1276,6 +1284,7 @@ impl Session {
             output_count,
             program.output_count(),
         )?;
+
         for &index in &reference_state_indices {
             if let Some(sharding) = types[index].sharding()
                 && !sharding.mesh().has_same_topology(mesh)
@@ -1285,6 +1294,7 @@ impl Session {
                 );
             }
         }
+
         // Validate explicit input sharding overrides on every lowering path (including `lower_program`) before placing
         // any session constants.
         if let Some(input_shardings) = options.input_shardings() {
@@ -1293,6 +1303,7 @@ impl Session {
                     reason: "external reference inputs do not support explicit input shardings".to_string(),
                 }));
             }
+
             let public_input_types = &types[lowered_capture_count..];
             if input_shardings.len() != public_input_types.len() {
                 return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
@@ -1301,6 +1312,7 @@ impl Session {
                     actual: input_shardings.len(),
                 }));
             }
+
             for (array_type, sharding) in public_input_types.iter().zip(input_shardings) {
                 if sharding.rank() != array_type.rank() {
                     return Err(ShardingError::ShardingRankMismatch {
@@ -1309,6 +1321,7 @@ impl Session {
                     }
                     .into());
                 }
+
                 if !sharding.mesh().has_same_topology(mesh) {
                     return Err(ShardingError::MeshMismatch {
                         expected: mesh.clone(),
@@ -1320,7 +1333,7 @@ impl Session {
         }
 
         // The placed array of each constant supplies its buffers and its runtime sharding. A host constant is uploaded
-        // onto the mesh of the program first, once for every program on that mesh (refer to `HostConstant::uploaded`).
+        // onto the mesh of the program first, once for every program on that mesh.
         let session_constants = constants
             .iter()
             .map(|source| Ok(SessionConstantBinding::new(source, source.placed(self, options.mesh())?)))
@@ -1346,6 +1359,7 @@ impl Session {
                 all
             })
             .unwrap_or_default();
+
         let shardings = types
             .iter()
             .enumerate()
@@ -1353,6 +1367,7 @@ impl Session {
                 if unread_logical_inputs[index] {
                     return Ok(Sharding::replicated(mesh.clone(), array_type.rank()));
                 }
+
                 let placement = if index < capture_count {
                     options.capture_placements().and_then(|placements| placements.get(index).cloned().flatten())
                 } else if index < lowered_capture_count {
@@ -1371,14 +1386,16 @@ impl Session {
                     }
                     options.input_placements().and_then(|placements| placements.get(index).cloned().flatten())
                 };
+
                 match placement {
                     Some(placement) => receivable_input_sharding(placement),
                     None => Ok(CallOperation::declared_input_sharding(array_type, mesh)),
                 }
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        // The executable expects the buffers of every input to be split evenly (refer to `validate_even_sharding`),
-        // so an input that a placement splits unevenly is rejected here rather than when execution launches.
+
+        // The executable expects the buffers of every input to be split evenly, so an input that a placement splits
+        // unevenly is rejected here rather than when execution launches.
         for (index, (array_type, sharding)) in types.iter().zip(&shardings).enumerate() {
             let position = if index < capture_count {
                 ProgramBoundaryPosition::Capture(index)
@@ -1387,17 +1404,21 @@ impl Session {
             } else {
                 ProgramBoundaryPosition::Input(index - lowered_capture_count)
             };
+
             validate_even_sharding(sharding, array_type, position)?;
         }
+
         for &index in &reference_state_indices {
             if types[index].static_shape().is_some() {
                 continue;
             }
+
             if !shardings[index].is_replicated() {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                     reason: format!("bounded-dynamic external state input {index} must use replicated sharding"),
                 }));
             }
+
             // Bounded dynamic inputs are padded through host copies, which have not been verified across processes.
             if !target.is_fully_addressable_single_process_mesh(options.mesh()) {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
@@ -1407,6 +1428,7 @@ impl Session {
                 }));
             }
         }
+
         Ok(LogicalInputBoundary {
             session_constants,
             source_capture_count: capture_count,
@@ -1417,33 +1439,23 @@ impl Session {
     }
 
     /// Resolves the types, the placements, and the commitment of the outputs of the executable of `program`, which
-    /// are its `output_count` public outputs followed by the final states of its mutated `reference_states`.
-    ///
-    /// A public output that a `place` in the entry region or in the callee of a `call` produces, directly or through
-    /// operations that return its value and placement unchanged, has the placement of its target, which states the
-    /// placement along every mesh axis, and one that returns an input in the same way is placed where that input
-    /// enters the executable (refer to [`ProgramLoweringAnalysisExtension::output_sharding_sources`]). Its type drops
-    /// the auto mesh axes of that placement, and its output has no executable buffer whose placement the compiler
-    /// could report when it has the zero data type, so the placement is carried to the boundary instead. Outputs
-    /// follow the output override first, then the placement from the program, both including over auto mesh axes, and
-    /// otherwise their types. The StableHLO export of traced programs follows the same rule (refer to
-    /// [`entry_output_shardings`]).
-    ///
-    /// Every public output of a function that requests a placement explicitly anywhere is committed to its devices by
-    /// every execution, as JAX commits every result of a `jit` function with any explicit sharding, which makes this
-    /// a property of the whole function rather than of the outputs that the request reaches. The function requests a
-    /// placement through an input or output sharding override, or through a `place` with a target or a
-    /// `constrain_sharding` in any region that lowering emits (refer to
-    /// [`ProgramLoweringAnalysisExtension::has_placement_requests`]). Every output of a function compiled for more
-    /// than one device is committed as well, including its hidden reference states, as JAX commits every result of a
-    /// computation on more than one device (refer to `lower_sharding_computation` in `jax._src.interpreters.pxla`),
-    /// whereas a function that is compiled for a single device leaves its outputs to the other rules. Every public
-    /// output of a function compiled for a named mesh (`function_mesh`) is committed too, as JAX commits every result
-    /// of a `jit` function under `set_mesh` (refer to [`commits_public_outputs`]). Other outputs are committed when a
-    /// public input of an execution is. The arrays that a function captures never commit its outputs, committed or
-    /// not, as JAX returns `jit(lambda x: x + c)(x)` uncommitted for an uncommitted `x` whatever the commitment of
-    /// `c`. Eager operations and compiled reshards set the commitment of their outputs themselves, so these flags do
-    /// not reach them.
+    /// are its `output_count` public outputs followed by the final states of its mutated `reference_states`. A public
+    /// output that a `place` in the entry region or in the callee of a `call` produces, directly or through operations
+    /// that return its value and placement unchanged, has the placement of its target, which states the placement along
+    /// every mesh axis, and one that returns an input in the same way is placed where that input enters the executable.
+    /// Its type drops the auto mesh axes of that placement, and its output has no executable buffer whose placement the
+    /// compiler could report when it has the zero data type, so the placement is carried to the boundary instead.
+    /// Outputs follow the output override first, then the placement from the program, both including over auto mesh
+    /// axes, and otherwise their types. The StableHLO export of traced programs follows the same rule. Every public
+    /// output of a function that requests a placement explicitly anywhere is committed to its devices by every
+    /// execution, which makes this a property of the whole function rather than of the outputs that the request
+    /// reaches. The function requests a placement through an input or output sharding override, or through a `place`
+    /// with a target or a `constrain_sharding` in any region that lowering emits. Every output of a function compiled
+    /// for more than one device is committed as well, including its hidden reference states, whereas a function that is
+    /// compiled for a single device leaves its outputs to the other rules. Every public output of a function compiled
+    /// for a named mesh (i.e., `function_mesh`) is committed too. Other outputs are committed when a public input of an
+    /// execution is. The arrays that a function captures never commit its outputs, committed or not. Eager operations
+    /// and compiled reshards set the commitment of their outputs themselves, so these flags do not reach them.
     #[allow(clippy::too_many_arguments)]
     fn resolve_output_boundary(
         &self,
@@ -1458,14 +1470,17 @@ impl Session {
     ) -> Result<LogicalOutputBoundary, Error> {
         let mesh = options.mesh().logical_mesh();
         let mut output_types = program.output_types()[..output_count].to_vec();
+
         apply_signature_shardings(output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
+
         let mut types = output_types
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
-        // The inputs of the program are its captures and its public inputs, between which the executable receives
-        // the arrays of session constants.
+
+        // The inputs of the program are its captures and its public inputs, between which the executable receives the
+        // arrays of session constants.
         let constant_shardings = inputs
             .session_constants
             .iter()
@@ -1480,9 +1495,10 @@ impl Session {
             .cloned()
             .map(Some)
             .collect::<Vec<_>>();
+
         // An output without a placement is replicated. These are the output annotations that lowering emits, and an
-        // output is never left without one, which would let the compiler place it differently (e.g., as the output of a
-        // `shard_map` that it is derived from) than execution expects.
+        // output is never left without one, which would let the compiler place it differently (e.g., as the output of
+        // a `shard_map` that it is derived from) than execution expects.
         let mut annotations =
             entry_output_shardings(&types, options.output_shardings(), &sharding_sources, &program_input_shardings)?
                 .into_iter()
@@ -1491,11 +1507,13 @@ impl Session {
                     sharding.unwrap_or_else(|| Sharding::replicated(mesh.clone(), array_type.shape().rank()))
                 })
                 .collect::<Vec<_>>();
+
         // The executable returns its outputs split evenly as well, so an output that its annotation splits unevenly
         // could not be reconstructed with its runtime placement. Hidden reference states are placed as their inputs.
         for (index, (array_type, sharding)) in types.iter().zip(&annotations).enumerate() {
             validate_even_sharding(sharding, array_type, ProgramBoundaryPosition::Output(index))?;
         }
+
         // Reconstruct the outputs with the placements of their executable annotations, preserving authored
         // unconstrained dimensions in runtime metadata (which are represented with replicated buffers).
         let mut shardings = annotations
@@ -1514,12 +1532,15 @@ impl Session {
                         None => None,
                     }
                 });
+
                 let Some(declaration) = array_type.sharding().or(requested) else {
                     return Ok(annotation.clone());
                 };
+
                 if !declaration.dimensions().contains(&ShardingDimension::Unconstrained) {
                     return Ok(annotation.clone());
                 }
+
                 let dimensions = annotation
                     .dimensions()
                     .iter()
@@ -1529,20 +1550,22 @@ impl Session {
                         _ => dimension.clone(),
                     })
                     .collect();
+
                 Ok(annotation.with_dimensions(dimensions)?)
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        // Public outputs without an override leave their placement over auto mesh axes to the compiler, like JAX
-        // outputs without `out_shardings`, and compilation reads that placement back from the executable. The StableHLO
-        // export of traced programs makes the same decision (refer to `entry_outputs_with_compiler_chosen_placement`).
-        // Hidden reference states are always placed as declared, and so is every output of a program that runs as
-        // replicas without Shardy.
+
+        // Public outputs without an override leave their placement over auto mesh axes to the compiler, and
+        // compilation reads that placement back from the executable. The StableHLO export of traced programs makes the
+        // same decision. Hidden reference states are always placed as declared, and so is every output of a program
+        // that runs as replicas without Shardy.
         let public_open_outputs = entry_outputs_with_compiler_chosen_placement(
             &types,
             options.output_shardings(),
             &sharding_sources,
             &annotations.iter().cloned().map(Some).collect::<Vec<_>>(),
         );
+
         // Mutated bindings cover the hidden output suffix in order, as their admission validated. Derive both the
         // hidden state type and its placement from the same input binding in one pass.
         for (state, &index) in reference_states.iter().zip(&inputs.reference_state_indices) {
@@ -1552,9 +1575,11 @@ impl Session {
                 shardings.push(inputs.shardings[index].clone());
             }
         }
+
         let open = (0..types.len())
             .map(|index| use_shardy_partitioner && index < output_count && public_open_outputs[index])
             .collect::<Vec<_>>();
+
         let has_sharding_override = options
             .input_shardings()
             .into_iter()
@@ -1562,6 +1587,7 @@ impl Session {
             .chain(options.output_shardings().into_iter().flatten())
             .next()
             .is_some();
+
         let any_placement_request = |includes_memory_requests| {
             has_sharding_override
                 || target_platforms.iter().any(|platform| {
@@ -1572,16 +1598,19 @@ impl Session {
                     )
                 })
         };
+
         let commits_public_outputs = commits_public_outputs(options.mesh(), function_mesh, any_placement_request(true));
         let runs_on_multiple_devices = options.mesh().devices().len() > 1;
         let committed = (0..types.len())
             .map(|index| runs_on_multiple_devices || index < output_count && commits_public_outputs)
             .collect::<Vec<_>>();
+
         let device_assignment = if mesh.is_named() || any_placement_request(false) {
             OutputDeviceAssignment::Fixed
         } else {
             OutputDeviceAssignment::FromCaller
         };
+
         Ok(LogicalOutputBoundary { types, annotations, shardings, open, committed, device_assignment })
     }
 
@@ -1594,6 +1623,7 @@ impl Session {
         target_platforms: &[String],
     ) -> Result<Option<Vec<u8>>, Error> {
         let target = self.target()?;
+
         let embeds_kernels = target_platforms.iter().any(|platform| {
             program
                 .entry_region_ref()
@@ -1607,12 +1637,16 @@ impl Session {
                     })
                 })
         });
+
         if !embeds_kernels {
             return Ok(None);
         }
+
         Ok(Some(KernelExecutionFacts::from_target(target, mesh)?.configuration_key()?))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl CompilationDomain for Session {
     type DispatchKey = DispatchKey;
