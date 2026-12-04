@@ -112,12 +112,14 @@ use ryft_core::{
     DimensionFromScalar, DimensionOperation, DimensionSize, DimensionType, DimensionValue, DiskCache, Domain,
     DomainTracer, EagerContext, EffectClass, EmptyRegionDriver, FlatProgram, ImportingContext, InputRegionProvenance,
     InterpretableOperation, LogicalMesh, MeshAxis, MeshAxisType, MeshContext, NamedAxes, NamedAxis,
-    NamedCompositeOperation, NestedTracingContext, Operation as CoreOperation, OperationProvider, Placeholder,
-    Placement, ProcessIndex, ProgramBuilder, ProgramError, Provenance, ProvenanceScope, Region, RegionDriver,
-    RegionKey, RegionPlacementRequests, RegionRole, RequestedPlacement, Sharding, SpecializationCache,
-    SpecializationCacheEntry, SpecializationCacheStatistics, TracingContext, Transform, TransformArtifact,
-    Type as CoreType, TypeError, Typed, TypedProgram, ValueProjection, Zero, ZeroOperation, decode_logical_bytes,
+    NamedCompositeOperation, NestedTracingContext, Operation as CoreOperation, OperationPayloadProjection,
+    OperationProvider, Placeholder, Placement, ProcessIndex, ProgramBuilder, ProgramError, Provenance, ProvenanceScope,
+    Region, RegionDriver, RegionKey, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement, ScanOperation,
+    Sharding, SpecializationCache, SpecializationCacheEntry, SpecializationCacheStatistics, TracingContext, Transform,
+    TransformArtifact, Type as CoreType, TypeError, Typed, TypedProgram, ValueProjection, Zero, ZeroOperation,
+    decode_logical_bytes,
 };
+use ryft_kernels::KernelOperation;
 use ryft_pjrt::{Client, ClientOptions, Error as PjrtError, MemoryStatistics, Plugin};
 
 use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devices};
@@ -1487,30 +1489,77 @@ impl Context for Session {
                 })
             });
 
-        let computation_regions = || {
-            regions
+        // A `kernel_call` whose body declares no explicit ordered state confines its local references and lowers
+        // through `select_kernels`, so neither a direct call nor a computation region containing one is rejected as
+        // carrying unresolved reference state.
+        let confines_kernel_call_state = |operation: &Operation, body: Option<RegionRef<'_, Constant, Operation>>| {
+            matches!(
+                operation,
+                Operation::Kernel(kernel)
+                    if matches!(kernel.operation(), KernelOperation::Call(_))
+                        && body.is_some_and(|body| !body.effects().has_explicit_ordered_state()),
+            )
+        };
+        let top_level_kernel_call_body = (regions.region_count() == 1).then(|| regions.regions().next()).flatten();
+        let has_unresolved_region_state = !omits_own_regions
+            && !confines_kernel_call_state(&operation, top_level_kernel_call_body)
+            && regions
                 .regions()
                 .enumerate()
-                .filter(|(index, _)| {
-                    !omits_own_regions && operation.region_role(*index) == Some(RegionRole::Computation)
-                })
-                .flat_map(move |(_, region)| {
-                    region.emitted_regions(target_platform, self.lowering_rules(), CallTraversal::Enter)
-                })
-        };
+                .filter(|(index, _)| operation.region_role(*index) == Some(RegionRole::Computation))
+                .any(|(_, root)| {
+                    let mut visited = vec![false; root.arena().len()];
+                    let mut pending = vec![root.id()];
+                    while let Some(id) = pending.pop() {
+                        if std::mem::replace(&mut visited[id.index()], true) {
+                            continue;
+                        }
+
+                        let region = root.with_id(id).unwrap();
+                        if region.atoms().iter().any(|atom| atom.r#type().is_reference())
+                            || region.instructions().iter().any(|instruction| {
+                                let effects = instruction.operation().effects();
+                                effects.classes().contains(EffectClass::OrderedState) || effects.has_reference_effects()
+                            })
+                        {
+                            return true;
+                        }
+
+                        for instruction in region.instructions() {
+                            let child_operation = instruction.operation();
+                            let custom_scan = self.lowering_rules().get(child_operation.name()).is_some()
+                                && child_operation.projected_payload::<ScanOperation<Type>>().is_some();
+
+                            if !custom_scan
+                                && child_operation.omits_regions(target_platform, self.lowering_rules(), || {
+                                    region.instruction_boundary_types(instruction)
+                                })
+                            {
+                                continue;
+                            }
+
+                            let kernel_body = (instruction.regions().len() == 1)
+                                .then(|| region.with_id(instruction.regions()[0]).ok())
+                                .flatten();
+
+                            if confines_kernel_call_state(child_operation, kernel_body) {
+                                continue;
+                            }
+
+                            pending.extend(instruction.regions().iter().copied().enumerate().filter_map(
+                                |(index, id)| {
+                                    (child_operation.region_role(index) == Some(RegionRole::Computation)).then_some(id)
+                                },
+                            ));
+                        }
+                    }
+                    false
+                });
 
         // The intrinsic operation effects alone would miss state carried by regions, while effect scans alone
         // would miss a pure pass-through or capture of a reference type. The corresponding program checks are
         // `ProgramLoweringAnalysisExtension::contains_unresolved_state` and `contains_unresolved_references`.
-        if operation.effects().classes().contains(EffectClass::OrderedState)
-            || computation_regions().any(|region| {
-                region.atoms().iter().any(|atom| atom.r#type().is_reference())
-                    || region.instructions().iter().any(|instruction| {
-                        let effects = instruction.operation().effects();
-                        effects.classes().contains(EffectClass::OrderedState) || effects.has_reference_effects()
-                    })
-            })
-        {
+        if operation.effects().classes().contains(EffectClass::OrderedState) || has_unresolved_region_state {
             return Err(ProgramError::UnsupportedOperation {
                 message: format!(
                     "`{}` carries reference state that XLA eager execution cannot lower; \
@@ -7608,6 +7657,33 @@ pub(crate) mod tests {
                 ),
             }),
         );
+    }
+
+    #[test]
+    fn test_session_bind_describes_remote_singleton_outputs() {
+        let client = cpu_client(1);
+        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let remote = Device::new(999, local.process_index() + 1);
+        let session = session_with_remote_devices(client, [remote]);
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(logical_mesh.clone(), 0);
+        let mesh = DeviceMesh::new(logical_mesh, vec![remote]).unwrap();
+        let input = Array::from_addressable_buffers(
+            &session,
+            ArrayType::scalar(DataType::F32),
+            mesh.clone(),
+            Some(sharding.clone()),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let output = input.sin().unwrap();
+        assert_eq!(output.r#type(), input.r#type());
+        assert_eq!(output.mesh(), &mesh);
+        assert_eq!(output.sharding(), &sharding);
+        assert_eq!(output.shards().len(), 1);
+        assert_eq!(output.addressable_shards().count(), 0);
+        assert_eq!(session.compilation_cache().statistics().compilations, 0);
     }
 
     #[test]

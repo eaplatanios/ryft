@@ -1,25 +1,30 @@
-//! Contains the bounded exploration of host operation interleavings for qualified straight-line kernels.
+//! Contains the bounded exploration and seeded random sampling of host operation interleavings for qualified
+//! straight-line kernels.
 //!
 //! Ordinary host interpretation (i.e., [`KernelDefinition::interpret`]) replays the grid points of a kernel one after
-//! another, which is only one of the orders that a device may choose. This module replays a small kernel under every
-//! admitted order instead, so that results which depend on the order (e.g., floating-point atomic accumulation) become
-//! observable. It is an executable concurrency specification for small kernels, not a model of device timing.
+//! another, which is only one of the orders that a device may choose. [`KernelDefinition::interpret_interleavings`]
+//! replays a small kernel under every admitted order within an explicit bound, and
+//! [`KernelDefinition::interpret_random_interleavings`] samples admitted orders deterministically from a seed when the
+//! complete schedule space is too large to enumerate, so that results which depend on the order (e.g., floating-point
+//! atomic accumulation) become observable. It is an executable concurrency specification for kernels, not a model of
+//! device timing.
 //!
 //! # Interleavings
 //!
 //! An interleaving is one complete order of instruction steps across all grid points of a launch. Every grid point
-//! executes the instructions of the kernel body in program order, and an interleaving merges these per point sequences
-//! into one. Parallel grid dimensions permit every merge. Sequential grid dimensions impose completion dependencies, so
-//! a grid point whose coordinate along a sequential axis is nonzero starts only after its immediate predecessor along
-//! that axis has completed every instruction. These immediate predecessors suffice to enforce the complete partial
-//! order of the grid. The specialized definition is qualified once, and each interleaving is then replayed with the
-//! canonical resumable interpreter, fresh private storage and runtime state, and the same qualified context as
-//! [`KernelDefinition::interpret_with_trace`].
+//! executes the instructions of the kernel body in program order, and an interleaving merges the sequences of each
+//! point into one. Parallel grid dimensions permit every merge. Sequential grid dimensions impose completion
+//! dependencies, so a grid point whose coordinate along a sequential axis is nonzero starts only after its immediate
+//! predecessor along that axis has completed every instruction. These immediate predecessors suffice to enforce the
+//! complete partial order of the grid. The specialized definition is qualified once, and each interleaving is then
+//! replayed with the canonical resumable interpreter, fresh private storage and runtime state, and the same qualified
+//! context as [`KernelDefinition::interpret_with_trace`].
 //!
 //! # Admission
 //!
-//! [`KernelDefinition::interpret_interleavings`] specializes scalar prefetch values from its inputs and then admits
-//! only kernels whose interleavings are well defined at the granularity of one body instruction.
+//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] specialize
+//! scalar prefetch values from their inputs and then admit only kernels whose interleavings are well defined at the
+//! granularity of one body instruction.
 //!
 //!   - The body must be a flat region, because the explorer schedules exactly one step per body instruction and plans
 //!     its replay steps from the instruction count of the body, so it cannot interleave the nested steps of an
@@ -28,31 +33,32 @@
 //!     whose valid region ordinary interpretation publishes back after its grid point completes, and the ordered
 //!     replay of an interleaving has no such publication step.
 //!   - Every atomic update must select at most one element, so that one step represents one indivisible update.
-//!   - Every extension operation of the body must declare its replay cost through [`KernelExtension::replay_cost`].
-//!     The interpretation rule of an extension may bind further operations, each of which consumes a replay step, so
-//!     without a declared cost the replay cost of an order could not be planned without executing it. The plan is
-//!     sound only when that cost bounds every binding of the operation, including one whose rule binds diagnostic
-//!     operations and then fails, because an order that exhausts its steps reports the step limit instead of its own
-//!     execution error. An extension operation is one step of an interleaving, so the operations that its rule binds
-//!     run without interruption.
+//!   - Every extension operation of the body must declare a positive replay cost through
+//!     [`KernelExtension::replay_cost`]. The interpretation rule of an extension may bind further operations, each of
+//!     which consumes a replay step, so without a declared positive cost the replay cost of an order could not be
+//!     planned without executing it. The plan is sound only when that cost bounds every binding of the operation,
+//!     including one whose rule binds diagnostic operations and then fails, because an order that exhausts its steps
+//!     reports the step limit instead of its own execution error. An extension operation is one step of an
+//!     interleaving, so the operations that its rule binds run without interruption.
 //!
 //! Grid extents must already be static, and qualification (i.e.,
 //! [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization)) rejects races and
 //! uninitialized accesses before exploration. Nested regions, masked windows, and extension operations remain
-//! executable by ordinary host interpretation, and unsupported kernels (including extension operations of unknown
-//! replay cost) fail with [`KernelSchedulingError::Unsupported`].
+//! executable by ordinary host interpretation, and unsupported kernels (e.g., extension operations without a known
+//! positive replay cost) fail with [`KernelSchedulingError::Unsupported`].
 //!
 //! # Limits and Results
 //!
 //! The [`KernelDebugOptions`] bound the number of grid points and the number of replay steps of each interleaving,
-//! and the `maximum_interleavings` argument bounds the number of interleavings. The replay steps of each interleaving
-//! are bounded by one step per body entry, one per portable or kernel memory instruction, which binds no other
-//! operation, and the declared replay cost of every extension operation, for every grid point. The explorer computes
-//! that bound with checked arithmetic and checks it against the step limit, so every order, including one that fails,
-//! stays within that limit. Exceeding any of these bounds returns an error before any interleaving executes, so a
-//! partial list is never presented as exhaustive. Each returned [`KernelInterleaving`] holds the functional outputs or
-//! the exact execution error of its order, together with the trace of the operation bindings that it attempted. An
-//! execution error stays attached to its interleaving and does not stop the remaining interleavings from executing.
+//! `maximum_interleavings` bounds exhaustive enumeration, and `sample_count` selects how many schedules random
+//! sampling executes. The replay steps of each interleaving are bounded by one step per body entry, one per portable
+//! or kernel memory instruction, which binds no other operation, and the declared replay cost of every extension
+//! operation, for every grid point. The explorer computes that bound with checked arithmetic and checks it against the
+//! step limit, so every order, including one that fails, stays within that limit. Exceeding any planning bound returns
+//! an error before any interleaving executes, so a partial list is never presented as exhaustive. Each returned
+//! [`KernelInterleaving`] holds the functional outputs or the exact execution error of its order, together with the
+//! trace of the operation bindings that it attempted and the scheduled grid point order. An execution error stays
+//! attached to its interleaving and does not stop the remaining interleavings from executing.
 
 use std::rc::Rc;
 
@@ -62,39 +68,29 @@ use ryft_core::{
 };
 use thiserror::Error;
 
-use crate::calls::{KernelCallOperation, KernelDefinition};
+use crate::calls::KernelDefinition;
 use crate::grids::{Grid, GridExecution};
 use crate::initialization::{KernelInitializationError, validated_kernel_references};
-use crate::interpretation::{KernelDebugOptions, KernelTraceEntry};
+use crate::interpretation::{KernelDebugOptions, KernelTraceEntry, with_sharding_of};
 use crate::mappings::BoundaryPolicy;
 use crate::operations::{KernelExtension, KernelOperation};
 
 // TODO(eaplatanios): Review this module.
 
-/// Admission and resource limit failures of [`KernelDefinition::interpret_interleavings`], all of which occur before
-/// the execution of any interleaving begins.
+/// Admission and resource limit failures of [`KernelDefinition::interpret_interleavings`] and
+/// [`KernelDefinition::interpret_random_interleavings`], all of which occur before the execution of any interleaving
+/// begins.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelSchedulingError {
-    /// A valid kernel requires a continuation or window model not supported by this bounded explorer.
     #[error("kernel interleaving exploration does not support {reason}")]
-    Unsupported {
-        /// Concrete unsupported semantic structure.
-        reason: &'static str,
-    },
+    Unsupported { reason: &'static str },
 
-    /// Complete exploration would exceed the caller's bound. No partial list is presented as exhaustive.
     #[error("kernel interleaving count exceeds the limit {maximum}")]
-    InterleavingLimit {
-        /// Maximum complete instruction orders allowed by the caller.
-        maximum: usize,
-    },
+    InterleavingLimit { maximum: usize },
 
-    /// The total count of replay steps (i.e., operation bindings and region entries) cannot be represented by a host
-    /// index.
     #[error("kernel interleaving step count exceeds the host index range")]
     StepCountOverflow,
 
-    /// The straight-line invocation already exceeds the replay budget before any order is explored.
     #[error("kernel interleaving requires {required} replay steps, exceeding the limit {maximum}")]
     StepLimit {
         /// Instruction bindings plus one region entry per logical program.
@@ -105,27 +101,57 @@ pub enum KernelSchedulingError {
     },
 }
 
-/// Outcome and operation trace of one admitted instruction order, which [`KernelDefinition::interpret_interleavings`]
-/// returns. Execution errors remain attached to their trace and do not stop independent orders from being checked.
-/// Allocation identities are normalized within each trace.
-#[derive(Clone, Debug)]
+/// Outcome, operation trace, and scheduled grid point order of one admitted instruction order returned by
+/// [`KernelDefinition::interpret_interleavings`] or [`KernelDefinition::interpret_random_interleavings`]. Execution
+/// errors remain attached to their trace and do not stop independent orders from being checked. Allocation identities
+/// are normalized within each trace.
+#[derive(Clone, Debug, PartialEq)]
 pub struct KernelInterleaving {
     /// Functional outputs, or the exact execution diagnostic for this order.
     result: Result<Vec<Array>, ProgramError>,
 
     /// Attempted operation bindings in their actual execution order.
     trace: Vec<KernelTraceEntry>,
+
+    /// Row-major grid point indices scheduled at each body instruction step.
+    order: Vec<usize>,
 }
 
 impl KernelInterleaving {
     /// Returns the functional outputs, or the exact execution diagnostic for this order.
+    #[inline]
     pub fn result(&self) -> &Result<Vec<Array>, ProgramError> {
         &self.result
     }
 
     /// Returns the attempted operation bindings in their actual execution order.
+    #[inline]
     pub fn trace(&self) -> &[KernelTraceEntry] {
         &self.trace
+    }
+
+    /// Returns the row-major grid point indices scheduled at each body instruction step.
+    #[inline]
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Consumes this interleaving and returns its functional outputs or execution diagnostic.
+    #[inline]
+    pub fn into_result(self) -> Result<Vec<Array>, ProgramError> {
+        self.result
+    }
+
+    /// Consumes this interleaving and returns its attempted operation bindings in execution order.
+    #[inline]
+    pub fn into_trace(self) -> Vec<KernelTraceEntry> {
+        self.trace
+    }
+
+    /// Consumes this interleaving and returns its result, operation trace, and scheduled grid point order.
+    #[inline]
+    pub fn into_parts(self) -> (Result<Vec<Array>, ProgramError>, Vec<KernelTraceEntry>, Vec<usize>) {
+        (self.result, self.trace, self.order)
     }
 }
 
@@ -145,19 +171,19 @@ where
     /// selecting a preferred answer.
     ///
     /// Atomic updates must select at most one element so an operation step represents one indivisible update.
-    /// Nested regions, masked windows, and extension operations whose [`KernelExtension::replay_cost`] is unknown are
-    /// explicitly unsupported here. Scalar prefetch is specialized from the supplied ordinary array inputs before
-    /// planning, as in ordinary host interpretation. Dynamic grid extents must already have been specialized. Each
-    /// order takes at most one replay step per body entry and per portable or kernel memory instruction, plus the
+    /// Nested regions, masked windows, and extension operations whose [`KernelExtension::replay_cost`] is unknown or
+    /// zero are explicitly unsupported here. Scalar prefetch is specialized from the supplied ordinary array inputs
+    /// before planning, as in ordinary host interpretation. Dynamic grid extents must already have been specialized.
+    /// Each order takes at most one replay step per body entry and per portable or kernel memory instruction, plus the
     /// declared replay cost of every extension operation, for every grid point, and exceeding a planning bound,
     /// including that step count, returns an error before any execution begins. That bound covers failing orders only
     /// when every declared replay cost also bounds the failing bindings of its operation.
     ///
     /// # Parameters
     ///
-    ///   - `inputs`: arrays in the definition's ordinary input order, followed by the scalar prefetch values.
-    ///   - `options`: grid point and replay step limits, and whether NaN checks are enabled in each execution.
-    ///   - `maximum_interleavings`: maximum number of complete instruction orders to execute.
+    ///   - `inputs`: Arrays in the definition's ordinary input order, followed by the scalar prefetch values.
+    ///   - `options`: Grid point and replay step limits, and whether NaN checks are enabled in each execution.
+    ///   - `maximum_interleavings`: Maximum number of complete instruction orders to execute.
     ///
     /// # Errors
     ///
@@ -168,9 +194,58 @@ where
     /// returned in their [`KernelInterleaving::result`] instead.
     pub fn interpret_interleavings(
         &self,
-        mut inputs: Vec<Array>,
+        inputs: Vec<Array>,
         options: &KernelDebugOptions,
         maximum_interleavings: usize,
+    ) -> Result<Vec<KernelInterleaving>, ProgramError> {
+        self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Exhaustive { maximum_interleavings })
+    }
+
+    /// Samples `sample_count` instruction interleavings deterministically from `seed` and replays each sampled order
+    /// without enumerating the complete schedule space. At every instruction step of a sample, the sampler chooses
+    /// uniformly among the grid points that have remaining body instructions and whose immediate sequential
+    /// predecessors have completed all of their instructions, preserving both per-point program order and the partial
+    /// order of [`GridExecution::Sequential`] dimensions.
+    ///
+    /// This function enforces the same admission, qualification, and replay step preconditions as
+    /// [`Self::interpret_interleavings`] (i.e., a flat body region, [`BoundaryPolicy::InBounds`] windows, scalar
+    /// atomic updates, positive [`KernelExtension::replay_cost`] bounds, static grid extents within
+    /// [`KernelDebugOptions::maximum_programs`], and planned replay steps within
+    /// [`KernelDebugOptions::maximum_steps`]) before any sampled schedule executes, including when `sample_count` is
+    /// zero.
+    ///
+    /// # Parameters
+    ///
+    ///   - `inputs`: Arrays in the definition's ordinary input order, followed by the scalar prefetch values.
+    ///   - `options`: Grid point and replay step limits, and whether NaN checks are enabled in each execution.
+    ///   - `sample_count`: Number of complete instruction orders to sample and execute.
+    ///   - `seed`: Seed for deterministic uniform selection among ready grid points at each step.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProgramError`] when the inputs do not match the signature of the definition, when scalar prefetch
+    /// specialization or qualification fails (e.g., with a [`KernelInitializationError`] for a dynamic grid extent or
+    /// a grid with more than [`KernelDebugOptions::maximum_programs`] points), or with a [`KernelSchedulingError`]
+    /// when the kernel is not admitted or its planned replay step count overflows or exceeds
+    /// [`KernelDebugOptions::maximum_steps`]. Failures of individual sampled interleavings are returned in their
+    /// [`KernelInterleaving::result`] instead.
+    pub fn interpret_random_interleavings(
+        &self,
+        inputs: Vec<Array>,
+        options: &KernelDebugOptions,
+        sample_count: usize,
+        seed: u64,
+    ) -> Result<Vec<KernelInterleaving>, ProgramError> {
+        self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Random { sample_count, seed })
+    }
+
+    /// Qualifies this definition once, generates instruction orders according to `selection`, and replays each order
+    /// with fresh reference storage and trace state.
+    fn interpret_selected_interleavings(
+        &self,
+        mut inputs: Vec<Array>,
+        options: &KernelDebugOptions,
+        selection: ScheduledSelection,
     ) -> Result<Vec<KernelInterleaving>, ProgramError> {
         let output_types = self.operation().infer_output_types(
             &inputs.iter().map(|input| ArrayIrType::Array(input.r#type().into_owned())).collect::<Vec<_>>(),
@@ -184,12 +259,12 @@ where
                 .split_off(inputs.len() - prefetch_count)
                 .into_iter()
                 .zip(self.operation().prefetch_types())
-                .map(|(array, r#type)| KernelCallOperation::with_sharding_of(array, r#type))
+                .map(|(array, r#type)| with_sharding_of(array, r#type))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut interleavings = self
                 .specialize_prefetch(&prefetched)
                 .map_err(ProgramError::custom)?
-                .interpret_interleavings(inputs, options, maximum_interleavings)?;
+                .interpret_selected_interleavings(inputs, options, selection)?;
             for interleaving in &mut interleavings {
                 if let Ok(results) = &mut interleaving.result {
                     *results = std::mem::take(results)
@@ -197,7 +272,7 @@ where
                         .zip(&output_types)
                         .map(|(array, r#type)| {
                             let ArrayIrType::Array(r#type) = r#type else { unreachable!("kernel results are arrays") };
-                            KernelCallOperation::with_sharding_of(array, r#type)
+                            with_sharding_of(array, r#type)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                 }
@@ -225,11 +300,19 @@ where
         let mut costs = Vec::with_capacity(body.instructions().len());
         for instruction in body.instructions() {
             costs.push(match instruction.operation() {
-                KernelOperation::Extension(extension) => extension.replay_cost().ok_or_else(|| {
-                    ProgramError::custom(KernelSchedulingError::Unsupported {
-                        reason: "extension operations of unknown replay cost",
-                    })
-                })?,
+                KernelOperation::Extension(extension) => match extension.replay_cost() {
+                    None => {
+                        return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
+                            reason: "extension operations of unknown replay cost",
+                        }));
+                    }
+                    Some(0) => {
+                        return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
+                            reason: "extension operations without a positive replay cost",
+                        }));
+                    }
+                    Some(cost) => cost,
+                },
                 _ => 1,
             });
             let descriptors =
@@ -290,18 +373,25 @@ where
             }));
         }
         let points = points.collect::<Vec<_>>();
-        let orders = self
-            .operation()
-            .grid()
-            .interleavings(&extents, &points, instructions, maximum_interleavings)
-            .map_err(ProgramError::custom)?;
+        let orders = match selection {
+            ScheduledSelection::Exhaustive { maximum_interleavings } => self
+                .operation()
+                .grid()
+                .interleavings(&extents, &points, instructions, maximum_interleavings)
+                .map_err(ProgramError::custom)?,
+            ScheduledSelection::Random { sample_count, seed } => self
+                .operation()
+                .grid()
+                .random_interleavings(&extents, &points, instructions, sample_count, seed)
+                .map_err(ProgramError::custom)?,
+        };
         Ok(orders
             .into_iter()
             .map(|order| {
                 let mut trace = Vec::new();
                 let result =
                     self.interpret_in_order(inputs.clone(), options, Some((&order, references.clone())), &mut trace);
-                KernelInterleaving { result, trace }
+                KernelInterleaving { result, trace, order }
             })
             .collect())
     }
@@ -325,19 +415,11 @@ impl Grid {
                 Ok(vec![vec![]])
             };
         }
-        let mut predecessors = vec![Vec::new(); points.len()];
-        let mut stride = 1;
-        for (axis, dimension) in self.dimensions().iter().enumerate().rev() {
-            if dimension.execution() == GridExecution::Sequential {
-                for (program, point) in points.iter().enumerate() {
-                    if point[axis] != 0 {
-                        predecessors[program].push(program - stride);
-                    }
-                }
-            }
-            stride *= extents[axis];
+        let steps = points.len().checked_mul(instructions).ok_or(KernelSchedulingError::StepCountOverflow)?;
+        if maximum == 0 {
+            return Err(KernelSchedulingError::InterleavingLimit { maximum });
         }
-        let steps = points.len() * instructions;
+        let predecessors = self.predecessors(extents, points);
         let mut counts = vec![0; points.len()];
         let mut order = Vec::with_capacity(steps);
         let mut candidates = vec![0];
@@ -368,38 +450,159 @@ impl Grid {
         }
         Ok(orders)
     }
+
+    /// Samples `sample_count` instruction orders deterministically from `seed` with SplitMix64, choosing uniformly
+    /// among ready grid points at each step while enforcing the same sequential predecessor completion dependencies as
+    /// [`Self::interleavings`].
+    fn random_interleavings(
+        &self,
+        extents: &[usize],
+        points: &[Vec<usize>],
+        instructions: usize,
+        sample_count: usize,
+        seed: u64,
+    ) -> Result<Vec<Vec<usize>>, KernelSchedulingError> {
+        if points.is_empty() {
+            return Ok(vec![Vec::new(); sample_count]);
+        }
+        let steps = points.len().checked_mul(instructions).ok_or(KernelSchedulingError::StepCountOverflow)?;
+        if sample_count == 0 {
+            return Ok(Vec::new());
+        }
+        if steps == 0 {
+            return Ok(vec![Vec::new(); sample_count]);
+        }
+        let predecessors = self.predecessors(extents, points);
+        let mut dependents = vec![Vec::new(); points.len()];
+        let mut initial_remaining_predecessors = Vec::with_capacity(points.len());
+        let mut initial_ready = Vec::new();
+        for (program, program_predecessors) in predecessors.iter().enumerate() {
+            initial_remaining_predecessors.push(program_predecessors.len());
+            if program_predecessors.is_empty() {
+                initial_ready.push(program);
+            } else {
+                for &previous in program_predecessors {
+                    dependents[previous].push(program);
+                }
+            }
+        }
+        let mut state = seed;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut value = state;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            value ^ (value >> 31)
+        };
+        let mut orders = Vec::with_capacity(sample_count);
+        for _ in 0..sample_count {
+            let mut counts = vec![0; points.len()];
+            let mut remaining_predecessors = initial_remaining_predecessors.clone();
+            let mut ready = initial_ready.clone();
+            let mut order = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let bound = ready.len() as u64;
+                let threshold = bound.wrapping_neg() % bound;
+                let choice = loop {
+                    let candidate = next_u64();
+                    if candidate >= threshold {
+                        break (candidate % bound) as usize;
+                    }
+                };
+                let program = ready[choice];
+                order.push(program);
+                counts[program] += 1;
+                if counts[program] == instructions {
+                    ready.swap_remove(choice);
+                    for &dependent in &dependents[program] {
+                        remaining_predecessors[dependent] -= 1;
+                        if remaining_predecessors[dependent] == 0 {
+                            ready.push(dependent);
+                        }
+                    }
+                }
+            }
+            orders.push(order);
+        }
+        Ok(orders)
+    }
+
+    /// Returns the immediate sequential predecessors of every row-major grid point.
+    fn predecessors(&self, extents: &[usize], points: &[Vec<usize>]) -> Vec<Vec<usize>> {
+        let mut predecessors = vec![Vec::new(); points.len()];
+        let mut stride = 1;
+        for (axis, dimension) in self.dimensions().iter().enumerate().rev() {
+            if dimension.execution() == GridExecution::Sequential {
+                for (program, point) in points.iter().enumerate() {
+                    if point[axis] != 0 {
+                        predecessors[program].push(program - stride);
+                    }
+                }
+            }
+            stride *= extents[axis];
+        }
+        predecessors
+    }
+}
+
+/// Strategy used by [`KernelDefinition`] to construct admitted instruction orders after qualification.
+#[derive(Copy, Clone, Debug)]
+enum ScheduledSelection {
+    /// Enumerates every admitted instruction order up to `maximum_interleavings`.
+    Exhaustive {
+        /// Maximum complete instruction orders allowed before failing with
+        /// [`KernelSchedulingError::InterleavingLimit`].
+        maximum_interleavings: usize,
+    },
+
+    /// Samples `sample_count` admitted instruction orders deterministically from `seed`.
+    Random {
+        /// Number of complete instruction orders to sample.
+        sample_count: usize,
+
+        /// Seed initializing the deterministic sampler.
+        seed: u64,
+    },
 }
 
 /// Returns the number of replay steps that one order of a flat body takes at most across `points` grid points, which
 /// is one body entry and the replay `costs` of the body instructions for every point. A portable or kernel memory
 /// instruction without attached regions binds no other operation, so its cost is exactly one step, and an extension
-/// operation costs its [`KernelExtension::replay_cost`], which must bound its failing bindings as well. An order that
-/// fails stops early, so it takes fewer steps. Extensions of unknown cost are not admitted, because their rules may
-/// bind further operations whose number is unknown before they run. A grid without points takes no steps, whatever
-/// the costs of its instructions.
+/// operation costs its positive [`KernelExtension::replay_cost`], which must bound its failing bindings as well. An
+/// order that fails stops early, so it takes fewer steps. Extensions of unknown or zero cost are not admitted, because
+/// every operation binding consumes at least one step and an unknown rule may bind further operations whose number is
+/// unknown before they run. A grid without points takes no steps, whatever the positive costs of its instructions.
 fn replay_steps(costs: impl IntoIterator<Item = usize>, points: usize) -> Result<usize, KernelSchedulingError> {
+    let mut steps_per_point = Some(1usize);
+    for cost in costs {
+        if cost == 0 {
+            return Err(KernelSchedulingError::Unsupported {
+                reason: "extension operations without a positive replay cost",
+            });
+        }
+        steps_per_point = steps_per_point.and_then(|steps| steps.checked_add(cost));
+    }
     if points == 0 {
         return Ok(0);
     }
-    costs
-        .into_iter()
-        .try_fold(1usize, |steps, cost| steps.checked_add(cost))
+    steps_per_point
         .and_then(|steps| steps.checked_mul(points))
         .ok_or(KernelSchedulingError::StepCountOverflow)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeSet, HashMap};
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType,
         AttachedRegions, CompareOperation, ComparisonDirection, ConditionOperation, Context, DataType, Dimension,
         DimensionBounds, DimensionType, DimensionValue, InterpretationDriver, LogicalMesh, MeshAxis, MeshAxisType,
-        Placeholder, ProgramBuilder, Provenance, ReferenceAccessDescriptor, ReferenceAccessOperation,
-        ReferenceAtomicAddUpdate, ReferenceAtomicAddUpdateOperation, ReferenceRead, ReferenceWrite, RegionInterface,
-        SelectOperation, Sharding, SubOperation, TypeError,
+        Placeholder, ProgramBuilder, Provenance, REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME,
+        REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceAccessDescriptor,
+        ReferenceAccessOperation, ReferenceAtomicAddUpdate, ReferenceAtomicAddUpdateOperation, ReferenceRead,
+        ReferenceWrite, RegionInterface, SUB_OPERATION_NAME, SelectOperation, Sharding, SubOperation, TypeError,
     };
 
     use crate::authoring::whole_array_parameter;
@@ -460,6 +663,62 @@ mod tests {
         .unwrap()
     }
 
+    /// Four programs on a 2 by 2 grid whose columns apply opposite large updates followed by unit updates, producing
+    /// 63,063,000 schedules when both axes are parallel.
+    fn atomic_grid_definition(row_execution: GridExecution, column_execution: GridExecution) -> KernelDefinition {
+        let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        mapping.add_input(ArrayIrType::Dimension(DimensionType::new(
+            "row",
+            DimensionBounds::non_negative(Some(2)).unwrap(),
+        )));
+        mapping.add_input(ArrayIrType::Dimension(DimensionType::new(
+            "column",
+            DimensionBounds::non_negative(Some(2)).unwrap(),
+        )));
+        let mapping = BlockMapping::new(
+            mapping.build(vec![], vec![Placeholder, Placeholder], vec![]).unwrap(),
+            vec![],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let call = KernelCallOperation::new(
+            Grid::new(vec![
+                GridDimension::new(Dimension::Static(2), row_execution),
+                GridDimension::new(Dimension::Static(2), column_execution),
+            ])
+            .unwrap(),
+            vec![
+                KernelParameter::new(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, mapping)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, coordinates)| {
+            let context = references[0].context();
+            let zero = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(0)?))?;
+            let first_column = context
+                .bind(
+                    ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal)),
+                    vec![],
+                    &[coordinates[1].clone(), zero],
+                )?
+                .remove(0);
+            let positive = context.lift(ArrayIrValue::Array(Array::scalar(1e20f32)?))?;
+            let negative = context.lift(ArrayIrValue::Array(Array::scalar(-1e20f32)?))?;
+            let update = context
+                .bind(
+                    ArrayIrOperation::Array(ArrayOperation::Select(SelectOperation::new())),
+                    vec![],
+                    &[first_column, positive, negative],
+                )?
+                .remove(0);
+            references[0].atomic_add_update(&update)?;
+            let one = context.lift(ArrayIrValue::Array(Array::scalar(1f32)?))?;
+            references[0].atomic_add_update(&one)
+        })
+        .unwrap()
+    }
+
     #[test]
     fn test_kernel_scheduling_error_display() {
         assert_eq!(
@@ -478,6 +737,38 @@ mod tests {
             KernelSchedulingError::StepLimit { required: 10, maximum: 9 }.to_string(),
             "kernel interleaving requires 10 replay steps, exceeding the limit 9",
         );
+    }
+
+    #[test]
+    fn test_kernel_scheduling_error_debug_equality_and_hash() {
+        let unsupported = KernelSchedulingError::Unsupported { reason: "masked windows" };
+        let other_unsupported = KernelSchedulingError::Unsupported { reason: "attached regions" };
+        let interleaving_limit = KernelSchedulingError::InterleavingLimit { maximum: 3 };
+        let overflow = KernelSchedulingError::StepCountOverflow;
+        let step_limit = KernelSchedulingError::StepLimit { required: 10, maximum: 9 };
+
+        assert_eq!(format!("{unsupported:?}"), "Unsupported { reason: \"masked windows\" }");
+        assert_eq!(format!("{interleaving_limit:?}"), "InterleavingLimit { maximum: 3 }");
+        assert_eq!(format!("{overflow:?}"), "StepCountOverflow");
+        assert_eq!(format!("{step_limit:?}"), "StepLimit { required: 10, maximum: 9 }");
+
+        assert_eq!(unsupported, unsupported.clone());
+        assert_ne!(unsupported, other_unsupported);
+        assert_ne!(unsupported, interleaving_limit);
+        assert_ne!(interleaving_limit, overflow);
+        assert_ne!(overflow, step_limit);
+
+        let labels = HashMap::from([
+            (unsupported.clone(), "unsupported"),
+            (interleaving_limit.clone(), "interleaving_limit"),
+            (overflow.clone(), "overflow"),
+            (step_limit.clone(), "step_limit"),
+        ]);
+        assert_eq!(labels.get(&unsupported), Some(&"unsupported"));
+        assert_eq!(labels.get(&other_unsupported), None);
+        assert_eq!(labels.get(&interleaving_limit), Some(&"interleaving_limit"));
+        assert_eq!(labels.get(&overflow), Some(&"overflow"));
+        assert_eq!(labels.get(&step_limit), Some(&"step_limit"));
     }
 
     #[test]
@@ -502,22 +793,83 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_interleaving_order() {
+        let definition = atomic_definition(GridExecution::Sequential);
+        let executions = definition
+            .interpret_interleavings(vec![Array::scalar(0f32).unwrap()], &KernelDebugOptions::default(), 1)
+            .unwrap();
+        assert_eq!(executions[0].order(), &[0, 0, 0, 0, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn test_kernel_interleaving_into_result() {
+        let definition = atomic_definition(GridExecution::Sequential);
+        let mut executions = definition
+            .interpret_interleavings(vec![Array::scalar(0f32).unwrap()], &KernelDebugOptions::default(), 1)
+            .unwrap();
+        assert_eq!(executions.remove(0).into_result(), Ok(vec![Array::scalar(1f32).unwrap()]));
+    }
+
+    #[test]
+    fn test_kernel_interleaving_into_trace() {
+        let definition = atomic_definition(GridExecution::Sequential);
+        let input = Array::scalar(0f32).unwrap();
+        let options = KernelDebugOptions::default();
+        let mut executions = definition.interpret_interleavings(vec![input.clone()], &options, 1).unwrap();
+        let mut expected = Vec::new();
+        definition.interpret_with_trace(vec![input], &options, &mut expected).unwrap();
+        assert_eq!(executions.remove(0).into_trace(), expected);
+    }
+
+    #[test]
+    fn test_kernel_interleaving_into_parts() {
+        let definition = atomic_definition(GridExecution::Sequential);
+        let input = Array::scalar(0f32).unwrap();
+        let options = KernelDebugOptions::default();
+        let mut executions = definition.interpret_interleavings(vec![input.clone()], &options, 1).unwrap();
+        let mut expected_trace = Vec::new();
+        let expected_result = definition.interpret_with_trace(vec![input], &options, &mut expected_trace);
+        assert_eq!(executions.remove(0).into_parts(), (expected_result, expected_trace, vec![0, 0, 0, 0, 1, 1, 1, 1]));
+    }
+
+    #[test]
+    fn test_kernel_interleaving_debug_and_equality() {
+        let definition = atomic_definition(GridExecution::Parallel);
+        let executions = definition
+            .interpret_interleavings(vec![Array::scalar(0f32).unwrap()], &KernelDebugOptions::default(), 70)
+            .unwrap();
+        assert_eq!(executions[0], executions[0].clone());
+        assert_ne!(executions[0], executions[1]);
+        let rendered = format!("{:?}", executions[0]);
+        assert!(rendered.starts_with("KernelInterleaving {"));
+        assert!(rendered.contains("order: [0, 0, 0, 0, 1, 1, 1, 1]"));
+    }
+
+    #[test]
     fn test_kernel_definition_interpret_interleavings() {
         let definition = atomic_definition(GridExecution::Parallel);
         let input = Array::scalar(0f32).unwrap();
         let options = KernelDebugOptions::default().with_maximum_programs(2).with_maximum_steps(10);
         let executions = definition.interpret_interleavings(vec![input.clone()], &options, 70).unwrap();
         assert_eq!(executions.len(), 70);
+        let orders = executions.iter().map(|execution| execution.order().to_vec()).collect::<BTreeSet<_>>();
+        assert_eq!(orders.len(), 70);
         let results = executions
             .iter()
             .map(|execution| {
                 assert_eq!(execution.trace().len(), 8);
+                assert_eq!(execution.order().len(), 8);
                 execution.result().as_ref().unwrap()[0].elements::<f32>().unwrap()[0].to_bits()
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(results, BTreeSet::from([1f32.to_bits(), 2f32.to_bits()]));
         assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![Array::scalar(1f32).unwrap()]));
         assert_eq!(input, Array::scalar(0f32).unwrap());
+        let error = definition.interpret_interleavings(vec![input.clone()], &options, 0).unwrap_err();
+        assert_eq!(
+            error.downcast_custom::<KernelSchedulingError>(),
+            Some(&KernelSchedulingError::InterleavingLimit { maximum: 0 }),
+        );
         let error = definition.interpret_interleavings(vec![input.clone()], &options, 69).unwrap_err();
         assert_eq!(
             error.downcast_custom::<KernelSchedulingError>(),
@@ -540,6 +892,7 @@ mod tests {
             .unwrap();
         assert_eq!(executions.len(), 1);
         assert_eq!(executions[0].result(), &Ok(vec![Array::scalar(1f32).unwrap()]));
+        assert_eq!(executions[0].order(), &[0, 0, 0, 0, 1, 1, 1, 1]);
         assert_eq!(
             executions[0].trace().iter().map(|entry| entry.coordinate().to_vec()).collect::<Vec<_>>(),
             vec![vec![0], vec![0], vec![0], vec![0], vec![1], vec![1], vec![1], vec![1]],
@@ -633,6 +986,80 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_extension_replay_costs() {
+        /// Synchronous test extension that violates the positive replay cost contract by returning `Some(0)`.
+        #[derive(Clone, Debug)]
+        struct ZeroCostExtension;
+
+        impl Operation for ZeroCostExtension {
+            type Type = ArrayIrType;
+
+            fn name(&self) -> &'static str {
+                "test_zero_cost"
+            }
+
+            fn infer_output_types(
+                &self,
+                input_types: &[ArrayIrType],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
+            ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = (input_types, region_interfaces);
+                Ok(vec![])
+            }
+        }
+
+        impl ReferenceAccessOperation for ZeroCostExtension {
+            type Transform = ArrayReferenceTransform;
+
+            fn base_input_count(&self) -> usize {
+                0
+            }
+
+            fn reference_access_descriptor(
+                &self,
+                input_index: usize,
+            ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                let _ = input_index;
+                None
+            }
+
+            fn with_reference_access_transforms(
+                &self,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
+            ) -> Result<Self, ProgramError> {
+                let _ = (input_index, transforms);
+                Err(ProgramError::UnsupportedOperation {
+                    message: "test extension has no reference accesses".to_owned(),
+                })
+            }
+        }
+
+        impl KernelExtension for ZeroCostExtension {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+                Ok(KernelExtensionMemory::Synchronous)
+            }
+
+            fn replay_cost(&self) -> Option<usize> {
+                Some(0)
+            }
+        }
+
+        impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<ZeroCostExtension>>>
+            for ZeroCostExtension
+        {
+            fn interpret<
+                D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, KernelOperation<ZeroCostExtension>>>,
+            >(
+                &self,
+                context: &EagerContext<ArrayIrValue<Array>, KernelOperation<ZeroCostExtension>>,
+                driver: &D,
+                inputs: &[ArrayIrValue<Array>],
+            ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+                let _ = (context, driver, inputs);
+                Ok(vec![])
+            }
+        }
+
         // The extension binds a nested `sub` through its interpretation rule and declares that cost, so the body
         // entry, the three body instructions, and the nested binding take five replay steps.
         let call = KernelCallOperation::new(
@@ -665,12 +1092,12 @@ mod tests {
         assert_eq!(interleavings[0].result(), &Ok(vec![Array::scalar(0f32).unwrap()]));
         assert_eq!(
             interleavings[0].trace().iter().map(KernelTraceEntry::operation).collect::<Vec<_>>(),
-            vec!["reference_read", "test_rebinding", "sub", "reference_write"],
+            vec![REFERENCE_READ_OPERATION_NAME, "test_rebinding", SUB_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME],
         );
 
         // At a budget of four steps, planning fails with an outer error instead of running the order into its limit.
         let error = definition
-            .interpret_interleavings(vec![input.clone()], &options.with_maximum_steps(4), 1)
+            .interpret_interleavings(vec![input.clone()], &options.clone().with_maximum_steps(4), 1)
             .unwrap_err();
         assert_eq!(
             error.downcast_custom::<KernelSchedulingError>(),
@@ -690,21 +1117,62 @@ mod tests {
         .unwrap();
         for maximum_steps in [1, usize::MAX] {
             let error = definition
-                .interpret_interleavings(vec![input.clone()], &options.with_maximum_steps(maximum_steps), 1)
+                .interpret_interleavings(vec![input.clone()], &options.clone().with_maximum_steps(maximum_steps), 1)
                 .unwrap_err();
             assert_eq!(
                 error.downcast_custom::<KernelSchedulingError>(),
                 Some(&KernelSchedulingError::Unsupported { reason: "extension operations of unknown replay cost" }),
             );
         }
+
+        // An extension declaring a zero replay cost is also rejected before exploration, including on an empty grid.
+        for dimensions in [vec![], vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]] {
+            let call = KernelCallOperation::new(Grid::new(dimensions).unwrap(), vec![]).unwrap();
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<ZeroCostExtension>>::new();
+            let inputs = call
+                .coordinate_types()
+                .iter()
+                .map(|coordinate| {
+                    builder.add_input(coordinate.clone().into());
+                    Placeholder
+                })
+                .collect::<Vec<_>>();
+            builder
+                .add_instruction(KernelOperation::Extension(ZeroCostExtension), vec![], vec![], None)
+                .unwrap();
+            let definition = KernelDefinition::new(call, builder.build(vec![], inputs, vec![]).unwrap()).unwrap();
+            for maximum_steps in [0, 1, usize::MAX] {
+                let step_options = options.clone().with_maximum_steps(maximum_steps);
+                let error = definition.interpret_interleavings(vec![], &step_options, 1).unwrap_err();
+                assert_eq!(
+                    error.downcast_custom::<KernelSchedulingError>(),
+                    Some(&KernelSchedulingError::Unsupported {
+                        reason: "extension operations without a positive replay cost",
+                    }),
+                );
+                assert_eq!(
+                    error.to_string(),
+                    "kernel interleaving exploration does not support \
+                     extension operations without a positive replay cost",
+                );
+                let random_error = definition.interpret_random_interleavings(vec![], &step_options, 1, 0).unwrap_err();
+                assert_eq!(
+                    random_error.downcast_custom::<KernelSchedulingError>(),
+                    Some(&KernelSchedulingError::Unsupported {
+                        reason: "extension operations without a positive replay cost",
+                    }),
+                );
+            }
+        }
     }
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_extension_failure_replay_costs() {
-        // Returns its input in one step when that input is zero, and otherwise binds two diagnostic `sub` operations
-        // before it fails, which takes three steps. It declares `cost` as its replay cost.
+        /// Returns its input in one step when that input is zero, and otherwise binds two diagnostic `sub` operations
+        /// before it fails, which takes three steps.
         #[derive(Clone, Debug)]
         struct DiagnosingExtension {
+            /// Replay cost reported by [`KernelExtension::replay_cost`].
             cost: usize,
         }
 
@@ -718,8 +1186,9 @@ mod tests {
             fn infer_output_types(
                 &self,
                 input_types: &[ArrayIrType],
-                _region_interfaces: &[RegionInterface<ArrayIrType>],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
             ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = region_interfaces;
                 Ok(input_types.to_vec())
             }
         }
@@ -733,16 +1202,18 @@ mod tests {
 
             fn reference_access_descriptor(
                 &self,
-                _input_index: usize,
+                input_index: usize,
             ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                let _ = input_index;
                 None
             }
 
             fn with_reference_access_transforms(
                 &self,
-                _input_index: usize,
-                _transforms: Vec<ArrayReferenceTransform>,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
             ) -> Result<Self, ProgramError> {
+                let _ = (input_index, transforms);
                 Err(ProgramError::UnsupportedOperation {
                     message: "test extension has no reference accesses".to_owned(),
                 })
@@ -812,7 +1283,10 @@ mod tests {
             .interpret_interleavings(vec![Array::scalar(0i32).unwrap()], &options, 1)
             .unwrap();
         assert_eq!(interleavings[0].result(), &Ok(vec![Array::scalar(0i32).unwrap()]));
-        assert_eq!(operations(&interleavings[0]), vec!["reference_read", "test_diagnosing", "reference_write"]);
+        assert_eq!(
+            operations(&interleavings[0]),
+            vec![REFERENCE_READ_OPERATION_NAME, "test_diagnosing", REFERENCE_WRITE_OPERATION_NAME],
+        );
         let interleavings = definition_with_bound
             .interpret_interleavings(vec![Array::scalar(1i32).unwrap()], &options, 1)
             .unwrap();
@@ -820,7 +1294,10 @@ mod tests {
             interleavings[0].result(),
             &Err(ProgramError::UnsupportedOperation { message: "nonzero diagnosing input".to_owned() }),
         );
-        assert_eq!(operations(&interleavings[0]), vec!["reference_read", "test_diagnosing", "sub", "sub"]);
+        assert_eq!(
+            operations(&interleavings[0]),
+            vec![REFERENCE_READ_OPERATION_NAME, "test_diagnosing", SUB_OPERATION_NAME, SUB_OPERATION_NAME],
+        );
         let error = definition_with_bound
             .interpret_interleavings(vec![Array::scalar(1i32).unwrap()], &options.with_maximum_steps(5), 1)
             .unwrap_err();
@@ -841,7 +1318,7 @@ mod tests {
             Some(&KernelInterpretationError::StepLimit {
                 maximum_steps: 4,
                 coordinate: vec![],
-                operation: "sub",
+                operation: SUB_OPERATION_NAME,
                 provenance: Provenance::unknown(),
             }),
         );
@@ -849,7 +1326,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_empty_grid() {
-        // Declares the conservative replay cost `usize::MAX` and is never bound, because the grid has no points.
+        /// Declares the conservative replay cost `usize::MAX` and is never bound, because the grid has no points.
         #[derive(Clone, Debug)]
         struct UnboundedExtension;
 
@@ -862,9 +1339,10 @@ mod tests {
 
             fn infer_output_types(
                 &self,
-                _input_types: &[ArrayIrType],
-                _region_interfaces: &[RegionInterface<ArrayIrType>],
+                input_types: &[ArrayIrType],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
             ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = (input_types, region_interfaces);
                 Ok(vec![])
             }
         }
@@ -878,16 +1356,18 @@ mod tests {
 
             fn reference_access_descriptor(
                 &self,
-                _input_index: usize,
+                input_index: usize,
             ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                let _ = input_index;
                 None
             }
 
             fn with_reference_access_transforms(
                 &self,
-                _input_index: usize,
-                _transforms: Vec<ArrayReferenceTransform>,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
             ) -> Result<Self, ProgramError> {
+                let _ = (input_index, transforms);
                 Err(ProgramError::UnsupportedOperation {
                     message: "test extension has no reference accesses".to_owned(),
                 })
@@ -911,10 +1391,11 @@ mod tests {
                 D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, KernelOperation<UnboundedExtension>>>,
             >(
                 &self,
-                _context: &EagerContext<ArrayIrValue<Array>, KernelOperation<UnboundedExtension>>,
-                _driver: &D,
-                _inputs: &[ArrayIrValue<Array>],
+                context: &EagerContext<ArrayIrValue<Array>, KernelOperation<UnboundedExtension>>,
+                driver: &D,
+                inputs: &[ArrayIrValue<Array>],
             ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+                let _ = (context, driver, inputs);
                 Err(ProgramError::UnsupportedOperation { message: "unbounded extension is never bound".to_owned() })
             }
         }
@@ -939,6 +1420,7 @@ mod tests {
         assert_eq!(interleavings.len(), 1);
         assert_eq!(interleavings[0].result(), &Ok(vec![]));
         assert_eq!(interleavings[0].trace(), &[]);
+        assert_eq!(interleavings[0].order(), &[] as &[usize]);
     }
 
     #[test]
@@ -1025,22 +1507,30 @@ mod tests {
         assert_eq!(executions.len(), 2);
         let output = Array::vector(vec![2f32, 0f32]).unwrap();
         assert_eq!(executions[0].result(), &Ok(vec![output.clone()]));
+        assert_eq!(executions[0].order(), &[0, 1]);
         assert_eq!(
             executions[0]
                 .trace()
                 .iter()
                 .map(|entry| (entry.coordinate().to_vec(), entry.operation()))
                 .collect::<Vec<_>>(),
-            vec![(vec![0], "reference_atomic_add_update"), (vec![1], "reference_atomic_add_update")],
+            vec![
+                (vec![0], REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME),
+                (vec![1], REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME),
+            ],
         );
         assert_eq!(executions[1].result(), &Ok(vec![output]));
+        assert_eq!(executions[1].order(), &[1, 0]);
         assert_eq!(
             executions[1]
                 .trace()
                 .iter()
                 .map(|entry| (entry.coordinate().to_vec(), entry.operation()))
                 .collect::<Vec<_>>(),
-            vec![(vec![1], "reference_atomic_add_update"), (vec![0], "reference_atomic_add_update")],
+            vec![
+                (vec![1], REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME),
+                (vec![0], REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME),
+            ],
         );
     }
 
@@ -1066,7 +1556,7 @@ mod tests {
             assert_eq!(
                 error.downcast_custom::<KernelInterpretationError>(),
                 Some(&KernelInterpretationError::Nan {
-                    operation: "reference_atomic_add_update",
+                    operation: REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME,
                     position: "input",
                     value: 1,
                     element: 0,
@@ -1082,10 +1572,99 @@ mod tests {
                 ),
             );
             assert_eq!(execution.trace().len(), 1);
-            assert_eq!(execution.trace()[0].operation(), "reference_atomic_add_update");
+            assert_eq!(execution.trace()[0].operation(), REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME);
             assert_eq!(execution.trace()[0].coordinate(), vec![program]);
         }
         assert_eq!(input, Array::scalar(0f32).unwrap());
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_random_interleavings() {
+        let definition = atomic_grid_definition(GridExecution::Parallel, GridExecution::Parallel);
+        let input = Array::scalar(0f32).unwrap();
+        let options = KernelDebugOptions::default().with_maximum_programs(4).with_maximum_steps(20);
+
+        // Exhaustive enumeration of the 2 by 2 parallel grid has 63,063,000 schedules and exceeds bounded limits.
+        let exhaustive_error = definition.interpret_interleavings(vec![input.clone()], &options, 1_000).unwrap_err();
+        assert_eq!(
+            exhaustive_error.downcast_custom::<KernelSchedulingError>(),
+            Some(&KernelSchedulingError::InterleavingLimit { maximum: 1_000 }),
+        );
+
+        // Equal seeds produce identical sampled schedules, traces, and outputs, while a distinct seed diverges.
+        let first = definition.interpret_random_interleavings(vec![input.clone()], &options, 64, 7).unwrap();
+        let second = definition.interpret_random_interleavings(vec![input.clone()], &options, 64, 7).unwrap();
+        let different_seed = definition.interpret_random_interleavings(vec![input.clone()], &options, 64, 8).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, second);
+        assert_ne!(first, different_seed);
+
+        let points = definition.operation().grid().points(&[2, 2]).unwrap().collect::<Vec<_>>();
+        let mut distinct_orders = BTreeSet::new();
+        let mut results = BTreeSet::new();
+        for execution in &first {
+            assert_eq!(execution.order().len(), 16);
+            assert_eq!(execution.trace().len(), 16);
+            for program in 0..4 {
+                assert_eq!(execution.order().iter().filter(|&&scheduled| scheduled == program).count(), 4);
+            }
+            assert_eq!(
+                execution.trace().iter().map(|entry| entry.coordinate().to_vec()).collect::<Vec<_>>(),
+                execution.order().iter().map(|&program| points[program].clone()).collect::<Vec<_>>(),
+            );
+            distinct_orders.insert(execution.order().to_vec());
+            results.insert(execution.result().as_ref().unwrap()[0].elements::<f32>().unwrap()[0].to_bits());
+        }
+        assert!(distinct_orders.len() > 1);
+        let legal_results = BTreeSet::from([1f32.to_bits(), 2f32.to_bits(), 3f32.to_bits(), 4f32.to_bits()]);
+        assert!(results.is_subset(&legal_results));
+        assert!(results.len() >= 2);
+
+        // Zero samples still validate planning bounds before returning an empty sample list.
+        assert_eq!(definition.interpret_random_interleavings(vec![input.clone()], &options, 0, 7), Ok(vec![]));
+        let step_error = definition
+            .interpret_random_interleavings(vec![input], &options.with_maximum_steps(19), 0, 7)
+            .unwrap_err();
+        assert_eq!(
+            step_error.downcast_custom::<KernelSchedulingError>(),
+            Some(&KernelSchedulingError::StepLimit { required: 20, maximum: 19 }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_definition_interpret_random_interleavings_sequential() {
+        // On a wholly sequential 1D grid, every random sample produces the unique sequential schedule.
+        let sequential = atomic_definition(GridExecution::Sequential);
+        let input = Array::scalar(0f32).unwrap();
+        let executions = sequential
+            .interpret_random_interleavings(vec![input.clone()], &KernelDebugOptions::default(), 4, 0)
+            .unwrap();
+        assert_eq!(executions.len(), 4);
+        for execution in &executions {
+            assert_eq!(execution.order(), &[0, 0, 0, 0, 1, 1, 1, 1]);
+            assert_eq!(execution.result(), &Ok(vec![Array::scalar(1f32).unwrap()]));
+        }
+
+        // On a mixed `[Sequential(2), Parallel(2)]` grid, `[0, 0]` (program 0) completes before `[1, 0]` (program 2)
+        // starts and `[0, 1]` (program 1) completes before `[1, 1]` (program 3) starts, while columns interleave.
+        let mixed = atomic_grid_definition(GridExecution::Sequential, GridExecution::Parallel);
+        let options = KernelDebugOptions::default().with_maximum_programs(4).with_maximum_steps(20);
+        let sampled = mixed.interpret_random_interleavings(vec![input], &options, 32, 42).unwrap();
+        assert_eq!(sampled.len(), 32);
+        let mut distinct_orders = BTreeSet::new();
+        for execution in &sampled {
+            let order = execution.order();
+            assert!(
+                order.iter().rposition(|&program| program == 0).unwrap()
+                    < order.iter().position(|&program| program == 2).unwrap(),
+            );
+            assert!(
+                order.iter().rposition(|&program| program == 1).unwrap()
+                    < order.iter().position(|&program| program == 3).unwrap(),
+            );
+            distinct_orders.insert(order.to_vec());
+        }
+        assert!(distinct_orders.len() > 1);
     }
 
     #[test]
@@ -1107,6 +1686,12 @@ mod tests {
             grid.interleavings(&[2], &points, 2, 5),
             Err(KernelSchedulingError::InterleavingLimit { maximum: 5 }),
         );
+        assert_eq!(
+            grid.interleavings(&[2], &points, 2, 0),
+            Err(KernelSchedulingError::InterleavingLimit { maximum: 0 }),
+        );
+        assert_eq!(grid.interleavings(&[2], &points, usize::MAX, 1), Err(KernelSchedulingError::StepCountOverflow));
+        assert_eq!(grid.interleavings(&[2], &points, usize::MAX, 0), Err(KernelSchedulingError::StepCountOverflow));
         let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap();
         assert_eq!(grid.interleavings(&[2], &points, 2, 1), Ok(vec![vec![0, 0, 1, 1]]));
     }
@@ -1121,9 +1706,41 @@ mod tests {
         let points = grid.points(&[2, 2]).unwrap().collect::<Vec<_>>();
         assert_eq!(grid.interleavings(&[2, 2], &points, 1, 2), Ok(vec![vec![0, 1, 2, 3], vec![0, 2, 1, 3]]));
         assert_eq!(grid.interleavings(&[2, 2], &points, 0, 1), Ok(vec![vec![]]));
+        assert_eq!(
+            grid.interleavings(&[2, 2], &points, 0, 0),
+            Err(KernelSchedulingError::InterleavingLimit { maximum: 0 }),
+        );
         let grid = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
         assert_eq!(grid.interleavings(&[0], &[], 3, 1), Ok(vec![vec![]]));
+        assert_eq!(grid.interleavings(&[0], &[], usize::MAX, 1), Ok(vec![vec![]]));
         assert_eq!(grid.interleavings(&[0], &[], 3, 0), Err(KernelSchedulingError::InterleavingLimit { maximum: 0 }));
+    }
+
+    #[test]
+    fn test_grid_random_interleavings() {
+        let grid = Grid::new(vec![
+            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
+            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
+        ])
+        .unwrap();
+        let points = grid.points(&[2, 2]).unwrap().collect::<Vec<_>>();
+        let sampled = grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap();
+        assert_eq!(sampled.len(), 16);
+        assert_eq!(sampled, grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap());
+        assert_eq!(sampled.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([vec![0, 1, 2, 3], vec![0, 2, 1, 3]]));
+        assert_eq!(grid.random_interleavings(&[2, 2], &points, 1, 0, 0), Ok(vec![]));
+        assert_eq!(grid.random_interleavings(&[2, 2], &points, 0, 2, 0), Ok(vec![vec![], vec![]]));
+        assert_eq!(
+            grid.random_interleavings(&[2, 2], &points, usize::MAX, 1, 0),
+            Err(KernelSchedulingError::StepCountOverflow),
+        );
+        assert_eq!(
+            grid.random_interleavings(&[2, 2], &points, usize::MAX, 0, 0),
+            Err(KernelSchedulingError::StepCountOverflow),
+        );
+        let empty = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
+        assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 2, 0), Ok(vec![vec![], vec![]]));
+        assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 0, 0), Ok(vec![]));
     }
 
     #[test]
@@ -1138,5 +1755,13 @@ mod tests {
         assert_eq!(replay_steps([usize::MAX], 1), Err(KernelSchedulingError::StepCountOverflow));
         assert_eq!(replay_steps([usize::MAX], 0), Ok(0));
         assert_eq!(replay_steps([usize::MAX - 1, 1], 0), Ok(0));
+        assert_eq!(
+            replay_steps([0], 1),
+            Err(KernelSchedulingError::Unsupported { reason: "extension operations without a positive replay cost" }),
+        );
+        assert_eq!(
+            replay_steps([0], 0),
+            Err(KernelSchedulingError::Unsupported { reason: "extension operations without a positive replay cost" }),
+        );
     }
 }

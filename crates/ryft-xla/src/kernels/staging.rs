@@ -22,8 +22,9 @@ use ryft_core::{
     TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
     TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
+use ryft_kernels::authoring::KernelCallFamily;
 use ryft_kernels::{
-    KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition,
+    KernelCall, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition,
     KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelOperation as PortableKernelOperation,
     KernelParameterAccess, KernelSchedule, NoKernelExtension, VerifiedKernel,
 };
@@ -36,8 +37,8 @@ use crate::kernels::{
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
 use crate::lowering::rules::LoweringRules;
 use crate::{
-    Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation, ProgramLoweringOperation, Session,
-    Target, Type,
+    Array as XlaArray, Constant, Error, LowerableOperation, LoweringContext, LoweringError, Operation,
+    ProgramLoweringOperation, Session, Target, Type, Value as XlaValue,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -503,12 +504,13 @@ impl CoreOperation for KernelExtension {
 ///
 /// The payload contains only operation metadata. Its computations remain ordinary attached regions of the XLA
 /// program, so effect, reference, identity, and structural validation continue to inspect the actual current body.
-/// Generic differentiation and reference discharge require a kernel rule supported by the owner and reject this
-/// carrier.
+/// Generic differentiation requires a kernel rule supported by the owner and rejects this carrier. Reference
+/// discharge replays a kernel call over value inputs with its local body region intact, so unselected calls in
+/// dormant custom rules survive outer reference discharge, while rejecting individual kernel body instructions.
 /// [`CoreOperation::region_data_flow`](ryft_core::Operation::region_data_flow) forwards the payload's declaration
 /// unchanged, including custom rules and opaque carriers that publish references.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KernelOperation(pub(crate) PortableKernelOperation<KernelExtension>);
+pub struct KernelOperation(PortableKernelOperation<KernelExtension>);
 
 impl KernelOperation {
     /// Wraps a canonical portable instruction without changing its semantic contract.
@@ -645,8 +647,9 @@ impl CoreOperation for KernelOperation {
     }
 }
 
-impl<C: Context<Type = Type>, P: ReferenceDischargePolicy<C>> ReferenceDischargeableOperation<C, P>
-    for KernelOperation
+impl<C: Context<Type = Type>, P: ReferenceDischargePolicy<C>> ReferenceDischargeableOperation<C, P> for KernelOperation
+where
+    Self: Into<C::Operation>,
 {
     fn discharge_references<D: ReferenceDischargeDriver<C, P>>(
         &self,
@@ -654,11 +657,26 @@ impl<C: Context<Type = Type>, P: ReferenceDischargePolicy<C>> ReferenceDischarge
         driver: &D,
         inputs: &[ReferenceDischargeValue<C, P>],
     ) -> Result<Vec<ReferenceDischargeValue<C, P>>, ProgramError> {
-        let _ = (context, driver, inputs);
-        Err(ProgramError::MalformedProgram(format!(
-            "unselected kernel operation `{}` requires owner reference discharge",
-            self.name(),
-        )))
+        let PortableKernelOperation::Call(call) = &self.0 else {
+            return Err(ProgramError::MalformedProgram(format!(
+                "unselected kernel operation `{}` requires owner reference discharge",
+                self.name(),
+            )));
+        };
+        self.validate_region_count(driver.region_count())?;
+        let value_inputs = inputs
+            .iter()
+            .enumerate()
+            .map(|(input_index, input)| {
+                input.try_as_value(&format!("a value input {} of `{}`", input_index, self.name())).cloned()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let body = driver.region(0)?.to_program();
+        let outputs =
+            context
+                .parent()
+                .bind(Self(PortableKernelOperation::Call(call.clone())), vec![body], &value_inputs)?;
+        Ok(outputs.into_iter().map(ReferenceDischargeValue::Value).collect())
     }
 }
 
@@ -992,6 +1010,37 @@ impl LowerableOperation for KernelOperation {
             reason: "unselected kernel operation requires an explicit XLA compiler binding".to_string(),
         }
         .into())
+    }
+}
+
+impl KernelCallFamily<Constant> for Operation {
+    fn stage_kernel_call(
+        definition: &KernelDefinition,
+    ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError> {
+        Ok((
+            Self::Kernel(KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Call(
+                definition.operation().clone(),
+            ))),
+            stage_body(definition)?,
+        ))
+    }
+}
+
+impl KernelCall for XlaArray {
+    fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError> {
+        let first = inputs.first().ok_or_else(|| {
+            ProgramError::Type(TypeError::invalid(
+                "XLA zero-input kernel calls require an explicit session and definition binding",
+            ))
+        })?;
+        let values = inputs.iter().cloned().map(XlaValue::Array).collect::<Vec<_>>();
+        stage_kernel(first.session(), definition, &values)?
+            .into_iter()
+            .map(|value| match value {
+                XlaValue::Array(array) => Ok(array),
+                _ => Err(ProgramError::Type(TypeError::invalid("kernel call returned a non-array result"))),
+            })
+            .collect()
     }
 }
 
@@ -1749,7 +1798,9 @@ fn kernel_program<Extension: PortableKernelExtension + Into<KernelExtension>>(
     )
 }
 
-/// Restores the current attached body for the core verifier. Retained operation metadata is never a body proof.
+/// Restores the current attached body for the core verifier, folding array constant instructions emitted by
+/// [`stage_body`] back into literal atoms while keeping explicit kernel constant instructions intact. Retained
+/// operation metadata is never a body proof.
 fn definition_from_body(
     operation: &KernelCallOperation,
     body: RegionRef<'_, Constant, Operation>,
@@ -1759,7 +1810,7 @@ fn definition_from_body(
         .regions()
         .iter()
         .map(|region| {
-            let atoms = region
+            let mut atoms = region
                 .atoms()
                 .iter()
                 .map(|atom| {
@@ -1779,31 +1830,35 @@ fn definition_from_body(
                     })
                 })
                 .collect::<Result<Vec<_>, ProgramError>>()?;
-            let instructions = region
-                .instructions()
-                .iter()
-                .map(|instruction| {
-                    let operation = match instruction.operation() {
-                        Operation::Kernel(operation) => operation.0.clone(),
-                        Operation::Array(ArrayOperation::Constant(operation)) => {
-                            PortableKernelOperation::Portable(ArrayOperation::Constant(operation.clone()).into())
-                        }
-                        operation => {
-                            return Err(ProgramError::MalformedProgram(format!(
-                                "operation `{}` of the XLA family has no kernel reconstruction",
-                                operation.name(),
-                            )));
-                        }
-                    };
-                    Ok(Instruction::new(
-                        operation,
-                        instruction.inputs().to_vec(),
-                        instruction.outputs().to_vec(),
-                        instruction.regions().to_vec(),
-                    )
-                    .with_provenance(instruction.provenance().clone()))
-                })
-                .collect::<Result<Vec<_>, ProgramError>>()?;
+            let mut instructions = Vec::new();
+            for instruction in region.instructions() {
+                match instruction.operation() {
+                    Operation::Kernel(operation) => {
+                        instructions.push(
+                            Instruction::new(
+                                operation.0.clone(),
+                                instruction.inputs().to_vec(),
+                                instruction.outputs().to_vec(),
+                                instruction.regions().to_vec(),
+                            )
+                            .with_provenance(instruction.provenance().clone()),
+                        );
+                    }
+                    Operation::Array(ArrayOperation::Constant(operation))
+                        if instruction.inputs().is_empty()
+                            && instruction.regions().is_empty()
+                            && let [output_atom] = instruction.outputs() =>
+                    {
+                        atoms[output_atom.index()] = Atom::Constant(ArrayIrValue::Array(operation.value().clone()));
+                    }
+                    operation => {
+                        return Err(ProgramError::MalformedProgram(format!(
+                            "operation `{}` of the XLA family has no kernel reconstruction",
+                            operation.name(),
+                        )));
+                    }
+                }
+            }
             Ok(Region::new(atoms, region.input_ids().to_vec(), region.output_ids().to_vec(), instructions))
         })
         .collect::<Result<Vec<_>, ProgramError>>()?;
@@ -1825,17 +1880,19 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, Array as CoreArray, ArrayIrOperation, ArrayOperation, ArrayType, AssertOperation,
-        AttachedRegions, CallOperation, CompilationTracer, ConditionOperation, CotangentDestinationKind,
-        CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh,
-        DimensionBounds, DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable, EffectClass,
-        LiftedCustomRules, LogicalMesh, Memory, MeshAxis, MeshAxisType, NamedAxis, NothingSavable, PartialEvaluation,
-        PartitionedProgram, ProgramBuilder as CoreProgramBuilder, RecursiveBatchingDriver, ReferenceRead,
-        ReferenceReadOperation, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RegionRef,
-        RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, ScanOperation,
-        ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StagedFunction, StagingContext,
-        TransferToMemoryOperation, TypedProgram, WhileOperation,
+        AddOperation, Array as CoreArray, ArrayIrOperation, ArrayOperation, ArrayReferenceDischarge, ArrayType,
+        AssertOperation, AttachedRegions, CallOperation, CompilationTracer, ConditionOperation,
+        CotangentDestinationKind, CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DataType, Device,
+        DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable,
+        EffectClass, EmptyRegionDriver, LiftedCustomRules, LogicalMesh, Memory, MeshAxis, MeshAxisType, NamedAxis,
+        NothingSavable, PartialEvaluation, PartitionedProgram, ProgramBuilder as CoreProgramBuilder,
+        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceDischargeTarget, ReferenceRead,
+        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver,
+        RegionRef, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate,
+        ScanOperation, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StagedFunction,
+        StagingContext, TransferToMemoryOperation, TypedProgram, WhileOperation,
     };
+    use ryft_kernels::authoring::{KernelCallContext, call_kernel_in};
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, Grid, KernelCompilationError, KernelCompiler, KernelParameter,
         KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
@@ -1844,8 +1901,12 @@ mod tests {
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
     use crate::kernels::tests::{FixtureCompiler as Compiler, FixtureEmbedding as Embedding, FixtureTarget, binding};
-    use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding};
-    use crate::{Array, ArrayConstant, CompilationOptions, FromPjrt, Platform, Session, Value};
+    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KernelEmbeddingError, KernelOutputEmbedding, KernelTarget};
+    use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
+    use crate::{
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, FromPjrt, Platform, Session,
+        SessionCompilationOptions, Value, compile, trace_with_context,
+    };
 
     use super::*;
 
@@ -2105,6 +2166,137 @@ mod tests {
             KernelExtension::new(FixtureExtension::<0> { key: 1 }).region_data_flow(),
             RegionDataFlow::Opaque,
         ));
+    }
+
+    #[test]
+    fn test_kernel_operation_discharge_references() {
+        let definition = differentiable_definition();
+        let scalar = ArrayType::scalar(DataType::F32);
+        let outer = TracingContext::<Constant, Operation>::new();
+        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
+
+        // Individual kernel body operations still require owner reference discharge.
+        let non_call =
+            KernelOperation::new(PortableKernelOperation::from(ArrayOperation::Add(AddOperation::<ArrayType>::new())));
+        assert_eq!(
+            non_call.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(
+                "unselected kernel operation `add` requires owner reference discharge".to_owned(),
+            )),
+        );
+
+        // A kernel call validates its region count and rejects reference-typed outer inputs.
+        let call_carrier = KernelOperation::new(PortableKernelOperation::Call(definition.operation().clone()));
+        assert_eq!(
+            call_carrier.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(
+                "operation `kernel_call` declares 1 region slots but 0 regions were attached".to_owned(),
+            )),
+        );
+        let body = [Arc::new(stage_body(&definition).unwrap())];
+        let attached = AttachedRegions::Callees(&body);
+        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
+        let reference = discharge_context
+            .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
+            .unwrap();
+        let expected_reference_error =
+            format!("reference discharge expected a value input 0 of `kernel_call` but received {reference}");
+        assert_eq!(
+            call_carrier
+                .discharge_references(&discharge_context, &driver, &[ReferenceDischargeValue::from(reference)],),
+            Err(ProgramError::MalformedProgram(expected_reference_error)),
+        );
+
+        // Inside a dormant custom VJP rule region, an unselected `kernel_call` passes through outer reference
+        // discharge with its local `body` references intact so later differentiation and native selection can consume
+        // it.
+        let forward = kernel_primal(&definition).unwrap();
+        let mut backward = ProgramBuilder::<Constant, Operation>::new();
+        let cotangent = backward.add_input(scalar.clone().into());
+        let backward = backward
+            .build::<Vec<Constant>, Vec<Constant>>(vec![cotangent], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let (_, composite_program) = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                stage_kernel_with_vjp(inputs[0].context(), &definition, &forward, &backward, &inputs)
+            },
+            vec![Type::Array(scalar.clone())],
+        )
+        .unwrap();
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let state = builder.add_input(Type::Reference(ReferenceType::new(scalar)));
+        let current = builder
+            .add_instruction(
+                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![state],
+                None,
+            )
+            .unwrap()[0];
+        let outputs = builder.splice_program(&composite_program, &[current]).unwrap();
+        builder
+            .add_instruction(
+                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![state, outputs[0]],
+                None,
+            )
+            .unwrap();
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let selected = select_kernels(&program, Some(&binding(1)), facts).unwrap().unwrap();
+        let targets = selected.reference_discharge_targets(0).unwrap();
+        assert_eq!(targets, vec![ReferenceDischargeTarget::External(ReferenceSource::Input { index: 0 })]);
+        let discharged = selected.partially_discharge_references(0, &targets).unwrap();
+        assert_eq!(discharged.output_count(), 1);
+        assert_eq!(discharged.external_reference_bindings().len(), 1);
+        assert_eq!(discharged.external_reference_bindings()[0].source(), ReferenceSource::Input { index: 0 });
+        assert_eq!(discharged.external_reference_bindings()[0].output_index(), Some(1));
+        assert_eq!(
+            discharged.program().to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = composite %0 [
+                    primal={
+                        lambda %0:f32[] .
+                        let %1:f32[] = custom_call [
+                            target=ryft.test.aot,
+                            ryft.kernel.schema=1,
+                            ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                            ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
+                            input_output_alias=0->0,
+                        ] %0
+                        in (%1)
+                    },
+                    forward={
+                        lambda %0:f32[] .
+                        let %1:f32[] = kernel_call [
+                            grid=[],
+                            parameter_0=read-write f32[] [] InBounds,
+                            mapping_0={
+                                lambda  .
+                                in ()
+                            },
+                        ] %0 [
+                            body={
+                                lambda %0:ref<f32[]> .
+                                let %1:f32[] = reference_read %0
+                                    () = reference_write %0 %1
+                                in ()
+                            },
+                        ]
+                        in (%1)
+                    },
+                    backward={
+                        lambda %0:f32[] .
+                        in (%0)
+                    },
+                ]
+                in (%1, %1)
+            "}
+            .trim_end(),
+        );
     }
 
     #[test]
@@ -2634,7 +2826,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"93588cd1e2b84de11eb6ee99e1bebae728ebb6f7248d90960d547303721a0aa2\",
+                                ryft.kernel.semantic=\"46fba91f71d93b6a6a4cd31768a916ec016e12e5a00f70c83f50931df007af46\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -2664,7 +2856,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"93588cd1e2b84de11eb6ee99e1bebae728ebb6f7248d90960d547303721a0aa2\",
+                                ryft.kernel.semantic=\"46fba91f71d93b6a6a4cd31768a916ec016e12e5a00f70c83f50931df007af46\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -2861,7 +3053,7 @@ mod tests {
         assert_eq!(
             error.map(|error| error.to_string()),
             Some(
-                "kernel transform is unsupported: scalar-prefetched inputs must be specialized before batching"
+                "kernel transform is unsupported: scalar prefetched inputs must be specialized before batching"
                     .to_owned()
             ),
         );
@@ -3566,7 +3758,7 @@ mod tests {
         body.add_input(ArrayType::scalar(DataType::I64).into());
         let carry = body.add_input(scalar.clone().into());
         let kernel = CustomCallOperation::new("ryft.test.kernel", vec![scalar.clone()])
-            .with_attribute("ryft.kernel.schema", 1i64);
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
         let output = body.add_instruction(kernel, Vec::new(), vec![carry], None).unwrap()[0];
         let body = body
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
@@ -3770,7 +3962,7 @@ mod tests {
                 custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0\",
+                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ]
@@ -3924,7 +4116,7 @@ mod tests {
                 let %1:i32[] = custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0\",
+                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ] %0
@@ -4055,7 +4247,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4075,7 +4267,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4123,7 +4315,7 @@ mod tests {
                                 let %1:f32[] = custom_call [
                                     target=ryft.test.aot,
                                     ryft.kernel.schema=1,
-                                    ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                                    ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                     input_output_alias=0->0,
                                 ] %0
@@ -4149,7 +4341,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4214,7 +4406,7 @@ mod tests {
                         let %2:f32[] = custom_call [
                             target=ryft.test.aot,
                             ryft.kernel.schema=1,
-                            ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                            ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                             ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                             input_output_alias=0->0,
                         ] %1
@@ -4266,7 +4458,7 @@ mod tests {
                     %2:f32[] = custom_call [
                         target=ryft.test.aot,
                         ryft.kernel.schema=1,
-                        ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                        ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                         ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                         input_output_alias=0->0,
                     ] %1
@@ -4307,7 +4499,7 @@ mod tests {
                     %2:f32[] = custom_call [
                         target=ryft.test.aot,
                         ryft.kernel.schema=1,
-                        ryft.kernel.semantic=\"365635d74d021c307c30e01c2ce48d0c1bfd3d8fe4cf379ceef283f1521ccebd\",
+                        ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
                         ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                         input_output_alias=0->0,
                     ] %1
@@ -4423,7 +4615,7 @@ mod tests {
                 let %1:i32[] = custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0\",
+                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ] %0
@@ -4498,30 +4690,64 @@ mod tests {
         let operation = crate::kernels::tests::definition().operation().clone();
         let mut builder = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
         let reference = builder.add_input(operation.body_input_types()[0].clone());
-        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(42i32).unwrap()));
+        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
+        let explicit = builder
+            .add_instruction(
+                PortableKernelOperation::Portable(
+                    ArrayOperation::Constant(ConstantOperation::new(CoreArray::scalar(2i32).unwrap())).into(),
+                ),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        let sum = builder
+            .add_instruction(
+                PortableKernelOperation::Portable(ArrayOperation::Add(AddOperation::<ArrayType>::new()).into()),
+                vec![],
+                vec![literal, explicit],
+                None,
+            )
+            .unwrap()[0];
         builder
             .add_instruction(
                 ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
                 vec![],
-                vec![reference, literal],
+                vec![reference, sum],
                 None,
             )
             .unwrap();
         let definition =
             KernelDefinition::new(operation, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]> .
+                let %1:i32[] = const 40
+                    %2:i32[] = constant [value=2]
+                    %3:i32[] = add %1 %2
+                    () = reference_write %0 %3
+                in ()
+            "}
+            .trim_end(),
+        );
         let staged = stage_body(&definition).unwrap();
         assert_eq!(
             staged.to_string(),
             indoc! {"
                 lambda %0:ref<i32[]> .
-                let %1:i32[] = constant [value=42]
-                    () = reference_write %0 %1
+                let %1:i32[] = constant [value=40]
+                    %2:i32[] = constant [value=2]
+                    %3:i32[] = add %1 %2
+                    () = reference_write %0 %3
                 in ()
             "}
             .trim_end(),
         );
         assert_eq!(staged.instructions()[0].outputs(), &[literal]);
         let restored = definition_from_body(definition.operation(), staged.entry_region_ref()).unwrap();
+        assert_eq!(restored.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        assert_eq!(restored.body().to_string(), definition.body().to_string());
         let portable = KernelDefinition::new(
             restored.operation().clone(),
             restored
@@ -4552,5 +4778,197 @@ mod tests {
             Err(ProgramError::MalformedProgram(message))
                 if message == "operation `add` of the XLA family has no kernel reconstruction",
         ));
+    }
+
+    #[test]
+    fn test_kernel_call_xla_integration() {
+        struct CpuTarget;
+
+        impl KernelTarget for CpuTarget {
+            fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+                let _ = facts;
+                Ok(())
+            }
+        }
+
+        struct CpuCompiler;
+
+        impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for CpuCompiler {
+            type Target = CpuTarget;
+            type Options = ();
+            type Output = ();
+            type Error = std::io::Error;
+
+            fn admit(
+                &self,
+                kernel: &VerifiedKernel<'_, Extension>,
+                target: &CpuTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<(), ryft_kernels::KernelCompilationError<std::io::Error>> {
+                let _ = (kernel, target, options, schedule);
+                Ok(())
+            }
+
+            fn configuration_key(
+                &self,
+                target: &CpuTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, ryft_kernels::KernelCompilationError<std::io::Error>> {
+                let _ = (target, options, schedule);
+                Ok(vec![1])
+            }
+
+            fn compile(
+                &self,
+                kernel: &VerifiedKernel<'_, Extension>,
+                target: &CpuTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<(), ryft_kernels::KernelCompilationError<std::io::Error>> {
+                let _ = (kernel, target, options, schedule);
+                Ok(())
+            }
+        }
+
+        struct AddOneEmbedding;
+
+        impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for AddOneEmbedding {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+                Ok(ADD_ONE_CUSTOM_CALL_TARGET.as_bytes().to_vec())
+            }
+
+            fn custom_call(
+                &self,
+                kernel: &VerifiedKernel<'_, Extension>,
+                output: &(),
+            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+                let _ = output;
+                Ok(CustomCallOperation::new(
+                    ADD_ONE_CUSTOM_CALL_TARGET,
+                    vec![kernel.definition().operation().parameters()[1].r#type().into_owned()],
+                ))
+            }
+        }
+
+        let client = cpu_client(1);
+        ensure_add_one_handler_registered(client).unwrap();
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
+        )
+        .unwrap();
+        let cpu_binding =
+            KernelCompilerBinding::new(CpuCompiler, CpuTarget, (), KernelSchedule::default(), AddOneEmbedding, 1)
+                .unwrap();
+        let session = Session::builder()
+            .client(client)
+            .compilation_options(SessionCompilationOptions::new().with_kernel_compiler_binding(cpu_binding))
+            .build()
+            .unwrap()
+            .with_device_mesh(mesh.clone());
+
+        let vector = ArrayType::new_static(DataType::F32, [2]);
+        let add_one_call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(vector.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let add_one_definition: KernelDefinition = KernelDefinition::trace(add_one_call, |(references, _)| {
+            let context = references[0].context();
+            let one = context.lift(ArrayIrValue::Array(CoreArray::vector(vec![1.0f32, 1.0])?))?;
+            let sum = context
+                .bind(
+                    PortableKernelOperation::from(ArrayOperation::Add(AddOperation::<ArrayType>::new())),
+                    vec![],
+                    &[references[0].read()?, one],
+                )?
+                .remove(0);
+            references[1].write(&sum)
+        })
+        .unwrap();
+
+        // Eager `Array::call_kernel` executes through `Session::bind` + `select_kernels` and rejects empty inputs.
+        assert_eq!(
+            Array::call_kernel(&add_one_definition, &[]).map(|_| ()),
+            Err(ProgramError::Type(TypeError::invalid(
+                "XLA zero-input kernel calls require an explicit session and definition binding",
+            ))),
+        );
+        let bytes = [1.5f32, 2.5].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
+        let input = Array::from_host_buffer(&session, vector.clone(), None, None, bytes).unwrap();
+        let eager_outputs = Array::call_kernel(&add_one_definition, std::slice::from_ref(&input)).unwrap();
+        assert_eq!(eager_outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+
+        // `Session` also implements `KernelCallContext` directly.
+        let session_outputs = session.call_kernel(&add_one_definition, &[Value::Array(input.clone())]).unwrap();
+        let [Value::Array(session_output)] = session_outputs.as_slice() else {
+            panic!("expected one array output from session kernel call");
+        };
+        assert_eq!(session_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+
+        // `ArrayTracer` (`TracingContext<Constant, Operation>`) and `call_kernel_in` stage `kernel_call`.
+        let traced = trace_with_context(
+            |context, tracer: ArrayTracer| {
+                let first = ArrayTracer::call_kernel(&add_one_definition, &[tracer])?.remove(0);
+                let second = call_kernel_in(context, &add_one_definition, &[first])?.remove(0);
+                Ok(second)
+            },
+            vector.clone(),
+        )
+        .unwrap();
+        assert_eq!(traced.instructions().len(), 2);
+
+        // `CompileTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to end.
+        let compiled = compile::<_, ArrayType, ArrayType>(
+            |tracer: CompileTracer| CompileTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0),
+            vector.clone(),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let compiled_output = compiled.executable().execute(&session, input.clone()).unwrap();
+        assert_eq!(compiled_output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.5f32, 3.5]);
+
+        // A `kernel_call` whose body declares explicit `OrderedState` is still rejected by eager `Session::bind`.
+        let mut opaque_body = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
+        let in_ref = opaque_body.add_input(Type::Reference(ReferenceType::new(vector.clone())));
+        let out_ref = opaque_body.add_input(Type::Reference(ReferenceType::new(vector.clone())));
+        let current = opaque_body
+            .add_instruction(
+                ReferenceReadOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![in_ref],
+                None,
+            )
+            .unwrap()[0];
+        let stateful = CustomCallOperation::new("ryft.test.stateful", vec![vector.clone()])
+            .with_effect_class(EffectClass::OrderedState);
+        let updated = opaque_body.add_instruction(stateful, vec![], vec![current], None).unwrap()[0];
+        opaque_body
+            .add_instruction(
+                ReferenceWriteOperation::<ArrayType, Type, ArrayReferenceTransform>::new(),
+                vec![],
+                vec![out_ref, updated],
+                None,
+            )
+            .unwrap();
+        let stateful_definition = KernelDefinition::new(
+            add_one_definition.operation().clone(),
+            opaque_body.build(vec![], vec![Placeholder; 2], vec![]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            Array::call_kernel(&stateful_definition, &[input]).map(|_| ()),
+            Err(ProgramError::UnsupportedOperation {
+                message: "`kernel_call` carries reference state that XLA eager execution cannot lower; \
+                          discharge references before lowering"
+                    .to_string(),
+            }),
+        );
     }
 }

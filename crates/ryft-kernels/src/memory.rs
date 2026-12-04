@@ -13,15 +13,16 @@
 //! canonical [`ArrayType`] and a minimum native alignment. The storage starts logically uninitialized, so a read
 //! requires a preceding definite write to every selected element, even when a reference interpreter happens to
 //! initialize it physically. Reference analysis prevents the allocation from escaping its region. Initialized scratch
-//! uses the existing [`ReferenceNewOperation`](ryft_core::operations::ReferenceNewOperation) instead.
+//! uses the existing [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation) instead.
 //!
 //! # Masked Access
 //!
-//! [`MaskedLoadOperation`], [`MaskedStoreOperation`], and [`MaskedSwapOperation`] access only the elements of a
-//! reference view that a Boolean mask selects. The mask has exactly the shape of the selected referent, and every other
-//! array input has exactly its type, so broadcasting and padding must be explicit. Inactive elements neither read nor
-//! modify storage. A load or swap returns an array whose inactive elements come from its `other` input. A mask never
-//! authorizes an out-of-bounds reference view, because the reference view itself must be valid. Under kernel
+//! [`MaskedLoadOperation`], [`MaskedStoreOperation`], [`MaskedSwapOperation`], and [`MaskedAtomicAddUpdateOperation`]
+//! access only the elements of a reference view that a Boolean mask selects. The mask has exactly the shape of the
+//! selected referent, and every other array input has exactly its type, so broadcasting and padding must be explicit.
+//! Inactive elements neither read nor modify storage. A load or swap returns an array whose inactive elements come from
+//! its `other` input, whereas a store writes and an atomic additive update accumulates only into active elements. A
+//! mask never authorizes an out-of-bounds reference view, because the reference view itself must be valid. Under kernel
 //! qualification, the interpreter intersects each mask with the validity of the accessed window, so a masked access
 //! never touches the padding elements of a window with
 //! [`BoundaryPolicy::Masked`](crate::mappings::BoundaryPolicy::Masked). An unmasked read of such a window that includes
@@ -29,9 +30,10 @@
 //!
 //! # Window Validity
 //!
-//! [`WindowMaskOperation`] returns which elements of a reference are valid for the current grid point, without
-//! accessing its storage. Its output is the canonical mask of a [`MaskedStoreOperation`] that initializes a whole
-//! masked window.
+//! [`WindowMaskOperation`] returns which elements of a selected reference view are valid for the current grid point,
+//! without accessing its storage. Its output preserves the shape, memory placement, dimension sharding, reduced axes,
+//! and manual variation of the selected referent view while clearing any physical layout and pending reduction state,
+//! so it is directly usable as the canonical mask of a [`MaskedStoreOperation`] that initializes a masked window.
 //!
 //! # Asynchronous Copies
 //!
@@ -50,16 +52,19 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
-use ryft_core::macros::check_count;
+use ryft_core::macros::{check_count, check_types};
 use ryft_core::{
-    Array, ArrayAddressing, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform, ArraySliceAxis,
-    ArrayType, DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
+    Add, Array, ArrayAddressing, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform, ArrayType,
+    DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
     InterpretationDriver, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface, Type, TypeError,
-    TypeIdentityRenaming, Typed, infer_reference_view_type,
+    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayReferenceTransform,
+    SerializedArrayType, ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, deserialize_bounded_records,
+    infer_reference_view_type,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
@@ -67,28 +72,15 @@ use thiserror::Error;
 /// Errors encountered when declaring or accessing kernel memory.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelMemoryError {
-    /// An ordinary memory operation selects an invalid element of a padded kernel window.
     #[error("kernel operation `{operation}` accesses an invalid window element without a mask")]
-    UnmaskedWindowAccess {
-        /// Name of the operation that accesses the window.
-        operation: &'static str,
-    },
+    UnmaskedWindowAccess { operation: &'static str },
 
-    /// Logical initialization and resource lifetimes must be qualified before this operation can execute.
     #[error("kernel operation `{operation}` requires a qualified invocation")]
-    RequiresQualification {
-        /// Name of the operation that requires a qualified invocation.
-        operation: &'static str,
-    },
+    RequiresQualification { operation: &'static str },
 
-    /// The requested alignment is not a positive power of two.
-    #[error("scratch alignment `{alignment}` must be a positive power of two")]
-    InvalidAlignment {
-        /// Requested minimum alignment in bytes.
-        alignment: usize,
-    },
+    #[error("`{SCRATCH_OPERATION_NAME}` alignment `{alignment}` must be a positive power of two")]
+    InvalidAlignment { alignment: usize },
 
-    /// The canonical array type cannot describe statically addressable storage.
     #[error(transparent)]
     Program(#[from] ProgramError),
 }
@@ -104,7 +96,7 @@ pub const SCRATCH_OPERATION_NAME: &str = "scratch";
 /// The canonical [`ArrayType`] of the referent carries its shape, layout, and memory placement. The alignment is a
 /// minimum byte alignment required of native storage, which the abstract reference interpreter does not observe because
 /// it exposes no physical addresses. Initialized scratch uses the existing
-/// [`ReferenceNewOperation`](ryft_core::operations::ReferenceNewOperation).
+/// [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ScratchOperation {
     /// Canonical type of the allocated array.
@@ -115,24 +107,59 @@ pub struct ScratchOperation {
 }
 
 impl ScratchOperation {
-    /// Creates a scratch allocation with a static, addressable referent and an alignment that is a positive power of
-    /// two.
+    /// Creates a scratch allocation with a static, addressable referent whose element data type is physical and an
+    /// alignment that is a positive power of two.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelMemoryError::InvalidAlignment`] when `alignment` is not a positive power of two, and
+    /// [`KernelMemoryError::Program`] when `referent` does not have a physical element data type or cannot be
+    /// statically addressed.
     pub fn new(referent: ArrayType, alignment: usize) -> Result<Self, KernelMemoryError> {
         if !alignment.is_power_of_two() {
             return Err(KernelMemoryError::InvalidAlignment { alignment });
+        }
+        if matches!(referent.data_type(), DataType::Token | DataType::Zero) {
+            return Err(KernelMemoryError::Program(
+                TypeError::invalid(format!(
+                    "`{SCRATCH_OPERATION_NAME}` referent element data type `{}` must be physical",
+                    referent.data_type(),
+                ))
+                .into(),
+            ));
         }
         ArrayAddressing::new(referent.clone())?;
         Ok(Self { referent, alignment })
     }
 
+    /// Reconstructs and validates a [`ScratchOperation`] from its [`SerializedScratchOperation`] wire representation
+    /// using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedScratchOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        let referent = ArrayType::decode(wire.referent, decoder)?;
+        Self::new(referent, wire.alignment).map_err(|error| SerializationError::Program(ProgramError::custom(error)))
+    }
+
     /// Returns the canonical array type allocated by this operation.
+    #[inline]
     pub fn referent(&self) -> &ArrayType {
         &self.referent
     }
 
     /// Returns the minimum native allocation alignment in bytes.
+    #[inline]
     pub fn alignment(&self) -> usize {
         self.alignment
+    }
+
+    /// Encodes this [`ScratchOperation`] into its [`SerializedScratchOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedScratchOperation, SerializationError> {
+        Ok(SerializedScratchOperation { referent: self.referent.encode(encoder)?, alignment: self.alignment })
     }
 }
 
@@ -159,6 +186,13 @@ impl Operation for ScratchOperation {
         Ok(vec![ReferenceType::new(self.referent.clone()).into()])
     }
 
+    fn effects(&self) -> Cow<'_, Effects> {
+        static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
+            Effects::new(EffectClasses::NONE, vec![ReferenceEffect::Allocate { output_index: 0 }]).unwrap()
+        });
+        Cow::Borrowed(&EFFECTS)
+    }
+
     fn rename_type_identities(&self, renaming: &TypeIdentityRenaming<DimensionVariable>) -> Result<Self, TypeError> {
         Ok(Self { referent: self.referent.rename_identities(renaming)?, alignment: self.alignment })
     }
@@ -166,13 +200,6 @@ impl Operation for ScratchOperation {
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         OperationFormatter::new(formatter, indentation, self.name())?
             .bracketed(|operation| operation.field("alignment", self.alignment))
-    }
-
-    fn effects(&self) -> Cow<'_, Effects> {
-        static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
-            Effects::new(EffectClasses::NONE, vec![ReferenceEffect::Allocate { output_index: 0 }]).unwrap()
-        });
-        Cow::Borrowed(&EFFECTS)
     }
 }
 
@@ -195,10 +222,9 @@ impl ReferenceAccessOperation for ScratchOperation {
         input_index: usize,
         _transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
-        Err(ProgramError::MalformedProgram(format!(
-            "operation `{}` does not support the requested transforms at input {input_index}",
-            self.name(),
-        )))
+        Err(ProgramError::UnsupportedOperation {
+            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+        })
     }
 }
 
@@ -230,17 +256,20 @@ pub struct MaskedLoadOperation {
 
 impl MaskedLoadOperation {
     /// Creates an access of the whole reference.
-    pub fn new() -> Self {
-        Self::default()
+    #[inline]
+    pub const fn new() -> Self {
+        Self { transforms: Vec::new() }
     }
 
     /// Returns this accessor with the provided transforms applied before the access.
+    #[inline]
     pub fn with_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
         self.transforms = transforms;
         self
     }
 
     /// Returns the transforms applied to the reference input.
+    #[inline]
     pub fn transforms(&self) -> &[ArrayReferenceTransform] {
         &self.transforms
     }
@@ -269,15 +298,6 @@ impl Operation for MaskedLoadOperation {
         Ok(vec![referent.into()])
     }
 
-    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        // An empty transform path accesses the complete referent, so it renders as just the operation name.
-        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
-        if self.transforms.is_empty() {
-            return Ok(());
-        }
-        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
-    }
-
     fn effects(&self) -> Cow<'_, Effects> {
         static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
             Effects::new(
@@ -287,6 +307,15 @@ impl Operation for MaskedLoadOperation {
             .unwrap()
         });
         Cow::Borrowed(&EFFECTS)
+    }
+
+    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        // An empty transform path accesses the complete referent, so it renders as just the operation name.
+        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
+        if self.transforms.is_empty() {
+            return Ok(());
+        }
+        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
     }
 }
 
@@ -315,10 +344,9 @@ impl ReferenceAccessOperation for MaskedLoadOperation {
         transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
-            return Err(ProgramError::MalformedProgram(format!(
-                "operation `{}` has no reference access at input {input_index}",
-                self.name(),
-            )));
+            return Err(ProgramError::InvalidArgument {
+                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+            });
         }
         Ok(self.clone().with_transforms(transforms))
     }
@@ -333,13 +361,20 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         _driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
-        self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+        let expected_referent = validate_masked_types(
+            &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
+            &[],
+            3,
+            1,
+            &self.transforms,
+            ReferenceAccessMode::Read,
+        )?;
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(mask), ArrayIrValue::Array(other)] = &inputs[..3]
         else {
             unreachable!()
         };
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
-        let output = interpret_masked_memory(&reference, mask, None, Some(other))?;
+        let output = interpret_masked_memory(&reference, mask, None, Some(other), &expected_referent)?;
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
@@ -361,17 +396,20 @@ pub struct MaskedStoreOperation {
 
 impl MaskedStoreOperation {
     /// Creates an access of the whole reference.
-    pub fn new() -> Self {
-        Self::default()
+    #[inline]
+    pub const fn new() -> Self {
+        Self { transforms: Vec::new() }
     }
 
     /// Returns this accessor with the provided transforms applied before the access.
+    #[inline]
     pub fn with_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
         self.transforms = transforms;
         self
     }
 
     /// Returns the transforms applied to the reference input.
+    #[inline]
     pub fn transforms(&self) -> &[ArrayReferenceTransform] {
         &self.transforms
     }
@@ -399,15 +437,6 @@ impl Operation for MaskedStoreOperation {
         Ok(vec![])
     }
 
-    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        // An empty transform path accesses the complete referent, so it renders as just the operation name.
-        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
-        if self.transforms.is_empty() {
-            return Ok(());
-        }
-        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
-    }
-
     fn effects(&self) -> Cow<'_, Effects> {
         static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
             Effects::new(
@@ -417,6 +446,15 @@ impl Operation for MaskedStoreOperation {
             .unwrap()
         });
         Cow::Borrowed(&EFFECTS)
+    }
+
+    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        // An empty transform path accesses the complete referent, so it renders as just the operation name.
+        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
+        if self.transforms.is_empty() {
+            return Ok(());
+        }
+        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
     }
 }
 
@@ -445,10 +483,9 @@ impl ReferenceAccessOperation for MaskedStoreOperation {
         transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
-            return Err(ProgramError::MalformedProgram(format!(
-                "operation `{}` has no reference access at input {input_index}",
-                self.name(),
-            )));
+            return Err(ProgramError::InvalidArgument {
+                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+            });
         }
         Ok(self.clone().with_transforms(transforms))
     }
@@ -463,13 +500,20 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         _driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
-        self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+        let expected_referent = validate_masked_types(
+            &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
+            &[],
+            3,
+            2,
+            &self.transforms,
+            ReferenceAccessMode::Write,
+        )?;
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
         else {
             unreachable!()
         };
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
-        let output = interpret_masked_memory(&reference, mask, Some(value), None)?;
+        let output = interpret_masked_memory(&reference, mask, Some(value), None, &expected_referent)?;
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
@@ -491,17 +535,20 @@ pub struct MaskedSwapOperation {
 
 impl MaskedSwapOperation {
     /// Creates an access of the whole reference.
-    pub fn new() -> Self {
-        Self::default()
+    #[inline]
+    pub const fn new() -> Self {
+        Self { transforms: Vec::new() }
     }
 
     /// Returns this accessor with the provided transforms applied before the access.
+    #[inline]
     pub fn with_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
         self.transforms = transforms;
         self
     }
 
     /// Returns the transforms applied to the reference input.
+    #[inline]
     pub fn transforms(&self) -> &[ArrayReferenceTransform] {
         &self.transforms
     }
@@ -536,15 +583,6 @@ impl Operation for MaskedSwapOperation {
         Ok(vec![referent.into()])
     }
 
-    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        // An empty transform path accesses the complete referent, so it renders as just the operation name.
-        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
-        if self.transforms.is_empty() {
-            return Ok(());
-        }
-        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
-    }
-
     fn effects(&self) -> Cow<'_, Effects> {
         static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
             Effects::new(
@@ -554,6 +592,15 @@ impl Operation for MaskedSwapOperation {
             .unwrap()
         });
         Cow::Borrowed(&EFFECTS)
+    }
+
+    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        // An empty transform path accesses the complete referent, so it renders as just the operation name.
+        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
+        if self.transforms.is_empty() {
+            return Ok(());
+        }
+        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
     }
 }
 
@@ -582,10 +629,9 @@ impl ReferenceAccessOperation for MaskedSwapOperation {
         transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
-            return Err(ProgramError::MalformedProgram(format!(
-                "operation `{}` has no reference access at input {input_index}",
-                self.name(),
-            )));
+            return Err(ProgramError::InvalidArgument {
+                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+            });
         }
         Ok(self.clone().with_transforms(transforms))
     }
@@ -600,7 +646,14 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         _driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
-        self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+        let expected_referent = validate_masked_types(
+            &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
+            &[],
+            4,
+            2,
+            &self.transforms,
+            ReferenceAccessMode::ReadWrite,
+        )?;
         let [
             ArrayIrValue::Reference(reference),
             ArrayIrValue::Array(value),
@@ -611,17 +664,187 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             unreachable!()
         };
         let reference = reference.with_transforms(&self.transforms, &inputs[4..])?;
-        let output = interpret_masked_memory(&reference, mask, Some(value), Some(other))?;
+        let output = interpret_masked_memory(&reference, mask, Some(value), Some(other), &expected_referent)?;
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
+    }
+}
+
+/// Canonical operation name for [`MaskedAtomicAddUpdateOperation`].
+pub const MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME: &str = "masked_atomic_add_update";
+
+/// Atomically adds the active elements of `value` into a reference, preserving every inactive element.
+///
+/// The base inputs are `(reference, value, mask)`, followed by the transform bindings. The Boolean mask has exactly the
+/// shape of the selected referent, and `value` has exactly its type, so broadcasting and padding must be explicit. The
+/// selected referent must have a numeric element data type and cannot carry non-sum pending reductions. Each active
+/// scalar update occurs atomically without tearing under the same ordering and device scope contract as
+/// [`ReferenceAtomicAddUpdateOperation`](ryft_core::ReferenceAtomicAddUpdateOperation), while inactive elements never
+/// access storage. The reference view itself must be valid, because a mask does not authorize an out-of-bounds
+/// reference view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MaskedAtomicAddUpdateOperation {
+    /// Refer to the documentation of [`Self::transforms`].
+    transforms: Vec<ArrayReferenceTransform>,
+}
+
+impl MaskedAtomicAddUpdateOperation {
+    /// Creates an access of the whole reference.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { transforms: Vec::new() }
+    }
+
+    /// Returns this accessor with the provided transforms applied before the access.
+    #[inline]
+    pub fn with_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    /// Returns the transforms applied to the reference input.
+    #[inline]
+    pub fn transforms(&self) -> &[ArrayReferenceTransform] {
+        &self.transforms
+    }
+}
+
+impl Display for MaskedAtomicAddUpdateOperation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.render(formatter, 0)
+    }
+}
+
+impl Operation for MaskedAtomicAddUpdateOperation {
+    type Type = ArrayIrType;
+
+    fn name(&self) -> &'static str {
+        MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME
+    }
+
+    fn infer_output_types(
+        &self,
+        input_types: &[ArrayIrType],
+        region_interfaces: &[RegionInterface<ArrayIrType>],
+    ) -> Result<Vec<ArrayIrType>, TypeError> {
+        let referent = validate_masked_types(
+            input_types,
+            region_interfaces,
+            3,
+            2,
+            &self.transforms,
+            ReferenceAccessMode::AtomicAccumulate,
+        )?;
+        check_types!(@numeric, MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME, [referent.data_type()]);
+        check_types!(@sum_unreduced, MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME, [&referent]);
+        Ok(vec![])
+    }
+
+    fn effects(&self) -> Cow<'_, Effects> {
+        static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
+            Effects::new(
+                EffectClasses::NONE,
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::AtomicAccumulate }],
+            )
+            .unwrap()
+        });
+        Cow::Borrowed(&EFFECTS)
+    }
+
+    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        // An empty transform path accesses the complete referent, so it renders as just the operation name.
+        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
+        if self.transforms.is_empty() {
+            return Ok(());
+        }
+        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
+    }
+}
+
+impl ReferenceAccessOperation for MaskedAtomicAddUpdateOperation {
+    type Transform = ArrayReferenceTransform;
+
+    fn base_input_count(&self) -> usize {
+        3
+    }
+
+    fn reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        (input_index == 0).then(|| {
+            ReferenceAccessDescriptor::new(
+                &self.transforms,
+                3..3 + self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>(),
+            )
+        })
+    }
+
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<ArrayReferenceTransform>,
+    ) -> Result<Self, ProgramError> {
+        if input_index != 0 {
+            return Err(ProgramError::InvalidArgument {
+                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+            });
+        }
+        Ok(self.clone().with_transforms(transforms))
+    }
+}
+
+impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<ArrayIrValue<Array>, O>>
+    for MaskedAtomicAddUpdateOperation
+{
+    fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, O>>>(
+        &self,
+        _context: &EagerContext<ArrayIrValue<Array>, O>,
+        _driver: &D,
+        inputs: &[ArrayIrValue<Array>],
+    ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        static ATOMIC_UPDATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+        self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+        let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
+        else {
+            unreachable!()
+        };
+        let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
+        let masks = mask.elements::<bool>()?;
+        if !masks.iter().any(|&active| active) {
+            return Ok(vec![]);
+        }
+        let _guard = ATOMIC_UPDATE_LOCK.lock().expect("masked atomic add update mutex should not be poisoned");
+        let view_referent = reference.r#type().referent().clone();
+        let updated = Array::from_logical_bytes(view_referent.clone(), &value.logical_bytes())?;
+        if masks.iter().all(|&active| active) {
+            reference.add_update(&updated)?;
+            return Ok(vec![]);
+        }
+        let current = reference.read()?;
+        let sum = current.add(&updated)?;
+        let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
+        let mut blended = current.logical_bytes();
+        let sum_bytes = sum.logical_bytes();
+        for (element, &active) in masks.iter().enumerate() {
+            if active {
+                let range = element * width..(element + 1) * width;
+                blended[range.clone()].copy_from_slice(&sum_bytes[range]);
+            }
+        }
+        reference.write(Array::from_logical_bytes(view_referent, &blended)?)?;
+        Ok(vec![])
     }
 }
 
 /// Canonical operation name for [`WindowMaskOperation`].
 pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 
-/// Returns which elements of a reference are valid for the current grid point. The only input is an array reference
-/// with a static referent shape, and the output is a Boolean array with that shape and no layout requirement, which
-/// is true exactly at the valid elements. A parameter window with
+/// Returns which elements of a selected reference view are valid for the current grid point. The base input is an
+/// array reference, followed by the dynamic index bindings of [`Self::transforms`]. The selected referent view must
+/// have a physical element data type and a static shape, and the output is a dense Boolean array with the shape,
+/// memory placement, dimension sharding, reduced axes, and manual variation of that selected referent view, without
+/// any pending reduction state, which is true exactly at the valid elements. A parameter window with
 /// [`BoundaryPolicy::Masked`](crate::mappings::BoundaryPolicy::Masked) is a fixed size tile whose elements beyond the
 /// edge of the full array are invalid padding at edge grid points, so its mask is false at those elements. Every
 /// element of every other reference (e.g., an in-bounds parameter window or scratch storage) is valid, so its mask is
@@ -635,12 +858,71 @@ pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 /// [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) credits such a store as a
 /// definite write of the whole reference. Like [`ScratchOperation`], this operation is meaningful only in a qualified
 /// kernel invocation, because window validity depends on the grid point.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct WindowMaskOperation;
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WindowMaskOperation {
+    /// Ordered selections applied to the reference input before computing window validity.
+    transforms: Vec<ArrayReferenceTransform>,
+}
+
+impl WindowMaskOperation {
+    /// Creates a window validity query for the whole reference.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { transforms: Vec::new() }
+    }
+
+    /// Reconstructs and validates a [`WindowMaskOperation`] carrying non-empty transforms from its
+    /// [`SerializedWindowMaskOperation`] wire representation using `decoder`.
+    pub(crate) fn decode_with_transforms(
+        wire: SerializedWindowMaskOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        if wire.transforms.is_empty() {
+            return Err(SerializationError::invalid(
+                "`window_mask` record with transforms must have at least one transform",
+            ));
+        }
+        decoder.validate_records(wire.transforms.len())?;
+        let transforms = wire
+            .transforms
+            .into_iter()
+            .map(|transform| ArrayReferenceTransform::decode(transform, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::new().with_transforms(transforms))
+    }
+
+    /// Returns this operation with the provided transforms applied before computing window validity.
+    #[inline]
+    pub fn with_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
+        self.transforms = transforms;
+        self
+    }
+
+    /// Returns the transforms applied to the reference input before computing window validity.
+    #[inline]
+    pub fn transforms(&self) -> &[ArrayReferenceTransform] {
+        &self.transforms
+    }
+
+    /// Encodes this [`WindowMaskOperation`] into [`None`] when it has no transforms, or into [`Some`] carrying its
+    /// [`SerializedWindowMaskOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<Option<SerializedWindowMaskOperation>, SerializationError> {
+        if self.transforms.is_empty() {
+            return Ok(None);
+        }
+        encoder.validate_records(self.transforms.len())?;
+        let transforms =
+            self.transforms.iter().map(|transform| transform.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(SerializedWindowMaskOperation { transforms }))
+    }
+}
 
 impl Display for WindowMaskOperation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(WINDOW_MASK_OPERATION_NAME)
+        self.render(formatter, 0)
     }
 }
 
@@ -656,7 +938,8 @@ impl Operation for WindowMaskOperation {
         input_types: &[ArrayIrType],
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
-        check_count!("input", input_types, 1, TypeError);
+        let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+        check_count!("input", input_types, 1 + binding_count, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
         let ArrayIrType::Reference(reference) = &input_types[0] else {
             return Err(TypeError::invalid(format!(
@@ -664,13 +947,42 @@ impl Operation for WindowMaskOperation {
                 input_types[0],
             )));
         };
-        let referent = reference.referent();
+        if matches!(reference.referent().data_type(), DataType::Token | DataType::Zero) {
+            return Err(TypeError::invalid(format!(
+                "`{WINDOW_MASK_OPERATION_NAME}` referent element data type `{}` must be physical",
+                reference.referent().data_type(),
+            )));
+        }
+        let referent = infer_reference_view_type(
+            reference.referent(),
+            &self.transforms,
+            &input_types[1..].iter().collect::<Vec<_>>(),
+            ReferenceAccessMode::Read,
+        )?;
         if referent.static_shape().is_none() {
             return Err(TypeError::invalid(format!(
                 "`{WINDOW_MASK_OPERATION_NAME}` referent type `{referent}` must have a static shape",
             )));
         }
-        Ok(vec![ArrayType::new(DataType::Boolean, referent.shape().clone()).into()])
+        let sharding = referent
+            .sharding()
+            .map(|sharding| sharding.clone().with_unreduced_axes(Vec::<String>::new()))
+            .transpose()
+            .map_err(|error| TypeError::invalid(error.to_string()))?;
+        let output_type = ArrayType::new(DataType::Boolean, referent.shape().clone())
+            .with_memory(referent.memory())
+            .with_sharding(sharding)
+            .map_err(|error| TypeError::invalid(error.to_string()))?;
+        Ok(vec![output_type.into()])
+    }
+
+    fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
+        // An empty transform path queries the complete referent, so it renders as just the operation name.
+        let operation = OperationFormatter::new(formatter, indentation, self.name())?;
+        if self.transforms.is_empty() {
+            return Ok(());
+        }
+        operation.bracketed(|operation| operation.list("transforms", &self.transforms))
     }
 }
 
@@ -694,10 +1006,9 @@ impl ReferenceAccessOperation for WindowMaskOperation {
         input_index: usize,
         _transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
-        Err(ProgramError::MalformedProgram(format!(
-            "operation `{}` has no reference access at input {input_index}",
-            self.name(),
-        )))
+        Err(ProgramError::UnsupportedOperation {
+            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+        })
     }
 }
 
@@ -735,28 +1046,33 @@ pub struct AsyncCopyOperation {
 
 impl AsyncCopyOperation {
     /// Creates a copy between whole references.
-    pub fn new() -> Self {
-        Self::default()
+    #[inline]
+    pub const fn new() -> Self {
+        Self { source_transforms: Vec::new(), destination_transforms: Vec::new() }
     }
 
     /// Returns this accessor with the provided transforms applied to the source reference.
+    #[inline]
     pub fn with_source_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
         self.source_transforms = transforms;
         self
     }
 
     /// Returns this accessor with the provided transforms applied to the destination reference.
+    #[inline]
     pub fn with_destination_transforms(mut self, transforms: Vec<ArrayReferenceTransform>) -> Self {
         self.destination_transforms = transforms;
         self
     }
 
     /// Returns the transforms applied to the source reference.
+    #[inline]
     pub fn source_transforms(&self) -> &[ArrayReferenceTransform] {
         &self.source_transforms
     }
 
     /// Returns the transforms applied to the destination reference.
+    #[inline]
     pub fn destination_transforms(&self) -> &[ArrayReferenceTransform] {
         &self.destination_transforms
     }
@@ -799,22 +1115,40 @@ impl Operation for AsyncCopyOperation {
             &input_types[2 + source_count..].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Write,
         )?;
-        if source.data_type().is_token() {
-            return Err(TypeError::invalid(format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy effect tokens")));
+        match source.data_type() {
+            DataType::Token => {
+                return Err(TypeError::invalid(format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy effect tokens")));
+            }
+            DataType::Zero => {
+                return Err(TypeError::invalid(format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy structural zeros")));
+            }
+            _ => {}
         }
         if source.data_type() != destination.data_type()
             || source.shape() != destination.shape()
             || source.sharding() != destination.sharding()
         {
             return Err(TypeError::invalid(format!(
-                concat!(
-                    "`{}` source type `{}` and destination type `{}` ",
-                    "must have identical shapes, element types, and sharding",
-                ),
-                ASYNC_COPY_OPERATION_NAME, source, destination,
+                "`{ASYNC_COPY_OPERATION_NAME}` source type `{source}` and destination type `{destination}` must have \
+                 identical shapes, element types, and sharding",
             )));
         }
         Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into()])
+    }
+
+    fn effects(&self) -> Cow<'_, Effects> {
+        static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
+            Effects::new(
+                EffectClasses::NONE,
+                vec![
+                    ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read },
+                    ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Write },
+                    ReferenceEffect::Allocate { output_index: 0 },
+                ],
+            )
+            .unwrap()
+        });
+        Cow::Borrowed(&EFFECTS)
     }
 
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
@@ -833,21 +1167,6 @@ impl Operation for AsyncCopyOperation {
             }
             Ok(())
         })
-    }
-
-    fn effects(&self) -> Cow<'_, Effects> {
-        static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
-            Effects::new(
-                EffectClasses::NONE,
-                vec![
-                    ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read },
-                    ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Write },
-                    ReferenceEffect::Allocate { output_index: 0 },
-                ],
-            )
-            .unwrap()
-        });
-        Cow::Borrowed(&EFFECTS)
     }
 }
 
@@ -883,10 +1202,9 @@ impl ReferenceAccessOperation for AsyncCopyOperation {
         match input_index {
             0 => Ok(self.clone().with_source_transforms(transforms)),
             1 => Ok(self.clone().with_destination_transforms(transforms)),
-            _ => Err(ProgramError::MalformedProgram(format!(
-                "operation `{}` has no reference access at input {input_index}",
-                self.name(),
-            ))),
+            _ => Err(ProgramError::InvalidArgument {
+                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+            }),
         }
     }
 }
@@ -908,12 +1226,20 @@ pub const WAIT_OPERATION_NAME: &str = "wait";
 /// Completes an [`AsyncCopyOperation`] and consumes its token reference. The source reservation is released, and the
 /// copied elements of the destination become initialized. The token must originate from an unmatched copy in this same
 /// region, because a reference with the token type that ordinary allocation creates does not establish a pending copy.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WaitOperation;
+
+impl WaitOperation {
+    /// Creates a new [`WaitOperation`].
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl Display for WaitOperation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(WAIT_OPERATION_NAME)
+        self.render(formatter, 0)
     }
 }
 
@@ -973,13 +1299,12 @@ impl ReferenceAccessOperation for WaitOperation {
         input_index: usize,
         transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
-        if input_index != 0 || !transforms.is_empty() {
-            return Err(ProgramError::MalformedProgram(format!(
-                "operation `{}` does not support the requested transforms at input {input_index}",
-                self.name(),
-            )));
+        if input_index == 0 && transforms.is_empty() {
+            return Ok(*self);
         }
-        Ok(*self)
+        Err(ProgramError::UnsupportedOperation {
+            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+        })
     }
 }
 
@@ -994,8 +1319,29 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation 
     }
 }
 
-/// Validates that the mask has the exact referent shape and every value the exact referent type, without implicit
-/// broadcasting or padding.
+/// Wire representation of [`ScratchOperation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SerializedScratchOperation {
+    /// Serialized type of the allocated scratch referent.
+    referent: SerializedArrayType,
+
+    /// Minimum native allocation alignment in bytes.
+    alignment: usize,
+}
+
+/// Wire representation of a [`WindowMaskOperation`] carrying non-empty reference transforms.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SerializedWindowMaskOperation {
+    /// Ordered transforms applied to the reference input before computing window validity.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    transforms: Vec<SerializedArrayReferenceTransform>,
+}
+
+/// Validates that the selected referent has a physical element data type, that the mask is a Boolean array with the
+/// shape, memory placement, and compatible sharding of the selected referent, and that every value input has the exact
+/// referent type without implicit broadcasting or padding.
 fn validate_masked_types(
     input_types: &[ArrayIrType],
     region_interfaces: &[RegionInterface<ArrayIrType>],
@@ -1008,6 +1354,12 @@ fn validate_masked_types(
     check_count!("input", input_types, input_count + binding_count, TypeError);
     check_count!("region", region_interfaces, 0, TypeError);
     let reference = <&ReferenceType<ArrayType>>::try_from(&input_types[0])?;
+    if matches!(reference.referent().data_type(), DataType::Token | DataType::Zero) {
+        return Err(TypeError::invalid(format!(
+            "masked memory referent element data type `{}` must be physical",
+            reference.referent().data_type(),
+        )));
+    }
     let referent = infer_reference_view_type(
         reference.referent(),
         transforms,
@@ -1023,6 +1375,54 @@ fn validate_masked_types(
                     referent.shape(),
                 )));
             }
+            if array.memory() != referent.memory() {
+                return Err(TypeError::invalid(format!(
+                    "masked memory mask type `{array}` and referent type `{referent}` must share one memory space",
+                )));
+            }
+            if !array.unreduced_axes().is_empty() {
+                return Err(TypeError::invalid(format!(
+                    "masked memory mask type `{array}` must not carry unreduced state",
+                )));
+            }
+            if let Some(mask_sharding) = array.sharding() {
+                if let Some(referent_sharding) = referent.sharding()
+                    && mask_sharding.mesh() != referent_sharding.mesh()
+                {
+                    return Err(TypeError::invalid(format!(
+                        "masked memory mask type `{array}` and referent type `{referent}` must use the same mesh",
+                    )));
+                }
+                for axis in mask_sharding.varying_manual_axes() {
+                    if referent.unreduced_axes().contains(axis) || referent.reduced_axes().contains(axis) {
+                        return Err(TypeError::invalid(format!(
+                            "masked memory mask type `{array}` must be invariant over referent reduction axis `{axis}`",
+                        )));
+                    }
+                    if !referent.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis)) {
+                        return Err(TypeError::invalid(format!(
+                            "masked memory mask type `{array}` varies over manual axis `{axis}` that referent type \
+                             `{referent}` does not vary over",
+                        )));
+                    }
+                }
+            }
+            let mask_dimension =
+                |axis| array.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis]);
+            let referent_dimension = |axis| {
+                referent.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis])
+            };
+            if (0..referent.rank()).any(|axis| mask_dimension(axis) != referent_dimension(axis)) {
+                return Err(TypeError::invalid(format!(
+                    "masked memory mask type `{array}` and referent type `{referent}` must have matching dimension \
+                     shardings",
+                )));
+            }
+            if array.sharding().is_some() && referent.sharding().is_none() {
+                return Err(TypeError::invalid(format!(
+                    "masked memory mask type `{array}` cannot be sharded when referent type `{referent}` is unsharded",
+                )));
+            }
         } else if array != &referent {
             return Err(TypeError::invalid(format!(
                 "masked memory input `{index}` type `{array}` must exactly match referent type `{referent}`",
@@ -1032,51 +1432,70 @@ fn validate_masked_types(
     Ok(referent)
 }
 
-/// Interprets a masked load, store, or swap by replaying only its active elements through canonical reference views
-/// of one element each, so inactive elements neither read nor modify reference storage. Each active element of a swap
-/// keeps the old value semantics of a reference swap.
+/// Interprets a masked load, store, or swap over one resolved reference view. When every mask element is inactive,
+/// `reference` is not accessed at all, so a completely inactive access never touches frozen or uninitialized storage.
+/// When at least one mask element is active, the selected view is read or written as a whole view in a single
+/// transaction and blended elementwise in logical byte order, returning an [`Array`] typed with `output_type` so manual
+/// variation inferred from dynamic transform indices is preserved.
 ///
-/// The two optional arrays select the kind of access. A `replacement` makes the access write its elements, and an
-/// `other` value makes the access return a result whose inactive elements come from `other`. A load therefore passes
-/// only `other`, a store passes only `replacement`, and a swap passes both. The caller has validated all input types
-/// and passes at least one of the two arrays.
+/// The two optional arrays select the kind of access. A `replacement` makes the access write its active elements, and
+/// an `other` value makes the access return a result whose inactive elements come from `other`. A load therefore
+/// passes only `other`, a store passes only `replacement`, and a swap passes both. The caller has validated all input
+/// types.
 fn interpret_masked_memory(
     reference: &ArrayReference<Array>,
     mask: &Array,
     replacement: Option<&Array>,
     other: Option<&Array>,
+    output_type: &ArrayType,
 ) -> Result<Option<Array>, ProgramError> {
-    let referent = reference.r#type().referent().clone();
-    let addressing = ArrayAddressing::new(referent.clone())?;
     let masks = mask.elements::<bool>()?;
-    let replacement = replacement.map(Array::logical_bytes);
-    let mut output = other.map(Array::logical_bytes);
-    let mut index = vec![0; referent.rank()];
-    let width = addressing.element_byte_width();
+    if !masks.iter().any(|&active| active) {
+        return other
+            .map(|other| Array::from_logical_bytes(output_type.clone(), &other.logical_bytes()))
+            .transpose();
+    }
+    let view_referent = reference.r#type().referent().clone();
+    let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
+    let all_active = masks.iter().all(|&active| active);
+    let current = match (replacement, other.is_some(), all_active) {
+        (None, _, _) => Some(reference.read()?.logical_bytes()),
+        (Some(replacement), true, true) => {
+            let updated = Array::from_logical_bytes(view_referent, &replacement.logical_bytes())?;
+            Some(reference.swap(updated)?.logical_bytes())
+        }
+        (Some(replacement), false, true) => {
+            let updated = Array::from_logical_bytes(view_referent, &replacement.logical_bytes())?;
+            reference.write(updated)?;
+            None
+        }
+        (Some(replacement), _, false) => {
+            let previous = reference.read()?.logical_bytes();
+            let mut blended = previous.clone();
+            let replacement_bytes = replacement.logical_bytes();
+            for (element, &active) in masks.iter().enumerate() {
+                if active {
+                    let range = element * width..(element + 1) * width;
+                    blended[range.clone()].copy_from_slice(&replacement_bytes[range]);
+                }
+            }
+            let updated = Array::from_logical_bytes(view_referent, &blended)?;
+            reference.write(updated)?;
+            Some(previous)
+        }
+    };
+    let Some(other) = other else {
+        return Ok(None);
+    };
+    let current = current.unwrap();
+    let mut output_bytes = other.logical_bytes();
     for (element, active) in masks.into_iter().enumerate() {
         if active {
-            let view = reference.with_transform(ArrayReferenceTransform::Slice {
-                axes: index.iter().map(|&start| ArraySliceAxis::new(start, 1, 1)).collect(),
-            })?;
-            let bytes = element * width..(element + 1) * width;
-            let previous = if let Some(replacement) = &replacement {
-                let value = Array::from_logical_bytes(view.r#type().referent().clone(), &replacement[bytes.clone()])?;
-                if output.is_some() {
-                    Some(view.swap(value)?)
-                } else {
-                    view.write(value)?;
-                    None
-                }
-            } else {
-                Some(view.read()?)
-            };
-            if let Some(output) = &mut output {
-                output[bytes].copy_from_slice(&previous.unwrap().logical_bytes());
-            }
+            let range = element * width..(element + 1) * width;
+            output_bytes[range.clone()].copy_from_slice(&current[range]);
         }
-        addressing.advance_index(&mut index);
     }
-    output.map(|bytes| Array::from_logical_bytes(referent, &bytes)).transpose()
+    Ok(Some(Array::from_logical_bytes(output_type.clone(), &output_bytes)?))
 }
 
 #[cfg(test)]
@@ -1084,7 +1503,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayReferenceTransformIndex, Context, Dimension, DimensionBounds, Shape, check_operation_type_inference,
+        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh, Memory,
+        MeshAxis, MeshAxisType, ReferenceError, SerializationMode, Shape, Sharding, StridedLayout, UnreducedKind,
+        check_operation_type_inference,
     };
 
     use crate::operations::KernelOperation;
@@ -1105,7 +1526,7 @@ mod tests {
         );
         assert_eq!(
             KernelMemoryError::InvalidAlignment { alignment: 3 }.to_string(),
-            "scratch alignment `3` must be a positive power of two",
+            format!("`{SCRATCH_OPERATION_NAME}` alignment `3` must be a positive power of two"),
         );
         assert_eq!(
             KernelMemoryError::Program(ProgramError::MalformedProgram("missing region".to_owned())).to_string(),
@@ -1114,9 +1535,14 @@ mod tests {
     }
 
     #[test]
-    fn test_scratch_operation_new() {
+    fn test_scratch_operation() {
         let referent = ArrayType::new_static(DataType::I32, vec![2, 3]);
-        assert_eq!(ScratchOperation::new(referent.clone(), 16), Ok(ScratchOperation { referent, alignment: 16 }));
+        let operation = ScratchOperation::new(referent.clone(), 16).unwrap();
+        assert_eq!(operation, ScratchOperation { referent: referent.clone(), alignment: 16 });
+        assert_eq!(operation.referent(), &referent);
+        assert_eq!(operation.alignment(), 16);
+        assert_eq!(operation.name(), SCRATCH_OPERATION_NAME);
+
         let empty = ArrayType::new_static(DataType::I32, vec![0]);
         assert_eq!(ScratchOperation::new(empty.clone(), 1), Ok(ScratchOperation { referent: empty, alignment: 1 }));
     }
@@ -1132,30 +1558,34 @@ mod tests {
     }
 
     #[test]
+    fn test_scratch_operation_new_rejects_non_physical_element_types() {
+        for data_type in [DataType::Token, DataType::Zero] {
+            assert_eq!(
+                ScratchOperation::new(ArrayType::scalar(data_type), 1),
+                Err(KernelMemoryError::Program(
+                    TypeError::invalid(format!(
+                        "`{SCRATCH_OPERATION_NAME}` referent element data type `{data_type}` must be physical",
+                    ))
+                    .into(),
+                )),
+            );
+        }
+    }
+
+    #[test]
     fn test_scratch_operation_new_rejects_dynamic_storage() {
-        let dimension =
-            Dimension::Dynamic(DimensionVariable::new("size", DimensionBounds::non_negative(None).unwrap()));
+        let dimension = Dimension::Dynamic(DimensionVariable::new("size", DimensionBounds::unbounded()));
         let referent = ArrayType::new_static(DataType::I32, vec![2]).with_shape(Shape::new(vec![dimension]));
-        let expected = ArrayAddressing::new(referent.clone()).unwrap_err();
-        assert_eq!(ScratchOperation::new(referent, 4), Err(KernelMemoryError::Program(expected)));
-    }
-
-    #[test]
-    fn test_scratch_operation_referent() {
-        let referent = ArrayType::new_static(DataType::I32, vec![2]);
-        assert_eq!(ScratchOperation::new(referent.clone(), 4).unwrap().referent(), &referent);
-    }
-
-    #[test]
-    fn test_scratch_operation_alignment() {
-        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 16).unwrap();
-        assert_eq!(operation.alignment(), 16);
-    }
-
-    #[test]
-    fn test_scratch_operation_name() {
-        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap();
-        assert_eq!(operation.name(), SCRATCH_OPERATION_NAME);
+        assert_eq!(
+            ScratchOperation::new(referent.clone(), 4),
+            Err(KernelMemoryError::Program(
+                TypeError::invalid(format!(
+                    "cannot materialize a value of dynamically sized type `{referent}`; dynamically shaped values \
+                     exist only in array programs over `ArrayIrOperation`",
+                ))
+                .into(),
+            )),
+        );
     }
 
     #[test]
@@ -1185,18 +1615,6 @@ mod tests {
     }
 
     #[test]
-    fn test_scratch_operation_rename_type_identities() {
-        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap();
-        assert_eq!(operation.rename_type_identities(&TypeIdentityRenaming::new()), Ok(operation));
-    }
-
-    #[test]
-    fn test_scratch_operation_render() {
-        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 16).unwrap();
-        assert_eq!(operation.to_string(), "scratch [alignment=16]");
-    }
-
-    #[test]
     fn test_scratch_operation_effects() {
         let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap();
         assert_eq!(
@@ -1206,15 +1624,15 @@ mod tests {
     }
 
     #[test]
-    fn test_scratch_operation_interpretation_requires_qualification() {
-        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let error = context
-            .bind(ScratchOperation::new(ArrayType::scalar(DataType::I32), 4).unwrap(), vec![], &[])
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_custom::<KernelMemoryError>(),
-            Some(&KernelMemoryError::RequiresQualification { operation: SCRATCH_OPERATION_NAME }),
-        );
+    fn test_scratch_operation_rename_type_identities() {
+        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap();
+        assert_eq!(operation.rename_type_identities(&TypeIdentityRenaming::new()), Ok(operation));
+    }
+
+    #[test]
+    fn test_scratch_operation_render() {
+        let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 16).unwrap();
+        assert_eq!(operation.to_string(), "scratch [alignment=16]");
     }
 
     #[test]
@@ -1234,15 +1652,27 @@ mod tests {
         let operation = ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap();
         assert_eq!(
             operation.with_reference_access_transforms(0, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{SCRATCH_OPERATION_NAME}` does not support the requested transforms at input 0",
-            ))),
+            Err(ProgramError::UnsupportedOperation {
+                message: format!("`{SCRATCH_OPERATION_NAME}` cannot replace the reference transforms at input 0"),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_scratch_operation_interpretation_requires_qualification() {
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        assert_eq!(
+            context.bind(ScratchOperation::new(ArrayType::scalar(DataType::I32), 4).unwrap(), vec![], &[]),
+            Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: SCRATCH_OPERATION_NAME })),
         );
     }
 
     #[test]
     fn test_masked_load_operation_new() {
-        assert_eq!(MaskedLoadOperation::new().transforms(), &[]);
+        let operation = MaskedLoadOperation::new();
+        assert_eq!(MaskedLoadOperation::default(), operation);
+        assert_eq!(operation.name(), MASKED_LOAD_OPERATION_NAME);
+        assert_eq!(operation.transforms(), &[]);
     }
 
     #[test]
@@ -1310,6 +1740,18 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_load_operation_effects() {
+        assert_eq!(
+            MaskedLoadOperation::new().effects().as_ref(),
+            &Effects::new(
+                EffectClasses::NONE,
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read }],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
     fn test_masked_load_operation_render() {
         assert_eq!(MaskedLoadOperation::new().to_string(), "masked_load");
         let operation = MaskedLoadOperation::new().with_transforms(vec![
@@ -1320,14 +1762,24 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_load_operation_effects() {
+    fn test_masked_load_operation_reference_access_descriptor() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedLoadOperation::new().with_transforms(transforms);
+        assert_eq!(operation.base_input_count(), 3);
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 3..4);
+        assert!(operation.reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_masked_load_operation_with_reference_access_transforms() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedLoadOperation::new().with_transforms(transforms);
+        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedLoadOperation::new()));
         assert_eq!(
-            MaskedLoadOperation::new().effects().as_ref(),
-            &Effects::new(
-                EffectClasses::NONE,
-                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read }],
-            )
-            .unwrap(),
+            operation.with_reference_access_transforms(1, vec![]),
+            Err(ProgramError::InvalidArgument {
+                message: format!("`{MASKED_LOAD_OPERATION_NAME}` has no reference access at input 1"),
+            }),
         );
     }
 
@@ -1367,6 +1819,67 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_load_operation_interpretation_preserves_manual_variation_and_explicit_sharding() {
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let varying_vector = Sharding::replicated(manual_mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap();
+        let varying_scalar = Sharding::replicated(manual_mesh, 0).with_varying_manual_axes(["m"]).unwrap();
+        let reference = ArrayReference::new(Array::matrix(2, 2, vec![10i32, 20, 30, 40]).unwrap());
+        let other_type = ArrayType::new_static(DataType::I32, vec![2]).with_sharding(varying_vector).unwrap();
+        let other = Array::from_elements(other_type.clone(), &[-1i32, -2]).unwrap();
+        let index_type = ArrayType::scalar(DataType::I64).with_sharding(varying_scalar).unwrap();
+        let index = Array::from_elements(index_type, &[1i64]).unwrap();
+        let operation = MaskedLoadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+            axis: 0,
+            index: ArrayReferenceTransformIndex::Dynamic,
+        }]);
+        for (mask_elements, expected_elements) in [([true, false], [30i32, -2]), ([false, false], [-1i32, -2])] {
+            let outputs = context
+                .bind(
+                    operation.clone(),
+                    vec![],
+                    &[
+                        ArrayIrValue::Reference(reference.clone()),
+                        ArrayIrValue::Array(Array::vector(mask_elements.to_vec()).unwrap()),
+                        ArrayIrValue::Array(other.clone()),
+                        ArrayIrValue::Array(index.clone()),
+                    ],
+                )
+                .unwrap();
+            let ArrayIrValue::Array(output) = &outputs[0] else { unreachable!() };
+            assert_eq!(output.r#type().as_ref(), &other_type);
+            assert_eq!(output.elements::<i32>().unwrap(), expected_elements);
+        }
+
+        // Masked accesses of a whole view preserve explicit dimension shardings without splitting individual elements.
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let explicit_sharding = Sharding::new(explicit_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded_type =
+            ArrayType::new_static(DataType::I32, vec![4]).with_sharding(explicit_sharding.clone()).unwrap();
+        let sharded_mask_type =
+            ArrayType::new_static(DataType::Boolean, vec![4]).with_sharding(explicit_sharding).unwrap();
+        let sharded_reference =
+            ArrayReference::new(Array::from_elements(sharded_type.clone(), &[1i32, 2, 3, 4]).unwrap());
+        let sharded_mask = Array::from_elements(sharded_mask_type, &[true, false, false, true]).unwrap();
+        let replacement = Array::from_elements(sharded_type.clone(), &[10i32, 20, 30, 40]).unwrap();
+        let fallback = Array::from_elements(sharded_type.clone(), &[-1i32, -2, -3, -4]).unwrap();
+        assert_eq!(
+            context.bind(
+                MaskedSwapOperation::new(),
+                vec![],
+                &[
+                    ArrayIrValue::Reference(sharded_reference.clone()),
+                    ArrayIrValue::Array(replacement),
+                    ArrayIrValue::Array(sharded_mask),
+                    ArrayIrValue::Array(fallback),
+                ],
+            ),
+            Ok(vec![ArrayIrValue::Array(Array::from_elements(sharded_type.clone(), &[1i32, -2, -3, 4]).unwrap())]),
+        );
+        assert_eq!(sharded_reference.read(), Ok(Array::from_elements(sharded_type, &[10i32, 2, 3, 40]).unwrap()));
+    }
+
+    #[test]
     fn test_masked_load_operation_interpretation_does_not_access_inactive_elements() {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = ArrayReference::new(Array::vector(vec![10i32, 20]).unwrap());
@@ -1384,8 +1897,6 @@ mod tests {
             ),
             Ok(vec![other]),
         );
-
-        let expected = reference.read().unwrap_err();
         assert_eq!(
             context.bind(
                 MaskedLoadOperation::new(),
@@ -1396,34 +1907,16 @@ mod tests {
                     ArrayIrValue::Array(Array::vector(vec![-1i32, -2]).unwrap()),
                 ],
             ),
-            Err(expected),
-        );
-    }
-
-    #[test]
-    fn test_masked_load_operation_reference_access_descriptor() {
-        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedLoadOperation::new().with_transforms(transforms);
-        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 3..4);
-        assert!(operation.reference_access_descriptor(1).is_none());
-    }
-
-    #[test]
-    fn test_masked_load_operation_with_reference_access_transforms() {
-        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedLoadOperation::new().with_transforms(transforms);
-        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedLoadOperation::new()));
-        assert_eq!(
-            operation.with_reference_access_transforms(1, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{MASKED_LOAD_OPERATION_NAME}` has no reference access at input 1",
-            ))),
+            Err(ProgramError::custom(ReferenceError::Frozen)),
         );
     }
 
     #[test]
     fn test_masked_store_operation_new() {
-        assert_eq!(MaskedStoreOperation::new().transforms(), &[]);
+        let operation = MaskedStoreOperation::new();
+        assert_eq!(MaskedStoreOperation::default(), operation);
+        assert_eq!(operation.name(), MASKED_STORE_OPERATION_NAME);
+        assert_eq!(operation.transforms(), &[]);
     }
 
     #[test]
@@ -1463,6 +1956,18 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_store_operation_effects() {
+        assert_eq!(
+            MaskedStoreOperation::new().effects().as_ref(),
+            &Effects::new(
+                EffectClasses::NONE,
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Write }],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
     fn test_masked_store_operation_render() {
         assert_eq!(MaskedStoreOperation::new().to_string(), "masked_store");
         let operation = MaskedStoreOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
@@ -1473,14 +1978,24 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_store_operation_effects() {
+    fn test_masked_store_operation_reference_access_descriptor() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedStoreOperation::new().with_transforms(transforms);
+        assert_eq!(operation.base_input_count(), 3);
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 3..4);
+        assert!(operation.reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_masked_store_operation_with_reference_access_transforms() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedStoreOperation::new().with_transforms(transforms);
+        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedStoreOperation::new()));
         assert_eq!(
-            MaskedStoreOperation::new().effects().as_ref(),
-            &Effects::new(
-                EffectClasses::NONE,
-                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Write }],
-            )
-            .unwrap(),
+            operation.with_reference_access_transforms(1, vec![]),
+            Err(ProgramError::InvalidArgument {
+                message: format!("`{MASKED_STORE_OPERATION_NAME}` has no reference access at input 1"),
+            }),
         );
     }
 
@@ -1506,29 +2021,11 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_store_operation_reference_access_descriptor() {
-        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedStoreOperation::new().with_transforms(transforms);
-        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 3..4);
-        assert!(operation.reference_access_descriptor(1).is_none());
-    }
-
-    #[test]
-    fn test_masked_store_operation_with_reference_access_transforms() {
-        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedStoreOperation::new().with_transforms(transforms);
-        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedStoreOperation::new()));
-        assert_eq!(
-            operation.with_reference_access_transforms(1, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{MASKED_STORE_OPERATION_NAME}` has no reference access at input 1",
-            ))),
-        );
-    }
-
-    #[test]
     fn test_masked_swap_operation_new() {
-        assert_eq!(MaskedSwapOperation::new().transforms(), &[]);
+        let operation = MaskedSwapOperation::new();
+        assert_eq!(MaskedSwapOperation::default(), operation);
+        assert_eq!(operation.name(), MASKED_SWAP_OPERATION_NAME);
+        assert_eq!(operation.transforms(), &[]);
     }
 
     #[test]
@@ -1573,6 +2070,18 @@ mod tests {
     }
 
     #[test]
+    fn test_masked_swap_operation_effects() {
+        assert_eq!(
+            MaskedSwapOperation::new().effects().as_ref(),
+            &Effects::new(
+                EffectClasses::NONE,
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite }],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
     fn test_masked_swap_operation_render() {
         assert_eq!(MaskedSwapOperation::new().to_string(), "masked_swap");
         let operation = MaskedSwapOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
@@ -1583,14 +2092,24 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_swap_operation_effects() {
+    fn test_masked_swap_operation_reference_access_descriptor() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedSwapOperation::new().with_transforms(transforms);
+        assert_eq!(operation.base_input_count(), 4);
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 4..5);
+        assert!(operation.reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_masked_swap_operation_with_reference_access_transforms() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedSwapOperation::new().with_transforms(transforms);
+        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedSwapOperation::new()));
         assert_eq!(
-            MaskedSwapOperation::new().effects().as_ref(),
-            &Effects::new(
-                EffectClasses::NONE,
-                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::ReadWrite }],
-            )
-            .unwrap(),
+            operation.with_reference_access_transforms(1, vec![]),
+            Err(ProgramError::InvalidArgument {
+                message: format!("`{MASKED_SWAP_OPERATION_NAME}` has no reference access at input 1"),
+            }),
         );
     }
 
@@ -1640,31 +2159,264 @@ mod tests {
     }
 
     #[test]
-    fn test_masked_swap_operation_reference_access_descriptor() {
-        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedSwapOperation::new().with_transforms(transforms);
-        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 4..5);
-        assert!(operation.reference_access_descriptor(1).is_none());
+    fn test_masked_atomic_add_update_operation_new() {
+        let operation = MaskedAtomicAddUpdateOperation::new();
+        assert_eq!(MaskedAtomicAddUpdateOperation::default(), operation);
+        assert_eq!(operation.name(), MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME);
+        assert_eq!(operation.transforms(), &[]);
     }
 
     #[test]
-    fn test_masked_swap_operation_with_reference_access_transforms() {
+    fn test_masked_atomic_add_update_operation_with_transforms() {
         let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
-        let operation = MaskedSwapOperation::new().with_transforms(transforms);
-        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedSwapOperation::new()));
-        assert_eq!(
-            operation.with_reference_access_transforms(1, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{MASKED_SWAP_OPERATION_NAME}` has no reference access at input 1",
-            ))),
+        let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(transforms.clone());
+        assert_eq!(operation.transforms(), transforms);
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_type_inference() {
+        let referent = ArrayType::new_static(DataType::I32, vec![2]);
+        let reference = ArrayIrType::Reference(ReferenceType::new(referent.clone()));
+        let mask_type = ArrayType::new_static(DataType::Boolean, vec![2]);
+        let mask = ArrayIrType::Array(mask_type.clone());
+        let value = ArrayIrType::Array(referent.clone());
+        let boolean_reference = ArrayIrType::Reference(ReferenceType::new(mask_type.clone()));
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("u", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sum_unreduced = referent
+            .clone()
+            .with_sharding(Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["u"]).unwrap())
+            .unwrap();
+        let max_unreduced = referent
+            .with_sharding(
+                Sharding::replicated(mesh.clone(), 1)
+                    .with_unreduced_axes(["u"])
+                    .unwrap()
+                    .with_unreduced_kind(UnreducedKind::Max)
+                    .unwrap(),
+            )
+            .unwrap();
+        let replicated_mask = ArrayIrType::Array(mask_type.with_sharding(Sharding::replicated(mesh, 1)).unwrap());
+        check_operation_type_inference!(
+            operation = MaskedAtomicAddUpdateOperation::new(),
+            cases = [
+                {
+                    input_types = [reference.clone(), value.clone(), mask.clone()],
+                    output_types = [],
+                },
+                {
+                    input_types = [
+                        ArrayIrType::Reference(ReferenceType::new(sum_unreduced.clone())),
+                        ArrayIrType::Array(sum_unreduced),
+                        replicated_mask.clone(),
+                    ],
+                    output_types = [],
+                },
+                {
+                    input_types = [reference.clone(), value.clone()],
+                    error = "expected 3 inputs but got 2",
+                },
+                {
+                    input_types = [reference.clone(), mask.clone(), mask.clone()],
+                    error = "masked memory input `1` type `bool[2]` must exactly match referent type `i32[2]`",
+                },
+                {
+                    input_types = [
+                        reference,
+                        value.clone(),
+                        ArrayIrType::Array(ArrayType::scalar(DataType::Boolean)),
+                    ],
+                    error = "masked memory mask type `bool[]` must be Boolean with referent shape `[2]`",
+                },
+                {
+                    input_types = [boolean_reference, mask.clone(), mask.clone()],
+                    error = format!(
+                        "`{MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME}` does not support input data type `bool`",
+                    ),
+                },
+                {
+                    input_types = [
+                        ArrayIrType::Reference(ReferenceType::new(max_unreduced.clone())),
+                        ArrayIrType::Array(max_unreduced),
+                        replicated_mask,
+                    ],
+                    error = format!(
+                        "`{MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME}` supports only unreduced inputs of kind `sum` but \
+                         got kind `max`",
+                    ),
+                },
+            ],
+        );
+
+        // Transforms select the referent view that the update and mask must match.
+        let matrix = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![3, 2])));
+        let index = ArrayIrType::Array(ArrayType::scalar(DataType::I64));
+        check_operation_type_inference!(
+            operation = MaskedAtomicAddUpdateOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                axis: 0,
+                index: ArrayReferenceTransformIndex::Dynamic,
+            }]),
+            cases = [
+                {
+                    input_types = [matrix.clone(), value.clone(), mask.clone(), index],
+                    output_types = [],
+                },
+                {
+                    input_types = [matrix, value, mask],
+                    error = "expected 4 inputs but got 3",
+                },
+            ],
         );
     }
 
     #[test]
-    fn test_window_mask_operation() {
-        assert_eq!(WindowMaskOperation.name(), WINDOW_MASK_OPERATION_NAME);
-        assert_eq!(WindowMaskOperation.to_string(), "window_mask");
-        assert_eq!(WindowMaskOperation.effects().as_ref(), Effects::empty());
+    fn test_masked_atomic_add_update_operation_effects() {
+        assert_eq!(
+            MaskedAtomicAddUpdateOperation::new().effects().as_ref(),
+            &Effects::new(
+                EffectClasses::NONE,
+                vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::AtomicAccumulate }],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_render() {
+        assert_eq!(MaskedAtomicAddUpdateOperation::new().to_string(), "masked_atomic_add_update");
+        let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(vec![
+            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+        ]);
+        assert_eq!(
+            operation.to_string(),
+            "masked_atomic_add_update [transforms=[index(axis=0, index=dynamic), slice(axes=[1:3])]]",
+        );
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_reference_access_descriptor() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(transforms);
+        assert_eq!(operation.base_input_count(), 3);
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 3..4);
+        assert!(operation.reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_with_reference_access_transforms() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(transforms);
+        assert_eq!(operation.with_reference_access_transforms(0, vec![]), Ok(MaskedAtomicAddUpdateOperation::new()));
+        assert_eq!(
+            operation.with_reference_access_transforms(1, vec![]),
+            Err(ProgramError::InvalidArgument {
+                message: format!("`{MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME}` has no reference access at input 1"),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_interpretation() {
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let strided_type = ArrayType::new_static(DataType::I32, vec![2, 2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![4, 8])));
+        let reference = ArrayReference::new(Array::from_elements(strided_type.clone(), &[1i32, 2, 3, 4]).unwrap());
+        let update = Array::from_elements(strided_type.clone(), &[10i32, 20, 30, 40]).unwrap();
+        assert_eq!(
+            context.bind(
+                MaskedAtomicAddUpdateOperation::new(),
+                vec![],
+                &[
+                    ArrayIrValue::Reference(reference.clone()),
+                    ArrayIrValue::Array(update.clone()),
+                    ArrayIrValue::Array(Array::matrix(2, 2, vec![true, false, false, true]).unwrap()),
+                ],
+            ),
+            Ok(vec![]),
+        );
+        assert_eq!(reference.read(), Ok(Array::from_elements(strided_type.clone(), &[11i32, 2, 3, 44]).unwrap()));
+
+        // A fully active mask accumulates every element in place.
+        assert_eq!(
+            context.bind(
+                MaskedAtomicAddUpdateOperation::new(),
+                vec![],
+                &[
+                    ArrayIrValue::Reference(reference.clone()),
+                    ArrayIrValue::Array(update.clone()),
+                    ArrayIrValue::Array(Array::matrix(2, 2, vec![true, true, true, true]).unwrap()),
+                ],
+            ),
+            Ok(vec![]),
+        );
+        assert_eq!(reference.read(), Ok(Array::from_elements(strided_type, &[21i32, 22, 33, 84]).unwrap()));
+
+        // A completely inactive mask never touches storage, even after the allocation is frozen.
+        reference.freeze().unwrap();
+        assert_eq!(
+            context.bind(
+                MaskedAtomicAddUpdateOperation::new(),
+                vec![],
+                &[
+                    ArrayIrValue::Reference(reference.clone()),
+                    ArrayIrValue::Array(update.clone()),
+                    ArrayIrValue::Array(Array::matrix(2, 2, vec![false, false, false, false]).unwrap()),
+                ],
+            ),
+            Ok(vec![]),
+        );
+        assert_eq!(
+            context.bind(
+                MaskedAtomicAddUpdateOperation::new(),
+                vec![],
+                &[
+                    ArrayIrValue::Reference(reference),
+                    ArrayIrValue::Array(update),
+                    ArrayIrValue::Array(Array::matrix(2, 2, vec![true, false, false, false]).unwrap()),
+                ],
+            ),
+            Err(ProgramError::custom(ReferenceError::Frozen)),
+        );
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_interpretation_transforms() {
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = ArrayReference::new(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap());
+        let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(vec![
+            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+        ]);
+        assert_eq!(
+            context.bind(
+                operation,
+                vec![],
+                &[
+                    ArrayIrValue::Reference(reference.clone()),
+                    ArrayIrValue::Array(Array::vector(vec![10i32, 20]).unwrap()),
+                    ArrayIrValue::Array(Array::vector(vec![false, true]).unwrap()),
+                    ArrayIrValue::Array(Array::scalar(-1i64).unwrap()),
+                ],
+            ),
+            Ok(vec![]),
+        );
+        assert_eq!(reference.read(), Ok(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 26]).unwrap()));
+    }
+
+    #[test]
+    fn test_window_mask_operation_new() {
+        let operation = WindowMaskOperation::new();
+        assert_eq!(WindowMaskOperation::default(), operation);
+        assert_eq!(operation.name(), WINDOW_MASK_OPERATION_NAME);
+        assert_eq!(operation.transforms(), &[]);
+        assert_eq!(operation.effects().as_ref(), Effects::empty());
+    }
+
+    #[test]
+    fn test_window_mask_operation_with_transforms() {
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
+        let operation = WindowMaskOperation::new().with_transforms(transforms.clone());
+        assert_eq!(operation.transforms(), transforms);
     }
 
     #[test]
@@ -1674,7 +2426,7 @@ mod tests {
             Dimension::Dynamic(DimensionVariable::new("size", DimensionBounds::non_negative(Some(4)).unwrap()));
         let dynamic = ArrayType::new(DataType::I32, Shape::new(vec![dimension]));
         check_operation_type_inference!(
-            operation = WindowMaskOperation,
+            operation = WindowMaskOperation::new(),
             cases = [
                 {
                     input_types = [reference.clone()],
@@ -1689,6 +2441,18 @@ mod tests {
                     error = format!("`{WINDOW_MASK_OPERATION_NAME}` input type `i32[2]` must be an array reference"),
                 },
                 {
+                    input_types = [ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)))],
+                    error = format!(
+                        "`{WINDOW_MASK_OPERATION_NAME}` referent element data type `token` must be physical",
+                    ),
+                },
+                {
+                    input_types = [ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Zero)))],
+                    error = format!(
+                        "`{WINDOW_MASK_OPERATION_NAME}` referent element data type `zero` must be physical",
+                    ),
+                },
+                {
                     input_types = [ArrayIrType::Reference(ReferenceType::new(dynamic.clone()))],
                     error = format!(
                         "`{WINDOW_MASK_OPERATION_NAME}` referent type `{dynamic}` must have a static shape",
@@ -1697,11 +2461,97 @@ mod tests {
             ],
         );
         assert_eq!(
-            WindowMaskOperation.infer_output_types(
+            WindowMaskOperation::new().infer_output_types(
                 std::slice::from_ref(&reference),
                 &[RegionInterface::new(vec![], vec![], EffectClasses::NONE)],
             ),
             Err(TypeError::invalid("expected 0 regions but got 1")),
+        );
+
+        // Transforms, memory placement, dimension sharding, reduced axes, and manual variation propagate to the
+        // Boolean output while explicit layouts and pending reduction state are cleared.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("r", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("u", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let referent_sharding =
+            Sharding::new(mesh.clone(), vec![ShardingDimension::Replicated, ShardingDimension::sharded(["x"])])
+                .unwrap()
+                .with_reduced_axes(["r"])
+                .unwrap()
+                .with_unreduced_axes(["u"])
+                .unwrap();
+        let referent = ArrayType::new_static(DataType::I32, vec![3, 2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![8, 4])))
+            .with_memory(Memory::Host { pinned: true })
+            .with_sharding(referent_sharding)
+            .unwrap();
+        let index_sharding = Sharding::replicated(mesh.clone(), 0).with_varying_manual_axes(["m"]).unwrap();
+        let index = ArrayType::scalar(DataType::I64)
+            .with_memory(Memory::Host { pinned: true })
+            .with_sharding(index_sharding)
+            .unwrap();
+        let expected_sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])])
+            .unwrap()
+            .with_reduced_axes(["r"])
+            .unwrap()
+            .with_varying_manual_axes(["m"])
+            .unwrap();
+        let expected = ArrayType::new_static(DataType::Boolean, vec![2])
+            .with_memory(Memory::Host { pinned: true })
+            .with_sharding(expected_sharding)
+            .unwrap();
+        check_operation_type_inference!(
+            operation = WindowMaskOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                axis: 0,
+                index: ArrayReferenceTransformIndex::Dynamic,
+            }]),
+            cases = [
+                {
+                    input_types = [
+                        ArrayIrType::Reference(ReferenceType::new(referent.clone())),
+                        ArrayIrType::Array(index),
+                    ],
+                    output_types = [ArrayIrType::Array(expected)],
+                },
+                {
+                    input_types = [ArrayIrType::Reference(ReferenceType::new(referent))],
+                    error = "expected 2 inputs but got 1",
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn test_window_mask_operation_render() {
+        assert_eq!(WindowMaskOperation::new().to_string(), "window_mask");
+        let operation = WindowMaskOperation::new().with_transforms(vec![
+            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+        ]);
+        assert_eq!(operation.to_string(), "window_mask [transforms=[index(axis=0, index=dynamic), slice(axes=[1:3])]]");
+    }
+
+    #[test]
+    fn test_window_mask_operation_base_input_count() {
+        assert_eq!(WindowMaskOperation::new().base_input_count(), 1);
+    }
+
+    #[test]
+    fn test_window_mask_operation_reference_access_descriptor() {
+        assert!(WindowMaskOperation::new().reference_access_descriptor(0).is_none());
+    }
+
+    #[test]
+    fn test_window_mask_operation_with_reference_access_transforms() {
+        assert_eq!(
+            WindowMaskOperation::new().with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation {
+                message: format!("`{WINDOW_MASK_OPERATION_NAME}` cannot replace the reference transforms at input 0"),
+            }),
         );
     }
 
@@ -1710,7 +2560,7 @@ mod tests {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = ArrayIrValue::Reference(ArrayReference::new(Array::vector(vec![1i32, 2]).unwrap()));
         assert_eq!(
-            context.bind(WindowMaskOperation, vec![], &[reference]),
+            context.bind(WindowMaskOperation::new(), vec![], &[reference]),
             Err(ProgramError::custom(KernelMemoryError::RequiresQualification {
                 operation: WINDOW_MASK_OPERATION_NAME,
             })),
@@ -1718,28 +2568,10 @@ mod tests {
     }
 
     #[test]
-    fn test_window_mask_operation_base_input_count() {
-        assert_eq!(WindowMaskOperation.base_input_count(), 1);
-    }
-
-    #[test]
-    fn test_window_mask_operation_reference_access_descriptor() {
-        assert!(WindowMaskOperation.reference_access_descriptor(0).is_none());
-    }
-
-    #[test]
-    fn test_window_mask_operation_with_reference_access_transforms() {
-        assert_eq!(
-            WindowMaskOperation.with_reference_access_transforms(0, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{WINDOW_MASK_OPERATION_NAME}` has no reference access at input 0",
-            ))),
-        );
-    }
-
-    #[test]
     fn test_async_copy_operation_new() {
         let operation = AsyncCopyOperation::new();
+        assert_eq!(AsyncCopyOperation::default(), operation);
+        assert_eq!(operation.name(), ASYNC_COPY_OPERATION_NAME);
         assert_eq!(operation.source_transforms(), &[]);
         assert_eq!(operation.destination_transforms(), &[]);
     }
@@ -1762,6 +2594,7 @@ mod tests {
     fn test_async_copy_operation_type_inference() {
         let reference = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![2])));
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
+        let zero = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Zero)));
         let different = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::I32, vec![3])));
         check_operation_type_inference!(
             operation = AsyncCopyOperation::new(),
@@ -1773,6 +2606,10 @@ mod tests {
                 {
                     input_types = [token.clone(), token],
                     error = format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy effect tokens"),
+                },
+                {
+                    input_types = [zero.clone(), zero],
+                    error = format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy structural zeros"),
                 },
                 {
                     input_types = [reference, different],
@@ -1816,6 +2653,22 @@ mod tests {
     }
 
     #[test]
+    fn test_async_copy_operation_effects() {
+        assert_eq!(
+            AsyncCopyOperation::new().effects().as_ref(),
+            &Effects::new(
+                EffectClasses::NONE,
+                vec![
+                    ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read },
+                    ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Write },
+                    ReferenceEffect::Allocate { output_index: 0 },
+                ],
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
     fn test_async_copy_operation_render() {
         assert_eq!(AsyncCopyOperation::new().to_string(), "async_copy");
 
@@ -1849,38 +2702,10 @@ mod tests {
     }
 
     #[test]
-    fn test_async_copy_operation_effects() {
-        assert_eq!(
-            AsyncCopyOperation::new().effects().as_ref(),
-            &Effects::new(
-                EffectClasses::NONE,
-                vec![
-                    ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Read },
-                    ReferenceEffect::Access { input_index: 1, mode: ReferenceAccessMode::Write },
-                    ReferenceEffect::Allocate { output_index: 0 },
-                ],
-            )
-            .unwrap(),
-        );
-    }
-
-    #[test]
-    fn test_async_copy_operation_interpretation_requires_qualification() {
-        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let source = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1i32).unwrap()));
-        let destination = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(0i32).unwrap()));
-        assert_eq!(
-            context.bind(AsyncCopyOperation::new(), vec![], &[source, destination]),
-            Err(ProgramError::custom(KernelMemoryError::RequiresQualification {
-                operation: ASYNC_COPY_OPERATION_NAME,
-            })),
-        );
-    }
-
-    #[test]
     fn test_async_copy_operation_reference_access_descriptor() {
         let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
         let operation = AsyncCopyOperation::new().with_source_transforms(transforms.clone());
+        assert_eq!(operation.base_input_count(), 2);
         assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 2..3);
         assert_eq!(operation.reference_access_descriptor(1).unwrap().bindings(), 3..3);
 
@@ -1905,10 +2730,31 @@ mod tests {
         );
         assert_eq!(
             operation.with_reference_access_transforms(2, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{ASYNC_COPY_OPERATION_NAME}` has no reference access at input 2",
-            ))),
+            Err(ProgramError::InvalidArgument {
+                message: format!("`{ASYNC_COPY_OPERATION_NAME}` has no reference access at input 2"),
+            }),
         );
+    }
+
+    #[test]
+    fn test_async_copy_operation_interpretation_requires_qualification() {
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let source = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1i32).unwrap()));
+        let destination = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(0i32).unwrap()));
+        assert_eq!(
+            context.bind(AsyncCopyOperation::new(), vec![], &[source, destination]),
+            Err(ProgramError::custom(KernelMemoryError::RequiresQualification {
+                operation: ASYNC_COPY_OPERATION_NAME,
+            })),
+        );
+    }
+
+    #[test]
+    fn test_wait_operation() {
+        let operation = WaitOperation::new();
+        assert_eq!(<WaitOperation as Default>::default(), operation);
+        assert_eq!(operation.name(), WAIT_OPERATION_NAME);
+        assert_eq!(operation.to_string(), WAIT_OPERATION_NAME);
     }
 
     #[test]
@@ -1916,7 +2762,7 @@ mod tests {
         let token = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         let invalid = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::I32)));
         check_operation_type_inference!(
-            operation = WaitOperation,
+            operation = WaitOperation::new(),
             cases = [
                 {
                     input_types = [token.clone()],
@@ -1933,12 +2779,44 @@ mod tests {
     #[test]
     fn test_wait_operation_effects() {
         assert_eq!(
-            WaitOperation.effects().as_ref(),
+            WaitOperation::new().effects().as_ref(),
             &Effects::new(
                 EffectClasses::NONE,
                 vec![ReferenceEffect::Access { input_index: 0, mode: ReferenceAccessMode::Consume }],
             )
             .unwrap(),
+        );
+    }
+
+    #[test]
+    fn test_wait_operation_base_input_count() {
+        assert_eq!(WaitOperation::new().base_input_count(), 1);
+    }
+
+    #[test]
+    fn test_wait_operation_reference_access_descriptor() {
+        let wait = WaitOperation::new();
+        let descriptor = wait.reference_access_descriptor(0).unwrap();
+        assert_eq!(descriptor.transforms(), &[]);
+        assert_eq!(descriptor.bindings(), 1..1);
+        assert!(WaitOperation::new().reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_wait_operation_with_reference_access_transforms() {
+        assert_eq!(WaitOperation::new().with_reference_access_transforms(0, vec![]), Ok(WaitOperation::new()));
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
+        assert_eq!(
+            WaitOperation::new().with_reference_access_transforms(0, vec![transform]),
+            Err(ProgramError::UnsupportedOperation {
+                message: format!("`{WAIT_OPERATION_NAME}` cannot replace the reference transforms at input 0"),
+            }),
+        );
+        assert_eq!(
+            WaitOperation::new().with_reference_access_transforms(1, vec![]),
+            Err(ProgramError::UnsupportedOperation {
+                message: format!("`{WAIT_OPERATION_NAME}` cannot replace the reference transforms at input 1"),
+            }),
         );
     }
 
@@ -1949,39 +2827,8 @@ mod tests {
             Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap(),
         ));
         assert_eq!(
-            context.bind(WaitOperation, vec![], &[token]),
+            context.bind(WaitOperation::new(), vec![], &[token]),
             Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: WAIT_OPERATION_NAME })),
-        );
-    }
-
-    #[test]
-    fn test_wait_operation_base_input_count() {
-        assert_eq!(WaitOperation.base_input_count(), 1);
-    }
-
-    #[test]
-    fn test_wait_operation_reference_access_descriptor() {
-        let descriptor = WaitOperation.reference_access_descriptor(0).unwrap();
-        assert_eq!(descriptor.transforms(), &[]);
-        assert_eq!(descriptor.bindings(), 1..1);
-        assert!(WaitOperation.reference_access_descriptor(1).is_none());
-    }
-
-    #[test]
-    fn test_wait_operation_with_reference_access_transforms() {
-        assert_eq!(WaitOperation.with_reference_access_transforms(0, vec![]), Ok(WaitOperation));
-        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) };
-        assert_eq!(
-            WaitOperation.with_reference_access_transforms(0, vec![transform]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{WAIT_OPERATION_NAME}` does not support the requested transforms at input 0",
-            ))),
-        );
-        assert_eq!(
-            WaitOperation.with_reference_access_transforms(1, vec![]),
-            Err(ProgramError::MalformedProgram(format!(
-                "operation `{WAIT_OPERATION_NAME}` does not support the requested transforms at input 1",
-            ))),
         );
     }
 
@@ -2042,18 +2889,278 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_masked_types_rejects_non_physical_memory_and_sharding_mismatches() {
+        // Non-physical referent element data types are rejected.
+        for data_type in [DataType::Token, DataType::Zero] {
+            let referent = ArrayType::scalar(data_type);
+            let mask = ArrayType::scalar(DataType::Boolean);
+            assert_eq!(
+                validate_masked_types(
+                    &[ReferenceType::new(referent.clone()).into(), mask.into(), referent.into()],
+                    &[],
+                    3,
+                    1,
+                    &[],
+                    ReferenceAccessMode::Read,
+                ),
+                Err(TypeError::invalid(format!(
+                    "masked memory referent element data type `{data_type}` must be physical",
+                ))),
+            );
+        }
+
+        // Masks in a different memory space are rejected.
+        let referent = ArrayType::new_static(DataType::I32, vec![2]);
+        let host_mask = ArrayType::new_static(DataType::Boolean, vec![2]).with_memory(Memory::Host { pinned: false });
+        assert_eq!(
+            validate_masked_types(
+                &[ReferenceType::new(referent.clone()).into(), host_mask.clone().into(), referent.clone().into()],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{host_mask}` and referent type `{referent}` must share one memory space",
+            ))),
+        );
+
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mask_base = ArrayType::new_static(DataType::Boolean, vec![2]);
+
+        // Unreduced masks are rejected.
+        let unreduced_mask = mask_base
+            .clone()
+            .with_sharding(Sharding::replicated(mesh.clone(), 1).with_unreduced_axes(["x"]).unwrap())
+            .unwrap();
+        assert_eq!(
+            validate_masked_types(
+                &[ReferenceType::new(referent.clone()).into(), unreduced_mask.clone().into(), referent.clone().into()],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{unreduced_mask}` must not carry unreduced state",
+            ))),
+        );
+
+        // Masks on a different mesh are rejected.
+        let sharded_referent = referent.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        let wrong_mesh_mask = mask_base.clone().with_sharding(Sharding::replicated(other_mesh, 1)).unwrap();
+        assert_eq!(
+            validate_masked_types(
+                &[
+                    ReferenceType::new(sharded_referent.clone()).into(),
+                    wrong_mesh_mask.clone().into(),
+                    sharded_referent.clone().into(),
+                ],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{wrong_mesh_mask}` and referent type `{sharded_referent}` must use the same \
+                 mesh",
+            ))),
+        );
+
+        // Masks varying over a manual axis in the referent's reduction state or absent from the referent's variation
+        // are rejected.
+        let varying_mask = mask_base
+            .clone()
+            .with_sharding(Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap())
+            .unwrap();
+        let reduced_referent = referent
+            .clone()
+            .with_sharding(Sharding::replicated(mesh.clone(), 1).with_reduced_axes(["m"]).unwrap())
+            .unwrap();
+        assert_eq!(
+            validate_masked_types(
+                &[
+                    ReferenceType::new(reduced_referent.clone()).into(),
+                    varying_mask.clone().into(),
+                    reduced_referent.into(),
+                ],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{varying_mask}` must be invariant over referent reduction axis `m`",
+            ))),
+        );
+        assert_eq!(
+            validate_masked_types(
+                &[ReferenceType::new(referent.clone()).into(), varying_mask.clone().into(), referent.clone().into()],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Write,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{varying_mask}` varies over manual axis `m` that referent type `{referent}` \
+                 does not vary over",
+            ))),
+        );
+
+        // Mismatched dimension shardings and sharded masks on unsharded referents are rejected.
+        let split_mask = mask_base
+            .clone()
+            .with_sharding(Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap())
+            .unwrap();
+        assert_eq!(
+            validate_masked_types(
+                &[
+                    ReferenceType::new(sharded_referent.clone()).into(),
+                    split_mask.clone().into(),
+                    sharded_referent.into(),
+                ],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{split_mask}` and referent type `{}` must have matching dimension shardings",
+                referent.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap(),
+            ))),
+        );
+        let replicated_mask = mask_base.clone().with_sharding(Sharding::replicated(mesh.clone(), 1)).unwrap();
+        assert_eq!(
+            validate_masked_types(
+                &[ReferenceType::new(referent.clone()).into(), replicated_mask.clone().into(), referent.clone().into()],
+                &[],
+                3,
+                1,
+                &[],
+                ReferenceAccessMode::Read,
+            ),
+            Err(TypeError::invalid(format!(
+                "masked memory mask type `{replicated_mask}` cannot be sharded when referent type `{referent}` is \
+                 unsharded",
+            ))),
+        );
+
+        // Both a matching varying mask and an unsharded invariant mask are accepted on a varying referent.
+        let varying_referent = referent
+            .with_sharding(Sharding::replicated(mesh, 1).with_varying_manual_axes(["m"]).unwrap())
+            .unwrap();
+        for mask in [varying_mask, mask_base] {
+            assert_eq!(
+                validate_masked_types(
+                    &[
+                        ReferenceType::new(varying_referent.clone()).into(),
+                        mask.into(),
+                        varying_referent.clone().into(),
+                    ],
+                    &[],
+                    3,
+                    1,
+                    &[],
+                    ReferenceAccessMode::ReadWrite,
+                ),
+                Ok(varying_referent.clone()),
+            );
+        }
+    }
+
+    #[test]
     fn test_interpret_masked_memory() {
         let reference = ArrayReference::new(Array::scalar(9i32).unwrap());
         let other = Array::scalar(-1i32).unwrap();
         assert_eq!(
-            interpret_masked_memory(&reference, &Array::scalar(true).unwrap(), None, Some(&other)),
+            interpret_masked_memory(
+                &reference,
+                &Array::scalar(true).unwrap(),
+                None,
+                Some(&other),
+                reference.r#type().referent(),
+            ),
             Ok(Some(Array::scalar(9i32).unwrap())),
         );
         let empty = ArrayReference::new(Array::vector(Vec::<i32>::new()).unwrap());
         let other = Array::vector(Vec::<i32>::new()).unwrap();
         assert_eq!(
-            interpret_masked_memory(&empty, &Array::vector(Vec::<bool>::new()).unwrap(), None, Some(&other)),
+            interpret_masked_memory(
+                &empty,
+                &Array::vector(Vec::<bool>::new()).unwrap(),
+                None,
+                Some(&other),
+                empty.r#type().referent(),
+            ),
             Ok(Some(other)),
+        );
+
+        // Strided layouts are preserved across masked updates and loads of a whole view.
+        let strided_type = ArrayType::new_static(DataType::I32, vec![2, 2])
+            .with_layout(Layout::Strided(StridedLayout::new(vec![4, 8])));
+        let strided_reference =
+            ArrayReference::new(Array::from_elements(strided_type.clone(), &[1i32, 2, 3, 4]).unwrap());
+        let replacement = Array::from_elements(strided_type.clone(), &[10i32, 20, 30, 40]).unwrap();
+        let fallback = Array::from_elements(strided_type.clone(), &[-1i32, -2, -3, -4]).unwrap();
+        let mask = Array::matrix(2, 2, vec![true, false, false, true]).unwrap();
+        assert_eq!(
+            interpret_masked_memory(&strided_reference, &mask, Some(&replacement), Some(&fallback), &strided_type),
+            Ok(Some(Array::from_elements(strided_type.clone(), &[1i32, -2, -3, 4]).unwrap())),
+        );
+        assert_eq!(strided_reference.read(), Ok(Array::from_elements(strided_type, &[10i32, 2, 3, 40]).unwrap()));
+    }
+
+    #[test]
+    fn test_memory_operations_encode_and_decode() {
+        let scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2, 4]), 16).unwrap();
+        let wire = scratch.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
+        assert_eq!(ScratchOperation::decode(wire, &SerializationDecoder::new(Vec::new())), Ok(scratch));
+
+        // Invalid alignment is rejected on decode through `ScratchOperation::new`.
+        let invalid_scratch = SerializedScratchOperation {
+            referent: ArrayType::scalar(DataType::F32)
+                .encode(&mut SerializationEncoder::new(SerializationMode::Transport))
+                .unwrap(),
+            alignment: 3,
+        };
+        assert_eq!(
+            ScratchOperation::decode(invalid_scratch, &SerializationDecoder::new(Vec::new())),
+            Err(SerializationError::Program(ProgramError::custom(KernelMemoryError::InvalidAlignment {
+                alignment: 3
+            }))),
+        );
+
+        // `WindowMaskOperation` omits its transform wrapper when empty and rejects an empty transform list on decode.
+        assert_eq!(
+            WindowMaskOperation::new().encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
+            Ok(None),
+        );
+        let viewed = WindowMaskOperation::new().with_transforms(vec![
+            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+        ]);
+        let wire = viewed.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap().unwrap();
+        assert_eq!(
+            WindowMaskOperation::decode_with_transforms(wire, &SerializationDecoder::new(Vec::new())),
+            Ok(viewed)
+        );
+        assert_eq!(
+            WindowMaskOperation::decode_with_transforms(
+                SerializedWindowMaskOperation { transforms: Vec::new() },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::invalid("`window_mask` record with transforms must have at least one transform")),
         );
     }
 }

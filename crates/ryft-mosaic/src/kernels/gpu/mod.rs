@@ -315,9 +315,10 @@ impl CompiledKernel {
 
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
-/// The configuration key identifies the pinned native sources, the target, the options, the schedule, and a SHA-256
-/// digest of every Rust source file of this adapter. Any edit to those files, including a formatting, documentation,
-/// or test edit, therefore changes the key and conservatively invalidates ahead-of-time bundles and tuning records.
+/// The configuration key identifies the pinned native sources, the target, the options, the effective schedule
+/// parameters (i.e., pipeline stages and scratch budget), and a SHA-256 digest of every Rust source file of this
+/// adapter. Any edit to those files, including a formatting, documentation, or test edit, therefore changes the key
+/// and conservatively invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
 
@@ -358,14 +359,18 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
         // The lowering digest identifies the Rust lowering and admission policy, so that ahead-of-time bundles and
-        // tuning records of a different lowering never match this key.
+        // tuning records of a different lowering never match this key. `buffering_depth` is omitted because Mosaic GPU
+        // lowering and admission ignore it.
         Ok(format!(
-            "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; {schedule:?}",
+            "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
+             pipeline_stages={:?}; maximum_scratch_bytes={:?}",
             lowering_sha256(),
             ryft_xla_sys::XLA_COMMIT,
             ryft_xla_sys::JAX_COMMIT,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
+            schedule.pipeline_stages(),
+            schedule.maximum_scratch_bytes(),
         )
         .into_bytes())
     }
@@ -392,6 +397,18 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             })
         })();
         result.map_err(classify)
+    }
+
+    fn admit_and_compile(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
+        // `lowering::module` validates the full admission plan before emitting MLIR, so compiling directly avoids
+        // constructing and checking that plan twice.
+        self.compile(kernel, target, options, schedule)
     }
 }
 
@@ -446,6 +463,7 @@ fn lowering_sha256() -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
@@ -720,10 +738,42 @@ mod tests {
             <Compiler as KernelCompiler>::configuration_key(
                 &Compiler,
                 &target,
-                &options.with_maximum_instructions(1),
+                &options.clone().with_maximum_instructions(1),
                 &schedule
             )
             .unwrap()
+        );
+        // `buffering_depth` is ignored by Mosaic GPU lowering, so schedules differing only in buffering hints share one
+        // configuration key during autotuning, whereas `pipeline_stages` and `maximum_scratch_bytes` change it.
+        assert_eq!(
+            key,
+            <Compiler as KernelCompiler>::configuration_key(
+                &Compiler,
+                &target,
+                &options,
+                &schedule.with_buffering_depth(NonZeroUsize::new(2).unwrap()),
+            )
+            .unwrap(),
+        );
+        assert_ne!(
+            key,
+            <Compiler as KernelCompiler>::configuration_key(
+                &Compiler,
+                &target,
+                &options,
+                &schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
+            )
+            .unwrap(),
+        );
+        assert_ne!(
+            key,
+            <Compiler as KernelCompiler>::configuration_key(
+                &Compiler,
+                &target,
+                &options,
+                &schedule.with_maximum_scratch_bytes(1024),
+            )
+            .unwrap(),
         );
     }
 
@@ -756,12 +806,14 @@ mod tests {
             String::from_utf8(key).unwrap(),
             format!(
                 "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
-                 {schedule:?}",
+                 pipeline_stages={:?}; maximum_scratch_bytes={:?}",
                 hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 ryft_xla_sys::XLA_COMMIT,
                 ryft_xla_sys::JAX_COMMIT,
                 MOSAIC_GPU_SERDE_VERSION,
                 ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_RESOURCE_SCHEMA_VERSION,
+                schedule.pipeline_stages(),
+                schedule.maximum_scratch_bytes(),
             ),
         );
     }

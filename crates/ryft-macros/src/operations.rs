@@ -1605,19 +1605,20 @@ impl OperationCodeGenerator {
         })
     }
 
-    /// Generates the `OperationProvider` implementation that rejects every `GuardOperation` request of the primary
-    /// operation type with `GuardOperation::unsupported_error`, or returns [`None`] when a variant stores a native
-    /// guard (refer to [`OperationVariant::is_native_guard`]). Every `Context` requires its operation family to
-    /// provide guard requests, and so a family that stores no guard needs this provider to be usable as the family
-    /// of a context at all. A family that stores a native guard instead converts it through the generated
-    /// `From<GuardOperation<T>>` implementation, which the blanket supporting provider of `ryft-core`
-    /// turns into an accepting provider.
+    /// Generates the `OperationProvider` implementation for `GuardOperation` requests of the primary operation type,
+    /// or returns [`None`] when a variant stores a native guard (refer to [`OperationVariant::is_native_guard`]).
+    /// Every `Context` requires its operation family to provide guard requests. A family with no native guard variant
+    /// delegates to the first `#[ryft(family)]` variant when one exists, wrapping the provided payload into that
+    /// variant, and otherwise rejects every request with `GuardOperation::unsupported_error` so that a family without
+    /// guards remains usable as the family of a context. A family that stores a native guard instead converts it
+    /// through the generated `From<GuardOperation<T>>` implementation, which the blanket supporting provider of
+    /// `ryft-core` turns into an accepting provider.
     ///
-    /// The two implementations never overlap. The blanket implementation requires `Enum: From<GuardOperation<T>>`,
-    /// which only the deriving crate can implement for its own enum, and so the compiler proves that it does not
-    /// hold whenever no such conversion exists. A family that stores no native guard but handwrites that conversion
-    /// therefore fails to compile with a conflicting implementations error (E0119), instead of silently rejecting
-    /// guards that it could represent.
+    /// Neither generated implementation overlaps with that blanket implementation, which requires
+    /// `Enum: From<GuardOperation<T>>`. Only the deriving crate can implement that conversion for its own enum, and so
+    /// the compiler proves that it does not hold whenever no such conversion exists. A family that stores no native
+    /// guard but handwrites that conversion therefore fails to compile with a conflicting implementations error (i.e.,
+    /// E0119), instead of silently rejecting or bypassing guards that it could represent.
     fn generate_guard_provider_impl(&self) -> Option<TokenStream> {
         if self.variants.iter().any(OperationVariant::is_native_guard) {
             return None;
@@ -1625,7 +1626,31 @@ impl OperationCodeGenerator {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
         let self_type = &self.self_type;
-        let (impl_generics, _, where_clause) = self.operation_generics.split_for_impl();
+        let mut generics = self.operation_generics.clone();
+        let (input_types_ident, body) = if let Some(variant) = self.variants.iter().find(|variant| variant.is_family) {
+            let payload_type = &variant.payload_type;
+            generics.make_where_clause().predicates.push(syn::parse_quote_spanned! { variant.span =>
+                #payload_type: #ryft::OperationProvider<
+                    #operation_type,
+                    #ryft::GuardOperation<#operation_type>,
+                    Operation = #payload_type,
+                >
+            });
+
+            let provided = quote! {
+                <#payload_type as #ryft::OperationProvider<
+                    #operation_type,
+                    #ryft::GuardOperation<#operation_type>,
+                >>::provide(request, input_types)?
+            };
+
+            let operation = variant.construct(provided);
+
+            (quote!(input_types), quote!(::std::result::Result::Ok(#operation)))
+        } else {
+            (quote!(_input_types), quote!(::std::result::Result::Err(request.unsupported_error())))
+        };
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
         Some(quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::OperationProvider<#operation_type, #ryft::GuardOperation<#operation_type>>
@@ -1637,9 +1662,9 @@ impl OperationCodeGenerator {
                 #[inline]
                 fn provide(
                     request: #ryft::GuardOperation<#operation_type>,
-                    _input_types: &[&#operation_type],
+                    #input_types_ident: &[&#operation_type],
                 ) -> ::std::result::Result<Self, #ryft::ProgramError> {
-                    ::std::result::Result::Err(request.unsupported_error())
+                    #body
                 }
             }
         })
@@ -4835,8 +4860,89 @@ mod tests {
             }),
         );
 
+        // A family without a native guard variant that embeds a nested `#[ryft(family)]` delegates guard requests to
+        // that family, wrapping the provided payload directly or in a `Box`.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                Wait(WaitOperation),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_guard_provider_impl().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>>
+                    ryft::OperationProvider<ArrayIrType, ryft::GuardOperation<ArrayIrType>> for Operation<A>
+                where
+                    ArrayIrOperation<A>: ryft::Operation<Type = ArrayIrType>,
+                    WaitOperation: ryft::Operation<Type = ArrayIrType>,
+                    ArrayIrOperation<A>: ryft::OperationProvider<
+                        ArrayIrType,
+                        ryft::GuardOperation<ArrayIrType>,
+                        Operation = ArrayIrOperation<A>,
+                    >,
+                {
+                    type Operation = Self;
+
+                    #[inline]
+                    fn provide(
+                        request: ryft::GuardOperation<ArrayIrType>,
+                        input_types: &[&ArrayIrType],
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        ::std::result::Result::Ok(Self::Portable(
+                            <ArrayIrOperation<A> as ryft::OperationProvider<
+                                ArrayIrType,
+                                ryft::GuardOperation<ArrayIrType>,
+                            >>::provide(request, input_types)?,
+                        ))
+                    }
+                }
+            }),
+        );
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue))]
+            enum Operation {
+                #[ryft(family)]
+                Portable(Box<ArrayIrOperation>),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_guard_provider_impl().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl ryft::OperationProvider<ArrayIrType, ryft::GuardOperation<ArrayIrType>> for Operation
+                where
+                    ArrayIrOperation: ryft::Operation<Type = ArrayIrType>,
+                    ArrayIrOperation: ryft::OperationProvider<
+                        ArrayIrType,
+                        ryft::GuardOperation<ArrayIrType>,
+                        Operation = ArrayIrOperation,
+                    >,
+                {
+                    type Operation = Self;
+
+                    #[inline]
+                    fn provide(
+                        request: ryft::GuardOperation<ArrayIrType>,
+                        input_types: &[&ArrayIrType],
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        ::std::result::Result::Ok(Self::Portable(::std::boxed::Box::new(
+                            <ArrayIrOperation as ryft::OperationProvider<
+                                ArrayIrType,
+                                ryft::GuardOperation<ArrayIrType>,
+                            >>::provide(request, input_types)?,
+                        )))
+                    }
+                }
+            }),
+        );
+
         // A family with a native guard variant, stored directly or boxed, provides guards through the blanket
-        // supporting provider over its generated `From` conversion, and so it must not get a rejecting provider.
+        // supporting provider over its generated `From` conversion, and so it must not get a generated provider even
+        // when it also embeds a nested `#[ryft(family)]`.
         let operation = code_generator(quote! {
             enum Operation<V: Value<Type = ArrayType>> {
                 Guard(ryft::GuardOperation<ArrayType>),
@@ -4845,6 +4951,8 @@ mod tests {
         assert!(operation.generate_guard_provider_impl().is_none());
         let operation = code_generator(quote! {
             enum Operation<V: Value<Type = ArrayType>> {
+                #[ryft(family)]
+                Portable(ArrayOperation<V>),
                 Guard(Box<GuardOperation<ArrayType>>),
             }
         });

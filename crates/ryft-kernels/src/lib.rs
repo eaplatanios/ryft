@@ -1,11 +1,11 @@
-//! Backend independent kernels, which express a computation over blocks of arrays as an ordinary Ryft program that
-//! runs once per point of a logical grid.
+//! Portable kernels independent of any backend, which express a computation over blocks of arrays as an ordinary Ryft
+//! program that runs once per point of a logical grid.
 //!
 //! This crate defines what a kernel means, checks that a kernel is well formed, and interprets kernels on the host. It
 //! compiles nothing itself. Compiler adapters (e.g., `ryft-mosaic`, `ryft-triton`, and cuTile in `ryft-cuda`)
 //! implement [`KernelCompiler`], and execution integrations (e.g., the `kernels` module of `ryft-xla`) embed the
 //! outputs of those adapters into executable programs. Using this crate therefore requires no XLA, CUDA, PJRT, or
-//! Python installation. Adapter APIs and target specific extensions remain experimental, and this documentation
+//! Python installation. Adapter APIs and extensions specific to a target remain experimental, and this documentation
 //! promises neither a stable upstream ABI nor that every kernel lowers on every target.
 //!
 //! # Kernels
@@ -21,10 +21,10 @@
 //! arrays.
 //!
 //! The body of a kernel is an ordinary Ryft program over [`KernelOperation`], which extends the canonical array,
-//! dimension, reference, and control flow operations of `ryft-core` with kernel specific operations. The body receives
-//! one block reference per parameter, the grid coordinates of its program, and the scalar prefetch values, and it
-//! returns nothing, because its stores into the block references of the write-only and read-write parameters produce
-//! the results of the call.
+//! dimension, reference, and control flow operations of `ryft-core` with operations specific to kernels. The body
+//! receives one block reference per parameter, the grid coordinates of its program, and the scalar prefetch values,
+//! and it returns nothing, because its stores into the block references of the write-only and read-write parameters
+//! produce the results of the call.
 //!
 //! # Lifecycle
 //!
@@ -39,7 +39,7 @@
 //!
 //! ```
 //! use ryft_core::{Array, ArrayType, DataType};
-//! use ryft_kernels::{kernel, VerifiedKernel};
+//! use ryft_kernels::{VerifiedKernel, kernel};
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade.
 //! #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
@@ -53,7 +53,7 @@
 //!
 //! let left = Array::vector(vec![1.0f32, 2.0]).unwrap();
 //! let right = Array::vector(vec![3.0f32, 5.0]).unwrap();
-//! assert_eq!(add(&left, &right).unwrap(), Array::vector(vec![4.0f32, 7.0]).unwrap());
+//! assert_eq!(add(&left, &right), Ok(Array::vector(vec![4.0f32, 7.0]).unwrap()));
 //! let vector = ArrayType::new_static(DataType::F32, [2]);
 //! let definition = add::definition(&vector, &vector).unwrap();
 //! let verified = VerifiedKernel::new(&definition, 1).unwrap();
@@ -63,21 +63,19 @@
 //! The [`kernel`] macro replaces the annotated function with a callable of the same name and a module that contains a
 //! `definition` function. The callable takes values of any [`KernelCall`] type. It interprets concrete host
 //! [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
-//! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds the call together with
-//! its body into the context of projected values whose operations are [`KernelOperation`]s (e.g., values traced by a
-//! [`TracingContext`](ryft_core::TracingContext) over [`KernelOperation`]). The `definition` function takes the
-//! logical types of the inputs, checks them against the input annotations and the `requires` constraint, and returns
-//! the inspectable [`KernelDefinition`] that the body traces into.
+//! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
+//! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
+//! tracers in `ryft-xla`, where the compilation options of the XLA session select the compiler adapter that compiles
+//! the kernel). Zero-input kernels can also be staged explicitly through [`call_kernel_in`]. The `definition` function
+//! takes the logical types of the inputs, checks them against the input annotations and the `requires` constraint, and
+//! returns the inspectable [`KernelDefinition`] that the body traces into.
 //!
-//! Values staged by `ryft-xla` do not implement [`KernelCall`], so a kernel enters an XLA program through its
-//! definition instead. The `stage_kernel` function of the `kernels` module of `ryft-xla` binds the call of a
-//! [`KernelDefinition`] together with its body into the enclosing XLA program, and the compilation options of the XLA
-//! session select the compiler adapter that later compiles it. Staging invokes no compiler. The
-//! `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback`
-//! functions of the same module also attach explicit derivative rules or a pure fallback program, because kernel calls
-//! have no implicit differentiation rule.
+//! When staging into `ryft-xla`, `stage_kernel` in the `kernels` module of `ryft-xla` also accepts an explicit
+//! [`KernelDefinition`] directly, and `stage_kernel_with_jvp`, `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and
+//! `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback program, because kernel calls have
+//! no implicit differentiation rule.
 //!
-//! The code that [`kernel`] generates names this crate through the `ryft` facade path `ryft::kernels` by default, so
+//! The code that [`kernel`] generates names this crate through the `ryft` facade path `::ryft::kernels` by default, so
 //! `#[ryft::kernels::kernel]` and `#[ryft::kernel]` need no arguments. Crates that depend on `ryft-kernels` directly,
 //! as the example above does, pass `crate = "ryft_kernels"`, and other paths are passed the same way, as in
 //! `#[kernels_alias::kernel(crate = "kernels_alias")]` for a renamed dependency. The macro cannot infer this path
@@ -88,17 +86,24 @@
 //! # Authoring
 //!
 //! The macro admits a deliberate subset of Rust, so an expression that Rust accepts outside a kernel is not
-//! automatically admitted inside one. Input annotations constrain the data type and rank of each input, and the
-//! output annotation specifies the shape of the output and optionally a tile shape and boundary policy, which make
-//! the body run once per output tile on a parallel grid. In a tiled kernel, the statement
-//! `let [row, column] = output.tile_index();` outside loops and conditions binds the coordinates of the current tile.
-//! A tile view is declared as a `let` initializer such as `let tiles = input.tiles([width]).pad(0.0);` and loaded with
-//! `tiles.load([index])`, where the index counts tiles. Such a load stages a [`TileLoadOperation`] whose elements
-//! outside the input take the padding value. `output.store(value)` writes the window of the current program. [`zeros`]
-//! and [`dot`] stage canonical array operations, and bounded `for` loops and `if` statements stage canonical control
-//! flow rather than host callbacks. The macro rejects syntax outside its subset with diagnostics at the offending
-//! tokens, whereas some other mistakes (e.g., a `tile_index` pattern whose binding count differs from the rank of the
-//! grid) are reported when the definition is built.
+//! automatically admitted inside one. Parameter annotations declare `#[input(...)]` (i.e., read-only `&Array`),
+//! `#[output(...)]` (i.e., write-only `&mut Array`), `#[inout(...)]` (i.e., read-write `&mut Array`), and
+//! `#[prefetch(...)]` (i.e., rank-0 integer `&Array` prefetched into mappings and the body), and a kernel with several
+//! `output` or `inout` parameters returns their results as a tuple in declaration order. Annotations support every
+//! scalar and complex [`DataType`](ryft_core::DataType) (e.g., `BF16`, `F16`, and `F8E4M3FN`), named integer
+//! constants, and shape arithmetic. In a tiled kernel, the statement `let [row, column] = output.tile_index();`
+//! outside loops and conditions binds the coordinates of the current tile. A tile view is declared as a `let`
+//! initializer such as `let tiles = input.tiles([width]).pad(0.0);` and loaded with `tiles.load([index])`, where the
+//! index counts tiles. Such a load stages a [`TileLoadOperation`] whose elements outside the input take the padding
+//! value. `output.store(value)` writes the window of the current program, while `load_where`, `store_where`,
+//! `swap_where`, `atomic_accumulate_where`, `scratch`, `scratch_aligned`, `copy_to`, and `wait` express masked
+//! accesses, local scratch allocations, and asynchronous copies. [`zeros`], [`ones`], [`full`], [`iota`], [`dot`]
+//! (e.g., `dot_f32` and `dot_into::<T>`), reductions (e.g., `sum`, `reduce_max`, and `*_keep_dims` variants), and
+//! shape operations (e.g., `reshape`, `transpose`, `broadcast`, `concatenate`, and `reverse`) stage canonical array
+//! operations, and bounded `for` loops and `if` statements and expressions stage canonical control flow rather than
+//! host callbacks. The macro rejects syntax outside its subset with diagnostics at the offending tokens, whereas some
+//! other mistakes (e.g., a `tile_index` pattern whose binding count differs from the rank of the grid) are reported
+//! when the definition is built.
 //!
 //! The following kernel adds two vectors of 5 elements in tiles of 2 elements, so its grid has 3 programs and the tile
 //! of the last program extends past the end of both vectors. Its loads fill the missing element with the padding value,
@@ -188,10 +193,13 @@
 //! element starts are [`MappingExpression`]s over the grid coordinates and the scalar prefetch values, so explicit
 //! builders need not construct mapping programs themselves. Within a body, [`WindowMaskOperation`] returns which
 //! elements of a window are valid, and a [`MaskedStoreOperation`] under that mask initializes a masked output window
-//! completely. The [`memory`] module also provides scratch storage, masked loads and swaps, and asynchronous copies,
-//! which [`masked_load`], [`masked_store`], [`masked_swap`], [`window_mask`], [`accumulate`], [`scratch`],
-//! [`async_copy`], and [`wait`] stage. A [`KernelExtension`] adds target specific operations whose semantics an adapter
-//! owns, including the [`KernelCompletionProtocol`] that the tokens of its asynchronous operations follow.
+//! completely. The [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores,
+//! scratch storage, masked loads, swaps, and atomic updates, and asynchronous copies, which [`tile_load`],
+//! [`dynamic_tile_store`], [`masked_load`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`],
+//! [`window_mask`], [`accumulate`], [`scratch`], [`async_copy`], and [`wait`] stage over both root references and
+//! [`ReferenceView`](ryft_core::ReferenceView)s. A [`KernelExtension`] adds operations specific to a target whose
+//! semantics an adapter owns, including the [`KernelCompletionProtocol`] that the tokens of its asynchronous
+//! operations follow.
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -207,19 +215,22 @@
 //! parameter is enumerated, `maximum_programs` limits nothing, and a grid of any size is qualified.
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`] callable uses for host arrays
-//! and which ordinary program interpretation of a `kernel_call` uses with
+//! and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a [`KernelCallOperation`] uses with
 //! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], replays every grid point without a step limit, because kernel
-//! bodies admit only bounded loops. [`KernelDefinition::interpret_with_limits`] and
-//! [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
-//! parameter is enumerated, and they cap the replay steps (i.e., operation bindings and region entries) of the whole
-//! invocation. The schedule explorer [`KernelDefinition::interpret_interleavings`] applies the same cap on grid points,
-//! computes the exact replay steps of one interleaving and checks them against the step cap before any interleaving
-//! runs, and bounds the number of interleavings with its own `maximum_interleavings` argument.
+//! bodies admit only bounded loops. [`KernelDefinition::interpret_with_limits`],
+//! [`KernelDefinition::interpret_with_options`], and [`KernelDefinition::interpret_with_trace`] cap the number of grid
+//! points before qualification, whether or not a parameter is enumerated, and they cap the replay steps (i.e.,
+//! operation bindings and region entries) of the whole invocation. The schedule explorers
+//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] apply the
+//! same cap on grid points, compute the exact replay steps of one interleaving and check them against the step cap
+//! before any interleaving runs, and either bound the exhaustive count of interleavings or sample a requested number
+//! of schedules deterministically.
 //!
 //! # Transforms, Identity, and Debugging
 //!
 //!   - [`KernelDefinition::batched`] adds a parallel grid dimension for a batch and maps each batched parameter along
-//!     it. Unmapped read-only inputs remain shared, and every writable parameter must be mapped.
+//!     it, supporting conditional and loop regions, window masks, shared read-only inputs, and shared read-write
+//!     parameters whose mutations are exclusively atomic updates.
 //!   - [`KernelDefinition::specialize_grid`] replaces dynamic grid extents with static ones, and
 //!     [`KernelDefinition::specialize_prefetch`] binds scalar prefetch values to constants. Transforms never read
 //!     device buffers back to the host, so prefetch values must be specialized explicitly (e.g., before batching).
@@ -227,16 +238,15 @@
 //!     options and schedules, so caches can combine it with the configuration key of a compiler.
 //!   - [`KernelDefinition::to_source`] and [`KernelDefinition::from_source`] convert a definition to and from a
 //!     versioned [`KernelSource`] document, and decoding validates the reconstructed definition again.
-//!   - [`KernelDefinition::interpret_with_trace`] interprets a definition under explicit [`KernelDebugOptions`] and
-//!     records the operations and reference accesses of every step. [`KernelDefinition::interpret_interleavings`]
-//!     interprets it under every interleaving of the instructions of its programs that preserves the order within
-//!     each program, up to explicit bounds.
+//!   - [`KernelDefinition::interpret_with_options`] and [`KernelDefinition::interpret_with_trace`] interpret a
+//!     definition under explicit [`KernelDebugOptions`] (e.g., `NaN`, `Inf`, and grid coordinate filters)
+//!     and record the operations and reference accesses of every step. [`KernelDefinition::interpret_interleavings`]
+//!     and [`KernelDefinition::interpret_random_interleavings`] explore the instruction orders of its programs that
+//!     preserve the order within each program and along sequential grid axes.
 //!
 //! A successful interpretation proves only the interpreted case, and it implies neither target support nor native
 //! performance. A kernel call that the `kernels` module of `ryft-xla` stages keeps its complete call through batching,
 //! control flow, and rematerialization.
-
-pub use ryft_macros::kernel;
 
 pub mod authoring;
 pub mod calls;
@@ -254,16 +264,18 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    KernelCall, MappingExpression, ParameterWindow, accumulate, async_copy, compare, compare_dimension, dot, for_loop,
-    full, iota, mapped_call, masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch,
-    select, tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
+    KernelCall, KernelCallContext, KernelCallFamily, KernelReferenceTarget, MappingExpression, ParameterWindow,
+    accumulate, async_copy, call_kernel_in, compare, compare_dimension, dot, dynamic_tile_store, for_loop, full, iota,
+    mapped_call, masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones,
+    reference_slice, scratch, select, tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
 };
 pub use calls::{
-    KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelError, KernelParameter,
+    KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelError,
+    KernelParameter, KernelParameterAlias, KernelTracer,
 };
 pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
 pub use grids::{Grid, GridDimension, GridError, GridExecution, GridPoints};
-pub use indexing::{TILE_LOAD_OPERATION_NAME, TileLoadOperation};
+pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,
@@ -271,14 +283,17 @@ pub use interpretation::{
 };
 pub use mappings::{BlockMapping, BlockMappingError, BlockWindow, BoundaryPolicy};
 pub use memory::{
-    ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, KernelMemoryError, MASKED_LOAD_OPERATION_NAME,
-    MASKED_STORE_OPERATION_NAME, MASKED_SWAP_OPERATION_NAME, MaskedLoadOperation, MaskedStoreOperation,
-    MaskedSwapOperation, SCRATCH_OPERATION_NAME, ScratchOperation, WAIT_OPERATION_NAME, WINDOW_MASK_OPERATION_NAME,
-    WaitOperation, WindowMaskOperation,
+    ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, KernelMemoryError, MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME,
+    MASKED_LOAD_OPERATION_NAME, MASKED_STORE_OPERATION_NAME, MASKED_SWAP_OPERATION_NAME,
+    MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
+    SCRATCH_OPERATION_NAME, ScratchOperation, WAIT_OPERATION_NAME, WINDOW_MASK_OPERATION_NAME, WaitOperation,
+    WindowMaskOperation,
 };
 pub use operations::{
     KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, NoKernelExtension,
+    SerializedKernelOperation,
 };
+pub use ryft_macros::kernel;
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KernelSerializationError, KernelSource};
 pub use transforms::KernelTransformError;

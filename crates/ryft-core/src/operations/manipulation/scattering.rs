@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -51,7 +53,7 @@ use crate::tracing::{Tracer, TracingContext};
 
 /// Determines how [`Scatter`] handles windows extending outside its input. Negative indices are out of bounds;
 /// they do not count backward from an axis end. The mode does not change the output shape.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScatterMode {
     /// The caller promises every update window is in bounds. Violating the promise leaves results and
     /// gradients undefined.
@@ -93,7 +95,7 @@ impl Display for ScatterMode {
 /// its primal and tangent. Non-linear derivatives require static update window sizes, and repeated overwrite
 /// additionally requires a static update shape. Overlapping updates may execute in any order; a unique-index hint
 /// is a caller promise and not a check.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScatterReductionKind {
     /// The update replaces the input value.
     Overwrite,

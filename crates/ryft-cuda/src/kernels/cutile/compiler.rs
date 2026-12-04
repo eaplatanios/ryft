@@ -102,12 +102,14 @@ impl Compiler {
     }
 
     /// Encodes semantic compiler identity, including the exporter and Rust lowering source digests and excluding
-    /// deadlines and cancellation policy.
+    /// ignored schedule hints, deadlines, and cancellation policy.
     fn key(&self, target: &Target, schedule: &KernelSchedule) -> Result<Vec<u8>, Error> {
         if !self.python.is_absolute() {
             return Err(Error::Invalid { message: "Python executable must be an absolute path".into() });
         }
         Target::new(target.compute_capability().0, target.compute_capability().1)?;
+        // `pipeline_stages` and `buffering_depth` are ignored by cuTile source lowering and AOT export, so recording
+        // `None` prevents redundant autotuning compilations across schedules that differ only in unused hints.
         Ok(serde_json::to_vec(&Configuration {
             schema: COMPILER_SCHEMA_VERSION,
             cuda_tile: CUDA_TILE_VERSION.into(),
@@ -116,8 +118,8 @@ impl Compiler {
             nvvm: NVVM_VERSION.into(),
             target: target.clone(),
             python: self.python.clone(),
-            pipeline_stages: schedule.pipeline_stages().map(|value| value.get()),
-            buffering_depth: schedule.buffering_depth().map(|value| value.get()),
+            pipeline_stages: None,
+            buffering_depth: None,
             maximum_scratch_bytes: schedule.maximum_scratch_bytes(),
             worker_sha256: hex::encode(Sha256::digest(include_bytes!("export.py"))),
             lowering_sha256: lowering_sha256(),
@@ -297,6 +299,18 @@ impl KernelCompiler for Compiler {
         };
         execute().map_err(classify)
     }
+
+    fn admit_and_compile(
+        &self,
+        kernel: &VerifiedKernel<'_, NoKernelExtension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
+        // `compile` lowers the kernel and queries tool versions once, after checking the target capability here.
+        Target::new(target.compute_capability().0, target.compute_capability().1).map_err(classify)?;
+        self.compile(kernel, target, options, schedule)
+    }
 }
 
 /// Retains canonical compiler error categories while preserving tool-specific diagnostics.
@@ -318,6 +332,8 @@ fn classify(error: Error) -> KernelCompilationError<Error> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::num::NonZeroUsize;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
@@ -341,6 +357,46 @@ mod tests {
         assert_ne!(
             Compiler::new("/different/python".into()).configuration_key(&target, &short, &schedule).unwrap(),
             key
+        );
+        // `pipeline_stages` and `buffering_depth` are ignored by cuTile lowering and AOT export, so schedules that
+        // differ only in those hints produce identical configuration keys for `KernelTuner` deduplication, while an
+        // explicit scratch budget changes the key.
+        assert_eq!(
+            compiler
+                .configuration_key(
+                    &target,
+                    &short,
+                    &schedule.clone().with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
+                )
+                .unwrap(),
+            key,
+        );
+        assert_eq!(
+            compiler
+                .configuration_key(
+                    &target,
+                    &short,
+                    &schedule.clone().with_buffering_depth(NonZeroUsize::new(3).unwrap()),
+                )
+                .unwrap(),
+            key,
+        );
+        assert_eq!(
+            compiler
+                .configuration_key(
+                    &target,
+                    &short,
+                    &schedule
+                        .clone()
+                        .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
+                        .with_buffering_depth(NonZeroUsize::new(3).unwrap()),
+                )
+                .unwrap(),
+            key,
+        );
+        assert_ne!(
+            compiler.configuration_key(&target, &short, &schedule.with_maximum_scratch_bytes(1024)).unwrap(),
+            key,
         );
     }
 

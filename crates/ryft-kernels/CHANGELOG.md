@@ -10,6 +10,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Initial release of the portable kernel subsystem (authoring `#[kernel]`, verification, interpretation,
+- Initial release of the portable kernel subsystem (i.e., `#[kernel]` authoring, verification, interpretation,
   serialization, transforms, scheduling, and the `KernelCompiler` contract), previously developed unreleased under
-  `ryft_core::kernels`; the canonical path is `ryft_kernels::...` with `ryft::kernels` as the facade.
+  `ryft_core::kernels`. The canonical path is `ryft_kernels::...` with `ryft::kernels` as the facade.

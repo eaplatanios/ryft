@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::ThreadId;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{ArrayType, DataType, ShardingDimension};
 use crate::axes::NamedAxis;
 use crate::batching::{
@@ -34,7 +36,7 @@ use crate::partial::{PartialEvaluationContext, PartialValue, PartiallyEvaluatabl
 use crate::programs::{
     MaybeZero, Operation, OperationProvider, Program, ProgramError, ReferenceAccessOperation, ReferenceDischargePolicy,
     ReferenceDischargeableOperation, ReferenceDischargeableType, ReferenceMemberType, ReferenceTransform,
-    ReferenceType, Type, Typed, Value,
+    ReferenceType, Type, Typed, Value, f64_bits,
 };
 use crate::tracing::{TracingContext, TracingScope};
 
@@ -58,11 +60,12 @@ static NEXT_CUSTOM_RULE_DEFINITION_ID: AtomicU64 = AtomicU64::new(0);
 /// assert_eq!(dropout.to_string(), "some([0.25, 18446744073709551615])");
 /// assert_ne!(CompositeAttribute::from(None::<i64>), CompositeAttribute::from(Some(None::<i64>)));
 /// ```
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CompositeAttribute {
     Boolean(bool),
     Integer(i128),
-    Float(f64),
+    Float(#[serde(with = "f64_bits")] f64),
     DataType(DataType),
     Sequence(Vec<Self>),
     Optional(Option<Box<Self>>),
@@ -241,7 +244,8 @@ impl<T: Into<CompositeAttribute>> From<Option<T>> for CompositeAttribute {
 /// semantics change, and ordered attributes. Two computations with equal keys at equal typed boundaries compute the
 /// same function, so backends may share one lowering between them and recognize the computation by its key (e.g., to
 /// replace it with a fused kernel). The typed boundary is not part of the key.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompositeKey {
     /// Stable semantic name (e.g., `ryft.dot_product_attention`).
     name: Cow<'static, str>,
@@ -2278,6 +2282,19 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert!(keys.contains(&positive_zero));
         assert!(keys.contains(&negative_zero));
+
+        // Serialization preserves IEEE floating-point bit patterns, attribute order, and data types.
+        let complex_key = CompositeKey::new("ryft.example", 3)
+            .with_attribute("flag", true)
+            .with_attribute("count", -42i128)
+            .with_attribute("zero", -0.0f64)
+            .with_attribute("nan", f64::from_bits(0x7ff8_0000_0000_0007))
+            .with_attribute("data_type", DataType::BF16)
+            .with_attribute("nested", Some((0.5f64, None::<i64>)));
+        let encoded = serde_json::to_string(&complex_key).unwrap();
+        let decoded: CompositeKey = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, complex_key);
+        assert!(serde_json::from_str::<CompositeKey>(r#"{"name":"x","version":1,"attributes":[],"extra":0}"#).is_err());
     }
 
     #[test]

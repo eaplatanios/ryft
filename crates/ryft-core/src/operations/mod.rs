@@ -1,13 +1,15 @@
 use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     ArrayType, Broadcastable, bf16, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz,
     f8e5m2, f8e5m2fnuz, f8e8m0fnu, f16, i1, i2, i4, u1, u2, u4,
 };
 use crate::macros::check_count;
 use crate::parameters::{Parameter, Parameterized, Parameterwise};
-use crate::programs::{Operation, ProgramError, TypeError, Typed};
+use crate::programs::{Operation, ProgramError, TypeError, Typed, f64_bits};
 
 pub mod arithmetic;
 pub mod assertions;
@@ -389,7 +391,8 @@ pub trait ElementwiseOperation: Operation<Type = ArrayType> {
 /// it never changes the operation's type or its mathematical definition. Backends without alternative implementations,
 /// including the eager reference [`Array`](crate::Array) kernels, evaluate their only implementation for every
 /// accuracy, and a backend compiler reports an error when it cannot satisfy a requested [`Tolerance`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Accuracy {
     /// Backend-selected default implementation.
     #[default]
@@ -426,12 +429,15 @@ impl Display for Accuracy {
 ///
 /// Equality and hashing compare the floating-point tolerances bitwise, so `-0.0` and `+0.0` tolerances are distinct.
 /// This makes [`Tolerance`] (and the operations that carry it) a faithful key of the attribute that backends receive.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tolerance {
     /// Absolute error tolerance.
+    #[serde(with = "f64_bits")]
     absolute: f64,
 
     /// Relative error tolerance.
+    #[serde(with = "f64_bits")]
     relative: f64,
 
     /// Error tolerance measured in Units in the Last Place (ULPs) of the exact result.
@@ -891,5 +897,34 @@ mod tests {
         assert_ne!(Accuracy::Tolerance(negative_zero), Accuracy::Tolerance(positive_zero));
         assert_ne!(Accuracy::Tolerance(tolerance), Accuracy::Highest);
         assert_ne!(Accuracy::Highest, Accuracy::Default);
+    }
+
+    #[test]
+    fn test_tolerance_serialization() {
+        // Floating-point tolerances serialize as exact IEEE `u64` bits so `-0.0` and `+0.0` round-trip bit-for-bit.
+        let negative_zero = Tolerance::new(-0.0, 1e-3, 2).unwrap();
+        let positive_zero = Tolerance::new(0.0, 1e-3, 2).unwrap();
+        let encoded = serde_json::to_value(Accuracy::Tolerance(negative_zero)).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "Tolerance": {
+                    "absolute": 0x8000_0000_0000_0000u64,
+                    "relative": 1e-3f64.to_bits(),
+                    "units_of_least_precision": 2,
+                },
+            }),
+        );
+        let decoded: Accuracy = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, Accuracy::Tolerance(negative_zero));
+        assert_ne!(decoded, Accuracy::Tolerance(positive_zero));
+        assert_eq!(serde_json::from_str::<Accuracy>(r#""Default""#).unwrap(), Accuracy::Default);
+        assert_eq!(serde_json::from_str::<Accuracy>(r#""Highest""#).unwrap(), Accuracy::Highest);
+        assert!(
+            serde_json::from_str::<Tolerance>(
+                r#"{"absolute":0,"relative":1,"units_of_least_precision":2,"extra":true}"#,
+            )
+            .is_err()
+        );
     }
 }

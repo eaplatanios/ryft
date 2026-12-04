@@ -1,5 +1,7 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::programs::ProgramError;
 use crate::programs::instructions::InstructionId;
 use crate::programs::types::Type;
@@ -9,7 +11,7 @@ use crate::programs::types::Type;
 /// example, XLA lowering threads StableHLO token chains for backend-supported ordered classes to preserve execution
 /// order, mirroring [JAX's design](https://docs.jax.dev/en/latest/jep/10657-sequencing-effects.html). Ordered state
 /// is instead discharged before ordinary XLA lowering.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectClass {
     /// Observable runtime assertion whose execution order relative to other
     /// [`OrderedAssertion`](Self::OrderedAssertion) effects determines which failing requirement is reported first.

@@ -448,7 +448,10 @@ impl Lowering {
                     self.line(format!("ct.scatter(p{parameter}, {indices}, {value}, mask={mask}, check_bounds=True)"));
                     vec![Value::Expression(previous)]
                 }
-                KernelOperation::WindowMask(_) => {
+                KernelOperation::WindowMask(operation) => {
+                    if !operation.transforms().is_empty() {
+                        return Err(unsupported("window_mask", "window masks do not yet support reference transforms"));
+                    }
                     let Value::Reference { shape, .. } = &inputs[0] else { unreachable!() };
                     let shape = physical_shape(shape);
                     let (_, _, mask) = self.window(&inputs[0])?;
@@ -1047,7 +1050,7 @@ mod tests {
     /// physical tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
         mapped_call(
-            Grid::new(vec![GridDimension::new(2usize.into(), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridDimension::parallel(2usize)]).unwrap(),
             parameters
                 .into_iter()
                 .map(|(r#type, access, boundary)| {
@@ -1134,7 +1137,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::new(0usize.into(), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (

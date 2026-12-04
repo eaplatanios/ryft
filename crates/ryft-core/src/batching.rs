@@ -102,7 +102,7 @@ use crate::programs::{
     RegionDriver, RegionRef, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value, ValueDomainDispatch,
     ValueProjection,
 };
-use crate::tracing::{Tracer, TracingContext};
+use crate::tracing::{Tracer, TracingContext, TracingScope};
 
 #[cfg(doc)]
 use crate::operations::Composite;
@@ -413,13 +413,23 @@ pub struct BatchingLevel<T> {
 
     /// Sharding placement assigned to every newly materialized batch axis.
     axis_sharding: ShardingDimension,
+
+    /// Enclosing [`TracingScope`] in which this batching level was introduced.
+    scope: TracingScope,
 }
 
 impl<T> BatchingLevel<T> {
-    /// Creates a new [`BatchingLevel`].
+    /// Creates a new [`BatchingLevel`] in the default [`TracingScope`].
     #[inline]
     pub fn new(extent: BatchingLevelExtent<T>, axis_name: Option<String>, axis_sharding: ShardingDimension) -> Self {
-        Self { extent, axis_name, axis_sharding }
+        Self { extent, axis_name, axis_sharding, scope: TracingScope::default() }
+    }
+
+    /// Returns this [`BatchingLevel`] with its enclosing [`TracingScope`] replaced by `scope`.
+    #[inline]
+    pub fn with_scope(mut self, scope: TracingScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Returns the extent of the batch axis introduced at this [`BatchingLevel`].
@@ -439,6 +449,12 @@ impl<T> BatchingLevel<T> {
     pub fn axis_sharding(&self) -> &ShardingDimension {
         &self.axis_sharding
     }
+
+    /// Returns the enclosing [`TracingScope`] in which this [`BatchingLevel`] was introduced.
+    #[inline]
+    pub fn scope(&self) -> &TracingScope {
+        &self.scope
+    }
 }
 
 impl<T: Type> BatchingLevel<T> {
@@ -449,7 +465,12 @@ impl<T: Type> BatchingLevel<T> {
             BatchingLevelExtent::Static(extent) => BatchingLevelExtent::Static(*extent),
             BatchingLevelExtent::Dynamic(r#type) => BatchingLevelExtent::Dynamic(r#type.rename_identities(renaming)?),
         };
-        Ok(Self { extent, axis_name: self.axis_name.clone(), axis_sharding: self.axis_sharding.clone() })
+        Ok(Self {
+            extent,
+            axis_name: self.axis_name.clone(),
+            axis_sharding: self.axis_sharding.clone(),
+            scope: self.scope.clone(),
+        })
     }
 }
 
@@ -2474,9 +2495,10 @@ mod tests {
     use crate::arrays::{
         Array, ArrayBatch, ArrayBatchingPolicy, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue,
         ArrayOperation, ArrayReference, ArrayType, DataType, Dimension, DimensionBounds, DimensionType, DimensionValue,
-        DimensionVariable, Shape, ShardingDimension,
+        DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, Shape, ShardingDimension,
     };
     use crate::axes::{NamedAxes, NamedAxis};
+    use crate::captures::CapturePlacement;
     use crate::contexts::EagerContext;
     use crate::operations::{
         Add, AddOperation, AxisIndex, ConvertElementType, DimensionToScalar, Reduce, ReductionKind, composite,
@@ -2895,6 +2917,45 @@ mod tests {
                     .to_string(),
             }),
         );
+    }
+
+    #[test]
+    fn test_batching_level() -> Result<(), ProgramError> {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let manual_axis = NamedAxis::Mesh { axis: 0, size: 2, mesh: mesh.clone(), checks_manual_variation: true };
+        let scope = TracingScope::new(vec![("outer".to_string(), NamedAxis::Batched { size: Some(4) })], Some(mesh))
+            .with_manual_axes(vec![("x".to_string(), manual_axis)])
+            .with_capture_placement(CapturePlacement::FollowCall);
+        let items = DimensionVariable::new("items", DimensionBounds::new(1, Some(9))?);
+        let renamed_items = DimensionVariable::new("renamed", DimensionBounds::new(1, Some(9))?);
+
+        // `new` uses the default scope, `with_scope` replaces it, and `rename_identities` preserves it.
+        let default_level = BatchingLevel::new(
+            BatchingLevelExtent::Dynamic(ArrayIrType::from(DimensionType::from(items.clone()))),
+            Some("items".to_string()),
+            ShardingDimension::sharded(["x"]),
+        );
+        assert_eq!(default_level.scope(), &TracingScope::default());
+        let scoped_level = default_level.clone().with_scope(scope.clone());
+        assert_eq!(scoped_level.extent(), default_level.extent());
+        assert_eq!(scoped_level.axis_name(), Some("items"));
+        assert_eq!(scoped_level.axis_sharding(), &ShardingDimension::sharded(["x"]));
+        assert_eq!(scoped_level.scope(), &scope);
+        assert_ne!(scoped_level, default_level);
+
+        let mut renaming = TypeIdentityRenaming::new();
+        renaming.insert(items, renamed_items.clone())?;
+        let renamed = scoped_level.rename_identities(&renaming)?;
+        assert_eq!(
+            renamed,
+            BatchingLevel::new(
+                BatchingLevelExtent::Dynamic(ArrayIrType::from(DimensionType::from(renamed_items))),
+                Some("items".to_string()),
+                ShardingDimension::sharded(["x"]),
+            )
+            .with_scope(scope),
+        );
+        Ok(())
     }
 
     #[test]

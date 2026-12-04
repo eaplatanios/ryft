@@ -31,6 +31,8 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -321,7 +323,7 @@ impl Display for DotDimensionNumbers {
 /// for accuracy on accelerator backends and only affects `f32` computations. It never changes the operation's types
 /// or its mathematical definition, and backends without alternative implementations, including CPU backends and the
 /// eager reference [`Array`] kernel, evaluate their only implementation for every precision.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DotInputPrecision {
     /// Fastest and least accurate mode. GPUs use TensorFloat-32 where it is available.
     #[default]
@@ -366,7 +368,8 @@ impl Display for DotInputPrecision {
 /// support the requested one. [`DotAlgorithmPreset`] names the algorithms that are known to be supported on at least
 /// one platform. All three types must be floating-point types and all three counts must be positive, which
 /// [`DotOperation`] validates during type inference.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DotAlgorithm {
     /// Element type that the left-hand side input is rounded to.
     lhs_precision_type: DataType,
@@ -506,7 +509,7 @@ impl Display for DotAlgorithm {
 /// them for one operation. Support is platform dependent, and a backend reports an error at compilation when it does
 /// not support the requested preset.
 #[allow(non_camel_case_types)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DotAlgorithmPreset {
     /// Accepts any 8-bit floating-point input types and accumulates at `f32`. It produces `f32`, `f16`, `bf16`,
     /// `f8e4m3fn`, `f8e5m2`, `f8e5m2fnuz`, `f8e4m3fnuz`, and `f8e4m3b11fnuz` outputs.
@@ -674,7 +677,8 @@ impl Display for DotAlgorithmPreset {
 /// and requests [`DotInputPrecision::Default`] for both inputs. [`From`] conversions build a configuration from one
 /// [`DotInputPrecision`] for both inputs, from a pair of them, from a [`DotAlgorithm`], and from a
 /// [`DotAlgorithmPreset`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DotPrecision {
     /// Precision requested for each input, without constraining the algorithm.
     Inputs {
@@ -3813,6 +3817,73 @@ mod tests {
         assert_eq!(
             DotPrecision::from(DotAlgorithmPreset::F64_F64_F64),
             DotPrecision::Preset(DotAlgorithmPreset::F64_F64_F64),
+        );
+    }
+
+    #[test]
+    fn test_dot_precision_serialization() {
+        for (preset, tag) in [
+            (DotAlgorithmPreset::Any_F8_Any_F8_F32, "Any_F8_Any_F8_F32"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation, "Any_F8_Any_F8_F32_Fast_Accumulation"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_Any, "Any_F8_Any_F8_Any"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation, "Any_F8_Any_F8_Any_Fast_Accumulation"),
+            (DotAlgorithmPreset::F16_F16_F16, "F16_F16_F16"),
+            (DotAlgorithmPreset::F16_F16_F32, "F16_F16_F32"),
+            (DotAlgorithmPreset::BF16_BF16_BF16, "BF16_BF16_BF16"),
+            (DotAlgorithmPreset::BF16_BF16_F32, "BF16_BF16_F32"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X3, "BF16_BF16_F32_X3"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X6, "BF16_BF16_F32_X6"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X9, "BF16_BF16_F32_X9"),
+            (DotAlgorithmPreset::TF32_TF32_F32, "TF32_TF32_F32"),
+            (DotAlgorithmPreset::TF32_TF32_F32_X3, "TF32_TF32_F32_X3"),
+            (DotAlgorithmPreset::F32_F32_F32, "F32_F32_F32"),
+            (DotAlgorithmPreset::F64_F64_F64, "F64_F64_F64"),
+        ] {
+            let encoded = serde_json::to_value(DotPrecision::Preset(preset)).unwrap();
+            assert_eq!(encoded, serde_json::json!({ "Preset": tag }));
+            assert_eq!(serde_json::from_value::<DotPrecision>(encoded).unwrap(), DotPrecision::Preset(preset));
+        }
+
+        let inputs = DotPrecision::Inputs { lhs: DotInputPrecision::High, rhs: DotInputPrecision::Highest };
+        let encoded_inputs = serde_json::to_value(inputs).unwrap();
+        assert_eq!(encoded_inputs, serde_json::json!({ "Inputs": { "lhs": "High", "rhs": "Highest" } }));
+        assert_eq!(serde_json::from_value::<DotPrecision>(encoded_inputs).unwrap(), inputs);
+
+        let algorithm = DotPrecision::Algorithm(
+            DotAlgorithm::new(DataType::BF16, DataType::F16, DataType::F32)
+                .with_component_counts(2, 3)
+                .with_primitive_operation_count(5)
+                .with_imprecise_accumulation(true),
+        );
+        let encoded_algorithm = serde_json::to_value(algorithm).unwrap();
+        assert_eq!(
+            encoded_algorithm,
+            serde_json::json!({
+                "Algorithm": {
+                    "lhs_precision_type": "BF16",
+                    "rhs_precision_type": "F16",
+                    "accumulation_type": "F32",
+                    "lhs_component_count": 2,
+                    "rhs_component_count": 3,
+                    "primitive_operation_count": 5,
+                    "allow_imprecise_accumulation": true,
+                },
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DotPrecision>(encoded_algorithm).unwrap(), algorithm);
+        assert!(serde_json::from_str::<DotPrecision>(r#"{"Inputs":{"lhs":"High","rhs":"High","extra":1}}"#).is_err());
+        assert!(
+            serde_json::from_value::<DotAlgorithm>(serde_json::json!({
+                "lhs_precision_type": "BF16",
+                "rhs_precision_type": "F16",
+                "accumulation_type": "F32",
+                "lhs_component_count": 2,
+                "rhs_component_count": 3,
+                "primitive_operation_count": 5,
+                "allow_imprecise_accumulation": true,
+                "extra": 1,
+            }))
+            .is_err()
         );
     }
 

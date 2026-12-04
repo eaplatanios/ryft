@@ -31,6 +31,8 @@
 
 use std::fmt::{Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{ArrayIrType, ArrayType, RealFloatingPointArrayElement};
@@ -154,7 +156,7 @@ impl_floor_for_primitive!(f32);
 impl_floor_for_primitive!(f64);
 
 /// Halfway tie policy of the elementwise [`RoundOperation`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RoundingMethod {
     /// Chooses the even integer (e.g., `−0.5 ↦ −0` and `2.5 ↦ 2`). This is the default for [`Round::round`].
     #[default]

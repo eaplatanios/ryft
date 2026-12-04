@@ -72,6 +72,21 @@ pub use staging::{
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 
+/// Reserved prefix for custom-call attributes owned by Ryft kernel embedding.
+const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
+
+/// Custom-call attribute recording the schema version of an embedded Ryft kernel.
+pub(crate) const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
+
+/// Custom-call attribute recording the semantic digest of an embedded Ryft kernel.
+const KERNEL_SEMANTIC_ATTRIBUTE: &str = "ryft.kernel.semantic";
+
+/// Custom-call attribute recording the compiler and embedding configuration digest of an embedded Ryft kernel.
+const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
+
+/// Custom-call attribute recording serialized provenance origins of an embedded Ryft kernel.
+const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
+
 // TODO(eaplatanios): Promote kernel embedding errors to dedicated `ryft_xla::Error` variants after
 // this support leaves experimental status.
 /// Represents errors produced while compiling a kernel or embedding it as an XLA custom call through
@@ -257,7 +272,7 @@ where
         }
         let mut names = BTreeSet::new();
         for (name, _) in custom_call.attributes() {
-            if name.starts_with("ryft.kernel.") || !names.insert(name) {
+            if name.starts_with(KERNEL_ATTRIBUTE_PREFIX) || !names.insert(name) {
                 return Err(KernelEmbeddingError::Invalid {
                     message: format!("duplicate or reserved custom-call attribute `{name}`"),
                 });
@@ -270,12 +285,12 @@ where
             configuration_hash.update(component);
         }
         custom_call = custom_call
-            .with_attribute("ryft.kernel.schema", i64::from(KERNEL_KEY_VERSION))
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
             .with_attribute(
-                "ryft.kernel.semantic",
+                KERNEL_SEMANTIC_ATTRIBUTE,
                 hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())),
             )
-            .with_attribute("ryft.kernel.configuration", hex::encode(configuration_hash.finalize()));
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, hex::encode(configuration_hash.finalize()));
         let provenance = kernel
             .definition()
             .body()
@@ -287,7 +302,7 @@ where
             .filter(|origin| !origin.is_empty())
             .collect::<BTreeSet<_>>();
         if !provenance.is_empty() {
-            custom_call = custom_call.with_attribute("ryft.kernel.provenance", serde_json::to_string(&provenance)?);
+            custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
         }
         let input_types = logical
             .input_types()
@@ -847,7 +862,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0",
+                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     ryft.kernel.provenance="[\"copy_output\"]",
                     input_output_alias=0->0,
@@ -867,7 +882,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0",
+                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     input_output_alias=0->0,
                 ]
@@ -1058,7 +1073,7 @@ pub(crate) mod tests {
         let reserved_attribute = CustomCallOperation::new("test.fixed", vec![scalar])
             .with_input_output_alias(0, 0)
             .unwrap()
-            .with_attribute("ryft.kernel.schema", 1i64);
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
         assert!(matches!(
             CompiledKernel::from_output(&verified, b"config", &(), &FixedEmbedding(reserved_attribute)),
             Err(KernelEmbeddingError::Invalid { message })
@@ -1086,7 +1101,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="c0aace572db2a32780947575541c582a8c0e012a86dccb7f08be2cffcc1a97b0",
+                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     input_output_alias=0->0,
                 ] %0

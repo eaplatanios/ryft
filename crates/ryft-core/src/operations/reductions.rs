@@ -53,6 +53,7 @@ use std::sync::Arc;
 
 use half::{bf16, f16};
 use num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
@@ -111,7 +112,7 @@ pub const REDUCE_OPERATION_NAME: &str = "reduce";
 /// of the remaining axes. Sums, extrema, and Boolean reductions combine elements directly while means and logarithmic
 /// sums of exponentials additionally normalize or transform those elements. Backends may implement reductions of a
 /// specific kind by decomposing them into several primitive operations.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ReductionKind {
     /// Numeric sum reduction. The identity is `0` and the combiner is addition. Floating-point inputs narrower
     /// than `f32` accumulate in `f32`. Also, formats without a zero representation cannot supply the identity.

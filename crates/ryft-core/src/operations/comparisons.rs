@@ -38,6 +38,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -64,7 +66,7 @@ use crate::programs::{
 
 /// Direction of the pairwise comparison performed by a [`CompareOperation`].
 /// Each direction corresponds to a comparison predicate.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ComparisonDirection {
     Equal,
     NotEqual,

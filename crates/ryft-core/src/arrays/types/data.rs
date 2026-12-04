@@ -2,8 +2,10 @@ use std::backtrace::Backtrace;
 use std::fmt::Display;
 
 use half::{bf16, f16};
-use ryft_macros::Parameter;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use ryft_macros::Parameter;
 
 use crate::arrays::elements::{
     ArrayElement, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2,
@@ -684,7 +686,7 @@ pub enum DataTypeError {
 /// Ordinary scalar types may also support explicit element-type conversion between pairs that do not promote. Such
 /// conversions remain explicit because they may lose precision. [`DataType::Token`] and [`DataType::Zero`] are not
 /// ordinary scalar representations and cannot be converted to or from other types.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
 pub enum DataType {
     /// [`DataType`] that represents token values that are threaded between side-effecting operations.
     /// This type is only used for values that contain a single token (i.e., that represent scalar values).

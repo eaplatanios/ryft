@@ -23,7 +23,7 @@ use std::num::NonZeroU32;
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, ConstantOperation,
-    DataType, InstructionId, MAX_DIMENSION_EXTENT, Operation as CoreOperation, ReferenceAccessMode,
+    DataType, Dimension, InstructionId, MAX_DIMENSION_EXTENT, Operation as CoreOperation, ReferenceAccessMode,
     ReferenceAccessOperation, ReferenceTransform, RegionRef, Typed, ValueId, infer_reference_view_type,
     validated_reference_access_descriptors,
 };
@@ -405,15 +405,33 @@ fn shape(r#type: &ArrayType) -> Result<Vec<usize>, Error> {
     })
 }
 
-/// Returns whether `axes` select all of a reference with the logical `shape`. Such identity slices are the only
-/// transforms that native asynchronous copies accept, because they preserve the whole-root proof that those copies
-/// require.
+/// Returns whether `axes` select all of a reference with the logical `shape`.
 fn is_whole_slice(axes: &[ArraySliceAxis], shape: &[usize]) -> bool {
     axes.len() == shape.len()
         && axes
             .iter()
             .zip(shape)
             .all(|(axis, extent)| axis.start() == 0 && axis.size() == *extent && axis.stride() == 1)
+}
+
+/// Returns whether `transforms` select the entire physical storage of a reference with the logical `shape`. Full
+/// identity slices keep every axis unchanged, and static zero indices on unit-extent axes (e.g., those prepended by
+/// [`KernelDefinition::batched`](ryft_kernels::KernelDefinition::batched)) drop only degenerate axes without skipping
+/// any physical element.
+fn is_whole_reference_transforms(transforms: &[ArrayReferenceTransform], shape: &[usize]) -> bool {
+    let mut current_shape = shape.to_vec();
+    for transform in transforms {
+        match transform {
+            ArrayReferenceTransform::Slice { axes } if is_whole_slice(axes, &current_shape) => {}
+            ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }
+                if *axis < current_shape.len() && current_shape[*axis] == 1 =>
+            {
+                current_shape.remove(*axis);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Validates that the start bounds of a tile load with the input types `input_types` prove that the host never rejects
@@ -473,6 +491,7 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             dimensions::validate_dimension(operation)?;
         }
     }
+    let mut async_copy_destinations = HashMap::<AtomId, Vec<usize>>::new();
     for (instruction_id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
         let supported = match instruction.operation() {
             KernelOperation::Portable(ArrayIrOperation::Guard(_))
@@ -584,21 +603,20 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             | KernelOperation::WindowMask(_) => true,
             KernelOperation::AsyncCopy(operation) => {
                 // Native copies address whole roots. Reject partial transforms (views that select less than the whole
-                // root) here, before any artifact lookup, instead of leaving them to fail during lowering; full
-                // identity slices keep the whole root selected.
+                // root) here, before any artifact lookup, instead of leaving them to fail during lowering. Full
+                // identity slices and static zero indices on unit-extent axes keep the whole physical storage selected.
                 let atoms = kernel.definition().body().regions().get(instruction_id.region()).unwrap().atoms();
                 for (input, transforms) in [
                     (instruction.inputs()[0], operation.source_transforms()),
                     (instruction.inputs()[1], operation.destination_transforms()),
                 ] {
-                    let shape = match atoms[input.index()].r#type().as_ref() {
-                        ArrayIrType::Reference(reference) => reference.referent().static_shape(),
-                        _ => None,
+                    let whole = match atoms[input.index()].r#type().as_ref() {
+                        ArrayIrType::Reference(reference) => reference
+                            .referent()
+                            .static_shape()
+                            .is_some_and(|shape| is_whole_reference_transforms(transforms, shape.dimensions())),
+                        _ => false,
                     };
-                    let whole = transforms.iter().all(|transform| {
-                        matches!(transform, ArrayReferenceTransform::Slice { axes }
-                            if shape.as_ref().is_some_and(|shape| is_whole_slice(axes, shape.dimensions())))
-                    });
                     if !whole {
                         return Err(Error::Unsupported {
                             operation: operation.name(),
@@ -618,20 +636,39 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                         reason: "native async copies require matching shapes and 4- or 8-byte elements".to_owned(),
                     });
                 }
+                let source_root_shape = match atoms[instruction.inputs()[0].index()].r#type().as_ref() {
+                    ArrayIrType::Reference(reference) => {
+                        reference.referent().static_shape().map(|shape| shape.dimensions().to_vec())
+                    }
+                    _ => None,
+                };
+                let consistent_destination = source_root_shape.is_some_and(|shape| {
+                    async_copy_destinations.entry(instruction.inputs()[1]).or_insert_with(|| shape.clone()) == &shape
+                });
                 let entry = kernel.definition().body().entry_region_ref();
                 let source = entry.input_ids().iter().position(|id| id == &instruction.inputs()[0]);
                 let destination = entry
                     .instructions()
                     .iter()
                     .find(|candidate| candidate.outputs().contains(&instruction.inputs()[1]));
+                let grid_dimensions = kernel.definition().operation().grid().dimensions();
                 instruction_id.region() == entry.id()
+                    && consistent_destination
                     && source.is_some_and(|index| {
                         kernel.definition().operation().parameters().get(index).is_some_and(|parameter| {
-                            parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
-                                && parameter
-                                    .r#type()
-                                    .static_shape()
-                                    .is_some_and(|shape| shape.dimensions() == parameter.mapping().block_shape())
+                            parameter.mapping().tiling_axes().is_some_and(|axes| {
+                                axes.iter().all(|axis| {
+                                    axis.is_none_or(|grid_axis| {
+                                        !options.tma()
+                                            && grid_dimensions
+                                                .get(grid_axis)
+                                                .is_some_and(|dimension| dimension.extent() == &Dimension::Static(1))
+                                    })
+                                })
+                            }) && parameter
+                                .r#type()
+                                .static_shape()
+                                .is_some_and(|shape| shape.dimensions() == parameter.mapping().block_shape())
                         })
                     })
                     && destination
@@ -720,6 +757,13 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
                     .insert(ValueId::new(region.id(), region.input_ids()[index]), parameter.r#type().into_owned());
             }
             for instruction in region.instructions() {
+                if matches!(instruction.operation(), KernelOperation::AsyncCopy(_)) {
+                    let source_id = ValueId::new(region.id(), instruction.inputs()[0]);
+                    let destination_id = ValueId::new(region.id(), instruction.inputs()[1]);
+                    if let Some(source_type) = synchronization_storage.get(&source_id).cloned() {
+                        synchronization_storage.insert(destination_id, source_type);
+                    }
+                }
                 if matches!(instruction.operation(), KernelOperation::Extension(extension)
                 if matches!(extension.clone().into(), GpuOperation::Tmem(
                     TmemOperation::Allocate { .. } | TmemOperation::AllocateScales { .. }
@@ -854,7 +898,9 @@ impl<'c, 't> Lowering<'c, 't> {
             )?;
             let mut window = self.window(block, &root, &starts, parameter.mapping().block_shape())?;
             if parameter.mapping().block_shape() == root.shape.as_slice()
-                && parameter.mapping().tiling_axes().is_some_and(|axes| axes.iter().all(Option::is_none))
+                && parameter.mapping().tiling_axes().is_some_and(|axes| {
+                    axes.iter().all(|axis| axis.is_none_or(|grid_axis| plan.grid_extents[grid_axis] == 1))
+                })
             {
                 window.static_transform = root.static_transform.clone();
             }
@@ -1413,12 +1459,16 @@ impl<'c, 't> Lowering<'c, 't> {
                 }
                 KernelOperation::Scratch(_) => vec![Lowered::Reference(self.reference(block, output().clone())?)],
                 KernelOperation::AsyncCopy(_) => {
-                    vec![Lowered::Token(self.async_copy(
+                    // Admission proved that both transform chains select the entire physical storage of their roots.
+                    // Rebind the flat scratch destination at the source root's shape so whole-root copy and TMA
+                    // descriptor lowering observe matching root shapes while later scratch accesses keep its own shape.
+                    let source = values[instruction.inputs()[0].index()].as_ref().unwrap().reference();
+                    let destination_root = values[instruction.inputs()[1].index()].as_ref().unwrap().reference();
+                    let destination = self.reference(
                         block,
-                        inputs[0].reference(),
-                        inputs[1].reference(),
-                        output_ids[0],
-                    )?)]
+                        Buffer { r#type: source.buffer.r#type.clone(), ..destination_root.buffer.clone() },
+                    )?;
+                    vec![Lowered::Token(self.async_copy(block, source, &destination, output_ids[0])?)]
                 }
                 KernelOperation::Wait(_) => {
                     for input in &inputs {
@@ -1459,7 +1509,13 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.write(block, inputs[0].reference(), inputs[1].array(), Some(inputs[2].array()))?;
                     vec![Lowered::Array(output().clone())]
                 }
-                KernelOperation::WindowMask(_) => {
+                KernelOperation::WindowMask(operation) => {
+                    if !operation.transforms().is_empty() {
+                        return Err(Error::Unsupported {
+                            operation: instruction.operation().name(),
+                            reason: "window masks do not yet support reference transforms".to_owned(),
+                        });
+                    }
                     // The reference input is not a reference access, so it keeps its native representation, and only
                     // ordinary memory views carry window validity.
                     let Lowered::Reference(reference) = &inputs[0] else {
@@ -1670,7 +1726,7 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrType, Condition, ConditionOperation, Context as CoreContext, Dimension, DimensionValue,
+        AddOperation, ArrayIrType, Condition, ConditionOperation, Context as CoreContext, DimensionValue,
         NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite,
         ReferenceWriteOperation, TypeError, WhileOperation,
     };
@@ -1771,7 +1827,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::new(0usize.into(), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (
@@ -1936,6 +1992,83 @@ mod tests {
         });
         assert_eq!(copies, 1);
         assert_serializes(&module);
+
+        // Static zero indices on unit-extent axes, including those prepended by `KernelDefinition::batched` followed by
+        // full slices on the remaining axes, preserve the whole physical storage for both cp.async and TMA lowering.
+        let indexed_source_type = ArrayType::new_static(DataType::F32, [1, 4]);
+        let flat_scratch_type = ArrayType::new_static(DataType::F32, [4]);
+        let indexed_operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(indexed_source_type, KernelParameterAccess::ReadOnly).unwrap()],
+        )
+        .unwrap();
+        let indexed_copy = AsyncCopyOperation::new().with_source_transforms(vec![
+            ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(0) },
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 4, 1)] },
+        ]);
+        let flat_scratch = ScratchOperation::new(flat_scratch_type.clone(), 16).unwrap();
+        let indexed_definition: KernelDefinition = KernelDefinition::trace(indexed_operation, |(references, _)| {
+            let context = references[0].context();
+            let destination = context.bind(flat_scratch.clone(), vec![], &[])?.remove(0);
+            let token =
+                context.bind(indexed_copy.clone(), vec![], &[references[0].clone(), destination.clone()])?.remove(0);
+            context.bind(WaitOperation, vec![], &[token])?;
+            let _ = destination.read()?;
+            Ok(())
+        })
+        .unwrap();
+        let indexed_verified = VerifiedKernel::new(&indexed_definition, 1).unwrap();
+        let (lowered, _, _, _) = super::module(
+            &context,
+            &indexed_verified,
+            &Target::new(9, 0).unwrap(),
+            &Options::default(),
+            &KernelSchedule::default(),
+        )
+        .unwrap();
+        assert_serializes(&lowered);
+        assert!(
+            super::module(
+                &context,
+                &indexed_verified,
+                &Target::new(9, 0).unwrap(),
+                &Options::default().with_tma(true),
+                &KernelSchedule::default(),
+            )
+            .is_ok()
+        );
+
+        // Batching an async-copy kernel over a single-element batch prepends `Index { axis: 0, index: Static(0) }` onto
+        // the `[1, 4]` parameter window while keeping the `[4]` scratch allocation unbatched.
+        let unbatched_call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(flat_scratch_type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(flat_scratch_type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let unbatched: KernelDefinition = KernelDefinition::trace(unbatched_call, |(references, _)| {
+            let context = references[0].context();
+            let destination = context.bind(flat_scratch.clone(), vec![], &[])?.remove(0);
+            let token = context
+                .bind(AsyncCopyOperation::new(), vec![], &[references[0].clone(), destination.clone()])?
+                .remove(0);
+            context.bind(WaitOperation, vec![], &[token])?;
+            references[1].write(&destination.read()?)
+        })
+        .unwrap();
+        let batched = unbatched.batched(1, &[Some(0), Some(0)], 1).unwrap();
+        let batched_verified = VerifiedKernel::new(&batched, 1).unwrap();
+        let (batched_module, _, _, _) = super::module(
+            &context,
+            &batched_verified,
+            &Target::new(9, 0).unwrap(),
+            &Options::default(),
+            &KernelSchedule::default(),
+        )
+        .unwrap();
+        assert_serializes(&batched_module);
     }
 
     #[test]
@@ -2512,6 +2645,43 @@ mod tests {
                     if reason == "native async copies require transforms that select whole references",
             ));
         }
+
+        // Indexing an axis whose static extent exceeds 1 selects less than the whole physical storage and is rejected.
+        let multi_row_operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(ArrayType::new_static(DataType::F32, [2, 3]), KernelParameterAccess::ReadOnly)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let partial_index_copy =
+            AsyncCopyOperation::new().with_source_transforms(vec![ArrayReferenceTransform::Index {
+                axis: 0,
+                index: ArrayReferenceTransformIndex::Static(0),
+            }]);
+        let row_scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [3]), 16).unwrap();
+        let partial_index_definition: KernelDefinition =
+            KernelDefinition::trace(multi_row_operation, |(references, _)| {
+                let context = references[0].context();
+                let destination = context.bind(row_scratch.clone(), vec![], &[])?.remove(0);
+                let token =
+                    context.bind(partial_index_copy.clone(), vec![], &[references[0].clone(), destination])?.remove(0);
+                context.bind(WaitOperation, vec![], &[token])?;
+                Ok(())
+            })
+            .unwrap();
+        let partial_index_verified = VerifiedKernel::new(&partial_index_definition, 1).unwrap();
+        assert!(matches!(
+            validate(
+                &partial_index_verified,
+                &Target::new(9, 0).unwrap(),
+                &Options::default(),
+                &KernelSchedule::default(),
+            ),
+            Err(Error::Unsupported { operation: "async_copy", reason })
+                if reason == "native async copies require transforms that select whole references",
+        ));
     }
 
     #[test]

@@ -17,6 +17,7 @@ include = [
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
+documentation.workspace = true
 categories.workspace = true
 license.workspace = true
 
@@ -30,7 +31,6 @@ pre-release-replacements = [
 [dependencies]
 ryft-core.workspace = true
 ryft-macros.workspace = true
-num-complex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

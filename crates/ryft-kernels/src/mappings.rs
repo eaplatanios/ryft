@@ -29,12 +29,12 @@
 //!
 //! [`BlockMapping::tiling_axes`] recognizes mappings whose windows tile the full array separably, which lets
 //! consumers reason about every grid point at once instead of evaluating the mapping at each one. It recognizes a
-//! mapping only when every instruction is a dimension multiplication that produces one of the mapping outputs, and
-//! when every output has one of the following forms:
+//! mapping only when every instruction is a dimension constant or a dimension multiplication that contributes to one of
+//! the mapping outputs, and when every output has one of the following forms.
 //!
-//!   - a constant zero start, along which the mapping does not tile,
-//!   - an input itself, when the block extent of that axis is 1, or
-//!   - the product of an input and a constant equal to the block extent of that axis, in either operand order.
+//!   - A constant zero start, along which the mapping does not tile.
+//!   - An input itself, when the block extent of that axis is 1.
+//!   - The product of an input and a positive constant equal to the block extent of that axis, in either input order.
 //!
 //! Any other form, including an unused instruction, leaves the whole mapping unrecognized. This includes a nonzero
 //! constant start (e.g., a specialized prefetched block index), because consumers rely on a start along an axis that
@@ -54,10 +54,11 @@
 //! # Specialization and Identity
 //!
 //! [`BlockMapping::specialize`] binds the trailing inputs of a mapping (e.g., its scalar prefetched dimensions) to
-//! constants and leaves the leading grid coordinates as inputs. It executes arithmetic whose inputs are all constants
-//! and rebuilds every other dimension operation from the types of its actual inputs, so the specialized mapping has
-//! exact bounds and requires a runtime assertion only where a failure remains possible (e.g., a start `prefetch * 128`
-//! becomes a constant start).
+//! constants and leaves the leading grid coordinates as inputs. It executes arithmetic whose inputs are all constants,
+//! folds algebraic identities and singleton outputs, and rebuilds every remaining dimension operation from the types of
+//! its actual inputs while materializing constants lazily on demand, so the specialized mapping has exact bounds, no
+//! dead constant atoms, and requires a runtime assertion only where a failure remains possible (e.g., a start
+//! `prefetch * 128` becomes a constant start).
 //!
 //! Two mappings are equal when their programs have the same region content identity and their block shapes and
 //! boundary policies agree. Programs do not implement equality, and region content identity lets mappings key caches
@@ -65,80 +66,61 @@
 //! preserving copy keeps it, so equality is exact for clones and conservative otherwise. Mappings built from separately
 //! constructed but equal programs compare unequal, which affects only caching and never correctness.
 
+use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, Atom, AtomId, Context,
     Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,
     DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRefinements, DimensionRemOperation,
-    DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, MAX_DIMENSION_EXTENT, Operation, Placeholder,
-    ProgramBuilder, ProgramError, ReferenceViewOverlap, Shape, TypeError, Typed, TypedProgram,
+    DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, MAX_DIMENSION_EXTENT, Operation,
+    OperationFoldReplacement, Parameter, Placeholder, ProgramBuilder, ProgramError, ReferenceViewOverlap,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, Shape, TypeError, Typed,
+    TypedProgram,
 };
+use ryft_macros::Parameter;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::calls::KernelError;
+use crate::serialization::KernelSerializationError;
 
 // TODO(eaplatanios): Review this module.
 
 /// Invalid mapping program, index arithmetic, or full array window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum BlockMappingError {
-    /// The existing interpreter rejected dimension bindings or arithmetic.
     #[error(transparent)]
     Program(#[from] ProgramError),
 
-    /// A program value carries an array or reference instead of a dimension.
     #[error("block mapping atom {position} must be a dimension, but has type `{type}`")]
-    NonDimension {
-        /// Atom position in the mapping entry region.
-        position: usize,
+    NonDimension { position: usize, r#type: ArrayIrType },
 
-        /// Rejected canonical value type.
-        r#type: ArrayIrType,
-    },
-
-    /// An operation is not a dimension operation without attached regions, which is the only kind a mapping supports.
     #[error("block mapping operation `{operation}` is not a supported straight-line dimension operation")]
-    UnsupportedOperation {
-        /// Canonical operation name.
-        operation: &'static str,
-    },
+    UnsupportedOperation { operation: &'static str },
 
-    /// A mapping output or full array shape has the wrong rank.
     #[error("block mapping {boundary} has rank {actual}, but the block shape has rank {expected}")]
     RankMismatch {
         /// Mapping output or full array shape being checked.
         boundary: &'static str,
 
-        /// Static block rank.
         expected: usize,
-
-        /// Observed boundary rank.
         actual: usize,
     },
 
-    /// Specialization supplies more values than the mapping program has inputs.
     #[error("block mapping specialization value count {values} exceeds the mapping input count {inputs}")]
-    SpecializationValueCount {
-        /// Number of mapping program inputs.
-        inputs: usize,
+    SpecializationValueCount { inputs: usize, values: usize },
 
-        /// Number of supplied specialization values.
-        values: usize,
-    },
-
-    /// An extent or window limit exceeds the canonical dimension width.
     #[error("block mapping {boundary} at axis {axis} exceeds the maximum dimension extent {MAX_DIMENSION_EXTENT}")]
     Overflow {
         /// Block shape, full array shape, or window limit being checked.
         boundary: &'static str,
 
-        /// Axis whose extent or arithmetic exceeded the dimension width.
         axis: usize,
     },
 
-    /// An unmasked window reaches outside its full array.
     #[error("block mapping axis {axis} selects `{start}..{limit}` outside array extent {extent}")]
     OutOfBounds {
-        /// Full array axis whose window is invalid.
         axis: usize,
 
         /// Inclusive window start.
@@ -147,15 +129,15 @@ pub enum BlockMappingError {
         /// Exclusive window limit.
         limit: usize,
 
-        /// Concrete full array extent.
         extent: usize,
     },
 }
 
 /// Required handling of a window that crosses a full array boundary.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter, Serialize, Deserialize)]
 pub enum BoundaryPolicy {
     /// Every selected coordinate must belong to the full array.
+    #[default]
     InBounds,
 
     /// Consumers must explicitly mask invalid coordinates before memory access. This policy does not authorize
@@ -163,11 +145,26 @@ pub enum BoundaryPolicy {
     Masked,
 }
 
+impl Display for BoundaryPolicy {
+    #[inline]
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InBounds => "in_bounds",
+            Self::Masked => "masked",
+        })
+    }
+}
+
 /// Immutable dimension program returning one element start per axis of a statically shaped block.
 ///
 /// Program inputs retain their canonical dimension identities and bounds. Supplying concrete bindings checks those
 /// bounds through ordinary program interpretation, and checked arithmetic errors propagate without wrapping indices.
 /// The program contains only dimension atoms and dimension family operations, including dimension requirements.
+///
+/// Two mappings compare equal and hash identically when their programs share the same region content identity and
+/// their block shapes and boundary policies agree. Every construction that changes the contents of a program mints a
+/// new region content identity and every copy that preserves them retains it, so equality is exact for clones and
+/// conservative across separately constructed programs, which affects only caching and never correctness.
 #[derive(Clone, Debug)]
 pub struct BlockMapping {
     /// Validated pure program, whose outputs are element starts rather than tile numbers.
@@ -221,183 +218,105 @@ impl BlockMapping {
         Ok(Self { program, block_shape, boundary_policy })
     }
 
+    /// Reconstructs and validates a [`BlockMapping`] from its serialized `program`, `block_shape`, and
+    /// `boundary_policy` using `decoder`.
+    pub(crate) fn decode(
+        program: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+        block_shape: Vec<usize>,
+        boundary_policy: BoundaryPolicy,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, KernelSerializationError> {
+        decoder.validate_records(block_shape.len())?;
+        let program = program.decode(decoder)?;
+        Ok(Self::new(program, block_shape, boundary_policy).map_err(KernelError::from)?)
+    }
+
+    /// Returns this mapping with `block_shape` as its logical block shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockMappingError::RankMismatch`] when the number of mapping outputs differs from
+    /// `block_shape.len()`, and [`BlockMappingError::Overflow`] when an extent in `block_shape` exceeds
+    /// [`MAX_DIMENSION_EXTENT`].
+    pub fn with_block_shape(self, block_shape: Vec<usize>) -> Result<Self, BlockMappingError> {
+        Self::new(self.program, block_shape, self.boundary_policy)
+    }
+
+    /// Returns this mapping with `boundary_policy` as its full array boundary policy.
+    #[inline]
+    pub fn with_boundary_policy(mut self, boundary_policy: BoundaryPolicy) -> Self {
+        self.boundary_policy = boundary_policy;
+        self
+    }
+
     /// Returns the validated immutable mapping program for tracing, specialization, or lowering.
+    #[inline]
     pub fn program(&self) -> &FlatProgram<EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>> {
         &self.program
     }
 
     /// Returns the static logical shape, including coordinates that require masking.
+    #[inline]
     pub fn block_shape(&self) -> &[usize] {
         &self.block_shape
     }
 
+    /// Returns the block rank (i.e., the number of block axes and mapping outputs).
+    #[inline]
+    pub fn rank(&self) -> usize {
+        self.block_shape.len()
+    }
+
     /// Returns the required full array boundary handling.
+    #[inline]
     pub fn boundary_policy(&self) -> BoundaryPolicy {
         self.boundary_policy
     }
 
-    /// Binds trailing static dimension parameters to canonical constants, leaving earlier grid coordinates as inputs.
-    /// Every bound value is checked against the bounds of its parameter, and parameters that share one identity must
-    /// receive equal values. A bound parameter cannot share its identity with a remaining grid input, because that
-    /// would impose a runtime equality which constant substitution alone cannot preserve.
-    ///
-    /// The instructions are then rebuilt in program order, because dimension operations derive their bounds and their
-    /// runtime assertion effect from the operand types that they were constructed for. An instruction whose inputs are
-    /// all constants is executed through the ordinary eager interpreter and replaced by its constant result, like known
-    /// work in partial evaluation. Every other instruction is reconstructed through the checked `ryft-core`
-    /// constructor of its operation from the types of its actual inputs, so refined bounds propagate through chains of
-    /// arithmetic and an operation requires a runtime assertion only when its actual inputs leave a failure possible.
-    /// No reference or device effect can occur in a validated mapping.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BlockMappingError::SpecializationValueCount`] when `values` has more elements than the mapping has
-    /// inputs, and [`BlockMappingError::Program`] when a value lies outside the bounds of its parameter, when bound
-    /// values disagree on a shared identity or share one with a remaining input, when checked arithmetic over constant
-    /// inputs fails (e.g., overflow, underflow of a plain subtraction, or division by zero), and when a rebuilt
-    /// operation rejects the bounds of its actual inputs (e.g., a subtraction whose right-hand side always exceeds its
-    /// left-hand side).
-    pub fn specialize(&self, values: &[DimensionValue]) -> Result<Self, BlockMappingError> {
-        let input_count = self.program.input_types().len();
-        let remaining = input_count
-            .checked_sub(values.len())
-            .ok_or(BlockMappingError::SpecializationValueCount { inputs: input_count, values: values.len() })?;
-        let mut builder = ProgramBuilder::new();
-
-        // Each source atom maps to an atom of the new program, to a constant value, or to both. Remaining inputs and
-        // bound values are added first, and every other constant is added when an operand or output first uses it.
-        let mut atoms = vec![None; self.program.atoms().len()];
-        let mut constants = self.program.atoms().iter().map(|atom| atom.as_constant().cloned()).collect::<Vec<_>>();
-        let input_types = self.program.input_types().into_owned();
-        for (input, r#type) in self.program.input_ids().iter().zip(input_types).take(remaining) {
-            atoms[input.index()] = Some(builder.add_input(r#type));
-        }
-        let mut bindings = DimensionRefinements::default();
-        for (offset, (formal, value)) in self.program.input_types().iter().skip(remaining).zip(values).enumerate() {
-            let ArrayIrType::Dimension(formal) = formal else { unreachable!() };
-            let position = remaining + offset;
-            for (input, r#type) in self.program.input_types().iter().take(remaining).enumerate() {
-                let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
-                if formal.variable().is_some() && r#type.variable() == formal.variable() {
-                    return Err(ProgramError::from(TypeError::invalid(format!(
-                        "block mapping parameter {position} shares a dimension identity with remaining input {input}",
-                    )))
-                    .into());
-                }
-            }
-            let value = DimensionValue::new(formal.clone(), value.extent())
-                .map_err(TypeError::from)
-                .map_err(ProgramError::from)?;
-            if let Some(variable) = formal.variable() {
-                bindings.record_declared_extent(variable, value.extent()).map_err(ProgramError::from)?;
-            }
-            let input = self.program.input_ids()[position].index();
-            atoms[input] = Some(builder.add_constant(ArrayIrValue::Dimension(value.clone())));
-            constants[input] = Some(ArrayIrValue::Dimension(value));
-        }
-
-        let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        for instruction in self.program.instructions() {
-            let values = instruction
-                .inputs()
-                .iter()
-                .map(|input| constants[input.index()].clone())
-                .collect::<Option<Vec<_>>>();
-            if let Some(values) = values {
-                let outputs = context.bind(instruction.operation().clone(), Vec::new(), &values)?;
-                for (output, value) in instruction.outputs().iter().zip(outputs) {
-                    constants[output.index()] = Some(value);
-                }
-                continue;
-            }
-            let inputs = instruction
-                .inputs()
-                .iter()
-                .map(|&input| materialize(&mut builder, &mut atoms, &constants, input))
-                .collect::<Vec<_>>();
-            let input_types = inputs
-                .iter()
-                .map(|input| {
-                    let ArrayIrType::Dimension(r#type) = builder.atoms()[input.index()].r#type().into_owned() else {
-                        unreachable!("validated mapping atoms are dimensions");
-                    };
-                    r#type
-                })
-                .collect::<Vec<_>>();
-            let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
-                unreachable!("validated mapping instructions are dimension operations");
-            };
-            // A constant has no inputs and so always folds above, and saturating subtraction is total and stores no
-            // input metadata, so neither needs to be rebuilt.
-            let operation = ArrayIrOperation::Dimension(match operation {
-                DimensionOperation::Constant(_) | DimensionOperation::SaturatingSub(_) => operation.clone(),
-                DimensionOperation::Max(_) => {
-                    DimensionMaxOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Min(_) => {
-                    DimensionMinOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Add(_) => {
-                    DimensionAddOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Sub(_) => {
-                    DimensionSubOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Mul(_) => {
-                    DimensionMulOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Div(_) => {
-                    DimensionDivOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Rem(_) => {
-                    DimensionRemOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-                DimensionOperation::Pow(_) => {
-                    DimensionPowOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
-                }
-            });
-            let outputs =
-                builder.add_instruction(operation, vec![], inputs, Some(instruction.provenance().clone()))?.to_vec();
-            for (output, atom) in instruction.outputs().iter().zip(outputs) {
-                atoms[output.index()] = Some(atom);
-            }
-        }
-        let outputs = self
-            .program
-            .output_ids()
-            .iter()
-            .map(|&output| materialize(&mut builder, &mut atoms, &constants, output))
-            .collect();
-        let program =
-            builder.build(outputs, vec![Placeholder; remaining], vec![Placeholder; self.block_shape.len()])?;
-        Self::new(program, self.block_shape.clone(), self.boundary_policy)
-    }
-
     /// Recognizes separable tiling directly from canonical mapping instructions. Each result is either the input axis
-    /// whose coordinate is multiplied by the corresponding block extent, or `None` for a constant zero start. A unit
-    /// block also admits the coordinate directly. Unknown expressions return `None` for the complete mapping.
+    /// whose coordinate is multiplied by the corresponding positive block extent, or `None` for a constant zero start.
+    /// A unit block also admits the coordinate directly, and constants may be stored either as constant atoms or as
+    /// dimension constant instructions. Unknown expressions return `None` for the complete mapping.
     ///
     /// This describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage,
     /// and access policy. A result may name the same input axis more than once (e.g., `Some(vec![Some(0), Some(0)])`
     /// for the diagonal element starts `(i, i)` with blocks of one element), and kernel qualification enumerates the
-    /// grid for such a mapping. Every instruction must contribute a recognized output, so this proof never skips a dead
-    /// arithmetic instruction or a runtime dimension requirement that ordinary mapping evaluation would execute.
+    /// grid for such a mapping. Every instruction must contribute to a recognized output, so this proof never skips a
+    /// dead arithmetic instruction or a runtime dimension requirement that ordinary mapping evaluation would execute.
     pub fn tiling_axes(&self) -> Option<Vec<Option<usize>>> {
         if self.program.instructions().iter().any(|instruction| {
             instruction.outputs().len() != 1
-                || !self.program.output_ids().contains(&instruction.outputs()[0])
-                || !matches!(instruction.operation(), ArrayIrOperation::Dimension(DimensionOperation::Mul(_)))
+                || !matches!(
+                    instruction.operation(),
+                    ArrayIrOperation::Dimension(DimensionOperation::Constant(_) | DimensionOperation::Mul(_)),
+                )
         }) {
             return None;
         }
-        self.program
+        let constant_extent = |atom: AtomId, used_instructions: &mut [bool]| -> Option<usize> {
+            if let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[atom.index()] {
+                return Some(value.extent());
+            }
+            let (index, instruction) = self
+                .program
+                .instructions()
+                .iter()
+                .enumerate()
+                .find(|(_, instruction)| instruction.outputs() == [atom])?;
+            if let ArrayIrOperation::Dimension(DimensionOperation::Constant(constant)) = instruction.operation() {
+                used_instructions[index] = true;
+                return Some(constant.value().extent());
+            }
+            None
+        };
+        let mut used_instructions = vec![false; self.program.instructions().len()];
+        let axes = self
+            .program
             .output_ids()
             .iter()
             .zip(&self.block_shape)
             .map(|(&output, &extent)| {
-                if let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[output.index()]
-                    && value.extent() == 0
-                {
+                if constant_extent(output, &mut used_instructions) == Some(0) {
                     return Some(None);
                 }
                 if extent == 1
@@ -405,20 +324,31 @@ impl BlockMapping {
                 {
                     return Some(Some(axis));
                 }
-                let instruction =
-                    self.program.instructions().iter().find(|instruction| instruction.outputs() == [output])?;
+                if extent == 0 {
+                    return None;
+                }
+                let (index, instruction) = self
+                    .program
+                    .instructions()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, instruction)| instruction.outputs() == [output])?;
+                if !matches!(instruction.operation(), ArrayIrOperation::Dimension(DimensionOperation::Mul(_))) {
+                    return None;
+                }
                 let inputs = instruction.inputs();
                 for (coordinate, factor) in [(inputs[0], inputs[1]), (inputs[1], inputs[0])] {
                     if let Some(axis) = self.program.input_ids().iter().position(|&input| input == coordinate)
-                        && let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[factor.index()]
-                        && value.extent() == extent
+                        && constant_extent(factor, &mut used_instructions) == Some(extent)
                     {
+                        used_instructions[index] = true;
                         return Some(Some(axis));
                     }
                 }
                 None
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        used_instructions.iter().all(|&used| used).then_some(axes)
     }
 
     /// Returns whether the window checks of [`Self::evaluate`] pass for every binding that the mapping input types
@@ -432,7 +362,7 @@ impl BlockMapping {
     ///
     /// This covers the checks that follow the mapping program and not failures of the program itself (e.g., a division
     /// by zero), which the effects of the program declare. For example, the whole array windows of
-    /// [`whole_array_parameter`](crate::authoring::whole_array_parameter) and the tiles `i * 2` of an `[4]` array over
+    /// [`whole_array_parameter`](crate::authoring::whole_array_parameter) and the tiles `i * 2` of a `[4]` array over
     /// a grid of two programs pass, while the same tiles over a grid of three programs pass only when masked.
     pub fn has_total_windows(&self, array_shape: &Shape) -> bool {
         array_shape.rank() == self.block_shape.len()
@@ -462,8 +392,16 @@ impl BlockMapping {
     ///
     /// # Parameters
     ///
-    ///   - `inputs`: dimension bindings in the mapping program's input order.
-    ///   - `array_shape`: concrete full array extents in block axis order.
+    ///   - `inputs`: Dimension bindings in the mapping program's input order.
+    ///   - `array_shape`: Concrete full array extents in block axis order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockMappingError::RankMismatch`] when `array_shape.len()` differs from [`Self::rank`],
+    /// [`BlockMappingError::Program`] when interpreting the mapping program rejects `inputs` or fails a checked
+    /// dimension operation, [`BlockMappingError::Overflow`] when an extent in `array_shape` or a computed window limit
+    /// exceeds [`MAX_DIMENSION_EXTENT`], and [`BlockMappingError::OutOfBounds`] when a window extends beyond
+    /// `array_shape` under [`BoundaryPolicy::InBounds`].
     pub fn evaluate(&self, inputs: &[DimensionValue], array_shape: &[usize]) -> Result<BlockWindow, BlockMappingError> {
         if array_shape.len() != self.block_shape.len() {
             return Err(BlockMappingError::RankMismatch {
@@ -501,15 +439,383 @@ impl BlockMapping {
         }
         Ok(BlockWindow { starts, valid_transform: ArrayReferenceTransform::Slice { axes }, requires_mask })
     }
+
+    /// Binds trailing static dimension parameters to canonical constants, leaving earlier grid coordinates as inputs.
+    /// Every bound value is checked against the bounds of its parameter, and parameters that share one identity must
+    /// receive equal values. A bound parameter cannot share its identity with a remaining grid input, because that
+    /// would impose a runtime equality which constant substitution alone cannot preserve.
+    ///
+    /// The instructions are then rebuilt in program order, because dimension operations derive their bounds and their
+    /// runtime assertion effect from the input types that they were constructed for. An instruction whose inputs are
+    /// all constants is executed through the ordinary eager interpreter and replaced by its constant result, like known
+    /// work in partial evaluation. Every other instruction is reconstructed through the checked `ryft-core` constructor
+    /// of its operation from the types of its actual inputs and folded when `ryft-core` proves an identity or singleton
+    /// replacement, while constants are materialized lazily only when a remaining instruction or output uses them.
+    /// Singleton static outputs also propagate their exact values into subsequent instructions, so refined bounds and
+    /// constants propagate through chains of arithmetic and an operation requires a runtime assertion only when its
+    /// actual inputs leave a failure possible. No reference or device effect can occur in a validated mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockMappingError::SpecializationValueCount`] when `values` has more elements than the mapping has
+    /// inputs, and [`BlockMappingError::Program`] when a value lies outside the bounds of its parameter, when bound
+    /// values disagree on a shared identity or share one with a remaining input, when checked arithmetic over constant
+    /// inputs fails (e.g., overflow, underflow of a plain subtraction, or division by zero), and when a rebuilt
+    /// operation rejects the bounds of its actual inputs (e.g., a subtraction whose right-hand side input always
+    /// exceeds its left-hand side input).
+    pub fn specialize(&self, values: &[DimensionValue]) -> Result<Self, BlockMappingError> {
+        let input_count = self.program.input_types().len();
+        let remaining = input_count
+            .checked_sub(values.len())
+            .ok_or(BlockMappingError::SpecializationValueCount { inputs: input_count, values: values.len() })?;
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+
+        // Each source atom maps to an atom of the new program, to a constant value, or to both. Remaining inputs are
+        // added first, and every constant, including bound specialization values, is materialized on first use by a
+        // surviving instruction or output so folded instructions leave no dead constant atoms behind.
+        let mut atoms = vec![None; self.program.atoms().len()];
+        let mut constants = self.program.atoms().iter().map(|atom| atom.as_constant().cloned()).collect::<Vec<_>>();
+        let input_types = self.program.input_types().into_owned();
+        for (input, r#type) in self.program.input_ids().iter().zip(input_types).take(remaining) {
+            atoms[input.index()] = Some(builder.add_input(r#type));
+        }
+        let mut bindings = DimensionRefinements::default();
+        for (offset, (formal, value)) in self.program.input_types().iter().skip(remaining).zip(values).enumerate() {
+            let ArrayIrType::Dimension(formal) = formal else { unreachable!() };
+            let position = remaining + offset;
+            for (input, r#type) in self.program.input_types().iter().take(remaining).enumerate() {
+                let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
+                if formal.variable().is_some() && r#type.variable() == formal.variable() {
+                    return Err(ProgramError::from(TypeError::invalid(format!(
+                        "block mapping parameter {position} shares a dimension identity with remaining input {input}",
+                    )))
+                    .into());
+                }
+            }
+            let value = DimensionValue::new(formal.clone(), value.extent())
+                .map_err(TypeError::from)
+                .map_err(ProgramError::from)?;
+            if let Some(variable) = formal.variable() {
+                bindings.record_declared_extent(variable, value.extent()).map_err(ProgramError::from)?;
+            }
+            let input = self.program.input_ids()[position].index();
+            constants[input] = Some(ArrayIrValue::Dimension(value));
+        }
+
+        let context = EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        for instruction in self.program.instructions() {
+            let values = instruction
+                .inputs()
+                .iter()
+                .map(|input| constants[input.index()].clone())
+                .collect::<Option<Vec<_>>>();
+            if let Some(values) = values {
+                let outputs = context.bind(instruction.operation().clone(), Vec::new(), &values)?;
+                for (output, value) in instruction.outputs().iter().zip(outputs) {
+                    constants[output.index()] = Some(value);
+                }
+                continue;
+            }
+            let input_types = instruction
+                .inputs()
+                .iter()
+                .map(|input| {
+                    let r#type = match atoms[input.index()] {
+                        Some(atom) => builder.atoms()[atom.index()].r#type().into_owned(),
+                        None => constants[input.index()]
+                            .as_ref()
+                            .unwrap_or_else(|| unreachable!("unmapped mapping atoms are constants"))
+                            .r#type()
+                            .into_owned(),
+                    };
+                    let ArrayIrType::Dimension(r#type) = r#type else {
+                        unreachable!("validated mapping atoms are dimensions");
+                    };
+                    r#type
+                })
+                .collect::<Vec<_>>();
+            let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
+                unreachable!("validated mapping instructions are dimension operations");
+            };
+            // A constant has no inputs and so always folds above, and saturating subtraction is total and stores no
+            // input metadata, so neither needs to be rebuilt.
+            let operation = ArrayIrOperation::<Array>::Dimension(match operation {
+                DimensionOperation::Constant(_) | DimensionOperation::SaturatingSub(_) => operation.clone(),
+                DimensionOperation::Max(_) => {
+                    DimensionMaxOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Min(_) => {
+                    DimensionMinOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Add(_) => {
+                    DimensionAddOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Sub(_) => {
+                    DimensionSubOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Mul(_) => {
+                    DimensionMulOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Div(_) => {
+                    DimensionDivOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Rem(_) => {
+                    DimensionRemOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+                DimensionOperation::Pow(_) => {
+                    DimensionPowOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
+                }
+            });
+            let ir_input_types = input_types.into_iter().map(ArrayIrType::Dimension).collect::<Vec<_>>();
+            operation.validate_region_interfaces(&[])?;
+            let output_types = operation.infer_output_types(&ir_input_types, &[]).map_err(ProgramError::from)?;
+            if let Some(replacements) = operation
+                .resolve_fold::<ArrayIrValue<Array>>(&ir_input_types, &[], &output_types)
+                .map_err(ProgramError::from)?
+            {
+                for (output, replacement) in instruction.outputs().iter().zip(replacements) {
+                    match replacement {
+                        OperationFoldReplacement::Input(index) => {
+                            let input = instruction.inputs()[index].index();
+                            atoms[output.index()] = atoms[input];
+                            constants[output.index()] = constants[input].clone();
+                        }
+                        OperationFoldReplacement::Constant(constant) => {
+                            constants[output.index()] = Some(constant);
+                        }
+                    }
+                }
+                continue;
+            }
+            let inputs = instruction
+                .inputs()
+                .iter()
+                .map(|&input| materialize(&mut builder, &mut atoms, &constants, input))
+                .collect::<Vec<_>>();
+            let outputs =
+                builder.add_instruction_or_fold(operation, vec![], inputs, Some(instruction.provenance().clone()))?;
+            for (output, atom) in instruction.outputs().iter().zip(outputs) {
+                atoms[output.index()] = Some(atom);
+                match &builder.atoms()[atom.index()] {
+                    Atom::Constant(value) => {
+                        constants[output.index()] = Some(value.clone());
+                    }
+                    Atom::Variable(ArrayIrType::Dimension(dimension_type)) => {
+                        if let Dimension::Static(extent) = dimension_type.dimension() {
+                            constants[output.index()] = Some(ArrayIrValue::Dimension(
+                                DimensionValue::new(dimension_type.clone(), *extent)
+                                    .map_err(TypeError::from)
+                                    .map_err(ProgramError::from)?,
+                            ));
+                        }
+                    }
+                    Atom::Variable(_) => unreachable!("validated mapping atoms are dimensions"),
+                }
+            }
+        }
+        let outputs = self
+            .program
+            .output_ids()
+            .iter()
+            .map(|&output| materialize(&mut builder, &mut atoms, &constants, output))
+            .collect();
+        let program =
+            builder.build(outputs, vec![Placeholder; remaining], vec![Placeholder; self.block_shape.len()])?;
+        Self::new(program, self.block_shape.clone(), self.boundary_policy)
+    }
+
+    /// Returns whether the window checks of [`Self::evaluate`] pass for every coordinate admitted by both
+    /// `grid_extents` and the leading mapping input types, every binding admitted by any remaining mapping input types,
+    /// and every full array of shape `array_shape`.
+    ///
+    /// [`KernelCallOperation::specialize_grid`](crate::calls::KernelCallOperation::specialize_grid) replaces dynamic
+    /// grid extents with static ones without rewriting the mapping programs, so [`Self::has_total_windows`] alone still
+    /// observes the wider unspecialized input bounds. When that check does not suffice, this function tightens the
+    /// leading `grid_extents.len()` inputs with the coordinate bounds implied by `grid_extents` and propagates
+    /// inclusive extent ranges forward through total dimension instructions (i.e., instructions whose operations have
+    /// no runtime assertion effects). An empty grid dimension evaluates no windows and therefore passes whenever
+    /// `grid_extents` does not exceed the mapping input count and `array_shape` has matching rank and finite extents
+    /// within [`MAX_DIMENSION_EXTENT`].
+    pub(crate) fn has_total_windows_for_grid(&self, grid_extents: &[Dimension], array_shape: &Shape) -> bool {
+        if self.has_total_windows(array_shape) {
+            return true;
+        }
+        if grid_extents.len() > self.program.input_ids().len() || array_shape.rank() != self.block_shape.len() {
+            return false;
+        }
+        if array_shape.dimensions().iter().any(|extent| {
+            let maximum = match extent {
+                Dimension::Static(extent) => Some(*extent),
+                Dimension::Dynamic(variable) => variable.bounds().upper().and_then(|upper| upper.checked_sub(1)),
+            };
+            maximum.is_none_or(|maximum| maximum > MAX_DIMENSION_EXTENT)
+        }) {
+            return false;
+        }
+        let mut grid_maximums = Vec::with_capacity(grid_extents.len());
+        for extent in grid_extents {
+            let maximum_extent = match extent {
+                Dimension::Static(extent) => Some(*extent),
+                Dimension::Dynamic(variable) => variable.bounds().upper().and_then(|upper| upper.checked_sub(1)),
+            };
+            if maximum_extent == Some(0) {
+                return true;
+            }
+            grid_maximums.push(maximum_extent.map(|extent| (extent - 1).min(MAX_DIMENSION_EXTENT)));
+        }
+
+        let mut ranges = vec![None; self.program.atoms().len()];
+        for (index, atom) in self.program.atoms().iter().enumerate() {
+            if let Atom::Constant(ArrayIrValue::Dimension(value)) = atom {
+                ranges[index] = Some((value.extent(), value.extent()));
+            }
+        }
+        for (axis, &input) in self.program.input_ids().iter().enumerate() {
+            let ArrayIrType::Dimension(input_type) = self.program.atoms()[input.index()].r#type().into_owned() else {
+                unreachable!("validated mapping inputs are dimensions");
+            };
+            let lower = input_type.bounds().lower();
+            let maximum = match (input_type.maximum_extent(), grid_maximums.get(axis).copied().flatten()) {
+                (Some(declared), Some(grid)) => Some(declared.min(grid)),
+                (Some(declared), None) => Some(declared),
+                (None, Some(grid)) => Some(grid),
+                (None, None) => None,
+            };
+            if let Some(maximum) = maximum
+                && lower <= maximum
+            {
+                ranges[input.index()] = Some((lower, maximum));
+            }
+        }
+
+        for instruction in self.program.instructions() {
+            let effects = instruction.operation().effects();
+            if !effects.classes().is_empty() || effects.has_reference_effects() || instruction.outputs().len() != 1 {
+                continue;
+            }
+            let output = instruction.outputs()[0].index();
+            let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
+                unreachable!("validated mapping instructions are dimension operations");
+            };
+            let inferred = match operation {
+                DimensionOperation::Constant(constant) => {
+                    let extent = constant.value().extent();
+                    Some((extent, extent))
+                }
+                _ => {
+                    let [left, right] = instruction.inputs() else { continue };
+                    ranges[left.index()].zip(ranges[right.index()]).and_then(
+                        |((left_lower, left_maximum), (right_lower, right_maximum))| match operation {
+                            DimensionOperation::Constant(_) => unreachable!(),
+                            DimensionOperation::Max(_) => {
+                                Some((left_lower.max(right_lower), left_maximum.max(right_maximum)))
+                            }
+                            DimensionOperation::Min(_) => {
+                                Some((left_lower.min(right_lower), left_maximum.min(right_maximum)))
+                            }
+                            DimensionOperation::Add(_) => {
+                                let lower = left_lower.checked_add(right_lower)?;
+                                let maximum = left_maximum.checked_add(right_maximum)?;
+                                (maximum <= MAX_DIMENSION_EXTENT).then_some((lower, maximum))
+                            }
+                            DimensionOperation::Sub(_) => (left_maximum >= right_lower)
+                                .then(|| (left_lower.saturating_sub(right_maximum), left_maximum - right_lower)),
+                            DimensionOperation::SaturatingSub(_) => Some((
+                                left_lower.saturating_sub(right_maximum),
+                                left_maximum.saturating_sub(right_lower),
+                            )),
+                            DimensionOperation::Mul(_) => {
+                                let lower = left_lower.checked_mul(right_lower)?;
+                                let maximum = left_maximum.checked_mul(right_maximum)?;
+                                (maximum <= MAX_DIMENSION_EXTENT).then_some((lower, maximum))
+                            }
+                            DimensionOperation::Div(_) => (right_maximum > 0)
+                                .then(|| (left_lower / right_maximum, left_maximum / right_lower.max(1))),
+                            DimensionOperation::Rem(_) => {
+                                if right_maximum == 0 {
+                                    None
+                                } else if right_lower > 0 && (left == right || left_maximum == 0 || right_maximum == 1)
+                                {
+                                    Some((0, 0))
+                                } else if left_lower == left_maximum && right_lower == right_maximum {
+                                    let remainder = left_lower % right_lower;
+                                    Some((remainder, remainder))
+                                } else {
+                                    Some((0, left_maximum.min(right_maximum - 1)))
+                                }
+                            }
+                            DimensionOperation::Pow(_) => {
+                                let lower = if right_maximum == 0 {
+                                    1
+                                } else if left_lower == 0 {
+                                    0
+                                } else if left_lower == 1 {
+                                    1
+                                } else {
+                                    checked_dimension_pow(left_lower, right_lower)?
+                                };
+                                let maximum = if right_maximum == 0 || left_maximum == 1 {
+                                    1
+                                } else if left_maximum == 0 {
+                                    usize::from(right_lower == 0)
+                                } else {
+                                    checked_dimension_pow(left_maximum, right_maximum)?
+                                };
+                                (maximum <= MAX_DIMENSION_EXTENT).then_some((lower, maximum))
+                            }
+                        },
+                    )
+                }
+            };
+            if let Some((lower, maximum)) = inferred {
+                let ArrayIrType::Dimension(output_type) = self.program.atoms()[output].r#type().into_owned() else {
+                    unreachable!("validated mapping atoms are dimensions");
+                };
+                let lower = lower.max(output_type.bounds().lower());
+                let maximum = match output_type.maximum_extent() {
+                    Some(declared) => maximum.min(declared),
+                    None => maximum,
+                };
+                if lower <= maximum {
+                    ranges[output] = Some((lower, maximum));
+                }
+            }
+        }
+
+        self.program.output_ids().iter().zip(&self.block_shape).zip(array_shape.dimensions()).all(
+            |((&output, &size), extent)| {
+                let minimum = match extent {
+                    Dimension::Static(extent) => *extent,
+                    Dimension::Dynamic(variable) => variable.bounds().lower(),
+                };
+                ranges[output.index()].and_then(|(_, start_maximum)| start_maximum.checked_add(size)).is_some_and(
+                    |limit| {
+                        limit <= MAX_DIMENSION_EXTENT
+                            && (self.boundary_policy == BoundaryPolicy::Masked || limit <= minimum)
+                    },
+                )
+            },
+        )
+    }
+
+    /// Encodes this [`BlockMapping`] into its serialized program, block shape, and boundary policy using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<
+        (SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
+        SerializationError,
+    > {
+        let program = SerializedProgram::encode(&self.program, encoder)?;
+        encoder.validate_records(self.block_shape.len())?;
+        Ok((program, self.block_shape.clone(), self.boundary_policy))
+    }
 }
 
-// Two mappings are identical when their programs have the same `RegionContentIdentity` and their block shapes and
-// boundary policies agree. Every construction that changes the contents of a program mints a new identity and every
-// copy that preserves them keeps it, so the identity is a conservative but exact identity of the mapping program.
-// Separately constructed mappings with equal programs therefore compare unequal, which only affects caching, never
-// correctness.
 impl PartialEq for BlockMapping {
     fn eq(&self, other: &Self) -> bool {
+        // Compare programs by `RegionContentIdentity` because `FlatProgram` does not implement structural equality and
+        // every construction that changes the contents of a program mints a fresh identity while clones retain it.
         self.program.entry_region().content_identity() == other.program.entry_region().content_identity()
             && self.block_shape == other.block_shape
             && self.boundary_policy == other.boundary_policy
@@ -541,16 +847,33 @@ pub struct BlockWindow {
 
 impl BlockWindow {
     /// Returns the original starts used with the mapping's logical block shape to construct masks.
+    #[inline]
     pub fn starts(&self) -> &[usize] {
         &self.starts
     }
 
     /// Returns the canonical transform that selects the valid intersection, which may be empty.
+    #[inline]
     pub fn valid_transform(&self) -> &ArrayReferenceTransform {
         &self.valid_transform
     }
 
+    /// Returns the unit stride slice along each axis of the valid intersection with the full array.
+    #[inline]
+    pub fn valid_axes(&self) -> &[ArraySliceAxis] {
+        let ArrayReferenceTransform::Slice { axes } = &self.valid_transform else {
+            unreachable!("block windows contain canonical slices");
+        };
+        axes
+    }
+
+    /// Returns the extents of the valid intersection with the full array along each axis.
+    pub fn valid_shape(&self) -> Vec<usize> {
+        self.valid_axes().iter().map(|axis| axis.size()).collect()
+    }
+
     /// Returns whether the original logical window extends beyond the full array.
+    #[inline]
     pub fn requires_mask(&self) -> bool {
         self.requires_mask
     }
@@ -559,11 +882,7 @@ impl BlockWindow {
     /// non-empty intersections are the same, and partially intersecting windows may overlap. Different ranks are
     /// conservatively reported as possibly overlapping, and root identity remains the responsibility of the caller.
     pub fn overlap(&self, other: &Self) -> ReferenceViewOverlap {
-        let (ArrayReferenceTransform::Slice { axes: left }, ArrayReferenceTransform::Slice { axes: right }) =
-            (&self.valid_transform, &other.valid_transform)
-        else {
-            unreachable!("block windows contain canonical slices");
-        };
+        let (left, right) = (self.valid_axes(), other.valid_axes());
         if left.iter().chain(right).any(|axis| axis.size() == 0) {
             return ReferenceViewOverlap::Disjoint;
         }
@@ -593,6 +912,17 @@ fn materialize(
     })
 }
 
+/// Computes `base` raised to `exponent` without narrowing `exponent` before handling `0` and `1` bases.
+fn checked_dimension_pow(base: usize, exponent: usize) -> Option<usize> {
+    if exponent == 0 {
+        Some(1)
+    } else if base <= 1 {
+        Some(base)
+    } else {
+        u32::try_from(exponent).ok().and_then(|exponent| base.checked_pow(exponent))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -601,8 +931,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayType, DataType, DimensionBounds, DimensionError, DimensionType, DimensionVariable, EffectClass,
-        EffectClasses, ParameterError, ReferenceType, ZERO_OPERATION_NAME, ZeroOperation,
+        ArrayType, ConstantOperation, DataType, DimensionBounds, DimensionError, DimensionType, DimensionVariable,
+        EffectClass, EffectClasses, ParameterError, ReferenceType, SaturatingSubOperation, SerializationMode,
+        ZERO_OPERATION_NAME, ZeroOperation,
     };
 
     use super::*;
@@ -676,23 +1007,44 @@ mod tests {
     }
 
     #[test]
+    fn test_boundary_policy() {
+        assert_eq!(BoundaryPolicy::default(), BoundaryPolicy::InBounds);
+        assert_eq!(BoundaryPolicy::InBounds.to_string(), "in_bounds");
+        assert_eq!(BoundaryPolicy::Masked.to_string(), "masked");
+        assert_eq!(format!("{:?}", BoundaryPolicy::InBounds), "InBounds");
+        assert_eq!(format!("{:?}", BoundaryPolicy::Masked), "Masked");
+        assert!(BoundaryPolicy::InBounds < BoundaryPolicy::Masked);
+        for policy in [BoundaryPolicy::InBounds, BoundaryPolicy::Masked] {
+            let encoded = serde_json::to_string(&policy).unwrap();
+            assert_eq!(serde_json::from_str::<BoundaryPolicy>(&encoded).unwrap(), policy);
+        }
+    }
+
+    #[test]
     fn test_block_mapping_new() {
         let mapping = BlockMapping::new(identity_program(2), vec![4, 8], BoundaryPolicy::InBounds).unwrap();
         assert_eq!(mapping.program().output_types().len(), 2);
         assert_eq!(mapping.block_shape(), &[4, 8]);
+        assert_eq!(mapping.rank(), 2);
         assert_eq!(mapping.boundary_policy(), BoundaryPolicy::InBounds);
+        assert_eq!(
+            format!("{mapping:?}"),
+            format!(
+                "BlockMapping {{ program: {:?}, block_shape: [4, 8], boundary_policy: InBounds }}",
+                mapping.program(),
+            ),
+        );
     }
 
     #[test]
     fn test_block_mapping_new_rejects_shape_errors() {
         assert_eq!(
-            BlockMapping::new(identity_program(1), vec![4, 8], BoundaryPolicy::InBounds).unwrap_err(),
-            BlockMappingError::RankMismatch { boundary: "output", expected: 2, actual: 1 },
+            BlockMapping::new(identity_program(1), vec![4, 8], BoundaryPolicy::InBounds),
+            Err(BlockMappingError::RankMismatch { boundary: "output", expected: 2, actual: 1 }),
         );
         assert_eq!(
-            BlockMapping::new(identity_program(1), vec![MAX_DIMENSION_EXTENT + 1], BoundaryPolicy::InBounds)
-                .unwrap_err(),
-            BlockMappingError::Overflow { boundary: "block shape", axis: 0 },
+            BlockMapping::new(identity_program(1), vec![MAX_DIMENSION_EXTENT + 1], BoundaryPolicy::InBounds),
+            Err(BlockMappingError::Overflow { boundary: "block shape", axis: 0 }),
         );
     }
 
@@ -705,8 +1057,8 @@ mod tests {
             let output = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
             let program = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
             assert_eq!(
-                BlockMapping::new(program, vec![1], BoundaryPolicy::InBounds).unwrap_err(),
-                BlockMappingError::NonDimension { position: 0, r#type },
+                BlockMapping::new(program, vec![1], BoundaryPolicy::InBounds),
+                Err(BlockMappingError::NonDimension { position: 0, r#type }),
             );
         }
     }
@@ -720,9 +1072,36 @@ mod tests {
             .unwrap();
         let program = builder.build(vec![output], Vec::new(), vec![Placeholder]).unwrap();
         assert_eq!(
-            BlockMapping::new(program, vec![1], BoundaryPolicy::Masked).unwrap_err(),
-            BlockMappingError::UnsupportedOperation { operation: ZERO_OPERATION_NAME },
+            BlockMapping::new(program, vec![1], BoundaryPolicy::Masked),
+            Err(BlockMappingError::UnsupportedOperation { operation: ZERO_OPERATION_NAME }),
         );
+    }
+
+    #[test]
+    fn test_block_mapping_with_block_shape() {
+        let program = identity_program(2);
+        let mapping = BlockMapping::new(program.clone(), vec![4, 8], BoundaryPolicy::Masked).unwrap();
+        let updated = mapping.clone().with_block_shape(vec![2, 16]).unwrap();
+        assert_eq!(updated, BlockMapping::new(program, vec![2, 16], BoundaryPolicy::Masked).unwrap());
+        assert_eq!(updated.block_shape(), &[2, 16]);
+        assert_eq!(updated.boundary_policy(), BoundaryPolicy::Masked);
+        assert_eq!(
+            mapping.clone().with_block_shape(vec![4]),
+            Err(BlockMappingError::RankMismatch { boundary: "output", expected: 1, actual: 2 }),
+        );
+        assert_eq!(
+            mapping.with_block_shape(vec![4, MAX_DIMENSION_EXTENT + 1]),
+            Err(BlockMappingError::Overflow { boundary: "block shape", axis: 1 }),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_with_boundary_policy() {
+        let program = identity_program(2);
+        let mapping = BlockMapping::new(program.clone(), vec![4, 8], BoundaryPolicy::InBounds).unwrap();
+        let masked = mapping.with_boundary_policy(BoundaryPolicy::Masked);
+        assert_eq!(masked, BlockMapping::new(program, vec![4, 8], BoundaryPolicy::Masked).unwrap());
+        assert_eq!(masked.boundary_policy(), BoundaryPolicy::Masked);
     }
 
     #[test]
@@ -742,242 +1121,15 @@ mod tests {
     }
 
     #[test]
+    fn test_block_mapping_rank() {
+        assert_eq!(BlockMapping::new(identity_program(0), vec![], BoundaryPolicy::InBounds).unwrap().rank(), 0);
+        assert_eq!(BlockMapping::new(identity_program(2), vec![4, 8], BoundaryPolicy::InBounds).unwrap().rank(), 2);
+    }
+
+    #[test]
     fn test_block_mapping_boundary_policy() {
         let mapping = BlockMapping::new(identity_program(0), vec![], BoundaryPolicy::Masked).unwrap();
         assert_eq!(mapping.boundary_policy(), BoundaryPolicy::Masked);
-    }
-
-    #[test]
-    fn test_block_mapping_specialize() {
-        let mapping = BlockMapping::new(identity_program(2), vec![1, 1], BoundaryPolicy::InBounds).unwrap();
-        let specialized = mapping.specialize(&[DimensionValue::constant(3).unwrap()]).unwrap();
-        assert_eq!(specialized.program().input_types().len(), 1);
-        assert_eq!(specialized.evaluate(&[DimensionValue::constant(2).unwrap()], &[4, 4]).unwrap().starts(), &[2, 3]);
-        assert_eq!(mapping.program().input_types().len(), 2);
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_checks_shared_identity() {
-        let variable = DimensionVariable::new("offset", DimensionBounds::non_negative(Some(4)).unwrap());
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        let first = builder.add_input(DimensionType::from(variable.clone()).into());
-        let second = builder.add_input(DimensionType::from(variable.clone()).into());
-        let mapping = BlockMapping::new(
-            builder.build(vec![first, second], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
-            vec![1, 1],
-            BoundaryPolicy::InBounds,
-        )
-        .unwrap();
-        let expected = TypeError::from(DimensionError::InputDimensionMismatch {
-            dimension: "offset".to_owned(),
-            expected: 1,
-            actual: 2,
-        });
-        assert_eq!(
-            mapping
-                .specialize(&[DimensionValue::constant(1).unwrap(), DimensionValue::constant(2).unwrap()])
-                .unwrap_err(),
-            BlockMappingError::Program(ProgramError::from(expected)),
-        );
-        let expected = TypeError::from(DimensionError::BindingOutOfBounds {
-            variable: "offset".to_owned(),
-            value: 4,
-            bounds: variable.bounds(),
-        });
-        assert_eq!(
-            mapping
-                .specialize(&[DimensionValue::constant(4).unwrap(), DimensionValue::constant(4).unwrap()])
-                .unwrap_err(),
-            BlockMappingError::Program(ProgramError::from(expected)),
-        );
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_rejects_identity_shared_with_remaining_input() {
-        let variable = DimensionVariable::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        builder.add_input(DimensionType::from(variable.clone()).into());
-        let output = builder.add_input(DimensionType::from(variable).into());
-        let mapping = BlockMapping::new(
-            builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
-            vec![1],
-            BoundaryPolicy::InBounds,
-        )
-        .unwrap();
-        assert_eq!(
-            mapping.specialize(&[DimensionValue::constant(1).unwrap()]).unwrap_err(),
-            BlockMappingError::Program(ProgramError::from(TypeError::invalid(
-                "block mapping parameter 1 shares a dimension identity with remaining input 0",
-            ))),
-        );
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_rejects_excess_values() {
-        let mapping = BlockMapping::new(identity_program(1), vec![1], BoundaryPolicy::InBounds).unwrap();
-        let error = mapping
-            .specialize(&[DimensionValue::constant(1).unwrap(), DimensionValue::constant(2).unwrap()])
-            .unwrap_err();
-        assert_eq!(error, BlockMappingError::SpecializationValueCount { inputs: 1, values: 2 });
-        assert_eq!(error.to_string(), "block mapping specialization value count 2 exceeds the mapping input count 1");
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_rebuilds_dimension_operations() {
-        // Both products may overflow for an unbounded prefetched dimension, so each requires a runtime assertion.
-        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
-        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
-        let block = DimensionValue::constant(4).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        let coordinate = builder.add_input(coordinate_type.clone().into());
-        let prefetch = builder.add_input(prefetch_type.clone().into());
-        let start = builder
-            .add_instruction(
-                DimensionMulOperation::new(&coordinate_type, &prefetch_type).unwrap(),
-                vec![],
-                vec![coordinate, prefetch],
-                None,
-            )
-            .unwrap()[0];
-        let block_type = block.r#type().into_owned();
-        let block = builder.add_constant(ArrayIrValue::Dimension(block));
-        let block_start = builder
-            .add_instruction(
-                DimensionMulOperation::new(&prefetch_type, &block_type).unwrap(),
-                vec![],
-                vec![prefetch, block],
-                None,
-            )
-            .unwrap()[0];
-        let mapping = BlockMapping::new(
-            builder.build(vec![start, block_start], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
-            vec![8, 4],
-            BoundaryPolicy::Masked,
-        )
-        .unwrap();
-        assert_eq!(mapping.program().effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
-
-        // The product of constants folds to a constant start, and the remaining product is rebuilt for its constant
-        // factor, which proves it total.
-        let specialized = mapping.specialize(&[DimensionValue::constant(8).unwrap()]).unwrap();
-        assert_eq!(
-            specialized.program().to_string(),
-            indoc! {"
-                lambda %0:dimension<coordinate ∈ [0, 4)> .
-                let %1:dimension<8> = const 8
-                    %2:dimension<coordinate * 8 ∈ [0, 25)> = dimension_mul %0 %1
-                    %3:dimension<32> = const 32
-                in (%2, %3)"
-            },
-        );
-        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
-        assert_eq!(
-            specialized.evaluate(&inputs(&specialized, &[3]), &[32, 64]).unwrap().starts(),
-            mapping.evaluate(&inputs(&mapping, &[3, 8]), &[32, 64]).unwrap().starts(),
-        );
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_propagates_bounds_through_chains() {
-        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
-        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
-        let factor = DimensionValue::constant(32).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        let coordinate = builder.add_input(coordinate_type.clone().into());
-        let prefetch = builder.add_input(prefetch_type.clone().into());
-        let operation = DimensionMulOperation::new(&coordinate_type, factor.r#type().as_ref()).unwrap();
-        let factor = builder.add_constant(ArrayIrValue::Dimension(factor));
-        let product = builder.add_instruction(operation, vec![], vec![coordinate, factor], None).unwrap()[0];
-        let ArrayIrType::Dimension(product_type) = builder.atoms()[product.index()].r#type().into_owned() else {
-            unreachable!()
-        };
-        let start = builder
-            .add_instruction(
-                DimensionAddOperation::new(&product_type, &prefetch_type).unwrap(),
-                vec![],
-                vec![product, prefetch],
-                None,
-            )
-            .unwrap()[0];
-        let mapping = BlockMapping::new(
-            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
-            vec![32],
-            BoundaryPolicy::Masked,
-        )
-        .unwrap();
-        assert_eq!(
-            mapping.program().to_string(),
-            indoc! {"
-                lambda %0:dimension<coordinate ∈ [0, 4)>, %1:dimension<prefetch ∈ [0, ∞)> .
-                let %2:dimension<32> = const 32
-                    %3:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %2
-                    %4:dimension<coordinate * 32 + prefetch ∈ [0, 9223372036854775808)> = \
-                        dimension_add [requires_runtime_assertion=true] %3 %1
-                in (%4)"
-            },
-        );
-
-        // The sum receives the bounds of the coordinate product shifted by the bound constant.
-        let specialized = mapping.specialize(&[DimensionValue::constant(5).unwrap()]).unwrap();
-        assert_eq!(
-            specialized.program().to_string(),
-            indoc! {"
-                lambda %0:dimension<coordinate ∈ [0, 4)> .
-                let %1:dimension<5> = const 5
-                    %2:dimension<32> = const 32
-                    %3:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %2
-                    %4:dimension<coordinate * 32 + 5 ∈ [5, 102)> = dimension_add %3 %1
-                in (%4)"
-            },
-        );
-        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
-        assert_eq!(specialized.evaluate(&inputs(&specialized, &[3]), &[128]).unwrap().starts(), &[101]);
-        assert_eq!(mapping.evaluate(&inputs(&mapping, &[3, 5]), &[128]).unwrap().starts(), &[101]);
-    }
-
-    #[test]
-    fn test_block_mapping_specialize_rejects_failing_arithmetic() {
-        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
-        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
-        let block = DimensionValue::constant(4).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        let coordinate = builder.add_input(coordinate_type.clone().into());
-        let prefetch = builder.add_input(prefetch_type.clone().into());
-        let operation = DimensionMulOperation::new(&prefetch_type, block.r#type().as_ref()).unwrap();
-        let block = builder.add_constant(ArrayIrValue::Dimension(block));
-        let product = builder.add_instruction(operation, vec![], vec![prefetch, block], None).unwrap()[0];
-        let quotient = builder
-            .add_instruction(
-                DimensionDivOperation::new(&coordinate_type, &prefetch_type).unwrap(),
-                vec![],
-                vec![coordinate, prefetch],
-                None,
-            )
-            .unwrap()[0];
-        let mapping = BlockMapping::new(
-            builder.build(vec![product, quotient], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
-            vec![1, 1],
-            BoundaryPolicy::Masked,
-        )
-        .unwrap();
-
-        // Arithmetic over constants reports the error of eager execution.
-        assert_eq!(
-            mapping.specialize(&[DimensionValue::constant(MAX_DIMENSION_EXTENT).unwrap()]).unwrap_err(),
-            BlockMappingError::Program(ProgramError::from(DimensionError::ArithmeticOverflow {
-                message: format!(
-                    "dimension arithmetic overflow in `dimension_mul`; got left={MAX_DIMENSION_EXTENT}, right=4",
-                ),
-            })),
-        );
-
-        // A rebuilt operation rejects a divisor that is zero at every grid point.
-        assert_eq!(
-            mapping.specialize(&[DimensionValue::constant(0).unwrap()]).unwrap_err(),
-            BlockMappingError::Program(ProgramError::from(DimensionError::RequirementViolation {
-                message: "0 > 0 is impossible from declared bounds".to_owned(),
-            })),
-        );
     }
 
     #[test]
@@ -1038,9 +1190,87 @@ mod tests {
     }
 
     #[test]
+    fn test_block_mapping_tiling_axes_constant_operations_and_zero_blocks() {
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+
+        // Dimension constant instructions are recognized both as multiplication factors and as constant zero starts.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let factor_value = DimensionValue::constant(4).unwrap();
+        let factor =
+            builder.add_instruction(ConstantOperation::new(factor_value.clone()), vec![], vec![], None).unwrap()[0];
+        let start = builder
+            .add_instruction(
+                DimensionMulOperation::new(&coordinate_type, factor_value.r#type().as_ref()).unwrap(),
+                vec![],
+                vec![coordinate, factor],
+                None,
+            )
+            .unwrap()[0];
+        let zero = builder
+            .add_instruction(ConstantOperation::new(DimensionValue::constant(0).unwrap()), vec![], vec![], None)
+            .unwrap()[0];
+        let mapping = BlockMapping::new(
+            builder.build(vec![start, zero], vec![Placeholder], vec![Placeholder; 2]).unwrap(),
+            vec![4, 8],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert_eq!(mapping.tiling_axes(), Some(vec![Some(0), None]));
+
+        // Unused dimension constant instructions are still rejected rather than silently ignored.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        builder
+            .add_instruction(ConstantOperation::new(DimensionValue::constant(4).unwrap()), vec![], vec![], None)
+            .unwrap();
+        let zero = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+        let dead_constant = BlockMapping::new(
+            builder.build(vec![zero], vec![], vec![Placeholder]).unwrap(),
+            vec![4],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert_eq!(dead_constant.tiling_axes(), None);
+
+        // Multiplying a coordinate by zero on a zero-extent block is not recognized as tiling along that axis, whereas
+        // a constant zero start is recognized as an untiled axis.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let zero_value = DimensionValue::constant(0).unwrap();
+        let zero_type = zero_value.r#type().into_owned();
+        let zero = builder.add_constant(ArrayIrValue::Dimension(zero_value));
+        let product = builder
+            .add_instruction(
+                DimensionMulOperation::new(&coordinate_type, &zero_type).unwrap(),
+                vec![],
+                vec![coordinate, zero],
+                None,
+            )
+            .unwrap()[0];
+        let zero_mul = BlockMapping::new(
+            builder.build(vec![product], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![0],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert_eq!(zero_mul.tiling_axes(), None);
+
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        builder.add_input(coordinate_type.into());
+        let zero = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+        let constant_zero = BlockMapping::new(
+            builder.build(vec![zero], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![0],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert_eq!(constant_zero.tiling_axes(), Some(vec![None]));
+    }
+
+    #[test]
     fn test_block_mapping_tiling_axes_after_specialization() {
         // The first start multiplies the coordinate by a prefetched factor and the second is a prefetched block index
-        // times the block extent, so neither has a constant operand before specialization.
+        // times the block extent, so neither has a constant input before specialization.
         let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
         let factor_type = DimensionType::new("factor", DimensionBounds::non_negative(None).unwrap());
         let index_type = DimensionType::new("index", DimensionBounds::non_negative(None).unwrap());
@@ -1075,6 +1305,46 @@ mod tests {
         // A nonzero block index folds to a nonzero constant start, which the proof does not describe.
         let values = [8, 2].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mapping.specialize(&values).unwrap().tiling_axes(), None);
+    }
+
+    #[test]
+    fn test_block_mapping_has_total_windows() {
+        let build_tiled = |upper: Option<usize>, policy: BoundaryPolicy| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+            let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(upper).unwrap());
+            let coordinate = builder.add_input(coordinate_type.clone().into());
+            let tile = DimensionValue::constant(2).unwrap();
+            let operation = DimensionMulOperation::new(&coordinate_type, tile.r#type().as_ref()).unwrap();
+            let tile = builder.add_constant(ArrayIrValue::Dimension(tile));
+            let start = builder.add_instruction(operation, vec![], vec![coordinate, tile], None).unwrap()[0];
+            BlockMapping::new(
+                builder.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
+                vec![2],
+                policy,
+            )
+            .unwrap()
+        };
+
+        let in_bounds = build_tiled(Some(2), BoundaryPolicy::InBounds);
+        assert!(in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(4)])));
+        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(3)])));
+        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(4), Dimension::Static(4)])));
+        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(MAX_DIMENSION_EXTENT + 1)])));
+
+        let bounded_extent = DimensionVariable::new("extent", DimensionBounds::new(4, Some(9)).unwrap());
+        assert!(in_bounds.has_total_windows(&Shape::new(vec![Dimension::Dynamic(bounded_extent)])));
+        let narrow_extent = DimensionVariable::new("extent", DimensionBounds::new(3, Some(9)).unwrap());
+        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Dynamic(narrow_extent)])));
+        let unbounded_extent = DimensionVariable::new("extent", DimensionBounds::at_least(4));
+        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Dynamic(unbounded_extent)])));
+
+        let wider_in_bounds = build_tiled(Some(3), BoundaryPolicy::InBounds);
+        assert!(!wider_in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(4)])));
+        let wider_masked = build_tiled(Some(3), BoundaryPolicy::Masked);
+        assert!(wider_masked.has_total_windows(&Shape::new(vec![Dimension::Static(4)])));
+
+        let unbounded_masked = build_tiled(None, BoundaryPolicy::Masked);
+        assert!(!unbounded_masked.has_total_windows(&Shape::new(vec![Dimension::Static(4)])));
     }
 
     #[test]
@@ -1195,6 +1465,554 @@ mod tests {
     }
 
     #[test]
+    fn test_block_mapping_specialize() {
+        let mapping = BlockMapping::new(identity_program(2), vec![1, 1], BoundaryPolicy::InBounds).unwrap();
+        let specialized = mapping.specialize(&[DimensionValue::constant(3).unwrap()]).unwrap();
+        assert_eq!(specialized.program().input_types().len(), 1);
+        assert_eq!(specialized.evaluate(&[DimensionValue::constant(2).unwrap()], &[4, 4]).unwrap().starts(), &[2, 3]);
+        assert_eq!(mapping.program().input_types().len(), 2);
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_checks_shared_identity() {
+        let variable = DimensionVariable::new("offset", DimensionBounds::non_negative(Some(4)).unwrap());
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let first = builder.add_input(DimensionType::from(variable.clone()).into());
+        let second = builder.add_input(DimensionType::from(variable.clone()).into());
+        let mapping = BlockMapping::new(
+            builder.build(vec![first, second], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
+            vec![1, 1],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let expected = TypeError::from(DimensionError::InputDimensionMismatch {
+            dimension: "offset".to_owned(),
+            expected: 1,
+            actual: 2,
+        });
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(1).unwrap(), DimensionValue::constant(2).unwrap()]),
+            Err(BlockMappingError::Program(ProgramError::from(expected))),
+        );
+        let expected = TypeError::from(DimensionError::BindingOutOfBounds {
+            variable: "offset".to_owned(),
+            value: 4,
+            bounds: variable.bounds(),
+        });
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(4).unwrap(), DimensionValue::constant(4).unwrap()]),
+            Err(BlockMappingError::Program(ProgramError::from(expected))),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_rejects_identity_shared_with_remaining_input() {
+        let variable = DimensionVariable::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        builder.add_input(DimensionType::from(variable.clone()).into());
+        let output = builder.add_input(DimensionType::from(variable).into());
+        let mapping = BlockMapping::new(
+            builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![1],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(1).unwrap()]),
+            Err(BlockMappingError::Program(ProgramError::from(TypeError::invalid(
+                "block mapping parameter 1 shares a dimension identity with remaining input 0",
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_rejects_excess_values() {
+        let mapping = BlockMapping::new(identity_program(1), vec![1], BoundaryPolicy::InBounds).unwrap();
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(1).unwrap(), DimensionValue::constant(2).unwrap()]),
+            Err(BlockMappingError::SpecializationValueCount { inputs: 1, values: 2 }),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_rebuilds_dimension_operations() {
+        // Both products may overflow for an unbounded prefetched dimension, so each requires a runtime assertion.
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
+        let block = DimensionValue::constant(4).unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let start = builder
+            .add_instruction(
+                DimensionMulOperation::new(&coordinate_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![coordinate, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let block_type = block.r#type().into_owned();
+        let block = builder.add_constant(ArrayIrValue::Dimension(block));
+        let block_start = builder
+            .add_instruction(
+                DimensionMulOperation::new(&prefetch_type, &block_type).unwrap(),
+                vec![],
+                vec![prefetch, block],
+                None,
+            )
+            .unwrap()[0];
+        let mapping = BlockMapping::new(
+            builder.build(vec![start, block_start], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
+            vec![8, 4],
+            BoundaryPolicy::Masked,
+        )
+        .unwrap();
+        assert_eq!(mapping.program().effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+
+        // The product of constants folds to a constant start, and the remaining product is rebuilt for its constant
+        // factor, which proves it total.
+        let specialized = mapping.specialize(&[DimensionValue::constant(8).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<8> = const 8
+                    %2:dimension<coordinate * 8 ∈ [0, 25)> = dimension_mul %0 %1
+                    %3:dimension<32> = const 32
+                in (%2, %3)"
+            },
+        );
+        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
+        assert_eq!(
+            specialized.evaluate(&inputs(&specialized, &[3]), &[32, 64]).unwrap().starts(),
+            mapping.evaluate(&inputs(&mapping, &[3, 8]), &[32, 64]).unwrap().starts(),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_propagates_bounds_through_chains() {
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
+        let factor = DimensionValue::constant(32).unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let operation = DimensionMulOperation::new(&coordinate_type, factor.r#type().as_ref()).unwrap();
+        let factor = builder.add_constant(ArrayIrValue::Dimension(factor));
+        let product = builder.add_instruction(operation, vec![], vec![coordinate, factor], None).unwrap()[0];
+        let ArrayIrType::Dimension(product_type) = builder.atoms()[product.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let start = builder
+            .add_instruction(
+                DimensionAddOperation::new(&product_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![product, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let mapping = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![32],
+            BoundaryPolicy::Masked,
+        )
+        .unwrap();
+        assert_eq!(
+            mapping.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)>, %1:dimension<prefetch ∈ [0, ∞)> .
+                let %2:dimension<32> = const 32
+                    %3:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %2
+                    %4:dimension<coordinate * 32 + prefetch ∈ [0, 9223372036854775808)> = \
+                        dimension_add [requires_runtime_assertion=true] %3 %1
+                in (%4)"
+            },
+        );
+
+        // The sum receives the bounds of the coordinate product shifted by the bound constant.
+        let specialized = mapping.specialize(&[DimensionValue::constant(5).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<32> = const 32
+                    %2:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %1
+                    %3:dimension<5> = const 5
+                    %4:dimension<coordinate * 32 + 5 ∈ [5, 102)> = dimension_add %2 %3
+                in (%4)"
+            },
+        );
+        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
+        assert_eq!(specialized.evaluate(&inputs(&specialized, &[3]), &[128]).unwrap().starts(), &[101]);
+        assert_eq!(mapping.evaluate(&inputs(&mapping, &[3, 5]), &[128]).unwrap().starts(), &[101]);
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_folds_identities_and_singletons() {
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
+
+        // Adding a zero prefetched offset folds to the tile product without materializing a dead zero constant.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let factor = DimensionValue::constant(8).unwrap();
+        let product_operation = DimensionMulOperation::new(&coordinate_type, factor.r#type().as_ref()).unwrap();
+        let factor = builder.add_constant(ArrayIrValue::Dimension(factor));
+        let product = builder.add_instruction(product_operation, vec![], vec![coordinate, factor], None).unwrap()[0];
+        let ArrayIrType::Dimension(product_type) = builder.atoms()[product.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let start = builder
+            .add_instruction(
+                DimensionAddOperation::new(&product_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![product, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let shifted = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![8],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let specialized = shifted.specialize(&[DimensionValue::constant(0).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<8> = const 8
+                    %2:dimension<coordinate * 8 ∈ [0, 25)> = dimension_mul %0 %1
+                in (%2)"
+            },
+        );
+        assert_eq!(specialized.program().atoms().len(), 3);
+        assert_eq!(specialized.tiling_axes(), Some(vec![Some(0)]));
+
+        // Multiplying by a zero prefetched factor folds to a single zero constant start.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let start = builder
+            .add_instruction(
+                DimensionMulOperation::new(&coordinate_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![coordinate, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let scaled = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![8],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let specialized = scaled.specialize(&[DimensionValue::constant(0).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<0> = const 0
+                in (%1)"
+            },
+        );
+        assert_eq!(specialized.program().atoms().len(), 2);
+        assert_eq!(specialized.tiling_axes(), Some(vec![None]));
+
+        // Chained singleton expressions like `min(coordinate, 0) * 4` fold completely with no dead constants.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let clamped = builder
+            .add_instruction(
+                DimensionMinOperation::new(&coordinate_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![coordinate, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(clamped_type) = builder.atoms()[clamped.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let block = DimensionValue::constant(4).unwrap();
+        let scale_operation = DimensionMulOperation::new(&clamped_type, block.r#type().as_ref()).unwrap();
+        let block = builder.add_constant(ArrayIrValue::Dimension(block));
+        let start = builder.add_instruction(scale_operation, vec![], vec![clamped, block], None).unwrap()[0];
+        let chained = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![4],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let specialized = chained.specialize(&[DimensionValue::constant(0).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<0> = const 0
+                in (%1)"
+            },
+        );
+        assert_eq!(specialized.program().atoms().len(), 2);
+        assert_eq!(specialized.tiling_axes(), Some(vec![None]));
+
+        // An unfolded instruction whose rebuilt output type is a static singleton also feeds later constant folding.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.into());
+        let prefetch = builder.add_input(prefetch_type.into());
+        let difference = builder
+            .add_instruction(SaturatingSubOperation::<DimensionType>::new(), vec![], vec![coordinate, prefetch], None)
+            .unwrap()[0];
+        let ArrayIrType::Dimension(difference_type) = builder.atoms()[difference.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let block = DimensionValue::constant(4).unwrap();
+        let scale_operation = DimensionMulOperation::new(&difference_type, block.r#type().as_ref()).unwrap();
+        let block = builder.add_constant(ArrayIrValue::Dimension(block));
+        let start = builder.add_instruction(scale_operation, vec![], vec![difference, block], None).unwrap()[0];
+        let saturated = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![4],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let specialized = saturated.specialize(&[DimensionValue::constant(4).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<4> = const 4
+                    %2:dimension<0> = saturating_sub %0 %1
+                    %3:dimension<0> = const 0
+                in (%3)"
+            },
+        );
+        assert_eq!(specialized.evaluate(&inputs(&specialized, &[3]), &[4]).unwrap().starts(), &[0]);
+    }
+
+    #[test]
+    fn test_block_mapping_specialize_rejects_failing_arithmetic() {
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
+        let block = DimensionValue::constant(4).unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let operation = DimensionMulOperation::new(&prefetch_type, block.r#type().as_ref()).unwrap();
+        let block = builder.add_constant(ArrayIrValue::Dimension(block));
+        let product = builder.add_instruction(operation, vec![], vec![prefetch, block], None).unwrap()[0];
+        let quotient = builder
+            .add_instruction(
+                DimensionDivOperation::new(&coordinate_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![coordinate, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let mapping = BlockMapping::new(
+            builder.build(vec![product, quotient], vec![Placeholder; 2], vec![Placeholder; 2]).unwrap(),
+            vec![1, 1],
+            BoundaryPolicy::Masked,
+        )
+        .unwrap();
+
+        // Arithmetic over constants reports the error of eager execution.
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(MAX_DIMENSION_EXTENT).unwrap()]),
+            Err(BlockMappingError::Program(ProgramError::from(DimensionError::ArithmeticOverflow {
+                message: format!(
+                    "dimension arithmetic overflow in `dimension_mul`; got left={MAX_DIMENSION_EXTENT}, right=4",
+                ),
+            }))),
+        );
+
+        // A rebuilt operation rejects a divisor that is zero at every grid point.
+        assert_eq!(
+            mapping.specialize(&[DimensionValue::constant(0).unwrap()]),
+            Err(BlockMappingError::Program(ProgramError::from(DimensionError::RequirementViolation {
+                message: "0 > 0 is impossible from declared bounds".to_owned(),
+            }))),
+        );
+    }
+
+    #[test]
+    fn test_block_mapping_has_total_windows_for_grid() {
+        // Simulates a dynamic grid `count ∈ [0, 4)` specialized to static extents while keeping the mapping input type
+        // at `[0, 4)`.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let tile = DimensionValue::constant(2).unwrap();
+        let operation = DimensionMulOperation::new(&coordinate_type, tile.r#type().as_ref()).unwrap();
+        let tile = builder.add_constant(ArrayIrValue::Dimension(tile));
+        let start = builder.add_instruction(operation, vec![], vec![coordinate, tile], None).unwrap()[0];
+        let mapping = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![2],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let array_shape = Shape::new(vec![Dimension::Static(4)]);
+        assert!(!mapping.has_total_windows(&array_shape));
+        assert!(!mapping.has_total_windows_for_grid(&[], &array_shape));
+        assert!(!mapping.has_total_windows_for_grid(&[Dimension::Static(3)], &array_shape));
+        assert!(mapping.has_total_windows_for_grid(&[Dimension::Static(2)], &array_shape));
+
+        let tightened_grid = DimensionVariable::new("count", DimensionBounds::non_negative(Some(3)).unwrap());
+        assert!(mapping.has_total_windows_for_grid(&[Dimension::Dynamic(tightened_grid)], &array_shape));
+
+        // Empty static grids evaluate no windows, while still validating grid arity and full array shape bounds.
+        assert!(mapping.has_total_windows_for_grid(&[Dimension::Static(0)], &array_shape));
+        assert!(!mapping.has_total_windows_for_grid(&[Dimension::Static(0), Dimension::Static(1)], &array_shape));
+        assert!(!mapping.has_total_windows_for_grid(
+            &[Dimension::Static(0)],
+            &Shape::new(vec![Dimension::Static(4), Dimension::Static(4)]),
+        ));
+        assert!(!mapping.has_total_windows_for_grid(
+            &[Dimension::Static(0)],
+            &Shape::new(vec![Dimension::Static(MAX_DIMENSION_EXTENT + 1)]),
+        ));
+        assert!(!mapping.has_total_windows_for_grid(
+            &[Dimension::Static(0)],
+            &Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("extent", DimensionBounds::unbounded()))]),
+        ));
+
+        // Tightened leading grid bounds propagate across chains of total dimension operations.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(8)).unwrap());
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let one = builder
+            .add_instruction(ConstantOperation::new(DimensionValue::constant(1).unwrap()), vec![], vec![], None)
+            .unwrap()[0];
+        let ArrayIrType::Dimension(one_type) = builder.atoms()[one.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let two_value = DimensionValue::constant(2).unwrap();
+        let two_type = two_value.r#type().into_owned();
+        let two = builder.add_constant(ArrayIrValue::Dimension(two_value));
+        let three_value = DimensionValue::constant(3).unwrap();
+        let three_type = three_value.r#type().into_owned();
+        let three = builder.add_constant(ArrayIrValue::Dimension(three_value));
+
+        let sum = builder
+            .add_instruction(
+                DimensionAddOperation::new(&coordinate_type, &one_type).unwrap(),
+                vec![],
+                vec![coordinate, one],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(sum_type) = builder.atoms()[sum.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let difference = builder
+            .add_instruction(DimensionSubOperation::new(&sum_type, &one_type).unwrap(), vec![], vec![sum, one], None)
+            .unwrap()[0];
+        let ArrayIrType::Dimension(difference_type) = builder.atoms()[difference.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let power = builder
+            .add_instruction(
+                DimensionPowOperation::new(&difference_type, &two_type).unwrap(),
+                vec![],
+                vec![difference, two],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(power_type) = builder.atoms()[power.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let quotient = builder
+            .add_instruction(
+                DimensionDivOperation::new(&power_type, &two_type).unwrap(),
+                vec![],
+                vec![power, two],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(quotient_type) = builder.atoms()[quotient.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let remainder = builder
+            .add_instruction(
+                DimensionRemOperation::new(&quotient_type, &three_type).unwrap(),
+                vec![],
+                vec![quotient, three],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(remainder_type) = builder.atoms()[remainder.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let clamped_low = builder
+            .add_instruction(
+                DimensionMaxOperation::new(&remainder_type, &one_type).unwrap(),
+                vec![],
+                vec![remainder, one],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(clamped_low_type) = builder.atoms()[clamped_low.index()].r#type().into_owned()
+        else {
+            unreachable!()
+        };
+        let clamped = builder
+            .add_instruction(
+                DimensionMinOperation::new(&clamped_low_type, &two_type).unwrap(),
+                vec![],
+                vec![clamped_low, two],
+                None,
+            )
+            .unwrap()[0];
+        let reduced = builder
+            .add_instruction(SaturatingSubOperation::<DimensionType>::new(), vec![], vec![clamped, one], None)
+            .unwrap()[0];
+        let ArrayIrType::Dimension(reduced_type) = builder.atoms()[reduced.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let start = builder
+            .add_instruction(
+                DimensionMulOperation::new(&reduced_type, &two_type).unwrap(),
+                vec![],
+                vec![reduced, two],
+                None,
+            )
+            .unwrap()[0];
+        let chain = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![2],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        // With `coordinate` in `[0, 8)`, `reduced` has declared bounds `[0, 2)` and `start` reaches `2` (i.e., window
+        // limit `4`), so an array of extent `2` is unproven until the grid is narrowed to extent `2` (i.e.,
+        // coordinates `0` and `1`, where `quotient`, `remainder`, `reduced`, and `start` are all `0`).
+        let small_array = Shape::new(vec![Dimension::Static(2)]);
+        assert!(!chain.has_total_windows(&small_array));
+        assert!(chain.has_total_windows_for_grid(&[Dimension::Static(2)], &small_array));
+        assert!(!chain.has_total_windows_for_grid(&[Dimension::Static(3)], &small_array));
+
+        // Instructions that still require a runtime assertion do not propagate tightened bounds unless the grid is
+        // empty and never evaluates a window.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let unbounded_type = DimensionType::new("coordinate", DimensionBounds::unbounded());
+        let coordinate = builder.add_input(unbounded_type.clone().into());
+        let two = DimensionValue::constant(2).unwrap();
+        let operation = DimensionMulOperation::new(&unbounded_type, two.r#type().as_ref()).unwrap();
+        let two = builder.add_constant(ArrayIrValue::Dimension(two));
+        let start = builder.add_instruction(operation, vec![], vec![coordinate, two], None).unwrap()[0];
+        let effectful = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![2],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        assert!(!effectful.has_total_windows_for_grid(&[Dimension::Static(1)], &array_shape));
+        assert!(effectful.has_total_windows_for_grid(&[Dimension::Static(0)], &array_shape));
+    }
+
+    #[test]
     fn test_block_mapping_identity() {
         // Clones share the region content identity of the program, so they are equal and hash identically.
         let program = identity_program(1);
@@ -1229,7 +2047,13 @@ mod tests {
     #[test]
     fn test_block_window_starts() {
         let mapping = BlockMapping::new(identity_program(1), vec![4], BoundaryPolicy::Masked).unwrap();
-        assert_eq!(mapping.evaluate(&inputs(&mapping, &[12]), &[10]).unwrap().starts(), &[12]);
+        let window = mapping.evaluate(&inputs(&mapping, &[12]), &[10]).unwrap();
+        assert_eq!(window.starts(), &[12]);
+        assert_eq!(
+            format!("{window:?}"),
+            "BlockWindow { starts: [12], valid_transform: Slice { axes: [ArraySliceAxis { start: 10, size: 0, \
+             stride: 1 }] }, requires_mask: true }",
+        );
     }
 
     #[test]
@@ -1239,6 +2063,29 @@ mod tests {
             mapping.evaluate(&inputs(&mapping, &[2, 4]), &[5, 7]).unwrap().valid_transform(),
             &ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(2, 3, 1), ArraySliceAxis::new(4, 3, 1)] },
         );
+    }
+
+    #[test]
+    fn test_block_window_valid_axes_and_valid_shape() {
+        let mapping = BlockMapping::new(identity_program(2), vec![4, 8], BoundaryPolicy::Masked).unwrap();
+        let partial = mapping.evaluate(&inputs(&mapping, &[2, 4]), &[5, 7]).unwrap();
+        assert_eq!(partial.valid_axes(), &[ArraySliceAxis::new(2, 3, 1), ArraySliceAxis::new(4, 3, 1)]);
+        assert_eq!(partial.valid_shape(), vec![3, 3]);
+
+        let in_bounds = mapping.evaluate(&inputs(&mapping, &[0, 0]), &[8, 16]).unwrap();
+        assert_eq!(in_bounds.valid_axes(), &[ArraySliceAxis::new(0, 4, 1), ArraySliceAxis::new(0, 8, 1)]);
+        assert_eq!(in_bounds.valid_shape(), vec![4, 8]);
+
+        let empty = mapping.evaluate(&inputs(&mapping, &[10, 4]), &[5, 7]).unwrap();
+        assert_eq!(empty.valid_axes(), &[ArraySliceAxis::new(5, 0, 1), ArraySliceAxis::new(4, 3, 1)]);
+        assert_eq!(empty.valid_shape(), vec![0, 3]);
+
+        let scalar = BlockMapping::new(identity_program(0), vec![], BoundaryPolicy::InBounds)
+            .unwrap()
+            .evaluate(&[], &[])
+            .unwrap();
+        assert_eq!(scalar.valid_axes(), &[]);
+        assert_eq!(scalar.valid_shape(), Vec::<usize>::new());
     }
 
     #[test]
@@ -1267,5 +2114,27 @@ mod tests {
         let scalar = scalar.evaluate(&[], &[]).unwrap();
         assert_eq!(scalar.overlap(&scalar), ReferenceViewOverlap::Same);
         assert_eq!(first.overlap(&scalar), ReferenceViewOverlap::MayOverlap);
+    }
+
+    #[test]
+    fn test_block_mapping_encode_and_decode() {
+        let mapping = BlockMapping::new(identity_program(2), vec![4, 8], BoundaryPolicy::Masked).unwrap();
+        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let (program, block_shape, boundary_policy) = mapping.encode(&mut encoder).unwrap();
+        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
+        let decoded = BlockMapping::decode(program.clone(), block_shape, boundary_policy, &decoder).unwrap();
+        assert_eq!(decoded.program().to_string(), mapping.program().to_string());
+        assert_eq!(decoded.block_shape(), &[4, 8]);
+        assert_eq!(decoded.boundary_policy(), BoundaryPolicy::Masked);
+
+        // Decoding revalidates block rank agreement through `BlockMapping::new`.
+        assert_eq!(
+            BlockMapping::decode(program, vec![4], BoundaryPolicy::Masked, &decoder),
+            Err(KernelSerializationError::Kernel(KernelError::Mapping(BlockMappingError::RankMismatch {
+                boundary: "output",
+                expected: 1,
+                actual: 2,
+            }))),
+        );
     }
 }

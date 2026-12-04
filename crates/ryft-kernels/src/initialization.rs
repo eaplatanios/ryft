@@ -42,10 +42,10 @@
 //!   - **Masked accesses.** A masked load, store, or swap whose mask is a constant reads and writes only the elements
 //!     that its mask selects. A runtime mask may select any element, so a masked read requires its whole selection to
 //!     be initialized and a masked write establishes no coverage. The only exceptions are two forms of masked store
-//!     that provably write every element of their selection, i.e., a store without transforms under the
-//!     [`WindowMaskOperation`](crate::memory::WindowMaskOperation) validity mask of the very reference that it writes
-//!     through, and two stores of the same region with the same selection of the same root under a mask and its
-//!     logical negation. Taking a window mask accesses no storage, so the analysis skips it.
+//!     that provably write every element of their selection, i.e., a store under the
+//!     [`WindowMaskOperation`](crate::memory::WindowMaskOperation) validity mask of the same reference and transforms
+//!     that it writes through, and two stores of the same region with the same selection of the same root under a mask
+//!     and its logical negation. Taking a window mask accesses no storage, provided its reference is live.
 //!   - **Dynamic selections.** An access whose transform path is dynamic or otherwise unsupported may select any
 //!     element of its root, so it counts as an access of the whole root and its mask is ignored. A read through such
 //!     a selection requires the whole root to be initialized, and otherwise it fails with
@@ -64,10 +64,10 @@
 //!     which must agree with its canonical reference effects, and otherwise it fails with
 //!     [`KernelInitializationError::InvalidExtension`]. The completion input of a commit or a wait must reference a
 //!     scalar token, and otherwise it fails with [`KernelInitializationError::InvalidCopyToken`]. These checks are
-//!     structural, so they run once for every extension of the body (and once for a region that is attached in several
-//!     places), including for an empty launch and in branches that no analysis reaches. Synchronous operations access
-//!     memory like portable operations, and allocations start empty. Asynchronous operations reserve their accesses
-//!     like asynchronous copies until a wait consumes their completion allocation, and commits must read a pending
+//!     structural, so they run once for every extension of the body, including in regions attached in several places,
+//!     for an empty launch, and in branches that no analysis reaches. Synchronous operations access memory like
+//!     portable operations, and allocations start empty. Asynchronous operations reserve their accesses like
+//!     asynchronous copies until a wait consumes their completion allocation, and commits must read a pending
 //!     completion of the same region. Releases retire an allocation of the current region that is neither a pending
 //!     completion nor reserved by one. Extensions with attached regions are rejected.
 //!   - **Completion protocols.** Every pending token carries the completion protocol of the operation that produced
@@ -82,11 +82,12 @@
 //! Each branch of a condition is analyzed from the state that enters the condition, and the coverage after the
 //! condition is the intersection of the coverage of its branches. A predicate that compares a grid coordinate that is
 //! known to be zero in the current analysis case with a dimension constant has a known value, so only the selected
-//! branch is analyzed. A `while` loop must have an iteration bound. Its condition region is analyzed from the entering
-//! state and its body region once from the state after the condition, and the loop leaves the state after its first
-//! condition, so writes that only the body performs are never credited after the loop, which may run no iteration.
-//! Entering roots never lose coverage and allocations of the body start anew at each region entry, so the analysis of
-//! one iteration covers every later iteration. Other portable operations with attached regions are unsupported.
+//! branch is analyzed. A [`while`](ryft_core::WhileOperation) loop must have an iteration bound. Its condition region
+//! is analyzed from the entering state and its body region once from the state after the condition, and the loop
+//! leaves the state after its first condition, so writes that only the body performs are never credited after the
+//! loop, which may run no iteration. Entering roots never lose coverage and allocations of the body start anew at each
+//! region entry, so the analysis of one iteration covers every later iteration. Other portable operations with attached
+//! regions are unsupported.
 //!
 //! # Carry Axes
 //!
@@ -114,14 +115,15 @@
 //! such a mapping must belong to grid points that the grid orders, and the union of its windows must cover a
 //! write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping windows
 //! fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
-//! [`KernelInitializationError::IncompleteOutput`]. Finally, every nonempty reading access without a mask that the
+//! [`KernelInitializationError::IncompleteOutput`]. Finally, every non-empty reading access without a mask that the
 //! body analysis recorded on a masked parameter must stay within the elements that are valid in the window of every
 //! grid point, and otherwise it fails with [`KernelMemoryError::UnmaskedWindowAccess`].
 //!
 //! An empty launch (i.e., a grid with an axis of extent 0) never runs its body. Its body still passes the validation
-//! of the call, and every write-only output with an element still fails with
-//! [`KernelInitializationError::IncompleteOutput`], because no window covers it. The accesses of the body are not
-//! analyzed, so no carry case is enumerated and no read needs to be initialized.
+//! of the call and the structural operation, loop-bound, extension, and completion-protocol checks of its closure, and
+//! every write-only output with an element still fails with [`KernelInitializationError::IncompleteOutput`], because no
+//! window covers it. The coverage of the body is not analyzed, so no carry case is enumerated and no read needs to be
+//! initialized.
 
 // Initialized element intervals are lists of ranges that often hold one interval, which this lint mistakes for a
 // range to collect.
@@ -152,177 +154,80 @@ use crate::validation::{KernelParameterAccess, KernelReferenceSummary, KernelSwa
 /// A body or launch lacks a definite initialization or disjointness proof.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelInitializationError {
-    /// An ordinary access selects invalid elements of a padded parameter window.
     #[error(transparent)]
     Memory(#[from] KernelMemoryError),
 
-    /// The call's type, reference boundary, or grid access contract rejected the body.
     #[error(transparent)]
     Call(#[from] KernelError),
 
-    /// Canonical addressing or dimension binding failed.
     #[error(transparent)]
     Program(#[from] ProgramError),
 
-    /// A mapping could not produce a valid full array window.
     #[error(transparent)]
     Mapping(#[from] BlockMappingError),
 
-    /// A completion input does not name a pending copy token from this region.
-    #[error("reference {value:?} is not a pending async copy token from this region")]
-    InvalidCopyToken {
-        /// Completion input that names no pending copy token.
-        value: ValueId,
-    },
+    #[error("reference {} in {} is not a pending async copy token from this region", value.atom(), value.region())]
+    InvalidCopyToken { value: ValueId },
 
-    /// Only a wait may access a pending copy's token resource.
     #[error("kernel instruction {instruction} accesses copy token {token} without `{WAIT_OPERATION_NAME}`")]
-    InvalidCopyTokenAccess {
-        /// Instruction that accesses the token.
-        instruction: InstructionId,
+    InvalidCopyTokenAccess { instruction: InstructionId, token: ReferenceRoot },
 
-        /// Canonical completion allocation of the pending copy.
-        token: ReferenceRoot,
-    },
-
-    /// A commit or wait does not follow the completion protocol of the operation that produced its pending token (i.e.,
-    /// it belongs to another protocol, it waits before a commit that the protocol requires, or it repeats a commit
-    /// that the protocol requires exactly once). The reservations of the token stay in place.
     #[error("kernel instruction {instruction} does not follow the completion protocol of pending copy {token}")]
-    IncompatibleCompletion {
-        /// Commit or wait instruction.
-        instruction: InstructionId,
+    IncompatibleCompletion { instruction: InstructionId, token: ReferenceRoot },
 
-        /// Canonical completion allocation of the pending copy.
-        token: ReferenceRoot,
-    },
-
-    /// A memory access conflicts with an outstanding source or destination reservation.
     #[error("kernel instruction {instruction} conflicts with pending copy {token}")]
-    PendingCopyAccess {
-        /// Instruction whose access overlaps the reservation.
-        instruction: InstructionId,
+    PendingCopyAccess { instruction: InstructionId, token: ReferenceRoot },
 
-        /// Canonical completion allocation of the pending copy that holds the reservation.
-        token: ReferenceRoot,
-    },
-
-    /// A copy source and destination overlap within one allocation.
     #[error("async copy at {instruction} has overlapping source and destination views")]
-    OverlappingCopy {
-        /// Copy instruction.
-        instruction: InstructionId,
-    },
+    OverlappingCopy { instruction: InstructionId },
 
-    /// An instruction with attached regions accesses, anywhere in those regions, a root that a pending copy reserves,
-    /// including its completion token.
     #[error("pending async copies cannot cross the region boundary at {instruction}")]
-    CrossRegionCopy {
-        /// Instruction that attaches the regions.
-        instruction: InstructionId,
-    },
+    CrossRegionCopy { instruction: InstructionId },
 
-    /// A region exits while a copy that it started still owns its reservations.
     #[error("kernel region exits without waiting for async copy {token}")]
-    UnwaitedCopy {
-        /// Canonical completion allocation of the copy that is still pending.
-        token: ReferenceRoot,
-    },
+    UnwaitedCopy { token: ReferenceRoot },
 
-    /// An executable loop lacks a finite iteration bound.
     #[error("kernel loop {instruction} requires an iteration bound")]
-    UnboundedLoop {
-        /// Loop instruction.
-        instruction: InstructionId,
-    },
+    UnboundedLoop { instruction: InstructionId },
 
-    /// A body instruction requires unsupported initialization semantics.
     #[error("kernel initialization does not support operation `{operation}` at {instruction}")]
-    UnsupportedOperation {
-        /// Canonical operation name.
-        operation: &'static str,
+    UnsupportedOperation { operation: &'static str, instruction: InstructionId },
 
-        /// Instruction needing a dedicated transfer rule.
-        instruction: InstructionId,
-    },
-
-    /// An extension classification disagrees with its canonical effects or types.
     #[error("invalid kernel extension memory contract at {instruction}: {message}")]
-    InvalidExtension {
-        /// Extension instruction.
-        instruction: InstructionId,
+    InvalidExtension { instruction: InstructionId, message: String },
 
-        /// Description of the disagreement.
-        message: String,
-    },
+    #[error("kernel reference {} in {} is not a live allocation", value.atom(), value.region())]
+    UnavailableReference { value: ValueId },
 
-    /// An allocation has not been established or was already released.
-    #[error("kernel reference {value:?} is not a live allocation")]
-    UnavailableReference {
-        /// Reference input whose root is not live.
-        value: ValueId,
-    },
-
-    /// A reading access selects a view that cannot be resolved statically from a root that is not completely
-    /// initialized, so it may read an uninitialized element. Selections are per access site, which means that the same
-    /// root may be statically selected at one access and dynamically at another.
     #[error("kernel initialization cannot prove the selection of reference input {input_index} at {instruction}")]
     UnknownSelection {
-        /// Accessing instruction.
         instruction: InstructionId,
 
         /// Position among the instruction's inputs of the reference input with a dynamic or unsupported transform path.
         input_index: usize,
     },
 
-    /// An access reads coordinates not definitely initialized before that instruction.
     #[error("kernel instruction {instruction} reads uninitialized elements of {root}")]
-    UninitializedRead {
-        /// Reading instruction.
-        instruction: InstructionId,
+    UninitializedRead { instruction: InstructionId, root: ReferenceRoot },
 
-        /// Canonical allocation or parameter root.
-        root: ReferenceRoot,
-    },
-
-    /// A write-only body parameter has uncovered coordinates on some path.
     #[error("kernel body does not definitely initialize write-only parameter {parameter}")]
-    IncompleteBody {
-        /// Parameter position in the call.
-        parameter: usize,
-    },
+    IncompleteBody { parameter: usize },
 
-    /// Static qualification cannot resolve launch metadata (e.g., unspecialized scalar prefetch, a dynamic grid
-    /// extent, or a dynamic full array shape).
     #[error("kernel initialization cannot statically resolve the {boundary} of the launch")]
     UnsupportedLaunch {
-        /// Metadata whose runtime semantics need a later qualification rule.
+        /// Launch metadata component that is not statically resolved, such as unspecialized scalar prefetch or grid
+        /// extents.
         boundary: &'static str,
     },
 
-    /// Exact static grid enumeration exceeds the caller's qualification budget.
     #[error("kernel qualification requires {programs} programs, exceeding the limit {maximum}")]
-    QualificationLimit {
-        /// Static grid size.
-        programs: usize,
+    QualificationLimit { programs: usize, maximum: usize },
 
-        /// Enumeration limit provided by the caller.
-        maximum: usize,
-    },
-
-    /// Two mutable windows may execute on the same full array coordinates.
     #[error("kernel parameter {parameter} has overlapping mutable windows")]
-    OverlappingWindows {
-        /// Mutable parameter position.
-        parameter: usize,
-    },
+    OverlappingWindows { parameter: usize },
 
-    /// A write-only output contains coordinates absent from every window.
     #[error("kernel grid does not cover write-only parameter {parameter}")]
-    IncompleteOutput {
-        /// Write-only parameter position.
-        parameter: usize,
-    },
+    IncompleteOutput { parameter: usize },
 }
 
 /// Validates definite body writes and complete, disjoint static output windows before memory allocation or execution.
@@ -346,9 +251,9 @@ pub enum KernelInitializationError {
 ///
 /// # Parameters
 ///
-///   - `region`: actual attached body being qualified.
-///   - `call`: its canonical grid, full array types, accesses, and mappings.
-///   - `maximum_programs`: maximum grid size to enumerate when a mapping lacks a separable tiling proof or when its
+///   - `region`: Actual attached body being qualified.
+///   - `call`: Canonical grid, full array types, accesses, and mappings for `region`.
+///   - `maximum_programs`: Maximum grid size to enumerate when a mapping lacks a separable tiling proof or when its
 ///     recognized axes repeat a grid axis. Such larger launches are rejected before body traversal. This resource
 ///     limit does not participate in kernel semantic identity. Only the debug interpreter entry points (e.g.,
 ///     [`KernelDefinition::interpret_with_limits`](crate::calls::KernelDefinition::interpret_with_limits)) also cap
@@ -362,6 +267,7 @@ pub enum KernelInitializationError {
 /// operations, or when the launch has scalar prefetch or metadata that is not static, needs more than
 /// `maximum_programs` grid points to be enumerated, leaves a write-only output uncovered, has overlapping mutable
 /// windows that the grid does not order, or reads the padding of a masked window without a mask.
+#[inline]
 pub fn validate_kernel_initialization<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     call: &KernelCallOperation,
@@ -407,7 +313,7 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
         });
     }
     let references = call.validate_body(region)?;
-    validate_extensions(region)?;
+    let extensions = validate_structure(region, &references)?;
     let carry_axes = call
         .parameters()
         .iter()
@@ -467,16 +373,19 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
             .collect();
         let mut initialization = Initialization {
             references: &references,
+            extensions: &extensions,
             states: BTreeMap::new(),
             types: BTreeMap::new(),
             unmasked_accesses: Vec::new(),
             pending_copies: BTreeMap::new(),
             zero_coordinates,
+            checked_untaken: BTreeSet::new(),
+            check_reads: true,
+            visit_nested: true,
         };
         for (parameter, declaration) in call.parameters().iter().enumerate() {
             let root = ReferenceRoot::RegionInput { region: region.id(), input_index: parameter };
-            let ArrayIrType::Reference(r#type) = declaration.body_type() else { unreachable!() };
-            let r#type = r#type.referent().clone();
+            let r#type = declaration.referent_type().clone();
             let count = ArrayAddressing::new(r#type.clone())?.element_count();
             let empty =
                 declaration.access() == KernelParameterAccess::WriteOnly && !carry_axes[parameter].is_some_and(later);
@@ -504,9 +413,8 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
         let atomic_only = mutable && summary.modes().iter().all(|mode| *mode == ReferenceAccessMode::AtomicAccumulate);
         let mut valid_shape = mapping.block_shape().to_vec();
         let r#type = declaration.r#type();
-        let shape = r#type
-            .static_shape()
-            .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "full array shapes" })?;
+        // `KernelParameter::new` guarantees that every parameter has a static full array shape.
+        let shape = r#type.static_shape().unwrap();
         let addressing = ArrayAddressing::new(r#type.into_owned())?;
         if let Some(axes) = &tiling_axes[parameter] {
             if points.len() == 0 {
@@ -629,6 +537,9 @@ struct Initialization<'o> {
     /// Canonical access and view analysis of the whole closure of the body.
     references: &'o KernelReferenceSummary,
 
+    /// Prevalidated structural declarations for every extension instruction in the body closure.
+    extensions: &'o BTreeMap<InstructionId, (KernelExtensionMemory, Vec<(usize, ReferenceAccessMode)>)>,
+
     /// Definitely initialized logical intervals for every encountered root.
     states: BTreeMap<ReferenceRoot, Vec<Range<usize>>>,
 
@@ -644,6 +555,15 @@ struct Initialization<'o> {
 
     /// Grid coordinate inputs of the body's entry region that are zero in this analysis case.
     zero_coordinates: BTreeSet<ValueId>,
+
+    /// Untaken condition attachments already checked with complete entering coverage in this analysis case.
+    checked_untaken: BTreeSet<(RegionId, Vec<(ReferenceRoot, ReferenceRoot)>)>,
+
+    /// Whether reads require definite initialization and record unmasked parameter window accesses.
+    check_reads: bool,
+
+    /// Whether attached control-flow regions are traversed recursively from this region pass.
+    visit_nested: bool,
 }
 
 impl Initialization<'_> {
@@ -680,35 +600,15 @@ impl Initialization<'_> {
                     self.selection(id, 0, ValueId::new(region.id(), instruction.inputs()[0]), bindings)?;
                 let (destination, destination_axes) =
                     self.selection(id, 1, ValueId::new(region.id(), instruction.inputs()[1]), bindings)?;
-                if source == destination {
-                    // A selection that is not statically known may select any element, so it overlaps every
-                    // nonempty selection of the same root.
-                    let source_path =
-                        ArrayReferenceTransformPath::<ValueId>::root().with_transform(ArrayReferenceTransform::Slice {
-                            axes: source_axes.clone().unwrap_or_else(|| self.whole(source)),
-                        });
-                    let destination_path =
-                        ArrayReferenceTransformPath::<ValueId>::root().with_transform(ArrayReferenceTransform::Slice {
-                            axes: destination_axes.clone().unwrap_or_else(|| self.whole(destination)),
-                        });
-                    let r#type = ArrayIrType::Reference(ReferenceType::new(self.types[&source].clone()));
-                    if source_path.overlap(&destination_path, &r#type) != ReferenceViewOverlap::Disjoint {
-                        return Err(KernelInitializationError::OverlappingCopy { instruction: id });
-                    }
-                }
+                let reservations = vec![
+                    (source, source_axes, ReferenceAccessMode::Read),
+                    (destination, destination_axes, ReferenceAccessMode::Write),
+                ];
+                self.validate_disjoint_reservations(id, &reservations)?;
                 self.accesses(region, id, bindings, None, true)?;
                 let token = ReferenceRoot::Allocation { instruction: id, output_index: 0 };
-                self.pending_copies.insert(
-                    token,
-                    PendingCopy {
-                        accesses: vec![
-                            (source, source_axes, ReferenceAccessMode::Read),
-                            (destination, destination_axes, ReferenceAccessMode::Write),
-                        ],
-                        protocol: None,
-                        committed: false,
-                    },
-                );
+                self.pending_copies
+                    .insert(token, PendingCopy { accesses: reservations, protocol: None, committed: false });
                 self.types.insert(token, ArrayType::scalar(DataType::Token));
                 self.states.insert(token, vec![0..1]);
                 continue;
@@ -734,12 +634,20 @@ impl Initialization<'_> {
             }
             if matches!(instruction.operation(), KernelOperation::WindowMask(_)) {
                 // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with a
-                // pending copy, and is not an unmasked access of a padded window.
+                // pending copy, and is not an unmasked access of a padded window, provided its reference is live.
+                let value = ValueId::new(region.id(), instruction.inputs()[0]);
+                let original = self.references.analysis().analysis().root_of(value).unwrap();
+                let root = bindings.get(&original).copied().unwrap_or(original);
+                if !self.states.contains_key(&root) {
+                    return Err(KernelInitializationError::UnavailableReference { value });
+                }
                 continue;
             }
             let mask_index = match instruction.operation() {
                 KernelOperation::MaskedLoad(_) => Some(1),
-                KernelOperation::MaskedStore(_) | KernelOperation::MaskedSwap(_) => Some(2),
+                KernelOperation::MaskedStore(_)
+                | KernelOperation::MaskedSwap(_)
+                | KernelOperation::MaskedAtomicAddUpdate(_) => Some(2),
                 _ => None,
             };
             if let Some(mask_index) = mask_index {
@@ -748,6 +656,12 @@ impl Initialization<'_> {
             }
             if matches!(instruction.operation(), KernelOperation::TileLoad(_)) {
                 self.accesses(region, id, bindings, None, false)?;
+                continue;
+            }
+            if matches!(instruction.operation(), KernelOperation::TileStore(_)) {
+                // Dynamically positioned tile stores may write any sub-window of their destination view, so they check
+                // liveness and pending-copy reservations across that view without establishing whole-view coverage.
+                self.accesses(region, id, bindings, None, true)?;
                 continue;
             }
             if let KernelOperation::Extension(operation) = instruction.operation() {
@@ -760,22 +674,49 @@ impl Initialization<'_> {
                     instruction: id,
                 });
             };
+            if is_unsupported_portable_operation(operation) {
+                return Err(KernelInitializationError::UnsupportedOperation {
+                    operation: operation.name(),
+                    instruction: id,
+                });
+            }
             if !instruction.regions().is_empty() {
                 match operation {
                     ArrayIrOperation::Condition(_) => {
+                        if !self.visit_nested {
+                            continue;
+                        }
                         // Every branch leaves the pending copies exactly as it found them, so only coverage is joined.
-                        // A predicate that is known in this analysis case runs only its branch, and the true branch
-                        // is attached first.
+                        // A predicate that is known in this analysis case credits only its taken branch, while untaken
+                        // branches are still checked with complete entering coverage so local scratch and protocol bugs
+                        // cannot hide behind `extent == 1` or first-step specialization. The true branch is attached
+                        // first.
                         let taken =
                             self.known_predicate(region, instruction.inputs()[0]).map(|known| usize::from(!known));
                         let entering = self.states.clone();
                         let mut joined = None;
                         for (position, &nested) in instruction.regions().iter().enumerate() {
+                            let nested_bindings = self.bindings(id, position, bindings);
                             if taken.is_some_and(|taken| taken != position) {
+                                let signature =
+                                    nested_bindings.iter().map(|(&local, &caller)| (local, caller)).collect();
+                                if self.checked_untaken.insert((nested, signature)) {
+                                    let saved_states = self.states.clone();
+                                    let saved_zero_coordinates = std::mem::take(&mut self.zero_coordinates);
+                                    let saved_unmasked_len = self.unmasked_accesses.len();
+                                    for (&root, ranges) in &mut self.states {
+                                        let count = ArrayAddressing::new(self.types[&root].clone())?.element_count();
+                                        *ranges = if count == 0 { vec![] } else { vec![0..count] };
+                                    }
+                                    let result = self.region(region.with_id(nested).unwrap(), &nested_bindings);
+                                    self.states = saved_states;
+                                    self.zero_coordinates = saved_zero_coordinates;
+                                    self.unmasked_accesses.truncate(saved_unmasked_len);
+                                    result?;
+                                }
                                 continue;
                             }
                             self.states = entering.clone();
-                            let nested_bindings = self.bindings(id, position, bindings);
                             self.region(region.with_id(nested).unwrap(), &nested_bindings)?;
                             joined = Some(match joined {
                                 None => self.states.clone(),
@@ -787,6 +728,9 @@ impl Initialization<'_> {
                     ArrayIrOperation::While(operation) => {
                         if operation.iteration_bound().is_none() {
                             return Err(KernelInitializationError::UnboundedLoop { instruction: id });
+                        }
+                        if !self.visit_nested {
+                            continue;
                         }
                         // The first condition always executes, including on the path that runs no body. Existing
                         // lifetime validation forbids consuming entering roots, and stores only add coverage, so
@@ -829,10 +773,10 @@ impl Initialization<'_> {
         Ok(())
     }
 
-    /// Applies a commit (when `commit` is set) or a wait that follows `protocol` (i.e., [`None`] for the portable
-    /// wait) to the pending copy of `token`, which the completion input `value` of instruction `id` names. Both must
-    /// follow the protocol of the producer, which is checked before anything changes. A commit only records that it
-    /// observed the token. A wait retires the token and its reservations and publishes the deferred writes of the
+    /// Applies a commit when `commit` is set, or otherwise a wait that follows `protocol` (i.e., [`None`] for the
+    /// portable wait), to the pending copy of `token` named by the completion input `value` of instruction `id`. Both
+    /// must follow the protocol of the producer, which is checked before anything changes. A commit only records that
+    /// it observed the token. A wait retires the token and its reservations and publishes the deferred writes of the
     /// copy, where a write whose selection is not statically known may select any element, so it establishes no
     /// coverage.
     fn complete(
@@ -871,7 +815,7 @@ impl Initialization<'_> {
     }
 
     /// Applies extension timing to canonical reference effects without redefining access windows. The structural
-    /// declarations of the extension were validated by [`validate_extension_declarations`] before any analysis case.
+    /// declarations of the extension were validated once by [`validate_structure`] before any analysis case.
     fn extension<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -880,8 +824,8 @@ impl Initialization<'_> {
         bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
     ) -> Result<(), KernelInitializationError> {
         let instruction = &region.instructions()[id.index()];
-        let (semantics, accesses) = validate_extension_declarations(region, id, operation)?;
-        match semantics {
+        let (semantics, accesses) = &self.extensions[&id];
+        match *semantics {
             KernelExtensionMemory::Synchronous => {
                 self.accesses(region, id, bindings, None, false)?;
             }
@@ -891,7 +835,6 @@ impl Initialization<'_> {
                 let ArrayIrType::Reference(reference) = r#type.as_ref() else { unreachable!() };
                 let root = ReferenceRoot::Allocation { instruction: id, output_index };
                 if matches!(semantics, KernelExtensionMemory::Asynchronous { .. }) {
-                    self.accesses(region, id, bindings, None, true)?;
                     let reservations = accesses
                         .iter()
                         .map(|(input, mode)| {
@@ -904,6 +847,8 @@ impl Initialization<'_> {
                             .map(|(root, axes)| (root, axes, *mode))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
+                    self.validate_disjoint_reservations(id, &reservations)?;
+                    self.accesses(region, id, bindings, None, true)?;
                     self.pending_copies.insert(
                         root,
                         PendingCopy {
@@ -981,6 +926,7 @@ impl Initialization<'_> {
             .transpose()?;
         let instruction = &region.instructions()[id.index()];
         let mut writes = Vec::new();
+        let mut consumed_roots = Vec::new();
         for access in self
             .references
             .analysis()
@@ -994,10 +940,13 @@ impl Initialization<'_> {
             if self.pending_copies.contains_key(&root) {
                 return Err(KernelInitializationError::InvalidCopyTokenAccess { instruction: id, token: root });
             }
+            if access.mode().is_consuming() {
+                consumed_roots.push(root);
+            }
             let writes_only = access.mode() == ReferenceAccessMode::Write
-                || self.references.swap_lowering(id) == Some(KernelSwapLowering::Store);
+                || (access.input_index() == 0 && self.references.swap_lowering(id) == Some(KernelSwapLowering::Store));
             let axes = selection.clone().unwrap_or_else(|| self.whole(root));
-            if mask.is_none() && !writes_only {
+            if self.check_reads && mask.is_none() && !writes_only {
                 self.unmasked_accesses.push((root, instruction.operation().name(), axes.clone()));
             }
             let addressing = ArrayAddressing::new(self.types[&root].clone())?;
@@ -1010,7 +959,8 @@ impl Initialization<'_> {
                 for range in addressing.ranges(&axes)? {
                     self.validate_reservations(root, &range.elements(), access.mode(), id)?;
                 }
-                if !writes_only && !contains(&self.states[&root], &(0..addressing.element_count())) {
+                if self.check_reads && !writes_only && !contains(&self.states[&root], &(0..addressing.element_count()))
+                {
                     return Err(KernelInitializationError::UnknownSelection {
                         instruction: id,
                         input_index: access.input_index(),
@@ -1035,7 +985,7 @@ impl Initialization<'_> {
                 };
                 for range in selected {
                     self.validate_reservations(root, &range, access.mode(), id)?;
-                    if !writes_only && !contains(&self.states[&root], &range) {
+                    if self.check_reads && !writes_only && !contains(&self.states[&root], &range) {
                         return Err(KernelInitializationError::UninitializedRead { instruction: id, root });
                     }
                     if establishes_write {
@@ -1046,6 +996,9 @@ impl Initialization<'_> {
         }
         for (root, range) in writes {
             insert(self.states.get_mut(&root).unwrap(), range);
+        }
+        for root in consumed_roots {
+            self.states.remove(&root);
         }
         Ok(())
     }
@@ -1080,6 +1033,38 @@ impl Initialization<'_> {
             .iter()
             .map(|&extent| ArraySliceAxis::new(0, extent, 1))
             .collect()
+    }
+
+    /// Rejects asynchronous reservations of one instruction whose views of the same root overlap unless both are reads.
+    fn validate_disjoint_reservations(
+        &self,
+        instruction: InstructionId,
+        reservations: &[(ReferenceRoot, Option<Vec<ArraySliceAxis>>, ReferenceAccessMode)],
+    ) -> Result<(), KernelInitializationError> {
+        for (first_index, (first_root, first_axes, first_mode)) in reservations.iter().enumerate() {
+            for (second_root, second_axes, second_mode) in &reservations[first_index + 1..] {
+                if first_root != second_root
+                    || (*first_mode == ReferenceAccessMode::Read && *second_mode == ReferenceAccessMode::Read)
+                {
+                    continue;
+                }
+                // A selection that is not statically known may select any element, so it overlaps every non-empty
+                // selection of the same root.
+                let first_path =
+                    ArrayReferenceTransformPath::<ValueId>::root().with_transform(ArrayReferenceTransform::Slice {
+                        axes: first_axes.clone().unwrap_or_else(|| self.whole(*first_root)),
+                    });
+                let second_path =
+                    ArrayReferenceTransformPath::<ValueId>::root().with_transform(ArrayReferenceTransform::Slice {
+                        axes: second_axes.clone().unwrap_or_else(|| self.whole(*second_root)),
+                    });
+                let r#type = ArrayIrType::Reference(ReferenceType::new(self.types[first_root].clone()));
+                if first_path.overlap(&second_path, &r#type) != ReferenceViewOverlap::Disjoint {
+                    return Err(KernelInitializationError::OverlappingCopy { instruction });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views. A
@@ -1170,14 +1155,13 @@ impl Initialization<'_> {
     /// for padding elements that are never published. Only two forms qualify.
     ///
     ///   - The mask is the output of a [`WindowMaskOperation`](crate::memory::WindowMaskOperation) applied, earlier in
-    ///     the same region, to the very reference value that the store writes through, and the store applies no
-    ///     transforms, so its selection is that whole reference.
+    ///     the same region, to the very reference value and transforms that the store writes through.
     ///   - An earlier masked store of the same region writes the same selection of the same root under the complement
     ///     of the mask, i.e., one of the two masks is the output of a logical `not`, earlier in the same region, whose
     ///     input is the other mask.
     ///
-    /// Masks that merely derive from these forms through other operations, the validity of another reference, stores
-    /// through views, and halves in different regions never qualify.
+    /// Masks that merely derive from these forms through other operations, the validity of another reference or view,
+    /// and halves in different regions never qualify.
     fn writes_whole_selection<Extension: KernelExtension>(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
@@ -1194,19 +1178,20 @@ impl Initialization<'_> {
         };
         let producer = |atom: AtomId| earlier.iter().find(|instruction| instruction.outputs().contains(&atom));
 
-        // A store under the validity mask of the reference that it writes through writes every valid element of that
-        // reference, and the elements that it leaves unwritten are padding of a masked parameter window, which is never
-        // published. A later unmasked read of that padding is still rejected by the launch check of unmasked accesses,
-        // and a later masked read has its mask intersected with the window validity by the interpreter and by every
-        // compiler adapter, so crediting the whole reference never lets a body observe an unwritten element. Atoms are
-        // local to their region, so the same atom denotes the same reference value in the store and in the
-        // `window_mask`, and an empty transform path selects that whole reference.
-        if operation.transforms().is_empty()
-            && producer(mask).is_some_and(|instruction| {
-                matches!(instruction.operation(), KernelOperation::WindowMask(_))
-                    && instruction.inputs()[0] == store.inputs()[0]
-            })
-        {
+        // A store under the validity mask of the reference view that it writes through writes every valid element of
+        // that selection, and the elements that it leaves unwritten are padding of a masked parameter window, which is
+        // never published. A later unmasked read of that padding is still rejected by the launch check of unmasked
+        // accesses, and a later masked read has its mask intersected with the window validity by the interpreter and by
+        // every compiler adapter, so crediting the whole selection never lets a body observe an unwritten element.
+        // Atoms are local to their region, so equal reference and transform inputs denote the same reference view in
+        // the store and in the `window_mask`.
+        if producer(mask).is_some_and(|instruction| {
+            matches!(
+                instruction.operation(),
+                KernelOperation::WindowMask(window_mask) if window_mask.transforms() == operation.transforms(),
+            ) && instruction.inputs()[0] == store.inputs()[0]
+                && instruction.inputs()[1..] == store.inputs()[3..]
+        }) {
             return true;
         }
 
@@ -1260,37 +1245,152 @@ struct PendingCopy {
     committed: bool,
 }
 
-/// Validates the structural memory declarations of every extension operation in `region` and in its attached regions
-/// with [`validate_extension_declarations`]. These declarations do not depend on the grid point or on which
+/// Returns whether `operation` is an SPMD collective, explicit placement, or unresolved composite/region carrier that
+/// kernel initialization never admits inside a kernel body.
+fn is_unsupported_portable_operation(operation: &ArrayIrOperation<Array>) -> bool {
+    matches!(
+        operation,
+        ArrayIrOperation::Array(
+            ArrayOperation::AxisIndex(_)
+                | ArrayOperation::ParallelReduce(_)
+                | ArrayOperation::ParallelVary(_)
+                | ArrayOperation::ParallelCast(_)
+                | ArrayOperation::ParallelAllGather(_)
+                | ArrayOperation::ParallelSumScatter(_)
+                | ArrayOperation::ParallelPermute(_)
+                | ArrayOperation::ParallelBroadcast(_)
+                | ArrayOperation::ParallelAllToAll(_)
+                | ArrayOperation::ParallelRaggedAllToAll(_)
+                | ArrayOperation::Place(_)
+                | ArrayOperation::Reshard(_)
+                | ArrayOperation::ConstrainSharding(_)
+                | ArrayOperation::Condition(_)
+                | ArrayOperation::While(_)
+                | ArrayOperation::Scan(_)
+                | ArrayOperation::Rematerialize(_)
+                | ArrayOperation::LinearCall(_)
+                | ArrayOperation::Composite(_)
+                | ArrayOperation::CompositeTranspose(_),
+        ) | ArrayIrOperation::ParallelAllGather(_)
+            | ArrayIrOperation::ParallelSumScatter(_)
+            | ArrayIrOperation::ParallelAllToAll(_)
+            | ArrayIrOperation::ParallelRaggedAllToAll(_)
+            | ArrayIrOperation::ShardMap(_)
+            | ArrayIrOperation::Scan(_)
+            | ArrayIrOperation::Rematerialize(_)
+            | ArrayIrOperation::LinearCall(_)
+            | ArrayIrOperation::Call(_)
+            | ArrayIrOperation::Composite(_)
+            | ArrayIrOperation::CompositeTranspose(_)
+            | ArrayIrOperation::LiftedComposite(_)
+            | ArrayIrOperation::LiftedCompositeTranspose(_)
+    )
+}
+
+/// Validates the structural operation, loop-bound, extension, and intra-region completion-protocol invariants of every
+/// unique region in `region` and its attached regions. These invariants do not depend on the grid point or on which
 /// instructions an analysis case reaches, so they are validated once, including for an empty launch and inside a branch
 /// that no analysis case takes. A region that is attached in several places is also validated once.
-fn validate_extensions<Extension: KernelExtension>(
+fn validate_structure<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-) -> Result<(), KernelInitializationError> {
+    references: &KernelReferenceSummary,
+) -> Result<
+    BTreeMap<InstructionId, (KernelExtensionMemory, Vec<(usize, ReferenceAccessMode)>)>,
+    KernelInitializationError,
+> {
     fn visit<Extension: KernelExtension>(
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         visited: &mut BTreeSet<RegionId>,
+        ordered_regions: &mut Vec<RegionId>,
+        extensions: &mut BTreeMap<InstructionId, (KernelExtensionMemory, Vec<(usize, ReferenceAccessMode)>)>,
     ) -> Result<(), KernelInitializationError> {
+        ordered_regions.push(region.id());
         for (index, instruction) in region.instructions().iter().enumerate() {
-            if let KernelOperation::Extension(operation) = instruction.operation() {
-                validate_extension_declarations(region, InstructionId::new(region.id(), index), operation)?;
+            let id = InstructionId::new(region.id(), index);
+            match instruction.operation() {
+                KernelOperation::Extension(operation) => {
+                    let declaration = validate_extension_declarations(region, id, operation)?;
+                    extensions.insert(id, declaration);
+                }
+                KernelOperation::Call(_) => {
+                    return Err(KernelInitializationError::UnsupportedOperation {
+                        operation: instruction.operation().name(),
+                        instruction: id,
+                    });
+                }
+                KernelOperation::Portable(operation) => {
+                    if is_unsupported_portable_operation(operation) {
+                        return Err(KernelInitializationError::UnsupportedOperation {
+                            operation: operation.name(),
+                            instruction: id,
+                        });
+                    }
+                    if let ArrayIrOperation::While(while_operation) = operation
+                        && while_operation.iteration_bound().is_none()
+                    {
+                        return Err(KernelInitializationError::UnboundedLoop { instruction: id });
+                    }
+                    if !instruction.regions().is_empty()
+                        && !matches!(operation, ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_))
+                    {
+                        return Err(KernelInitializationError::UnsupportedOperation {
+                            operation: operation.name(),
+                            instruction: id,
+                        });
+                    }
+                }
+                _ => {}
             }
             for &nested in instruction.regions() {
                 if visited.insert(nested) {
-                    visit(region.with_id(nested).unwrap(), visited)?;
+                    visit(region.with_id(nested).unwrap(), visited, ordered_regions, extensions)?;
                 }
             }
         }
         Ok(())
     }
-    visit(region, &mut BTreeSet::from([region.id()]))
+
+    let mut ordered_regions = Vec::new();
+    let mut extensions = BTreeMap::new();
+    visit(region, &mut BTreeSet::from([region.id()]), &mut ordered_regions, &mut extensions)?;
+    for region_id in ordered_regions {
+        let current = region.with_id(region_id).unwrap();
+        let mut states = BTreeMap::new();
+        let mut types = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for (input_index, &input) in current.input_ids().iter().enumerate() {
+            let r#type = current.atoms()[input.index()].r#type();
+            if let ArrayIrType::Reference(reference) = r#type.as_ref() {
+                let root = ReferenceRoot::RegionInput { region: region_id, input_index };
+                let referent = reference.referent().clone();
+                let count = ArrayAddressing::new(referent.clone())?.element_count();
+                states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
+                types.insert(root, referent);
+                bindings.insert(root, root);
+            }
+        }
+        let mut initialization = Initialization {
+            references,
+            extensions: &extensions,
+            states,
+            types,
+            unmasked_accesses: Vec::new(),
+            pending_copies: BTreeMap::new(),
+            zero_coordinates: BTreeSet::new(),
+            checked_untaken: BTreeSet::new(),
+            check_reads: false,
+            visit_nested: false,
+        };
+        initialization.region(current, &bindings)?;
+    }
+    Ok(extensions)
 }
 
 /// Validates that the extension `operation` at instruction `id` of `region` has no attached regions, that its
 /// [`KernelExtension::memory_semantics`] agree with its canonical reference effects, its reference output aliases, and
-/// the types of its declared allocation, and that the completion input of a commit or a wait references a scalar token
-/// (and otherwise fails with [`KernelInitializationError::InvalidCopyToken`]), and returns those semantics with its
-/// declared accesses in declaration order.
+/// the types of its declared allocation, and that the completion input of a commit or a wait references a scalar
+/// token, failing with [`KernelInitializationError::InvalidCopyToken`] otherwise. Returns those semantics together
+/// with the operation's declared accesses in declaration order.
 fn validate_extension_declarations<Extension: KernelExtension>(
     region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
     id: InstructionId,
@@ -1453,85 +1553,37 @@ fn repeated_axes(extents: &[usize], axes: &[Option<usize>]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::cell::Cell;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayReferenceTransformIndex, CompareOperation, ConditionOperation, DimensionAddOperation, DimensionBounds,
-        DimensionMulOperation, DimensionType, EagerContext, FlatProgram, NotOperation, Placeholder, ProgramBuilder,
-        ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAnalysisError,
+        AXIS_INDEX_OPERATION_NAME, ArrayReferenceTransformIndex, AxisIndexOperation,
+        COMPOSITE_TRANSPOSE_OPERATION_NAME, CONSTRAIN_SHARDING_OPERATION_NAME, CollectiveOptions, CompareOperation,
+        CompositeTransposeOperation, ConditionOperation, ConstrainShardingOperation, CustomRuleDefinition,
+        CustomRuleRegistration, DimensionAddOperation, DimensionBounds, DimensionMulOperation, DimensionType,
+        EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NotOperation,
+        PARALLEL_ALL_GATHER_OPERATION_NAME, PARALLEL_REDUCE_OPERATION_NAME, PLACE_OPERATION_NAME,
+        ParallelAllGatherOperation, ParallelAllGatherOutputVariance, ParallelReduceOperation, PlaceOperation,
+        Placeholder, ProgramBuilder, REFERENCE_FREEZE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME,
+        REFERENCE_SWAP_OPERATION_NAME, RESHARD_OPERATION_NAME, ReductionKind, ReferenceAccessDescriptor,
+        ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAnalysisError,
         ReferenceAtomicAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
-        ReferenceSwapOperation, ReferenceViewAnalysisError, ReferenceWriteOperation, RegionId, RegionInterface,
-        TypeError, WhileOperation,
+        ReferenceSwapOperation, ReferenceViewAnalysisError, ReferenceWriteOperation, RegionInterface, ReshardOperation,
+        SCAN_OPERATION_NAME, ScanOperation, Sharding, TypeError, WhileOperation,
     };
 
-    use crate::calls::{KernelDefinition, KernelParameter};
-    use crate::grids::{Grid, GridDimension, GridError};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelParameter};
+    use crate::grids::{Grid, GridDimension};
     use crate::mappings::BlockMapping;
     use crate::memory::{
         AsyncCopyOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation, ScratchOperation,
-        WaitOperation, WindowMaskOperation,
+        WINDOW_MASK_OPERATION_NAME, WaitOperation, WindowMaskOperation,
     };
     use crate::operations::NoKernelExtension;
     use crate::operations::tests::TestExtension;
     use crate::validation::KernelValidationError;
 
     use super::*;
-
-    /// Number of evaluations of the memory semantics of [`CountingExtension`]. Only one test uses that extension.
-    static COUNTED_SEMANTICS: AtomicUsize = AtomicUsize::new(0);
-
-    /// Synchronous extension without inputs, outputs, or effects whose memory semantics count their evaluations in
-    /// [`COUNTED_SEMANTICS`], so that a test can count the structural validations of one extension instruction.
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct CountingExtension;
-
-    impl Operation for CountingExtension {
-        type Type = ArrayIrType;
-
-        fn name(&self) -> &'static str {
-            "test_counting"
-        }
-
-        fn infer_output_types(
-            &self,
-            _input_types: &[ArrayIrType],
-            _region_interfaces: &[RegionInterface<ArrayIrType>],
-        ) -> Result<Vec<ArrayIrType>, TypeError> {
-            Ok(vec![])
-        }
-    }
-
-    impl ReferenceAccessOperation for CountingExtension {
-        type Transform = ArrayReferenceTransform;
-
-        fn base_input_count(&self) -> usize {
-            0
-        }
-
-        fn reference_access_descriptor(
-            &self,
-            _input_index: usize,
-        ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
-            None
-        }
-
-        fn with_reference_access_transforms(
-            &self,
-            _input_index: usize,
-            _transforms: Vec<ArrayReferenceTransform>,
-        ) -> Result<Self, ProgramError> {
-            let message = "counting extension has no reference accesses".to_owned();
-            Err(ProgramError::UnsupportedOperation { message })
-        }
-    }
-
-    impl KernelExtension for CountingExtension {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-            COUNTED_SEMANTICS.fetch_add(1, Ordering::Relaxed);
-            Ok(KernelExtensionMemory::Synchronous)
-        }
-    }
 
     /// Builds one static write-only vector parameter whose blocks advance by their logical size.
     fn call(extent: usize, block: usize, programs: usize) -> KernelCallOperation {
@@ -1700,8 +1752,8 @@ mod tests {
 
     /// Adds the synchronous `copy_into` test extension, which copies `source` into `destination` and takes its source
     /// as its first input, so that its canonical effects declare the read first, only when `source_first` is set. Each
-    /// operand pairs a reference with an optional start, which selects the two elements of a vector reference that
-    /// begin at it, while [`None`] selects the whole reference.
+    /// input pairs a reference with an optional start, which selects the two elements of a vector reference that begin
+    /// at it, while [`None`] selects the whole reference.
     fn add_copy_into(
         builder: &mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation<TestExtension>>,
         source_first: bool,
@@ -1889,7 +1941,7 @@ mod tests {
         let value = ValueId::new(region, AtomId::new(3));
 
         // Wrapped errors render their sources unchanged.
-        let memory = KernelMemoryError::UnmaskedWindowAccess { operation: "reference_read" };
+        let memory = KernelMemoryError::UnmaskedWindowAccess { operation: REFERENCE_READ_OPERATION_NAME };
         assert_eq!(KernelInitializationError::Memory(memory.clone()).to_string(), memory.to_string());
         let call = KernelError::Grid(GridError::ProgramCountOverflow);
         assert_eq!(KernelInitializationError::Call(call.clone()).to_string(), call.to_string());
@@ -1900,12 +1952,14 @@ mod tests {
 
         assert_eq!(
             KernelInitializationError::InvalidCopyToken { value }.to_string(),
-            "reference ValueId { region: RegionId { index: 0 }, atom: AtomId { index: 3 } } is not a pending async \
-            copy token from this region",
+            "reference %3 in ^0 is not a pending async copy token from this region",
         );
         assert_eq!(
             KernelInitializationError::InvalidCopyTokenAccess { instruction, token }.to_string(),
-            "kernel instruction ^0[2] accesses copy token allocation at ^0[1] output 0 without `wait`",
+            format!(
+                "kernel instruction ^0[2] accesses copy token allocation at ^0[1] output 0 without \
+                 `{WAIT_OPERATION_NAME}`",
+            ),
         );
         assert_eq!(
             KernelInitializationError::IncompatibleCompletion { instruction, token }.to_string(),
@@ -1933,8 +1987,8 @@ mod tests {
             "kernel loop ^0[2] requires an iteration bound",
         );
         assert_eq!(
-            KernelInitializationError::UnsupportedOperation { operation: "scan", instruction }.to_string(),
-            "kernel initialization does not support operation `scan` at ^0[2]",
+            KernelInitializationError::UnsupportedOperation { operation: SCAN_OPERATION_NAME, instruction }.to_string(),
+            format!("kernel initialization does not support operation `{SCAN_OPERATION_NAME}` at ^0[2]"),
         );
         assert_eq!(
             KernelInitializationError::InvalidExtension {
@@ -1946,8 +2000,7 @@ mod tests {
         );
         assert_eq!(
             KernelInitializationError::UnavailableReference { value }.to_string(),
-            "kernel reference ValueId { region: RegionId { index: 0 }, atom: AtomId { index: 3 } } is not a live \
-            allocation",
+            "kernel reference %3 in ^0 is not a live allocation",
         );
         assert_eq!(
             KernelInitializationError::UnknownSelection { instruction, input_index: 1 }.to_string(),
@@ -2298,7 +2351,7 @@ mod tests {
         let output = builder.add_input(call.parameters()[0].body_type());
         builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
         let value = builder.add_constant(contents(&call));
-        let mask = builder.add_instruction(WindowMaskOperation, vec![], vec![output], None).unwrap()[0];
+        let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![output], None).unwrap()[0];
         builder
             .add_instruction(MaskedStoreOperation::new(), vec![], vec![output, value, mask], None)
             .unwrap();
@@ -2319,7 +2372,7 @@ mod tests {
             builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
             let value = builder.add_constant(contents(&call));
             let mut mask = if derived {
-                builder.add_instruction(WindowMaskOperation, vec![], vec![output], None).unwrap()[0]
+                builder.add_instruction(WindowMaskOperation::new(), vec![], vec![output], None).unwrap()[0]
             } else {
                 builder.add_constant(ArrayIrValue::Array(Array::vector(vec![false, false]).unwrap()))
             };
@@ -2357,7 +2410,7 @@ mod tests {
         let second = builder.add_input(call.parameters()[1].body_type());
         builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
         let value = builder.add_constant(contents(&call));
-        let mask = builder.add_instruction(WindowMaskOperation, vec![], vec![second], None).unwrap()[0];
+        let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![second], None).unwrap()[0];
         builder
             .add_instruction(MaskedStoreOperation::new(), vec![], vec![first, value, mask], None)
             .unwrap();
@@ -2375,13 +2428,14 @@ mod tests {
 
     #[test]
     fn test_validate_kernel_initialization_window_mask_store_rejects_views() {
-        // A store through a view is not credited, even when the view selects the whole window.
+        // A store through a view is not credited under an untransformed window mask, even when the view selects the
+        // whole window.
         let call = call(2, 2, 1);
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let output = builder.add_input(call.parameters()[0].body_type());
         builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
         let value = builder.add_constant(contents(&call));
-        let mask = builder.add_instruction(WindowMaskOperation, vec![], vec![output], None).unwrap()[0];
+        let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![output], None).unwrap()[0];
         builder
             .add_instruction(
                 MaskedStoreOperation::new()
@@ -2398,6 +2452,218 @@ mod tests {
             validate_kernel_initialization(body.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
         );
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_window_mask_store_matching_views() {
+        // Sub-window masked stores establish definite coverage when each `window_mask` carries the same transforms and
+        // reference inputs as its `masked_store`, whereas mismatched view transforms are not credited.
+        let original = call(4, 4, 1);
+        let mapping =
+            BlockMapping::new(original.parameters()[0].mapping().program().clone(), vec![4], BoundaryPolicy::Masked)
+                .unwrap();
+        let call = KernelCallOperation::new(
+            original.grid().clone(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![3]),
+                    KernelParameterAccess::WriteOnly,
+                    mapping,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let first_slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] }];
+        let second_slice = vec![ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(2, 2, 1)] }];
+        let view_body = |mismatched: bool| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output = builder.add_input(call.parameters()[0].body_type());
+            builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
+            let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
+            let first_mask = builder
+                .add_instruction(
+                    WindowMaskOperation::new().with_transforms(first_slice.clone()),
+                    vec![],
+                    vec![output],
+                    None,
+                )
+                .unwrap()[0];
+            let second_mask = if mismatched {
+                first_mask
+            } else {
+                builder
+                    .add_instruction(
+                        WindowMaskOperation::new().with_transforms(second_slice.clone()),
+                        vec![],
+                        vec![output],
+                        None,
+                    )
+                    .unwrap()[0]
+            };
+            builder
+                .add_instruction(
+                    MaskedStoreOperation::new().with_transforms(first_slice.clone()),
+                    vec![],
+                    vec![output, value, first_mask],
+                    None,
+                )
+                .unwrap();
+            builder
+                .add_instruction(
+                    MaskedStoreOperation::new().with_transforms(second_slice.clone()),
+                    vec![],
+                    vec![output, value, second_mask],
+                    None,
+                )
+                .unwrap();
+            builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+                .unwrap()
+        };
+        assert_eq!(validate_kernel_initialization(view_body(false).entry_region_ref(), &call, 0), Ok(()));
+        assert_eq!(
+            validate_kernel_initialization(view_body(true).entry_region_ref(), &call, 0),
+            Err(KernelInitializationError::IncompleteBody { parameter: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_window_mask_rejects_consumed_reference() {
+        // Taking `window_mask` after `reference_freeze` or `test_release` is rejected, and `Initialization::region`
+        // also retires consumed roots from `states` and rejects non-live references with `UnavailableReference`.
+        let empty_call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+
+        let mut frozen = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let scratch = frozen
+            .add_instruction(
+                ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap(),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        let value = frozen.add_constant(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
+        frozen.add_instruction(ReferenceWriteOperation::new(), vec![], vec![scratch, value], None).unwrap();
+        frozen.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap();
+        frozen.add_instruction(WindowMaskOperation::new(), vec![], vec![scratch], None).unwrap();
+        let frozen_body =
+            frozen.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![]).unwrap();
+        let frozen_region = frozen_body.entry_region_ref().id();
+        assert_eq!(
+            validate_kernel_initialization(frozen_body.entry_region_ref(), &empty_call, 1),
+            Err(KernelInitializationError::Call(KernelError::Validation(KernelValidationError::from(
+                ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::UseAfterConsume {
+                    operation: WINDOW_MASK_OPERATION_NAME,
+                    instruction: InstructionId::new(frozen_region, 3),
+                    root: ReferenceRoot::Allocation {
+                        instruction: InstructionId::new(frozen_region, 0),
+                        output_index: 0,
+                    },
+                    consumer: InstructionId::new(frozen_region, 2),
+                    consumer_operation: REFERENCE_FREEZE_OPERATION_NAME,
+                }),
+            )))),
+        );
+
+        let mut released = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+        let allocated = released
+            .add_instruction(
+                KernelOperation::Extension(TestExtension::Allocate(ArrayType::new_static(DataType::I32, vec![2]))),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        released
+            .add_instruction(KernelOperation::Extension(TestExtension::Release), vec![], vec![allocated], None)
+            .unwrap();
+        released.add_instruction(WindowMaskOperation::new(), vec![], vec![allocated], None).unwrap();
+        let released_body = released
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+            .unwrap();
+        let released_region = released_body.entry_region_ref().id();
+        assert_eq!(
+            validate_kernel_initialization(released_body.entry_region_ref(), &empty_call, 1),
+            Err(KernelInitializationError::Call(KernelError::Validation(KernelValidationError::from(
+                ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::UseAfterConsume {
+                    operation: WINDOW_MASK_OPERATION_NAME,
+                    instruction: InstructionId::new(released_region, 2),
+                    root: ReferenceRoot::Allocation {
+                        instruction: InstructionId::new(released_region, 0),
+                        output_index: 0,
+                    },
+                    consumer: InstructionId::new(released_region, 1),
+                    consumer_operation: "test_release",
+                }),
+            )))),
+        );
+
+        // Directly verify that `Initialization::region` removes `reference_freeze` roots from `states` and rejects
+        // `window_mask` on a root absent from `states`.
+        let mut mapping_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let zero = mapping_builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+        let parameter_call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![2]),
+                    KernelParameterAccess::ReadOnly,
+                    BlockMapping::new(
+                        mapping_builder.build(vec![zero], vec![], vec![Placeholder]).unwrap(),
+                        vec![2],
+                        BoundaryPolicy::InBounds,
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut mask_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let input = mask_builder.add_input(parameter_call.parameters()[0].body_type());
+        let local = mask_builder
+            .add_instruction(
+                ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![2]), 4).unwrap(),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        mask_builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![local], None).unwrap();
+        mask_builder.add_instruction(WindowMaskOperation::new(), vec![], vec![input], None).unwrap();
+        let mask_body = mask_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
+            .unwrap();
+        let region_ref = mask_body.entry_region_ref();
+        let references = parameter_call.validate_body(region_ref).unwrap();
+        let extensions = BTreeMap::new();
+        let input_root = ReferenceRoot::RegionInput { region: region_ref.id(), input_index: 0 };
+        let local_root =
+            ReferenceRoot::Allocation { instruction: InstructionId::new(region_ref.id(), 0), output_index: 0 };
+        let bindings = BTreeMap::from([(input_root, input_root)]);
+        let mut initialization = Initialization {
+            references: &references,
+            extensions: &extensions,
+            states: BTreeMap::new(),
+            types: BTreeMap::from([(input_root, ArrayType::new_static(DataType::I32, vec![2]))]),
+            unmasked_accesses: Vec::new(),
+            pending_copies: BTreeMap::new(),
+            zero_coordinates: BTreeSet::new(),
+            checked_untaken: BTreeSet::new(),
+            check_reads: false,
+            visit_nested: false,
+        };
+        let error = initialization.region(region_ref, &bindings).unwrap_err();
+        assert_eq!(
+            error,
+            KernelInitializationError::UnavailableReference { value: ValueId::new(region_ref.id(), input) },
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("kernel reference {input} in {} is not a live allocation", region_ref.id()),
+        );
+        assert!(!initialization.states.contains_key(&local_root));
     }
 
     #[test]
@@ -2903,9 +3169,11 @@ mod tests {
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
             .unwrap();
         let region = body.entry_region_ref();
+        let error = validate_kernel_initialization(region, &call, 64).unwrap_err();
+        assert_eq!(error, KernelInitializationError::InvalidCopyToken { value: ValueId::new(region.id(), token) });
         assert_eq!(
-            validate_kernel_initialization(region, &call, 64),
-            Err(KernelInitializationError::InvalidCopyToken { value: ValueId::new(region.id(), token) }),
+            error.to_string(),
+            format!("reference {token} in {} is not a pending async copy token from this region", region.id()),
         );
     }
 
@@ -2920,8 +3188,8 @@ mod tests {
         let contents = builder.add_constant(contents(&call));
         let source = builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![contents], None).unwrap()[0];
         let token = builder.add_instruction(AsyncCopyOperation::new(), vec![], vec![source, output], None).unwrap()[0];
-        builder.add_instruction(WindowMaskOperation, vec![], vec![output], None).unwrap();
-        builder.add_instruction(WindowMaskOperation, vec![], vec![source], None).unwrap();
+        builder.add_instruction(WindowMaskOperation::new(), vec![], vec![output], None).unwrap();
+        builder.add_instruction(WindowMaskOperation::new(), vec![], vec![source], None).unwrap();
         builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
         let body = builder
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
@@ -3095,7 +3363,7 @@ mod tests {
             validate_kernel_initialization(region, &call, 64),
             Err(KernelInitializationError::Call(KernelError::Validation(KernelValidationError::from(
                 ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::ConsumptionOutsideCreationScope {
-                    operation: "wait",
+                    operation: WAIT_OPERATION_NAME,
                     instruction: InstructionId::new(branch, 0),
                     region: branch,
                     root: ReferenceRoot::RegionInput { region: branch, input_index: 0 },
@@ -3240,6 +3508,65 @@ mod tests {
 
     #[test]
     fn test_validate_kernel_initialization_extension_classification_shared_regions() {
+        thread_local! {
+            static COUNTED_SEMANTICS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        // Synchronous extension without inputs, outputs, or effects whose memory semantics count their evaluations in
+        // `COUNTED_SEMANTICS`, so that this test can count the structural validations of one extension instruction.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        struct CountingExtension;
+
+        impl Operation for CountingExtension {
+            type Type = ArrayIrType;
+
+            fn name(&self) -> &'static str {
+                "test_counting"
+            }
+
+            fn infer_output_types(
+                &self,
+                input_types: &[ArrayIrType],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
+            ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = (input_types, region_interfaces);
+                Ok(vec![])
+            }
+        }
+
+        impl ReferenceAccessOperation for CountingExtension {
+            type Transform = ArrayReferenceTransform;
+
+            fn base_input_count(&self) -> usize {
+                0
+            }
+
+            fn reference_access_descriptor(
+                &self,
+                input_index: usize,
+            ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                let _ = input_index;
+                None
+            }
+
+            fn with_reference_access_transforms(
+                &self,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
+            ) -> Result<Self, ProgramError> {
+                let _ = (input_index, transforms);
+                let message = "counting extension has no reference accesses".to_owned();
+                Err(ProgramError::UnsupportedOperation { message })
+            }
+        }
+
+        impl KernelExtension for CountingExtension {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+                COUNTED_SEMANTICS.with(|count| count.set(count.get() + 1));
+                Ok(KernelExtensionMemory::Synchronous)
+            }
+        }
+
         // Nests eight conditions around one extension, where each condition attaches the region of the next one as
         // both of its branches. The extension is reachable along 256 paths, but its declarations are validated once.
         let grid = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]);
@@ -3268,9 +3595,9 @@ mod tests {
             let inputs = if level == 7 { vec![Placeholder] } else { vec![] };
             body = builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], inputs, vec![]).unwrap();
         }
-        COUNTED_SEMANTICS.store(0, Ordering::Relaxed);
+        COUNTED_SEMANTICS.with(|count| count.set(0));
         assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 1), Ok(()));
-        assert_eq!(COUNTED_SEMANTICS.load(Ordering::Relaxed), 1);
+        assert_eq!(COUNTED_SEMANTICS.with(Cell::get), 1);
     }
 
     #[test]
@@ -3453,15 +3780,16 @@ mod tests {
         builder.add_instruction(wait.clone(), vec![], vec![token], None).unwrap();
         assert_eq!(
             builder.add_instruction(wait, vec![], vec![token], None),
-            Err(ProgramError::MalformedProgram(
-                "`wait` consumes a reference whose alias family `wait` already consumed".to_owned(),
-            )),
+            Err(ProgramError::MalformedProgram(format!(
+                "`{WAIT_OPERATION_NAME}` consumes a reference whose alias family `{WAIT_OPERATION_NAME}` already \
+                 consumed",
+            ))),
         );
         assert_eq!(
             builder.add_instruction(extension_wait(false), vec![], vec![token], None),
-            Err(ProgramError::MalformedProgram(
-                "`test_wait` consumes a reference whose alias family `wait` already consumed".to_owned(),
-            )),
+            Err(ProgramError::MalformedProgram(format!(
+                "`test_wait` consumes a reference whose alias family `{WAIT_OPERATION_NAME}` already consumed",
+            ))),
         );
     }
 
@@ -3600,6 +3928,48 @@ mod tests {
                 "`test_commit` reads a reference whose alias family `test_release` already consumed".to_owned(),
             )),
         );
+
+        // Intra-instruction read/write overlap on an asynchronous extension fails with `OverlappingCopy`, whereas two
+        // reads of the same source remain valid.
+        for alias_all in [false, true] {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+            let output = builder.add_input(call.parameters()[0].body_type());
+            builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
+            let r#type = ArrayType::new_static(DataType::I32, vec![1]);
+            let source = builder
+                .add_instruction(
+                    KernelOperation::Extension(TestExtension::Allocate(r#type.clone())),
+                    vec![],
+                    vec![],
+                    None,
+                )
+                .unwrap()[0];
+            let destination = builder
+                .add_instruction(KernelOperation::Extension(TestExtension::Allocate(r#type)), vec![], vec![], None)
+                .unwrap()[0];
+            let value = builder.add_constant(ArrayIrValue::Array(
+                Array::from_elements(ArrayType::new_static(DataType::I32, vec![1]), &[3i32]).unwrap(),
+            ));
+            builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![source, value], None).unwrap();
+            builder
+                .add_instruction(ReferenceWriteOperation::new(), vec![], vec![destination, value], None)
+                .unwrap();
+            let inputs = if alias_all { vec![source, source, source] } else { vec![source, destination, destination] };
+            let token = builder
+                .add_instruction(
+                    KernelOperation::Extension(TestExtension::Update { strict: false }),
+                    vec![],
+                    inputs,
+                    None,
+                )
+                .unwrap()[0];
+            let body = finish(builder, output, destination, token);
+            let region = body.entry_region_ref().id();
+            assert_eq!(
+                validate_kernel_initialization(body.entry_region_ref(), &call, 1),
+                Err(KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region, 4) }),
+            );
+        }
     }
 
     #[test]
@@ -4020,14 +4390,14 @@ mod tests {
     #[test]
     fn test_validate_kernel_initialization_empty_launch() {
         // The output is carried along `k`, so the late write is rejected once the launch has a point. An empty launch
-        // runs no body, so its body accesses are not analyzed, but a nonempty write-only output is still uncovered.
-        let nonempty = carried_call(&[(1, GridExecution::Parallel), (3, GridExecution::Sequential)]);
-        let early = carried_body(&nonempty, 0, false);
-        assert_eq!(validate_kernel_initialization(early.entry_region_ref(), &nonempty, 0), Ok(()));
-        let late = carried_body(&nonempty, 1, false);
+        // runs no body, so its body accesses are not analyzed, but a non-empty write-only output is still uncovered.
+        let non_empty = carried_call(&[(1, GridExecution::Parallel), (3, GridExecution::Sequential)]);
+        let early = carried_body(&non_empty, 0, false);
+        assert_eq!(validate_kernel_initialization(early.entry_region_ref(), &non_empty, 0), Ok(()));
+        let late = carried_body(&non_empty, 1, false);
         let region = late.entry_region_ref().id();
         assert_eq!(
-            validate_kernel_initialization(late.entry_region_ref(), &nonempty, 0),
+            validate_kernel_initialization(late.entry_region_ref(), &non_empty, 0),
             Err(KernelInitializationError::UninitializedRead {
                 instruction: InstructionId::new(region, 3),
                 root: ReferenceRoot::RegionInput { region, input_index: 0 },
@@ -4074,13 +4444,489 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_kernel_initialization_rejects_unsupported_operations() {
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+        let scalar_type = ArrayType::scalar(DataType::I32);
+        let explicit_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let auto_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
+        let member_rules =
+            CustomRuleRegistration::new(CustomRuleDefinition::<Array, ArrayOperation<Array>>::new("member"));
+        let array_ir_rules = CustomRuleRegistration::new(CustomRuleDefinition::<
+            ArrayIrValue<Array>,
+            ArrayIrOperation<Array>,
+        >::new("array_ir"));
+
+        let check_single =
+            |operation: KernelOperation, needs_scalar: bool, needs_extent: bool, expected: &'static str| {
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+                let mut inputs = Vec::new();
+                if needs_scalar {
+                    inputs.push(builder.add_constant(ArrayIrValue::Array(Array::scalar(1i32).unwrap())));
+                }
+                if needs_extent {
+                    inputs.push(builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap())));
+                }
+                builder.add_instruction(operation, vec![], inputs, None).unwrap();
+                let body = builder
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+                    .unwrap();
+                let region = body.entry_region_ref().id();
+                assert_eq!(
+                    validate_kernel_initialization(body.entry_region_ref(), &call, 1),
+                    Err(KernelInitializationError::UnsupportedOperation {
+                        operation: expected,
+                        instruction: InstructionId::new(region, 0),
+                    }),
+                );
+            };
+
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_owned()))).into(),
+            false,
+            false,
+            AXIS_INDEX_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::ParallelReduce(ParallelReduceOperation::new(
+                ReductionKind::Sum,
+                "x".to_owned(),
+            )))
+            .into(),
+            true,
+            false,
+            PARALLEL_REDUCE_OPERATION_NAME,
+        );
+        let all_gather = ParallelAllGatherOperation::new(
+            "x",
+            2,
+            0,
+            CollectiveOptions::default(),
+            ParallelAllGatherOutputVariance::Invariant,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::ParallelAllGather(all_gather.clone())).into(),
+            true,
+            false,
+            PARALLEL_ALL_GATHER_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::ParallelAllGather(all_gather).into(),
+            true,
+            true,
+            PARALLEL_ALL_GATHER_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::Place(PlaceOperation::new(None, None))).into(),
+            true,
+            false,
+            PLACE_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::Reshard(ReshardOperation::new(Sharding::replicated(
+                explicit_mesh,
+                0,
+            ))))
+            .into(),
+            true,
+            false,
+            RESHARD_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::ConstrainSharding(ConstrainShardingOperation::new(
+                Sharding::replicated(auto_mesh, 0),
+            )))
+            .into(),
+            true,
+            false,
+            CONSTRAIN_SHARDING_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::Array(ArrayOperation::CompositeTranspose(CompositeTransposeOperation::new(
+                member_rules.reference(),
+                0,
+                vec![scalar_type.clone()],
+                vec![scalar_type.clone()],
+            )))
+            .into(),
+            true,
+            false,
+            COMPOSITE_TRANSPOSE_OPERATION_NAME,
+        );
+        check_single(
+            ArrayIrOperation::CompositeTranspose(CompositeTransposeOperation::new(
+                array_ir_rules.reference(),
+                0,
+                vec![scalar_type.clone().into()],
+                vec![scalar_type.into()],
+            ))
+            .into(),
+            true,
+            false,
+            COMPOSITE_TRANSPOSE_OPERATION_NAME,
+        );
+
+        // Nested `kernel_call` operations are also rejected by initialization.
+        let inner_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let inner_body = inner_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+            .unwrap();
+        let mut outer_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let inner_region = outer_builder.import_program(inner_body);
+        outer_builder
+            .add_instruction(KernelOperation::Call(call.clone()), vec![inner_region], vec![], None)
+            .unwrap();
+        let outer_body = outer_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+            .unwrap();
+        let outer_region = outer_body.entry_region_ref().id();
+        assert_eq!(
+            validate_kernel_initialization(outer_body.entry_region_ref(), &call, 1),
+            Err(KernelInitializationError::UnsupportedOperation {
+                operation: KERNEL_CALL_OPERATION_NAME,
+                instruction: InstructionId::new(outer_region, 0),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_structural_checks_empty_launch_and_untaken_branches() {
+        // Structural loop, operation, and completion-protocol checks run across every region in the closure, even on
+        // an empty launch (i.e., `programs == 0`) and inside an untaken `k == 0` branch on `extent == 1`.
+        let empty_call = KernelCallOperation::new(
+            Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap(),
+            vec![],
+        )
+        .unwrap();
+        let singleton_call = carried_call(&[(1, GridExecution::Sequential)]);
+
+        let check_everywhere =
+            |make_region: &dyn Fn()
+                -> FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>>,
+             map_expected: &dyn Fn(RegionId) -> KernelInitializationError| {
+                // Empty launch (i.e., `programs == 0`).
+                let subprogram = make_region();
+                let mut empty_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                empty_builder.add_input(ArrayIrType::Dimension(empty_call.coordinate_types()[0].clone()));
+                let predicate = empty_builder.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
+                let branch = empty_builder.import_program(subprogram);
+                let noop = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let noop =
+                    noop.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![]).unwrap();
+                let noop_region = empty_builder.import_program(noop);
+                empty_builder
+                    .add_instruction(
+                        ArrayIrOperation::Condition(ConditionOperation::new()),
+                        vec![branch, noop_region],
+                        vec![predicate],
+                        None,
+                    )
+                    .unwrap();
+                let empty_body = empty_builder
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
+                    .unwrap();
+                assert_eq!(
+                    validate_kernel_initialization(empty_body.entry_region_ref(), &empty_call, 1),
+                    Err(map_expected(branch)),
+                );
+
+                // Untaken `else` branch of `k == 0` on a non-empty launch with `extent == 1`.
+                let mut write_branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let output_reference = write_branch.add_input(singleton_call.parameters()[0].body_type());
+                let zeros = write_branch.add_constant(ArrayIrValue::Array(
+                    Array::new(ArrayType::new_static(DataType::I32, vec![1, 2]), vec![0; 8]).unwrap(),
+                ));
+                write_branch
+                    .add_instruction(ReferenceWriteOperation::new(), vec![], vec![output_reference, zeros], None)
+                    .unwrap();
+                let write_branch = write_branch
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
+                    .unwrap();
+
+                let untaken_inner = make_region();
+                let mut untaken_wrapper = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                untaken_wrapper.add_input(singleton_call.parameters()[0].body_type());
+                let inner_predicate = untaken_wrapper.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
+                let inner_branch = untaken_wrapper.import_program(untaken_inner);
+                let inner_noop = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let inner_noop = inner_noop
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+                    .unwrap();
+                let inner_noop_region = untaken_wrapper.import_program(inner_noop);
+                untaken_wrapper
+                    .add_instruction(
+                        ArrayIrOperation::Condition(ConditionOperation::new()),
+                        vec![inner_branch, inner_noop_region],
+                        vec![inner_predicate],
+                        None,
+                    )
+                    .unwrap();
+                let untaken_wrapper = untaken_wrapper
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
+                    .unwrap();
+
+                let mut singleton_builder =
+                    ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let output = singleton_builder.add_input(singleton_call.parameters()[0].body_type());
+                singleton_builder.add_input(singleton_call.parameters()[1].body_type());
+                let coordinates = singleton_call
+                    .coordinate_types()
+                    .iter()
+                    .map(|r#type| singleton_builder.add_input(ArrayIrType::Dimension(r#type.clone())))
+                    .collect::<Vec<_>>();
+                let zero =
+                    singleton_builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+                let predicate = singleton_builder
+                    .add_instruction(
+                        ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal)),
+                        vec![],
+                        vec![*coordinates.last().unwrap(), zero],
+                        None,
+                    )
+                    .unwrap()[0];
+                let write_id = singleton_builder.import_program(write_branch);
+                let untaken_id = singleton_builder.import_program(untaken_wrapper);
+                singleton_builder
+                    .add_instruction(
+                        ArrayIrOperation::Condition(ConditionOperation::new()),
+                        vec![write_id, untaken_id],
+                        vec![predicate, output],
+                        None,
+                    )
+                    .unwrap();
+                let singleton_body = singleton_builder
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![],
+                        vec![Placeholder; singleton_call.body_input_types().len()],
+                        vec![],
+                    )
+                    .unwrap();
+                let resolved_inner =
+                    singleton_body.entry_region_ref().with_id(untaken_id).unwrap().instructions()[0].regions()[0];
+                assert_eq!(
+                    validate_kernel_initialization(singleton_body.entry_region_ref(), &singleton_call, 0),
+                    Err(map_expected(resolved_inner)),
+                );
+            };
+
+        // Unbounded `while` loop.
+        check_everywhere(
+            &|| {
+                let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let predicate = condition.add_constant(ArrayIrValue::Array(Array::scalar(false).unwrap()));
+                let condition = condition
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![predicate],
+                        vec![],
+                        vec![Placeholder],
+                    )
+                    .unwrap();
+                let loop_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let loop_body = loop_body
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+                    .unwrap();
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let condition = builder.import_program(condition);
+                let loop_body = builder.import_program(loop_body);
+                builder
+                    .add_instruction(
+                        ArrayIrOperation::While(WhileOperation::new()),
+                        vec![condition, loop_body],
+                        vec![],
+                        None,
+                    )
+                    .unwrap();
+                builder.build(vec![], vec![], vec![]).unwrap()
+            },
+            &|region| KernelInitializationError::UnboundedLoop { instruction: InstructionId::new(region, 0) },
+        );
+
+        // Unsupported `scan` operation.
+        check_everywhere(
+            &|| {
+                let mut step = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                step.add_input(ArrayType::scalar(DataType::I64).into());
+                let carry = step.add_input(ArrayType::scalar(DataType::I32).into());
+                let step = step
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![carry],
+                        vec![Placeholder; 2],
+                        vec![Placeholder],
+                    )
+                    .unwrap();
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let step = builder.import_program(step);
+                let initial = builder.add_constant(ArrayIrValue::Array(Array::scalar(0i32).unwrap()));
+                builder
+                    .add_instruction(
+                        ArrayIrOperation::Scan(ScanOperation::new(1, 2usize)),
+                        vec![step],
+                        vec![initial],
+                        None,
+                    )
+                    .unwrap();
+                builder.build(vec![], vec![], vec![]).unwrap()
+            },
+            &|region| KernelInitializationError::UnsupportedOperation {
+                operation: SCAN_OPERATION_NAME,
+                instruction: InstructionId::new(region, 0),
+            },
+        );
+
+        // Unwaited `async_copy`.
+        check_everywhere(
+            &|| {
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
+                let source =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
+                let destination =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
+                builder.add_instruction(AsyncCopyOperation::new(), vec![], vec![source, destination], None).unwrap();
+                builder.build(vec![], vec![], vec![]).unwrap()
+            },
+            &|region| KernelInitializationError::UnwaitedCopy {
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 2), output_index: 0 },
+            },
+        );
+
+        // Overlapping `async_copy`.
+        check_everywhere(
+            &|| {
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
+                let source =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
+                let token =
+                    builder.add_instruction(AsyncCopyOperation::new(), vec![], vec![source, source], None).unwrap()[0];
+                builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
+                builder.build(vec![], vec![], vec![]).unwrap()
+            },
+            &|region| KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region, 1) },
+        );
+
+        // Incompatible completion protocol (e.g., `test_wait` on portable `async_copy`).
+        check_everywhere(
+            &|| {
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
+                let value = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap()));
+                let source =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
+                let destination =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![value], None).unwrap()[0];
+                let token = builder
+                    .add_instruction(AsyncCopyOperation::new(), vec![], vec![source, destination], None)
+                    .unwrap()[0];
+                builder
+                    .add_instruction(
+                        KernelOperation::Extension(TestExtension::Wait { strict: false }),
+                        vec![],
+                        vec![token],
+                        None,
+                    )
+                    .unwrap();
+                builder.build(vec![], vec![], vec![]).unwrap()
+            },
+            &|region| KernelInitializationError::IncompatibleCompletion {
+                instruction: InstructionId::new(region, 3),
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region, 2), output_index: 0 },
+            },
+        );
+
+        // On `extent == 1`, `if k == 0 { out.write(zeros) } else { out.add_update(step) }` is admitted without false
+        // positives on `out`, whereas reading an uninitialized local `scratch` inside the untaken `else` branch fails.
+        for scratch_bug in [false, true] {
+            let mut write_branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output_reference = write_branch.add_input(singleton_call.parameters()[0].body_type());
+            write_branch.add_input(singleton_call.parameters()[1].body_type());
+            let zeros = write_branch.add_constant(ArrayIrValue::Array(
+                Array::new(ArrayType::new_static(DataType::I32, vec![1, 2]), vec![0; 8]).unwrap(),
+            ));
+            write_branch
+                .add_instruction(ReferenceWriteOperation::new(), vec![], vec![output_reference, zeros], None)
+                .unwrap();
+            let write_branch = write_branch
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+                .unwrap();
+
+            let mut update_branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output_reference = update_branch.add_input(singleton_call.parameters()[0].body_type());
+            let input_reference = update_branch.add_input(singleton_call.parameters()[1].body_type());
+            let step = if scratch_bug {
+                let local = update_branch
+                    .add_instruction(
+                        ScratchOperation::new(ArrayType::new_static(DataType::I32, vec![1, 2]), 4).unwrap(),
+                        vec![],
+                        vec![],
+                        None,
+                    )
+                    .unwrap()[0];
+                update_branch.add_instruction(ReferenceReadOperation::new(), vec![], vec![local], None).unwrap()[0]
+            } else {
+                update_branch
+                    .add_instruction(ReferenceReadOperation::new(), vec![], vec![input_reference], None)
+                    .unwrap()[0]
+            };
+            update_branch
+                .add_instruction(ReferenceAddUpdateOperation::new(), vec![], vec![output_reference, step], None)
+                .unwrap();
+            let update_branch = update_branch
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+                .unwrap();
+
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output = builder.add_input(singleton_call.parameters()[0].body_type());
+            let input = builder.add_input(singleton_call.parameters()[1].body_type());
+            let coordinates = singleton_call
+                .coordinate_types()
+                .iter()
+                .map(|r#type| builder.add_input(ArrayIrType::Dimension(r#type.clone())))
+                .collect::<Vec<_>>();
+            let zero = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+            let predicate = builder
+                .add_instruction(
+                    ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal)),
+                    vec![],
+                    vec![*coordinates.last().unwrap(), zero],
+                    None,
+                )
+                .unwrap()[0];
+            let write_id = builder.import_program(write_branch);
+            let update_id = builder.import_program(update_branch);
+            builder
+                .add_instruction(
+                    ArrayIrOperation::Condition(ConditionOperation::new()),
+                    vec![write_id, update_id],
+                    vec![predicate, output, input],
+                    None,
+                )
+                .unwrap();
+            let body = builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![],
+                    vec![Placeholder; singleton_call.body_input_types().len()],
+                    vec![],
+                )
+                .unwrap();
+            let expected = if scratch_bug {
+                Err(KernelInitializationError::UninitializedRead {
+                    instruction: InstructionId::new(update_id, 1),
+                    root: ReferenceRoot::Allocation { instruction: InstructionId::new(update_id, 0), output_index: 0 },
+                })
+            } else {
+                Ok(())
+            };
+            assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &singleton_call, 0), expected);
+        }
+    }
+
+    #[test]
     fn test_validate_kernel_initialization_empty_launch_carry_axes() {
         // Builds a grid whose first axis has extent `first` followed by `usize::BITS` sequential axes with extent 2,
         // and one write-only output for each of those axes, which is carried along it because its separable windows
         // follow every other axis with extent 2. Each window is the whole output, whose leading axis has a constant
-        // start and extent 0, except for the first output when `nonempty` is set, whose leading axis has extent 1.
-        let carried = usize::BITS as usize;
-        let carried_axes_call = |first: usize, nonempty: bool| {
+        // start and extent 0, except for the first output when `non_empty` is set, whose leading axis has extent 1.
+        let carried = usize::BITS as usize - 1;
+        let carried_axes_call = |first: usize, non_empty: bool| {
             let parameters = (0..carried)
                 .map(|carry_axis| {
                     let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
@@ -4101,7 +4947,7 @@ mod tests {
                         .collect::<Vec<_>>();
                     let rank = starts.len();
                     let mut shape = vec![1; rank];
-                    if carry_axis != 0 || !nonempty {
+                    if carry_axis != 0 || !non_empty {
                         shape[0] = 0;
                     }
                     let mapping = BlockMapping::new(
@@ -4144,39 +4990,19 @@ mod tests {
             validate_kernel_initialization(body.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
         );
-        // A nonempty launch with that many carry axes has more points than a `usize` can count.
-        let (call, body) = carried_axes_call(1, false);
-        assert_eq!(
-            validate_kernel_initialization(body.entry_region_ref(), &call, 0),
-            Err(KernelInitializationError::Call(KernelError::Grid(GridError::ProgramCountOverflow))),
+        // A grid with that many nonzero static carry axes is already rejected by `Grid::new`.
+        let mut overflowing_grid = vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)];
+        overflowing_grid.extend(
+            (0..usize::BITS as usize).map(|_| GridDimension::new(Dimension::Static(2), GridExecution::Sequential)),
         );
+        assert_eq!(Grid::new(overflowing_grid), Err(GridError::ProgramCountOverflow));
     }
 
     #[test]
     fn test_validate_kernel_initialization_program_count_overflow() {
-        let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        for _ in 0..2 {
-            mapping.add_input(DimensionType::new("coordinate", DimensionBounds::non_negative(None).unwrap()).into());
-        }
-        let mapping = BlockMapping::new(
-            mapping.build(vec![], vec![Placeholder; 2], vec![]).unwrap(),
-            vec![],
-            BoundaryPolicy::InBounds,
-        )
-        .unwrap();
-        let call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(usize::MAX / 2), GridExecution::Sequential); 2])
-                .unwrap(),
-            vec![
-                KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, mapping)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        let body = repeated_body(&call, &[ReferenceAccessMode::Read]);
         assert_eq!(
-            validate_kernel_initialization(body.entry_region_ref(), &call, 0),
-            Err(KernelInitializationError::Call(KernelError::Grid(GridError::ProgramCountOverflow))),
+            Grid::new(vec![GridDimension::new(Dimension::Static(usize::MAX / 2), GridExecution::Sequential); 2]),
+            Err(GridError::ProgramCountOverflow),
         );
     }
 
@@ -4202,7 +5028,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mapping.tiling_axes(), None);
-        let nonempty = KernelCallOperation::new(
+        let non_empty = KernelCallOperation::new(
             Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
@@ -4214,9 +5040,9 @@ mod tests {
             ],
         )
         .unwrap();
-        let nonempty_body = body(&nonempty, Some(false));
+        let non_empty_body = body(&non_empty, Some(false));
         assert_eq!(
-            validate_kernel_initialization(nonempty_body.entry_region_ref(), &nonempty, 0),
+            validate_kernel_initialization(non_empty_body.entry_region_ref(), &non_empty, 0),
             Err(KernelInitializationError::QualificationLimit { programs: 1, maximum: 0 }),
         );
         let empty = call(0, 0, 0);
@@ -4528,7 +5354,7 @@ mod tests {
         assert_eq!(
             validate_kernel_initialization(whole_read.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
-                operation: "reference_read",
+                operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
         let valid_read = edge_body(false, false, Some(0));
@@ -4537,7 +5363,7 @@ mod tests {
         assert_eq!(
             validate_kernel_initialization(padding_read.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
-                operation: "reference_read",
+                operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
 
@@ -4548,7 +5374,7 @@ mod tests {
         assert_eq!(
             validate_kernel_initialization(live_swap.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
-                operation: "reference_swap",
+                operation: REFERENCE_SWAP_OPERATION_NAME,
             })),
         );
         let valid_swap = edge_body(true, true, Some(0));
@@ -4603,7 +5429,7 @@ mod tests {
         assert_eq!(
             validate_kernel_initialization(padded.entry_region_ref(), &padded_call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
-                operation: "reference_read",
+                operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
         let (exact_call, exact) = dynamic_read(4);
@@ -4644,7 +5470,7 @@ mod tests {
         assert_eq!(
             validate_kernel_initialization(body.entry_region_ref(), &call, 0),
             Err(KernelInitializationError::Memory(KernelMemoryError::UnmaskedWindowAccess {
-                operation: "reference_read",
+                operation: REFERENCE_READ_OPERATION_NAME,
             })),
         );
     }

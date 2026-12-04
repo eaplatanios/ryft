@@ -1282,7 +1282,13 @@ impl<'c, 't> Lowering<'c, 't> {
                     self.write(block, inputs[0].reference()?, native(1)?, Some(native(2)?))?;
                     vec![]
                 }
-                KernelOperation::WindowMask(_) => {
+                KernelOperation::WindowMask(operation) => {
+                    if !operation.transforms().is_empty() {
+                        return Err(Error::Unsupported {
+                            operation: instruction.operation().name(),
+                            reason: "window masks do not yet support reference transforms".to_owned(),
+                        });
+                    }
                     vec![LoweringValue::Native(self.validity(block, inputs[0].reference()?)?.1)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::Condition(_)) => {
@@ -2106,7 +2112,7 @@ mod tests {
     /// tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
         mapped_call(
-            Grid::new(vec![GridDimension::new(1usize.into(), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridDimension::parallel(1usize)]).unwrap(),
             parameters
                 .into_iter()
                 .map(|(r#type, access, boundary)| {
@@ -2529,7 +2535,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::new(0usize.into(), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (

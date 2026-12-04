@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::{Display, Formatter};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardingError;
@@ -1001,7 +1003,7 @@ impl Display for ReductionStateKind {
 /// sums, an operation that commutes with the kind's reduction accepts that kind (e.g., a maximum of two values
 /// unreduced with kind [`Self::Max`]), and structural operations (e.g., reshaping or slicing) keep any kind.
 /// Reverse mode differentiation only supports sums. Refer to [`Sharding::cotangent`] for more information.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnreducedKind {
     /// The logical value is the sum of the values along the unreduced axes. This is the default kind.
     #[default]

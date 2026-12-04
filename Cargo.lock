@@ -1953,7 +1953,6 @@ name = "ryft-kernels"
 version = "0.0.1"
 dependencies = [
  "indoc",
- "num-complex",
  "pretty_assertions",
  "ryft-core",
  "ryft-macros",

@@ -4,6 +4,8 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::ArrayIrType;
 use crate::axes::Axis;
 use crate::batching::{
@@ -51,7 +53,7 @@ use crate::programs::{
 use crate::tracing::TracingContext;
 
 /// Forward mode differentiation (i.e., Jacobian-Vector Product or JVP) rule of a [`CompositeOperation`].
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompositeJvpRule {
     /// No forward mode rule. Forward mode differentiation is rejected, and reverse mode requires a reverse mode rule.
     #[default]

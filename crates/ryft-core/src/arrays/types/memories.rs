@@ -1,5 +1,7 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::parameters::Parameter;
@@ -31,7 +33,8 @@ use crate::parameters::Parameter;
 /// meant for diagnostics and rendered types/programs; backends that need their own placement vocabulary (e.g., the
 /// XLA device placement annotation values or PJRT memory-kind names) own explicit conversions in their lowering
 /// code instead of relying on this rendering.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Memory {
     /// Default device-resident memory (e.g., HBM on a GPU or a TPU).
     #[default]
@@ -85,5 +88,17 @@ mod tests {
         let map = HashMap::from([(Memory::Device, 0), (Memory::Host { pinned: true }, 1)]);
         assert_eq!(map[&Memory::Device], 0);
         assert_eq!(map[&Memory::Host { pinned: true }], 1);
+
+        // `Memory` serializes with explicit tags and rejects unknown fields.
+        for (memory, json) in [
+            (Memory::Device, r#""Device""#),
+            (Memory::Host { pinned: true }, r#"{"Host":{"pinned":true}}"#),
+            (Memory::Host { pinned: false }, r#"{"Host":{"pinned":false}}"#),
+        ] {
+            let encoded = serde_json::to_string(&memory).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Memory>(&encoded).unwrap(), memory);
+        }
+        assert!(serde_json::from_str::<Memory>(r#"{"Host":{"pinned":true,"extra":1}}"#).is_err());
     }
 }

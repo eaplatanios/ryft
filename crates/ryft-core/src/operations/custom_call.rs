@@ -25,6 +25,8 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -57,7 +59,8 @@ use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, EmptyRegionDriver, MemberOperation, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, Type, TypeError,
-    TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f32_bits, f32_vec_bits,
+    f64_bits, f64_vec_bits,
 };
 
 /// Typed configuration attribute value carried by a [`CustomCallOperation`] and forwarded to the underlying foreign
@@ -101,7 +104,8 @@ use crate::programs::{
 ///     "{scale=2.5f32, mode=\"fast\"}",
 /// );
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CustomCallAttribute {
     String(String),
     Bytes(Vec<u8>),
@@ -114,8 +118,8 @@ pub enum CustomCallAttribute {
     U16(u16),
     U32(u32),
     U64(u64),
-    F32(f32),
-    F64(f64),
+    F32(#[serde(with = "f32_bits")] f32),
+    F64(#[serde(with = "f64_bits")] f64),
     Array(CustomCallArrayAttribute),
     Dictionary(Vec<(String, CustomCallAttribute)>),
 }
@@ -282,7 +286,8 @@ impl_custom_call_attribute_conversions!(f64, F64);
 /// a `Span<const int32_t>`). Boolean arrays are omitted because XLA's typed FFI does not support Boolean array
 /// attributes. Equality and hashing compare floating-point elements bitwise, like [`CustomCallAttribute`] does
 /// for scalars, and arrays render with their element type (e.g., `array<i32: 1, 2>`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CustomCallArrayAttribute {
     I8(Vec<i8>),
     I16(Vec<i16>),
@@ -292,8 +297,8 @@ pub enum CustomCallArrayAttribute {
     U16(Vec<u16>),
     U32(Vec<u32>),
     U64(Vec<u64>),
-    F32(Vec<f32>),
-    F64(Vec<f64>),
+    F32(#[serde(with = "f32_vec_bits")] Vec<f32>),
+    F64(#[serde(with = "f64_vec_bits")] Vec<f64>),
 }
 
 impl CustomCallArrayAttribute {
@@ -399,7 +404,8 @@ impl Hash for CustomCallArrayAttribute {
 }
 
 /// Declares that an output of a [`CustomCallOperation`] aliases an input.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomCallInputOutputAlias {
     /// Index of the aliased input.
     input_index: usize,
@@ -436,7 +442,8 @@ impl Display for CustomCallInputOutputAlias {
 /// one unbatched kernel call. When compiling that scan, the backend expands consecutive iterations according to this
 /// policy, trading compiled code size for loop overhead while preserving the number, order, and inputs of the kernel
 /// calls. Eager interpretation executes one item per iteration regardless of this policy.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CustomCallUnrolling {
     /// Keep one kernel call per loop trip. This is the default.
     #[default]
@@ -460,7 +467,8 @@ pub enum CustomCallUnrolling {
 /// full mapped extent, so an input/output alias remains valid only when its input also carries that complete output
 /// shape. Aliases of replicated inputs are consequently rejected by [`ExpandDimensions`](Self::ExpandDimensions) when
 /// the batch extent exceeds one, and by [`Vectorized`](Self::Vectorized) whenever they would change the logical shape.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CustomCallBatching {
     /// Report a [`BatchingError::UnsupportedOperation`] naming the mapped input. This is the default because a foreign
     /// kernel's contract is opaque and silently choosing a strategy could execute the kernel on buffers it never agreed
@@ -2199,6 +2207,39 @@ mod tests {
         assert_ne!(CustomCallArrayAttribute::F64(vec![1.0]), CustomCallArrayAttribute::F64(vec![1.0, 1.0]));
         assert_ne!(CustomCallArrayAttribute::I32(vec![1]), CustomCallArrayAttribute::I64(vec![1]));
         assert_ne!(CustomCallArrayAttribute::I8(Vec::new()), CustomCallArrayAttribute::U8(Vec::new()));
+
+        // Serialization preserves IEEE floating-point bit patterns and dictionary declaration order.
+        let attribute = CustomCallAttribute::Dictionary(vec![
+            ("f32".to_string(), CustomCallAttribute::F32(f32::from_bits(0x7fc0_0001))),
+            ("f64".to_string(), CustomCallAttribute::F64(-0.0)),
+            (
+                "f32_array".to_string(),
+                CustomCallAttribute::Array(CustomCallArrayAttribute::F32(vec![-0.0, f32::from_bits(0x7fc0_0002)])),
+            ),
+            (
+                "f64_array".to_string(),
+                CustomCallAttribute::Array(CustomCallArrayAttribute::F64(vec![
+                    -0.0,
+                    f64::from_bits(0x7ff8_0000_0000_0003),
+                ])),
+            ),
+        ]);
+        let encoded = serde_json::to_string(&attribute).unwrap();
+        assert_eq!(serde_json::from_str::<CustomCallAttribute>(&encoded).unwrap(), attribute);
+
+        for batching in [
+            CustomCallBatching::Rejected,
+            CustomCallBatching::Sequential { unroll: CustomCallUnrolling::Disabled },
+            CustomCallBatching::Sequential { unroll: CustomCallUnrolling::Factor(4) },
+            CustomCallBatching::Sequential { unroll: CustomCallUnrolling::Full },
+            CustomCallBatching::BroadcastAll,
+            CustomCallBatching::ExpandDimensions,
+            CustomCallBatching::Vectorized,
+        ] {
+            let encoded = serde_json::to_string(&batching).unwrap();
+            assert_eq!(serde_json::from_str::<CustomCallBatching>(&encoded).unwrap(), batching);
+        }
+        assert!(serde_json::from_str::<CustomCallBatching>(r#"{"Sequential":{"unroll":"Full","extra":1}}"#).is_err());
     }
 
     #[test]
@@ -2211,10 +2252,19 @@ mod tests {
         assert_eq!(alias, CustomCallInputOutputAlias::new(0, 1));
         assert_ne!(alias, CustomCallInputOutputAlias::new(1, 0));
         assert_eq!(hash_of(&alias), hash_of(&CustomCallInputOutputAlias::new(0, 1)));
+
         let aliases = HashMap::from([(alias, "first"), (CustomCallInputOutputAlias::new(1, 0), "second")]);
         assert_eq!(aliases.get(&CustomCallInputOutputAlias::new(0, 1)), Some(&"first"));
         assert_eq!(aliases.get(&CustomCallInputOutputAlias::new(1, 0)), Some(&"second"));
         assert_eq!(aliases.get(&CustomCallInputOutputAlias::new(1, 1)), None);
+
+        let encoded = serde_json::to_string(&alias).unwrap();
+        assert_eq!(encoded, r#"{"input_index":0,"output_index":1}"#);
+        assert_eq!(serde_json::from_str::<CustomCallInputOutputAlias>(&encoded).unwrap(), alias);
+        assert!(
+            serde_json::from_str::<CustomCallInputOutputAlias>(r#"{"input_index":0,"output_index":1,"extra":2}"#)
+                .is_err()
+        );
     }
 
     #[test]

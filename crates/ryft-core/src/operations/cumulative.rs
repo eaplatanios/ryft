@@ -50,6 +50,7 @@ use std::borrow::Cow;
 use std::fmt::Display;
 
 use num_complex::Complex;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
@@ -90,7 +91,7 @@ pub const CUMULATIVE_OPERATION_NAME: &str = "cumulative";
 
 /// Associative combining operator of a [`CumulativeOperation`]. Every kind accumulates in the input's own element data
 /// type, so each partial result is rounded to the input's element encoding (i.e., there is no widened accumulation).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CumulativeKind {
     /// Prefix sum. The identity is `0` and the combiner is addition. Real and complex numeric inputs are supported,
     /// as is the payload-free structural zero, every prefix sum of which is again zero. Integer inputs wrap in their

@@ -22,8 +22,10 @@
 //! [`KernelCompilationError`]. [`KernelCompiler::configuration_key`] returns deterministic bytes that cover every
 //! choice that depends on the compiler, target, options, or schedule. Execution integrations combine this key with
 //! the [`semantic_key`](KernelDefinition::semantic_key) of the definition before reusing compiled work.
-//! [`KernelCompiler::compile`] compiles an admitted kernel into an output that the adapter owns, and
-//! [`VerifiedKernel::compile`] runs admission and compilation in that order without fallback to another compiler.
+//! [`KernelCompiler::compile`] compiles an admitted kernel into an output that the adapter owns,
+//! [`KernelCompiler::admit_and_compile`] runs admission and compilation in a single pass so adapters can reuse lowered
+//! plans without lowering twice, and [`VerifiedKernel::compile`] delegates to [`KernelCompiler::admit_and_compile`]
+//! without fallback to another compiler.
 //!
 //! # Schedules
 //!
@@ -44,10 +46,14 @@ use crate::operations::{KernelExtension, NoKernelExtension};
 // TODO(eaplatanios): Review this module.
 
 /// Compiler admission and invocation failures, distinct from invalid core semantics.
-#[derive(Debug, Error)]
+///
+/// Rejections distinguish unsupported semantic contracts in [`Self::Unsupported`], missing compiler installations in
+/// [`Self::Unavailable`], version or calling convention mismatches in [`Self::Incompatible`], and concrete tool,
+/// lowering, or artifact failures in [`Self::Compiler`], which transparently preserves the adapter's own error and
+/// source chain.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelCompilationError<E: std::error::Error> {
-    /// The selected adapter cannot implement a valid requested semantic contract.
-    #[error("{owner} cannot implement `{operation}` contract `{requested}`: missing {capability}")]
+    #[error("kernel compiler `{owner}` cannot implement `{operation}` contract `{requested}`: missing {capability}")]
     Unsupported {
         /// Adapter reporting the unsupported contract.
         owner: String,
@@ -58,25 +64,16 @@ pub enum KernelCompilationError<E: std::error::Error> {
         /// Exact requested semantic behavior.
         requested: String,
 
-        /// Capability absent from this compiler/target combination.
+        /// Capability absent from this compiler and target combination.
         capability: String,
     },
 
-    /// The compiler installation or required tool is unavailable.
     #[error("kernel compiler is unavailable: {message}")]
-    Unavailable {
-        /// Installation detail suitable for a user diagnostic.
-        message: String,
-    },
+    Unavailable { message: String },
 
-    /// Installed compiler or target versions do not satisfy the adapter's contract.
     #[error("kernel compiler is incompatible: {message}")]
-    Incompatible {
-        /// Exact version or calling convention mismatch.
-        message: String,
-    },
+    Incompatible { message: String },
 
-    /// An admitted compilation failed, and the adapter retains its concrete error and source chain.
     #[error(transparent)]
     Compiler(E),
 }
@@ -89,7 +86,7 @@ pub enum KernelCompilationError<E: std::error::Error> {
 /// options. Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
 /// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout
 /// descriptor is introduced. Those type constraints retain their ordinary meaning when hints are erased.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KernelSchedule {
     /// Requested number of overlapping pipeline stages.
     pipeline_stages: Option<NonZeroUsize>,
@@ -102,36 +99,63 @@ pub struct KernelSchedule {
 }
 
 impl KernelSchedule {
+    /// Creates an empty schedule that leaves pipeline stages, buffering depth, and scratch budget to the adapter.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: None }
+    }
+
     /// Requests a nonzero pipeline stage count without changing the semantic definition.
-    pub fn with_pipeline_stages(mut self, stages: NonZeroUsize) -> Self {
-        self.pipeline_stages = Some(stages);
-        self
+    #[inline]
+    pub const fn with_pipeline_stages(self, stages: NonZeroUsize) -> Self {
+        Self { pipeline_stages: Some(stages), ..self }
+    }
+
+    /// Returns this schedule without an explicit pipeline stage count, leaving the choice to the adapter.
+    #[inline]
+    pub const fn without_pipeline_stages(self) -> Self {
+        Self { pipeline_stages: None, ..self }
     }
 
     /// Requests a nonzero buffering depth without changing the semantic definition.
-    pub fn with_buffering_depth(mut self, depth: NonZeroUsize) -> Self {
-        self.buffering_depth = Some(depth);
-        self
+    #[inline]
+    pub const fn with_buffering_depth(self, depth: NonZeroUsize) -> Self {
+        Self { buffering_depth: Some(depth), ..self }
+    }
+
+    /// Returns this schedule without an explicit buffering depth, leaving the choice to the adapter.
+    #[inline]
+    pub const fn without_buffering_depth(self) -> Self {
+        Self { buffering_depth: None, ..self }
     }
 
     /// Limits adapter scratch allocation. A budget of zero is valid and forbids scratch allocation.
-    pub fn with_maximum_scratch_bytes(mut self, bytes: usize) -> Self {
-        self.maximum_scratch_bytes = Some(bytes);
-        self
+    #[inline]
+    pub const fn with_maximum_scratch_bytes(self, bytes: usize) -> Self {
+        Self { maximum_scratch_bytes: Some(bytes), ..self }
+    }
+
+    /// Returns this schedule without an explicit scratch budget, leaving the choice to the adapter.
+    #[inline]
+    pub const fn without_maximum_scratch_bytes(self) -> Self {
+        Self { maximum_scratch_bytes: None, ..self }
     }
 
     /// Returns the optional pipeline stage count.
-    pub fn pipeline_stages(&self) -> Option<NonZeroUsize> {
+    #[inline]
+    pub const fn pipeline_stages(&self) -> Option<NonZeroUsize> {
         self.pipeline_stages
     }
 
     /// Returns the optional buffering depth.
-    pub fn buffering_depth(&self) -> Option<NonZeroUsize> {
+    #[inline]
+    pub const fn buffering_depth(&self) -> Option<NonZeroUsize> {
         self.buffering_depth
     }
 
     /// Returns the optional scratch budget in bytes.
-    pub fn maximum_scratch_bytes(&self) -> Option<usize> {
+    #[inline]
+    pub const fn maximum_scratch_bytes(&self) -> Option<usize> {
         self.maximum_scratch_bytes
     }
 }
@@ -147,10 +171,7 @@ pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKerne
     definition: &'o KernelDefinition<Extension>,
 }
 
-impl<'o, Extension> VerifiedKernel<'o, Extension>
-where
-    Extension: KernelExtension,
-{
+impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// Verifies initialization, accesses, bounds, output coverage, and the disjointness of mutable windows before
     /// admission. `maximum_programs` bounds only the grid enumeration of qualification, which evaluates the mapping of
     /// a parameter at every grid point when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes)
@@ -172,29 +193,39 @@ where
     }
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'_, Extension> {
+impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension> {
     /// Returns the exact immutable definition covered by this verification.
-    pub fn definition(&self) -> &KernelDefinition<Extension> {
+    #[inline]
+    pub const fn definition(&self) -> &'o KernelDefinition<Extension> {
         self.definition
     }
 
-    /// Admits the requested target and options before invoking the selected compiler. This function performs no
-    /// fallback, caching, native loading, or execution, because the execution integration owns those policies and
-    /// lifetimes.
+    /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
+    /// [`KernelCompiler::admit_and_compile`]. This function performs no fallback, caching, native loading, or
+    /// execution, because the execution integration owns those policies and lifetimes.
     ///
     /// # Errors
     ///
-    /// Returns the [`KernelCompilationError`] of [`KernelCompiler::admit`] when the compiler rejects the kernel, and
-    /// otherwise the error of [`KernelCompiler::compile`].
-    pub fn compile<C: KernelCompiler<Extension>>(
+    /// Returns the [`KernelCompilationError`] of [`KernelCompiler::admit_and_compile`] when admission or compilation
+    /// fails.
+    #[inline]
+    pub fn compile<Compiler: KernelCompiler<Extension>>(
         &self,
-        compiler: &C,
-        target: &C::Target,
-        options: &C::Options,
+        compiler: &Compiler,
+        target: &Compiler::Target,
+        options: &Compiler::Options,
         schedule: &KernelSchedule,
-    ) -> Result<C::Output, KernelCompilationError<C::Error>> {
-        compiler.admit(self, target, options, schedule)?;
-        compiler.compile(self, target, options, schedule)
+    ) -> Result<Compiler::Output, KernelCompilationError<Compiler::Error>> {
+        compiler.admit_and_compile(self, target, options, schedule)
+    }
+}
+
+impl<Extension: Operation<Type = ArrayIrType>> Copy for VerifiedKernel<'_, Extension> {}
+
+impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Extension> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
     }
 }
 
@@ -217,8 +248,14 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     /// Concrete error of a tool, a compiler, or artifact validation.
     type Error: std::error::Error;
 
-    /// Checks semantic support, target compatibility, installation, and option legality. Rejections must distinguish
-    /// unsupported contracts, missing installations, incompatible versions, and failures through the error variants.
+    /// Checks semantic support, target compatibility, installation, and option legality.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelCompilationError::Unsupported`] for an unsupported semantic contract,
+    /// [`KernelCompilationError::Unavailable`] when a required compiler installation is missing,
+    /// [`KernelCompilationError::Incompatible`] when installed tool or target versions do not match the adapter
+    /// contract, and [`KernelCompilationError::Compiler`] for any other target, option, or lowering failure.
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -228,9 +265,14 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     ) -> Result<(), KernelCompilationError<Self::Error>>;
 
     /// Returns deterministic bytes covering every choice that depends on the compiler, target, options, or schedule.
-    /// Include the adapter and schema versions and the native compiler versions, even when defaults choose them
-    /// implicitly. The execution integration combines this with the core semantic key and its own ABI and plugin
-    /// facts.
+    /// Implementations must include the adapter and schema versions and the native compiler versions, even when
+    /// defaults choose them implicitly. Execution integrations combine this key with the core semantic key and their
+    /// own ABI and plugin facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCompilationError`] when the compiler, target, options, or schedule cannot produce a valid
+    /// configuration identity (e.g., when a required tool version probe fails or an option is invalid).
     fn configuration_key(
         &self,
         target: &Self::Target,
@@ -240,7 +282,12 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
 
     /// Compiles an admitted definition into an output that the adapter owns. Implementations must validate tool output
     /// and preserve the logical signature and the alias and effect contract in their physical mapping. Callers must
-    /// invoke [`Self::admit`] first, and [`VerifiedKernel::compile`] provides that ordering for uncached compilation.
+    /// invoke [`Self::admit`] first or call [`Self::admit_and_compile`], which [`VerifiedKernel::compile`] invokes for
+    /// uncached compilation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCompilationError`] when lowering, tool invocation, or artifact validation fails.
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -248,6 +295,25 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         options: &Self::Options,
         schedule: &KernelSchedule,
     ) -> Result<Self::Output, KernelCompilationError<Self::Error>>;
+
+    /// Admits and compiles a verified definition in a single pass, allowing adapters whose admission builds an
+    /// intermediate lowered plan to reuse that plan directly during compilation without lowering a second time.
+    /// The default implementation calls [`Self::admit`] followed by [`Self::compile`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`KernelCompilationError`] of admission when the adapter rejects the kernel, target, options, or
+    /// schedule, and otherwise the error of compilation.
+    fn admit_and_compile(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Self::Output, KernelCompilationError<Self::Error>> {
+        self.admit(kernel, target, options, schedule)?;
+        self.compile(kernel, target, options, schedule)
+    }
 }
 
 #[cfg(test)]
@@ -255,18 +321,74 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::convert::Infallible;
+    use std::error::Error as _;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, ProgramBuilder, ReferenceRead, ReferenceWrite,
     };
 
-    use crate::calls::{KernelCallOperation, KernelParameter};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
     use crate::grids::Grid;
     use crate::mappings::{BlockMapping, BoundaryPolicy};
     use crate::validation::KernelParameterAccess;
 
     use super::*;
+
+    /// Records adapter transitions without importing any execution or native artifact crate.
+    struct Compiler {
+        /// Admission and compilation calls in their actual order.
+        events: RefCell<Vec<&'static str>>,
+    }
+
+    impl KernelCompiler for Compiler {
+        type Target = bool;
+        type Options = u32;
+        type Output = Vec<ArrayIrType>;
+        type Error = Infallible;
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Infallible>> {
+            let _ = (kernel, options, schedule);
+            self.events.borrow_mut().push("admit");
+            if !target {
+                return Err(KernelCompilationError::Unsupported {
+                    owner: "test_compiler".to_owned(),
+                    operation: KERNEL_CALL_OPERATION_NAME,
+                    requested: "scalar arrays".to_owned(),
+                    capability: "array support".to_owned(),
+                });
+            }
+            Ok(())
+        }
+
+        fn configuration_key(
+            &self,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+            let key = format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}");
+            Ok(key.into_bytes())
+        }
+
+        fn compile(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<ArrayIrType>, KernelCompilationError<Infallible>> {
+            let _ = (target, options, schedule);
+            self.events.borrow_mut().push("compile");
+            Ok(kernel.definition().operation().output_types())
+        }
+    }
 
     /// Constructs a scalar copy through the same tracing API used by a portable authoring frontend.
     fn definition(initialize: bool) -> KernelDefinition {
@@ -292,7 +414,8 @@ mod tests {
             ],
         )
         .unwrap();
-        KernelDefinition::trace(operation, |(references, _coordinates)| {
+        KernelDefinition::trace(operation, |(references, coordinates)| {
+            let _ = coordinates;
             if initialize {
                 references[1].write(&references[0].read()?)?;
             }
@@ -304,76 +427,163 @@ mod tests {
     #[test]
     fn test_kernel_compilation_error() {
         let unsupported = KernelCompilationError::<Infallible>::Unsupported {
-            owner: "test compiler".to_owned(),
-            operation: "kernel_call",
+            owner: "TestCompiler".to_owned(),
+            operation: KERNEL_CALL_OPERATION_NAME,
             requested: "scalar arrays".to_owned(),
             capability: "array support".to_owned(),
         };
         assert_eq!(
             unsupported.to_string(),
-            "test compiler cannot implement `kernel_call` contract `scalar arrays`: missing array support",
+            format!(
+                "kernel compiler `TestCompiler` cannot implement `{KERNEL_CALL_OPERATION_NAME}` \
+                 contract `scalar arrays`: missing array support"
+            ),
         );
         let unavailable = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
         assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
         let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
         assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
-        let failed = KernelCompilationError::Compiler(std::io::Error::other("tool exited with status 1"));
+
+        // Verify Clone, Debug, PartialEq, Eq, and Hash when the adapter error implements those traits.
+        assert_eq!(unsupported.clone(), unsupported);
+        assert_ne!(unsupported, unavailable);
+        assert_ne!(unavailable, incompatible);
+        assert_eq!(format!("{unavailable:?}"), "Unavailable { message: \"tool missing\" }");
+        let errors = HashMap::from([(unsupported.clone(), 0), (unavailable.clone(), 1), (incompatible.clone(), 2)]);
+        assert_eq!(errors.get(&unsupported), Some(&0));
+        assert_eq!(errors.get(&unavailable), Some(&1));
+        assert_eq!(errors.get(&incompatible), Some(&2));
+
+        // Verify transparent Display and Error forwarding even when the adapter error is not Clone or PartialEq.
+        let inner = std::io::Error::other("tool exited with status 1");
+        let failed = KernelCompilationError::Compiler(inner);
         assert_eq!(failed.to_string(), "tool exited with status 1");
+        assert!(failed.source().is_none());
     }
 
     #[test]
     fn test_kernel_schedule() {
         let default = KernelSchedule::default();
-        let scheduled = default.clone().with_maximum_scratch_bytes(0);
+        let scheduled = default.with_maximum_scratch_bytes(0);
+        let copied = scheduled;
+        assert_eq!(copied, scheduled);
         assert_ne!(default, scheduled);
-        let keys = HashMap::from([(default, 0), (scheduled.clone(), 1)]);
+        assert_eq!(
+            format!("{scheduled:?}"),
+            "KernelSchedule { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: Some(0) }",
+        );
+        let keys = HashMap::from([(default, 0), (scheduled, 1)]);
         assert_eq!(keys.len(), 2);
-        assert_eq!(keys[&scheduled], 1);
+        assert_eq!(keys.get(&default), Some(&0));
+        assert_eq!(keys.get(&copied), Some(&1));
+    }
+
+    #[test]
+    fn test_kernel_schedule_new() {
+        const SCHEDULE: KernelSchedule = KernelSchedule::new();
+        assert_eq!(SCHEDULE, KernelSchedule::default());
+        assert_eq!(SCHEDULE.pipeline_stages(), None);
+        assert_eq!(SCHEDULE.buffering_depth(), None);
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
     }
 
     #[test]
     fn test_kernel_schedule_with_pipeline_stages() {
-        let schedule = KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        assert_eq!(schedule.pipeline_stages(), NonZeroUsize::new(2));
-        assert_eq!(schedule.buffering_depth(), None);
+        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        const SCHEDULE: KernelSchedule = KernelSchedule::new().with_pipeline_stages(STAGES);
+        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
+        assert_eq!(SCHEDULE.buffering_depth(), None);
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
+    }
+
+    #[test]
+    fn test_kernel_schedule_without_pipeline_stages() {
+        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+        const SCHEDULE: KernelSchedule = KernelSchedule::new()
+            .with_pipeline_stages(STAGES)
+            .with_buffering_depth(DEPTH)
+            .with_maximum_scratch_bytes(128)
+            .without_pipeline_stages();
+        assert_eq!(SCHEDULE.pipeline_stages(), None);
+        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), Some(128));
     }
 
     #[test]
     fn test_kernel_schedule_with_buffering_depth() {
-        let schedule = KernelSchedule::default().with_buffering_depth(NonZeroUsize::new(3).unwrap());
-        assert_eq!(schedule.buffering_depth(), NonZeroUsize::new(3));
-        assert_eq!(schedule.pipeline_stages(), None);
+        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+        const SCHEDULE: KernelSchedule = KernelSchedule::new().with_buffering_depth(DEPTH);
+        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
+        assert_eq!(SCHEDULE.pipeline_stages(), None);
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
+    }
+
+    #[test]
+    fn test_kernel_schedule_without_buffering_depth() {
+        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+        const SCHEDULE: KernelSchedule = KernelSchedule::new()
+            .with_pipeline_stages(STAGES)
+            .with_buffering_depth(DEPTH)
+            .with_maximum_scratch_bytes(128)
+            .without_buffering_depth();
+        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
+        assert_eq!(SCHEDULE.buffering_depth(), None);
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), Some(128));
     }
 
     #[test]
     fn test_kernel_schedule_with_maximum_scratch_bytes() {
-        let schedule = KernelSchedule::default().with_maximum_scratch_bytes(0);
-        assert_eq!(schedule.maximum_scratch_bytes(), Some(0));
-        assert_eq!(schedule.with_maximum_scratch_bytes(64).maximum_scratch_bytes(), Some(64));
+        const ZERO_SCRATCH: KernelSchedule = KernelSchedule::new().with_maximum_scratch_bytes(0);
+        assert_eq!(ZERO_SCRATCH.maximum_scratch_bytes(), Some(0));
+        assert_eq!(ZERO_SCRATCH.with_maximum_scratch_bytes(64).maximum_scratch_bytes(), Some(64));
+    }
+
+    #[test]
+    fn test_kernel_schedule_without_maximum_scratch_bytes() {
+        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
+        const SCHEDULE: KernelSchedule = KernelSchedule::new()
+            .with_pipeline_stages(STAGES)
+            .with_buffering_depth(DEPTH)
+            .with_maximum_scratch_bytes(128)
+            .without_maximum_scratch_bytes();
+        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
+        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
+        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
     }
 
     #[test]
     fn test_kernel_schedule_pipeline_stages() {
-        assert_eq!(KernelSchedule::default().pipeline_stages(), None);
+        const STAGES: Option<NonZeroUsize> = KernelSchedule::new().pipeline_stages();
+        assert_eq!(STAGES, None);
     }
 
     #[test]
     fn test_kernel_schedule_buffering_depth() {
-        assert_eq!(KernelSchedule::default().buffering_depth(), None);
+        const DEPTH: Option<NonZeroUsize> = KernelSchedule::new().buffering_depth();
+        assert_eq!(DEPTH, None);
     }
 
     #[test]
     fn test_kernel_schedule_maximum_scratch_bytes() {
-        assert_eq!(KernelSchedule::default().maximum_scratch_bytes(), None);
+        const SCRATCH: Option<usize> = KernelSchedule::new().maximum_scratch_bytes();
+        assert_eq!(SCRATCH, None);
     }
 
     #[test]
     fn test_verified_kernel_new() {
         let valid = definition(true);
-        assert_eq!(
-            VerifiedKernel::new(&valid, 1).map(|verified| std::ptr::eq(verified.definition(), &valid)),
-            Ok(true),
-        );
+        let verified = VerifiedKernel::new(&valid, 1).unwrap();
+        let copied = verified;
+        #[allow(clippy::clone_on_copy)]
+        let cloned = verified.clone();
+        assert!(std::ptr::eq(verified.definition(), &valid));
+        assert!(std::ptr::eq(copied.definition(), &valid));
+        assert!(std::ptr::eq(cloned.definition(), &valid));
+        assert!(format!("{verified:?}").starts_with("VerifiedKernel { definition: "));
+
         let invalid = definition(false);
         assert_eq!(
             VerifiedKernel::new(&invalid, 1).map(|verified| std::ptr::eq(verified.definition(), &invalid)),
@@ -384,40 +594,77 @@ mod tests {
     #[test]
     fn test_verified_kernel_definition() {
         let definition = definition(true);
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        assert!(std::ptr::eq(verified.definition(), &definition));
+        let borrowed = VerifiedKernel::new(&definition, 1).unwrap().definition();
+        assert!(std::ptr::eq(borrowed, &definition));
     }
 
     #[test]
     fn test_verified_kernel_compile() {
-        /// Records adapter transitions without importing any execution or native artifact crate.
-        struct Compiler {
-            /// Admission and compilation calls in their actual order.
+        let definition = definition(true);
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let compiler = Compiler { events: RefCell::new(vec![]) };
+        assert_eq!(
+            verified.compile(&compiler, &true, &1, &KernelSchedule::new()),
+            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+        );
+        assert_eq!(*compiler.events.borrow(), vec!["admit", "compile"]);
+
+        compiler.events.borrow_mut().clear();
+        assert_eq!(
+            verified.compile(&compiler, &false, &1, &KernelSchedule::new()),
+            Err(KernelCompilationError::Unsupported {
+                owner: "test_compiler".to_owned(),
+                operation: KERNEL_CALL_OPERATION_NAME,
+                requested: "scalar arrays".to_owned(),
+                capability: "array support".to_owned(),
+            }),
+        );
+        assert_eq!(*compiler.events.borrow(), vec!["admit"]);
+    }
+
+    #[test]
+    fn test_kernel_compiler_configuration_key() {
+        let compiler = Compiler { events: RefCell::new(vec![]) };
+        let baseline_schedule = KernelSchedule::new();
+        let baseline = compiler.configuration_key(&true, &1, &baseline_schedule).unwrap();
+        assert_eq!(compiler.configuration_key(&true, &1, &baseline_schedule).unwrap(), baseline);
+        assert_ne!(compiler.configuration_key(&false, &1, &baseline_schedule).unwrap(), baseline);
+        assert_ne!(compiler.configuration_key(&true, &2, &baseline_schedule).unwrap(), baseline);
+
+        let staged = baseline_schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
+        let buffered = baseline_schedule.with_buffering_depth(NonZeroUsize::new(3).unwrap());
+        let scratch_limited = baseline_schedule.with_maximum_scratch_bytes(0);
+        assert_ne!(compiler.configuration_key(&true, &1, &staged).unwrap(), baseline);
+        assert_ne!(compiler.configuration_key(&true, &1, &buffered).unwrap(), baseline);
+        assert_ne!(compiler.configuration_key(&true, &1, &scratch_limited).unwrap(), baseline);
+        assert_eq!(compiler.configuration_key(&true, &1, &staged.without_pipeline_stages()).unwrap(), baseline);
+        assert_eq!(*compiler.events.borrow(), Vec::<&'static str>::new());
+    }
+
+    #[test]
+    fn test_kernel_compiler_admit_and_compile() {
+        /// Adapter that lowers once in [`KernelCompiler::admit_and_compile`] instead of lowering separately in
+        /// [`KernelCompiler::admit`] and [`KernelCompiler::compile`].
+        struct SinglePassCompiler {
+            /// Recorded entry points in invocation order.
             events: RefCell<Vec<&'static str>>,
         }
 
-        impl KernelCompiler for Compiler {
+        impl KernelCompiler for SinglePassCompiler {
             type Target = bool;
             type Options = u32;
-            type Output = Vec<ArrayIrType>;
+            type Output = (u32, Vec<ArrayIrType>);
             type Error = Infallible;
 
             fn admit(
                 &self,
-                _kernel: &VerifiedKernel<'_>,
+                kernel: &VerifiedKernel<'_>,
                 target: &bool,
-                _options: &u32,
-                _schedule: &KernelSchedule,
+                options: &u32,
+                schedule: &KernelSchedule,
             ) -> Result<(), KernelCompilationError<Infallible>> {
+                let _ = (kernel, target, options, schedule);
                 self.events.borrow_mut().push("admit");
-                if !target {
-                    return Err(KernelCompilationError::Unsupported {
-                        owner: "test compiler".to_owned(),
-                        operation: "kernel_call",
-                        requested: "scalar arrays".to_owned(),
-                        capability: "array support".to_owned(),
-                    });
-                }
                 Ok(())
             }
 
@@ -427,37 +674,72 @@ mod tests {
                 options: &u32,
                 schedule: &KernelSchedule,
             ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-                let key = format!("test compiler schema 1 target {target} options {options} schedule {schedule:?}");
+                let key = format!("single_pass schema 1 target {target} options {options} schedule {schedule:?}");
                 Ok(key.into_bytes())
             }
 
             fn compile(
                 &self,
                 kernel: &VerifiedKernel<'_>,
-                _target: &bool,
-                _options: &u32,
-                _schedule: &KernelSchedule,
-            ) -> Result<Vec<ArrayIrType>, KernelCompilationError<Infallible>> {
+                target: &bool,
+                options: &u32,
+                schedule: &KernelSchedule,
+            ) -> Result<(u32, Vec<ArrayIrType>), KernelCompilationError<Infallible>> {
+                let _ = (target, schedule);
                 self.events.borrow_mut().push("compile");
-                Ok(kernel.definition().operation().output_types())
+                Ok((*options, kernel.definition().operation().output_types()))
+            }
+
+            fn admit_and_compile(
+                &self,
+                kernel: &VerifiedKernel<'_>,
+                target: &bool,
+                options: &u32,
+                schedule: &KernelSchedule,
+            ) -> Result<(u32, Vec<ArrayIrType>), KernelCompilationError<Infallible>> {
+                let _ = schedule;
+                self.events.borrow_mut().push("admit_and_compile");
+                if !target {
+                    return Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() });
+                }
+                Ok((*options, kernel.definition().operation().output_types()))
             }
         }
 
         let definition = definition(true);
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let compiler = Compiler { events: RefCell::new(vec![]) };
-        assert_eq!(
-            verified.compile(&compiler, &true, &1, &KernelSchedule::default()).unwrap(),
-            vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))],
-        );
-        assert_eq!(*compiler.events.borrow(), vec!["admit", "compile"]);
 
-        compiler.events.borrow_mut().clear();
-        assert!(matches!(
-            verified.compile(&compiler, &false, &1, &KernelSchedule::default()),
-            Err(KernelCompilationError::Unsupported { owner, operation: "kernel_call", requested, capability })
-                if owner == "test compiler" && requested == "scalar arrays" && capability == "array support",
-        ));
-        assert_eq!(*compiler.events.borrow(), vec!["admit"]);
+        // Default implementation calls `admit` followed by `compile`, stopping on admission failure.
+        let default_compiler = Compiler { events: RefCell::new(vec![]) };
+        assert_eq!(
+            default_compiler.admit_and_compile(&verified, &true, &7, &KernelSchedule::new()),
+            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+        );
+        assert_eq!(*default_compiler.events.borrow(), vec!["admit", "compile"]);
+
+        default_compiler.events.borrow_mut().clear();
+        assert_eq!(
+            default_compiler.admit_and_compile(&verified, &false, &7, &KernelSchedule::new()),
+            Err(KernelCompilationError::Unsupported {
+                owner: "test_compiler".to_owned(),
+                operation: KERNEL_CALL_OPERATION_NAME,
+                requested: "scalar arrays".to_owned(),
+                capability: "array support".to_owned(),
+            }),
+        );
+        assert_eq!(*default_compiler.events.borrow(), vec!["admit"]);
+
+        // Single-pass override runs once without calling `admit` and `compile` separately, including through
+        // `VerifiedKernel::compile`.
+        let single_pass = SinglePassCompiler { events: RefCell::new(vec![]) };
+        assert_eq!(
+            single_pass.admit_and_compile(&verified, &true, &9, &KernelSchedule::new()),
+            Ok((9, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
+        );
+        assert_eq!(
+            verified.compile(&single_pass, &false, &9, &KernelSchedule::new()),
+            Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
+        );
+        assert_eq!(*single_pass.events.borrow(), vec!["admit_and_compile", "admit_and_compile"]);
     }
 }

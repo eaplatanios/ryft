@@ -4,6 +4,8 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardingError;
@@ -13,7 +15,7 @@ use crate::parameters::Parameter;
 /// a [`MeshAxisType`] that tells the compiler (e.g., Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)) how to treat
 /// shardings along that axis during sharding constraint propagation. This type corresponds to
 /// [`jax.sharding.AxisType`](https://docs.jax.dev/en/latest/jax.sharding.html#jax.sharding.AxisType).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MeshAxisType {
     /// Used for mesh axes whose sharding information is inferred automatically by the compiler
     /// (for example, by Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)).

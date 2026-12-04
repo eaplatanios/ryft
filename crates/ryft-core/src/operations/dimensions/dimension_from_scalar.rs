@@ -4,8 +4,8 @@ use std::fmt::Display;
 use ryft_macros::capability;
 
 use crate::arrays::{
-    Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayType, DimensionError, DimensionType,
-    DimensionValue, DimensionVariable,
+    Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayType, DataType, DimensionError,
+    DimensionType, DimensionValue, DimensionVariable, MAX_DIMENSION_EXTENT,
 };
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, Domain};
@@ -47,21 +47,66 @@ pub const DIMENSION_FROM_SCALAR_OPERATION_NAME: &str = "dimension_from_scalar";
 pub struct DimensionFromScalarOperation {
     /// Output [`DimensionType`] of this [`Operation`].
     output_type: DimensionType,
+
+    /// Whether execution must check that the input scalar lies inside [`Self::output_type`]'s bounds and fits
+    /// [`MAX_DIMENSION_EXTENT`]. Initialized conservatively to `true` and refined by [`Self::with_input_types`].
+    requires_runtime_assertion: bool,
 }
 
 impl DimensionFromScalarOperation {
     /// Creates a new [`DimensionFromScalarOperation`] that decodes a dimension of type `output_type`. A static
     /// `output_type` (e.g., that of a stored residual whose extent is known) defines no identity, and decoding
-    /// checks that the scalar equals its extent, just as it checks a symbolic output against its bounds.
+    /// checks that the scalar equals its extent, just as it checks a symbolic output against its bounds. The
+    /// operation initially retains its runtime bounds check. Use [`Self::with_input_types`] to remove it when the
+    /// input type proves that every representable scalar value lies within [`Self::output_type`]'s bounds and fits
+    /// [`MAX_DIMENSION_EXTENT`].
     #[inline]
     pub fn new(output_type: DimensionType) -> Self {
-        Self { output_type }
+        Self { output_type, requires_runtime_assertion: true }
+    }
+
+    /// Returns this [`DimensionFromScalarOperation`] with its runtime bounds check requirement recomputed from the
+    /// provided input types, after validating the complete input signature.
+    ///
+    /// The conversion is proved infallible when `input_types[0]` is an unsigned integer scalar (`u1`, `u2`, `u4`,
+    /// `u8`, `u16`, or `u32`) whose maximum representable value fits [`MAX_DIMENSION_EXTENT`], the lower bound of
+    /// [`Self::output_type`] is zero, and any exclusive upper bound of [`Self::output_type`] strictly exceeds that
+    /// maximum value. Every bit pattern of the scalar then decodes to an in-bounds extent, so the returned operation
+    /// is free of [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect, because a runtime input can
+    /// fail conversion.
+    ///
+    /// An operation without the check rejects subsequent type inference requests for input types that would require
+    /// one, rather than silently changing its effects. Calling this function again recomputes the requirement for a
+    /// different signature and can restore the check.
+    ///
+    /// # Parameters
+    ///
+    ///   - `input_types`: Single-element input type signature to validate and inspect.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`TypeError`] of type inference when `input_types` is not a valid input signature.
+    pub fn with_input_types(mut self, input_types: &[ArrayIrType]) -> Result<Self, TypeError> {
+        self.requires_runtime_assertion = true;
+        self.infer_output_types(input_types, &[])?;
+        let input_type = <&ArrayType>::try_from(&input_types[0])?;
+        self.requires_runtime_assertion = !self.is_infallible_for_input_type(input_type);
+        Ok(self)
     }
 
     /// Returns the output [`DimensionType`] of this [`DimensionFromScalarOperation`].
     #[inline]
     pub fn output_type(&self) -> &DimensionType {
         &self.output_type
+    }
+
+    /// Returns whether execution must check that the input scalar lies inside [`Self::output_type`]'s bounds and fits
+    /// [`MAX_DIMENSION_EXTENT`]. When `true`, the operation carries [`EffectClass::OrderedAssertion`], so a failing
+    /// check is observable even when the decoded dimension is unused. [`Self::with_input_types`] sets this flag to
+    /// `false` when the input type proves every representable scalar value valid.
+    #[inline]
+    pub const fn requires_runtime_assertion(&self) -> bool {
+        self.requires_runtime_assertion
     }
 
     /// Validates the provided input [`ArrayType`], which must be a rank-0 integer array that is the same on every
@@ -92,7 +137,33 @@ impl DimensionFromScalarOperation {
             }
         }
 
+        if !self.requires_runtime_assertion && !self.is_infallible_for_input_type(input_type) {
+            return Err(TypeError::invalid(format!(
+                "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` was constructed without a runtime assertion, \
+                 but input type `{input_type}` requires one",
+            )));
+        }
+
         Ok(())
+    }
+
+    /// Returns whether every representable value of `input_type` fits [`MAX_DIMENSION_EXTENT`] and lies inside
+    /// [`Self::output_type`]'s bounds.
+    fn is_infallible_for_input_type(&self, input_type: &ArrayType) -> bool {
+        let max_value = match input_type.data_type() {
+            DataType::U1 => Some(1usize),
+            DataType::U2 => Some(3usize),
+            DataType::U4 => Some(15usize),
+            DataType::U8 => Some(usize::from(u8::MAX)),
+            DataType::U16 => Some(usize::from(u16::MAX)),
+            DataType::U32 => usize::try_from(u32::MAX).ok(),
+            _ => None,
+        };
+        max_value.is_some_and(|max_value| {
+            max_value <= MAX_DIMENSION_EXTENT
+                && self.output_type.bounds().lower() == 0
+                && self.output_type.bounds().upper().is_none_or(|upper| max_value < upper)
+        })
     }
 }
 
@@ -125,18 +196,29 @@ impl Operation for DimensionFromScalarOperation {
 
     #[inline]
     fn effects(&self) -> Cow<'_, Effects> {
-        Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
+        if self.requires_runtime_assertion {
+            Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)))
+        } else {
+            Cow::Borrowed(Effects::empty())
+        }
     }
 
     #[inline]
     fn rename_type_identities(&self, renaming: &TypeIdentityRenaming<DimensionVariable>) -> Result<Self, TypeError> {
-        Ok(Self { output_type: self.output_type.rename_identities(renaming)? })
+        Ok(Self {
+            output_type: self.output_type.rename_identities(renaming)?,
+            requires_runtime_assertion: self.requires_runtime_assertion,
+        })
     }
 
-    #[inline]
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
-        OperationFormatter::new(formatter, indentation, DIMENSION_FROM_SCALAR_OPERATION_NAME)?
-            .bracketed(|operation| operation.field("bounds", self.output_type.bounds()))
+        OperationFormatter::new(formatter, indentation, DIMENSION_FROM_SCALAR_OPERATION_NAME)?.bracketed(|operation| {
+            operation.field("bounds", self.output_type.bounds())?;
+            if !self.requires_runtime_assertion {
+                operation.field("requires_runtime_assertion", false)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -331,12 +413,11 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, Dimension, DimensionBounds, DimensionError,
-        DimensionValue, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, Shape, Sharding, i1, i2, i4, u1, u2,
-        u4,
+        ArrayIrOperation, ArrayOperation, Dimension, DimensionBounds, LogicalMesh, MeshAxis, MeshAxisType, Shape,
+        Sharding, i1, i2, i4, u1, u2, u4,
     };
     use crate::batching::{BatchAxis, batch};
-    use crate::contexts::{Context, EagerContext, StagingContext};
+    use crate::contexts::{EagerContext, StagingContext};
     use crate::differentiation::{DifferentiationError, TransposableOperation, TranspositionContext};
     use crate::macros::{check_operation_partial_evaluation, check_operation_type_inference};
     use crate::operations::assertions::AssertOperation;
@@ -345,9 +426,7 @@ mod tests {
     use crate::operations::manipulation::broadcasting::DynamicBroadcastOperation;
     use crate::operations::trigonometric::SinOperation;
     use crate::parameters::Placeholder;
-    use crate::programs::{
-        EffectClasses, EmptyRegionDriver, ProgramBuilder, RegionInterface, TypedProgram, ValueProjection,
-    };
+    use crate::programs::{EmptyRegionDriver, ProgramBuilder, TypedProgram};
     use crate::tracing::TracingContext;
 
     use super::*;
@@ -360,6 +439,7 @@ mod tests {
 
         assert_eq!(operation.name(), DIMENSION_FROM_SCALAR_OPERATION_NAME);
         assert_eq!(operation.output_type(), &DimensionType::from(variable.clone()));
+        assert!(operation.requires_runtime_assertion());
         assert_eq!(operation.to_string(), "dimension_from_scalar [bounds=[0, 9)]");
         assert_eq!(operation.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
 
@@ -387,6 +467,102 @@ mod tests {
                 let %1:dimension<extent ∈ [0, 9)> = dimension_from_scalar [bounds=[0, 9)] %0
                 in (%1)"},
         );
+    }
+
+    #[test]
+    fn test_dimension_from_scalar_with_input_types() {
+        let scalar = |data_type| ArrayIrType::Array(ArrayType::scalar(data_type));
+        let operation_for = |lower, upper| {
+            let bounds = DimensionBounds::new(lower, upper).unwrap();
+            DimensionFromScalarOperation::new(DimensionVariable::new("extent", bounds).into())
+        };
+
+        // Unsigned integer scalars up to 32 bits are pure whenever `[0, max_value]` lies inside `output_type`'s bounds.
+        for (data_type, minimum_exclusive_upper) in [
+            (DataType::U1, 2usize),
+            (DataType::U2, 4),
+            (DataType::U4, 16),
+            (DataType::U8, usize::from(u8::MAX) + 1),
+            (DataType::U16, usize::from(u16::MAX) + 1),
+        ] {
+            let pure = operation_for(0, Some(minimum_exclusive_upper))
+                .with_input_types(std::slice::from_ref(&scalar(data_type)))
+                .unwrap();
+            assert!(!pure.requires_runtime_assertion());
+            assert_eq!(pure.effects().as_ref(), Effects::empty());
+            assert_eq!(
+                pure.to_string(),
+                format!(
+                    "dimension_from_scalar [bounds=[0, {minimum_exclusive_upper}), requires_runtime_assertion=false]"
+                ),
+            );
+
+            // Tightening the exclusive upper bound by one leaves `max_value` out of bounds, keeping the assertion.
+            let checked = operation_for(0, Some(minimum_exclusive_upper - 1))
+                .with_input_types(std::slice::from_ref(&scalar(data_type)))
+                .unwrap();
+            assert!(checked.requires_runtime_assertion());
+            assert_eq!(checked.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+            assert_eq!(
+                checked.to_string(),
+                format!("dimension_from_scalar [bounds=[0, {})]", minimum_exclusive_upper - 1),
+            );
+        }
+
+        // `u32` is pure under unbounded `[0, ∞)` output bounds, whereas `u64` can exceed `MAX_DIMENSION_EXTENT` and
+        // signed types can be negative, so both retain their runtime assertion.
+        let unbounded = operation_for(0, None);
+        let pure_u32 = unbounded.clone().with_input_types(&[scalar(DataType::U32)]).unwrap();
+        assert!(!pure_u32.requires_runtime_assertion());
+        assert_eq!(pure_u32.effects().as_ref(), Effects::empty());
+        assert_eq!(pure_u32.to_string(), "dimension_from_scalar [bounds=[0, ∞), requires_runtime_assertion=false]");
+
+        for data_type in [
+            DataType::U64,
+            DataType::I1,
+            DataType::I2,
+            DataType::I4,
+            DataType::I8,
+            DataType::I16,
+            DataType::I32,
+            DataType::I64,
+        ] {
+            let checked = unbounded.clone().with_input_types(&[scalar(data_type)]).unwrap();
+            assert!(checked.requires_runtime_assertion());
+            assert_eq!(checked.effects().classes(), EffectClasses::single(EffectClass::OrderedAssertion));
+        }
+
+        // Non-zero lower bounds and static output dimensions always require runtime checking.
+        let positive = operation_for(1, None).with_input_types(&[scalar(DataType::U8)]).unwrap();
+        assert!(positive.requires_runtime_assertion());
+        let static_zero = DimensionFromScalarOperation::new(DimensionType::from(Dimension::Static(0)))
+            .with_input_types(&[scalar(DataType::U1)])
+            .unwrap();
+        assert!(static_zero.requires_runtime_assertion());
+
+        // An operation refined to omit its runtime assertion rejects subsequent unproved input types, while calling
+        // `with_input_types` again recomputes and restores the check.
+        assert_eq!(
+            pure_u32.infer_output_types(&[scalar(DataType::I32)], &[]),
+            Err(TypeError::invalid(
+                "`dimension_from_scalar` was constructed without a runtime assertion, \
+                 but input type `i32[]` requires one",
+            )),
+        );
+        let restored = pure_u32.clone().with_input_types(&[scalar(DataType::I32)]).unwrap();
+        assert!(restored.requires_runtime_assertion());
+
+        // Type identity renaming preserves `requires_runtime_assertion = false`.
+        let mut renaming = TypeIdentityRenaming::new();
+        renaming
+            .insert(
+                pure_u32.output_type().variable().unwrap().clone(),
+                DimensionVariable::new("renamed", DimensionBounds::unbounded()),
+            )
+            .unwrap();
+        let renamed = pure_u32.rename_type_identities(&renaming).unwrap();
+        assert!(!renamed.requires_runtime_assertion());
+        assert_eq!(renamed.effects().as_ref(), Effects::empty());
     }
 
     #[test]
