@@ -124,7 +124,7 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
     /// Derives the dispatch key, effective staged input types, and optional specialized options for `inputs`.
     /// [`DispatchInputs::Call`] applies semantic declarations from `options` when staging a call. A call request can
     /// also normalize the supplied types using available runtime values, for example by removing incidental placement
-    /// from a relocatable input. Executable policies such as input-bound bucketing and specialization on runtime
+    /// from a relocatable input. Executable policies such as input-extent bucketing and specialization on runtime
     /// placement over auto mesh axes apply to [`DispatchInputs::Values`] requests. Runtime placement used for
     /// specialization must participate in both the key and the options used for lowering.
     ///

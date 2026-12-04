@@ -110,7 +110,7 @@ impl FeedbackDirectedProfile {
 /// Policy on the host for grouping concrete input extents into bounded specializations of retained Just-In-Time (JIT)
 /// compilation dispatchers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum InputBoundBucketing {
+pub enum InputExtentBucketing {
     /// Rounds each positive axis extent observed on the host up to the next power of two. The resulting dynamic type
     /// admits extents through that bucket, bounding padding overhead below two times the logical extent while retaining
     /// only logarithmically many compiled specializations.
@@ -244,8 +244,8 @@ pub struct Options {
     /// Optional opaque feedback-directed optimization profile forwarded to XLA.
     feedback_directed_profile: Option<FeedbackDirectedProfile>,
 
-    /// Optional policy on the host for bucketing the input bounds of retained JIT signatures.
-    input_bound_bucketing: Option<InputBoundBucketing>,
+    /// Optional policy on the host for bucketing the input extents of retained JIT signatures.
+    input_extent_bucketing: Option<InputExtentBucketing>,
 
     /// Backend representation used to lower ragged dots. Defaults to [`RaggedDotLoweringStrategy::Decomposition`].
     ragged_dot_lowering_strategy: RaggedDotLoweringStrategy,
@@ -277,7 +277,7 @@ impl Options {
             donation_flags: None,
             keep_unused: false,
             feedback_directed_profile: None,
-            input_bound_bucketing: None,
+            input_extent_bucketing: None,
             ragged_dot_lowering_strategy: RaggedDotLoweringStrategy::default(),
             compilation_options: None,
             compiler_options: CompilerOptionOverrides::default(),
@@ -376,7 +376,7 @@ impl Options {
         self
     }
 
-    /// Enables bucketing of the input bounds of retained JIT dispatch on the host.
+    /// Enables bucketing of the input extents of retained JIT dispatch on the host.
     ///
     /// Static runtime array axes become bounded dynamic axes in the staged signature, with bounds selected by
     /// `bucketing`. The observed extent remains entirely on the host, participates in dispatch identity only through
@@ -386,8 +386,8 @@ impl Options {
     /// single device, because bucketed signatures are dynamic and therefore require disabling the Shardy partitioner,
     /// which Ryft does not do implicitly for a request over multiple devices.
     #[inline]
-    pub fn with_input_bound_bucketing(mut self, bucketing: InputBoundBucketing) -> Self {
-        self.input_bound_bucketing = Some(bucketing);
+    pub fn with_input_extent_bucketing(mut self, bucketing: InputExtentBucketing) -> Self {
+        self.input_extent_bucketing = Some(bucketing);
         self
     }
 
@@ -537,10 +537,10 @@ impl Options {
         self.feedback_directed_profile.as_ref()
     }
 
-    /// Returns the optional policy on the host for bucketing the input bounds of retained JIT signatures.
+    /// Returns the optional policy on the host for bucketing the input extents of retained JIT signatures.
     #[inline]
-    pub fn input_bound_bucketing(&self) -> Option<InputBoundBucketing> {
-        self.input_bound_bucketing
+    pub fn input_extent_bucketing(&self) -> Option<InputExtentBucketing> {
+        self.input_extent_bucketing
     }
 
     /// Returns the backend representation used to lower ragged dots. Defaults to
@@ -582,7 +582,7 @@ impl Hash for Options {
         self.donation_flags.hash(state);
         self.keep_unused.hash(state);
         self.feedback_directed_profile.hash(state);
-        self.input_bound_bucketing.hash(state);
+        self.input_extent_bucketing.hash(state);
         self.ragged_dot_lowering_strategy.hash(state);
         self.kernel_compiler.hash(state);
         self.compilation_options.hash(state);
@@ -1118,7 +1118,7 @@ mod tests {
         assert_eq!(options.donation_flags(), None);
         assert!(!options.keep_unused());
         assert_eq!(options.feedback_directed_profile(), None);
-        assert_eq!(options.input_bound_bucketing(), None);
+        assert_eq!(options.input_extent_bucketing(), None);
         assert_eq!(options.ragged_dot_lowering_strategy(), RaggedDotLoweringStrategy::Decomposition);
         assert_eq!(options.compilation_options(), None);
         assert_eq!(options.compiler_options().count(), 0);
@@ -1163,9 +1163,9 @@ mod tests {
     }
 
     #[test]
-    fn test_options_with_input_bound_bucketing() {
-        let options = Options::new(device_mesh_2x2()).with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo);
-        assert_eq!(options.input_bound_bucketing(), Some(InputBoundBucketing::PowerOfTwo));
+    fn test_options_with_input_extent_bucketing() {
+        let options = Options::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        assert_eq!(options.input_extent_bucketing(), Some(InputExtentBucketing::PowerOfTwo));
     }
 
     #[test]

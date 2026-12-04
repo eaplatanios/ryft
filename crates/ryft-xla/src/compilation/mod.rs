@@ -30,7 +30,7 @@ pub use functions::{
     compile_statefully, infer_output_types, jit, jit_statefully, stage,
 };
 pub use keys::{CompilationKey, DispatchKey};
-pub use options::{FeedbackDirectedProfile, InputBoundBucketing, Options};
+pub use options::{FeedbackDirectedProfile, InputExtentBucketing, Options};
 pub use placements::with_input_shardings;
 pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,

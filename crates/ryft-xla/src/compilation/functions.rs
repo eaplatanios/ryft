@@ -1451,7 +1451,7 @@ where
     /// Returns the [`Options`] with which functions derived from this one (e.g., its gradient) are compiled. They keep
     /// the options that select how programs lower and compile (i.e., the mesh, the kernel compiler, the ragged dot
     /// lowering strategy, whether unused inputs are kept, and the compiler option overrides) and drop the ones that
-    /// describe this function's own executable (i.e., its donation flags, input bound bucketing, and feedback-directed
+    /// describe this function's own executable (i.e., its donation flags, input extent bucketing, and feedback-directed
     /// profile), which do not apply to a derived function. `input_shardings` and `output_shardings` are the sharding
     /// overrides of the inputs and outputs of the derived function, which carries the overrides of this function for
     /// the inputs and outputs that it shares with it (refer to `repeated_boundary_shardings`), so that its executable

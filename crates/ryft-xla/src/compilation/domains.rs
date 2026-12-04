@@ -686,9 +686,9 @@ impl Session {
                         .to_string(),
             }));
         }
-        if options.input_bound_bucketing().is_some() {
+        if options.input_extent_bucketing().is_some() {
             return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
-                reason: "external reference inputs do not support input-bound bucketing".to_string(),
+                reason: "external reference inputs do not support input-extent bucketing".to_string(),
             }));
         }
         Ok(())

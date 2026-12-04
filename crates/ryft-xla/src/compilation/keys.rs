@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::compilation::CompilationError;
 use crate::compilation::options::{
-    InputBoundBucketing, Options, canonical_compilation_options_bytes, persistent_compilation_options_bytes,
+    InputExtentBucketing, Options, canonical_compilation_options_bytes, persistent_compilation_options_bytes,
 };
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
@@ -46,7 +46,7 @@ pub(crate) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
 /// Opaque key of a retained `jit` specialization, derived by [`Session`](crate::Session).
 ///
 /// Exact dispatch preserves nominal [`DimensionVariable`] identity and shares its type slice with the effective staged
-/// signature, so keying a call costs no deep type clone. Dispatch with [`InputBoundBucketing`] instead uses a
+/// signature, so keying a call costs no deep type clone. Dispatch with [`InputExtentBucketing`] instead uses a
 /// structural signature over allocation bounds, numbering dimension variables by first occurrence. Calls routed to
 /// the same bucket share one staged and compiled specialization. Bucketed keys exclude diagnostic names, which survive
 /// only in the effective staged types.
@@ -577,7 +577,7 @@ pub(super) fn dispatch_signature(
             (None, None) => {}
         }
     }
-    let (key, input_types) = normalize_dispatch_signature(inputs, options, options.input_bound_bucketing())?;
+    let (key, input_types) = normalize_dispatch_signature(inputs, options, options.input_extent_bucketing())?;
     let Some(placements) = placements.filter(|_| options.input_shardings().is_none()) else {
         return Ok((key, input_types, None));
     };
@@ -674,7 +674,7 @@ struct PersistentKey<'o> {
 fn normalize_dispatch_signature<T>(
     mut inputs: Vec<(Type, T)>,
     options: &Options,
-    bucketing: Option<InputBoundBucketing>,
+    bucketing: Option<InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
     apply_input_shardings(&mut inputs, options, |(r#type, _)| r#type)?;
     // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the
@@ -703,11 +703,11 @@ fn normalize_dispatch_signature<T>(
 fn bucket_dispatch_signature<'t>(
     input_types: impl ExactSizeIterator<Item = &'t mut Type>,
     options: &Options,
-    bucketing: InputBoundBucketing,
+    bucketing: InputExtentBucketing,
 ) -> Result<BucketedDispatchSignature, Error> {
     if options.mesh().devices().len() > 1 {
         return Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "input-bound bucketing is unsupported on multi-device meshes because bucketed dynamic \
+            reason: "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
                      signatures require disabling the Shardy partitioner"
                 .to_string(),
         }));
@@ -720,14 +720,14 @@ fn bucket_dispatch_signature<'t>(
             Type::Dimension(_) => {
                 return Err(Error::Compilation(CompilationError::InvalidOptions {
                     reason: format!(
-                        "input-bound bucketing only supports array inputs, but input {input_index} has first-class \
+                        "input-extent bucketing only supports array inputs, but input {input_index} has first-class \
                          dimension type `{type}`",
                     ),
                 }));
             }
             Type::Reference(_) => {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
-                    reason: format!("external reference input {input_index} does not support input-bound bucketing"),
+                    reason: format!("external reference input {input_index} does not support input-extent bucketing"),
                 }));
             }
         };
@@ -739,12 +739,12 @@ fn bucket_dispatch_signature<'t>(
             .map(|(axis, dimension)| match dimension {
                 Dimension::Static(extent) => {
                     let bound = match bucketing {
-                        InputBoundBucketing::PowerOfTwo => extent.checked_next_power_of_two(),
+                        InputExtentBucketing::PowerOfTwo => extent.checked_next_power_of_two(),
                     }
                     .and_then(|bound| bound.checked_add(1))
                     .ok_or_else(|| ProgramError::InvalidArgument {
                         message: format!(
-                            "cannot select a finite input-bound bucket for input {input_index} axis {axis} with \
+                            "cannot select a finite input-extent bucket for input {input_index} axis {axis} with \
                              extent {extent}",
                         ),
                     })?;
@@ -1560,7 +1560,7 @@ mod tests {
             .unwrap(),
         );
         let input_types = vec![input.r#type().into_owned()];
-        let options = Options::new(mesh).with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo);
+        let options = Options::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
 
         let (key, staged_types, specialized_options) =
             Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), None)]), &options).unwrap();
@@ -1594,15 +1594,19 @@ mod tests {
                 .unwrap();
         assert_eq!(
             key,
-            normalize_dispatch_signature(vec![(input_types[0].clone(), ())], &options, options.input_bound_bucketing())
-                .unwrap()
-                .0,
+            normalize_dispatch_signature(
+                vec![(input_types[0].clone(), ())],
+                &options,
+                options.input_extent_bucketing()
+            )
+            .unwrap()
+            .0,
         );
         let [Type::Array(array_type)] = executable_types.as_ref() else {
             panic!("the executable signature must contain one array");
         };
         let [CoreDimension::Dynamic(extent)] = array_type.shape().dimensions() else {
-            panic!("runtime values must select input-bound bucketing");
+            panic!("runtime values must select input-extent bucketing");
         };
         assert_eq!(extent.name(), "input_0_axis_0");
         assert_eq!(extent.bounds(), DimensionBounds::new(0, Some(5)).unwrap());
@@ -1868,7 +1872,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let function: CompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
             |(), input| trace(input),
-            Options::new(mesh.clone()).with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo),
+            Options::new(mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
         );
         let call = |values: &[f32]| {
             let input = f32_vector(&session, &mesh, values);
@@ -1907,15 +1911,15 @@ mod tests {
             .build()
             .unwrap()
             .with_device_mesh(single_device_mesh.clone());
-        let bucketing = Some(InputBoundBucketing::PowerOfTwo);
+        let bucketing = Some(InputExtentBucketing::PowerOfTwo);
         let bucketed_options =
-            Options::new(single_device_mesh.clone()).with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo);
+            Options::new(single_device_mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let dimension_type = DimensionType::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         assert!(matches!(
             normalize_dispatch_signature(vec![(dimension_type.clone().into(), ())], &bucketed_options, bucketing),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == format!(
-                    "input-bound bucketing only supports array inputs, but input 0 has first-class dimension type \
+                    "input-extent bucketing only supports array inputs, but input 0 has first-class dimension type \
                      `{dimension_type}`",
                 ),
         ));
@@ -1939,27 +1943,27 @@ mod tests {
                 bucketing,
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "external reference input 0 does not support input-bound bucketing",
+                if reason == "external reference input 0 does not support input-extent bucketing",
         ));
         assert!(matches!(
             single_device_session.lower_program(
                 &external_reference_read_program(ArrayType::scalar(DataType::F32)),
                 1,
                 &Options::new(single_device_mesh.clone())
-                    .with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo),
+                    .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "external reference inputs do not support input-bound bucketing",
+                if reason == "external reference inputs do not support input-extent bucketing",
         ));
 
         let multi_device_client = cpu_client(2);
         let multi_device_options = Options::new(domain_mesh(multi_device_client, "x", 2))
-            .with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo);
+            .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(3)]));
         assert!(matches!(
             normalize_dispatch_signature(vec![(vector_type.into(), ())], &multi_device_options, bucketing),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "input-bound bucketing is unsupported on multi-device meshes because bucketed dynamic \
+                if reason == "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
                               signatures require disabling the Shardy partitioner",
         ));
 
@@ -1971,7 +1975,7 @@ mod tests {
                 bucketing,
             ),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "input-bound bucketing is unsupported on multi-device meshes because bucketed dynamic \
+                if reason == "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
                               signatures require disabling the Shardy partitioner",
         ));
     }
@@ -1980,13 +1984,13 @@ mod tests {
     fn test_normalize_dispatch_signature_numbers_variables_by_first_occurrence() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let options = Options::new(mesh).with_input_bound_bucketing(InputBoundBucketing::PowerOfTwo);
+        let options = Options::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         let bounds = DimensionBounds::new(0, Some(5)).unwrap();
         let vector_type =
             |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));
         let key = |input_types: Vec<Type>| {
             let inputs = input_types.into_iter().map(|r#type| (r#type, ())).collect();
-            normalize_dispatch_signature(inputs, &options, options.input_bound_bucketing()).unwrap().0
+            normalize_dispatch_signature(inputs, &options, options.input_extent_bucketing()).unwrap().0
         };
 
         // Two runtime signatures landing in the same power-of-two bucket share one key, and the effective staged
@@ -1994,7 +1998,7 @@ mod tests {
         let (three_key, three_types) = normalize_dispatch_signature(
             vec![(vector_type(CoreDimension::Static(3)), ())],
             &options,
-            options.input_bound_bucketing(),
+            options.input_extent_bucketing(),
         )
         .unwrap();
         assert_eq!(three_key, key(vec![vector_type(CoreDimension::Static(4))]));

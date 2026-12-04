@@ -199,7 +199,7 @@ implementation, and persistent sequence state. These are separate deliverables f
 ### Constraints on a serving executor
 
 - **Batch construction.** The host must map admitted requests to slots in a precompiled profile. Bounded-dynamic
-  arrays can cause host readback or repadding. Retained input-bound bucketing currently requires a single device.
+  arrays can cause host readback or repadding. Retained input-extent bucketing currently requires a single device.
   Use static physical buffers plus device lengths and active masks for the multi-device hot path.
   [Bucketing options](crates/ryft-xla/src/compilation/options.rs) and [execution](crates/ryft-xla/src/execution.rs).
 - **State ownership.** An external reference uses read leases and pending mutation generations. Mutations commit
